@@ -1360,8 +1360,8 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         proc_macro2::Literal::u32_unsuffixed(max_m as u32)
     };
 
-    // Vision runtime-extern buffer sizes (bytes), baked from the largest
-    // bucket + vision geometry. Zero (→ alloc's 16-byte floor) on
+    // Vision runtime-extern buffer sizes (bytes a row), baked from the
+    // vision geometry. Zero (→ alloc's 16-byte floor) on
     // non-vision arches (the `vision_*` bounds are absent in text
     // configs). `freqs` is f32 `[total_L, vision_head_dim/2]`; `pixels`
     // is the model dtype (bf16) `[num_tokens, vision_in_features]`.
@@ -1384,26 +1384,31 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         mm_dst_rows_bytes_lit,
         mrope_cos_sin_bytes_lit,
     ) = {
-        let max_m = num_tokens_points.iter().copied().max().unwrap_or(0);
         let vis_head_dim = model.bounds.get("vision_head_dim").copied().unwrap_or(0);
         let vis_in_features = model.bounds.get("vision_in_features").copied().unwrap_or(0);
         let vis_embed_dim = model.bounds.get("vision_embed_dim").copied().unwrap_or(0);
         let hidden_size = model.bounds.get("hidden_size").copied().unwrap_or(0);
-        let freqs_bytes = max_m * (vis_head_dim / 2) * 4;
-        let pixels_bytes = max_m * vis_in_features * 2;
+        let freqs_bytes = (vis_head_dim / 2) * 4;
+        let pixels_bytes = vis_in_features * 2;
         // pos_embeds: model-dtype (bf16) `[num_tokens, vision_embed_dim]`,
         // host-interpolated and added to the patch-embed output.
-        let posemb_bytes = max_m * vis_embed_dim * 2;
+        let posemb_bytes = vis_embed_dim * 2;
         // target_hidden (MTP heads): model-dtype `[num_tokens, target_hidden_width]`, the
         // target's final hidden rows. Zero unless the body reads the extern.
         let target_hidden_bytes = match reads_target_hidden {
-            true => max_m * target_hidden_width * 2,
+            true => target_hidden_width * 2,
             false => 0,
         };
-        // mm splice (text decoder): mm_embeds = bf16 `[max_m, hidden]`;
-        // mm_dst_rows = u32 `[max_m]`. Zero on non-MM arches.
-        let mm_embeds_bytes = max_m * hidden_size * 2;
-        let mm_dst_rows_bytes = max_m * 4;
+        // mm splice: mm_embeds = bf16 `[max_m, hidden]`; mm_dst_rows = u32 `[max_m]`. Zero on
+        // a body without the splice (`OpKind::MmEmbedSplice`), which binds neither.
+        let splices = fuf
+            .nodes
+            .iter()
+            .any(|n| n.op == scratchy_forward_compiler_frontend::classified::OpKind::MmEmbedSplice);
+        let (mm_embeds_bytes, mm_dst_rows_bytes) = match splices {
+            true => (hidden_size * 2, 4),
+            false => (0, 0),
+        };
         // MRoPE cos/sin override (MRoPE text decoders only): model-dtype
         // (f16/bf16 → 2 bytes) `[max_m, rot_dim]`. 0 on 1D-rope arches
         // (the `resolve_bindings` swap never fires, so the buffer is
@@ -1419,7 +1424,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 .filter(|&f| (f - 1.0).abs() > 1e-9)
                 .map(|f| (f * head_dim as f64).round() as u64)
                 .unwrap_or(head_dim);
-            max_m * rot_dim * 2
+            rot_dim * 2
         } else {
             0
         };
@@ -1706,28 +1711,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         #[cfg(scratchy_target = "metal")]
         pub const METAL_MAX_BUCKET_M: u32 = #max_bucket_m_lit;
 
-        /// Byte size of the vision 2D-RoPE `freqs` runtime buffer
-        /// (f32 `[max_bucket_m, vision_head_dim/2]`). 0 on non-vision
-        /// arches (`alloc` floors to 16 bytes).
-        #[cfg(scratchy_target = "metal")]
-        pub const METAL_VISION_FREQS_BYTES: u64 = #vision_freqs_bytes_lit;
-
-        /// Byte size of the vision `pixels` runtime buffer (model dtype
-        /// `[max_bucket_m, vision_in_features]`). 0 on non-vision arches.
-        #[cfg(scratchy_target = "metal")]
-        pub const METAL_VISION_PIXELS_BYTES: u64 = #vision_pixels_bytes_lit;
-
-        /// Byte size of the vision `pos_embeds` runtime buffer (model
-        /// dtype `[max_bucket_m, vision_embed_dim]`). 0 on non-vision
-        /// arches and on towers without a learned positional embedding.
-        #[cfg(scratchy_target = "metal")]
-        pub const METAL_VISION_POSEMB_BYTES: u64 = #vision_posemb_bytes_lit;
-
-        /// Byte size of the `target_hidden` runtime buffer (model dtype
-        /// `[max_bucket_m, hidden]`). 0 on every arch but an MTP head.
-        #[cfg(scratchy_target = "metal")]
-        pub const METAL_TARGET_HIDDEN_BYTES: u64 = #target_hidden_bytes_lit;
-
         /// Byte size of the rows a target captures for its DFlash2 drafter (model dtype
         /// `[max_bucket_m, slots · hidden]`). 0 on a model no drafter reads.
         #[cfg(scratchy_target = "metal")]
@@ -1737,20 +1720,57 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         #[cfg(scratchy_target = "metal")]
         pub const METAL_DRAFT_ROWS: u64 = #draft_rows_lit;
 
-        /// Byte size of the `mm_embeds` splice buffer (bf16
-        /// `[max_bucket_m, hidden]`) and the `mm_dst_rows` buffer (u32
-        /// `[max_bucket_m]`). 0 on arches without the multimodal splice.
+        /// The step inputs' bytes that follow from the model alone, each row input's at
+        /// [`METAL_MAX_BUCKET_M`] rows, zero for an input the model reads none of: with the KV
+        /// pool's block tables ([`metal_input_tables`]), what each step input set allocates and
+        /// the memory budget prices.
         #[cfg(scratchy_target = "metal")]
-        pub const METAL_MM_EMBEDS_BYTES: u64 = #mm_embeds_bytes_lit;
-        #[cfg(scratchy_target = "metal")]
-        pub const METAL_MM_DST_ROWS_BYTES: u64 = #mm_dst_rows_bytes_lit;
+        pub const METAL_INPUT_SET: ::scratchy_target_metal::interpreter::metal::InputSetLayout =
+            ::scratchy_target_metal::interpreter::metal::InputSetLayout {
+                max_m: METAL_MAX_BUCKET_M as u64,
+                // A vision tower's: f32 `[max_m, vision_head_dim/2]` angles, model-dtype
+                // `[max_m, vision_in_features]` patches and `[max_m, vision_embed_dim]` learned
+                // positional embeddings.
+                vision_rope_freqs: #vision_freqs_bytes_lit,
+                pixels: #vision_pixels_bytes_lit,
+                vision_pos_embeds: #vision_posemb_bytes_lit,
+                // An MTP head's: model-dtype `[max_m, target hidden]`.
+                target_hidden: #target_hidden_bytes_lit,
+                // A body with the multimodal splice: bf16 `[max_m, hidden]` and u32 `[max_m]`.
+                mm_embeds: #mm_embeds_bytes_lit,
+                mm_dst_rows: #mm_dst_rows_bytes_lit,
+                // An MRoPE text decoder's: model-dtype `[max_m, rot_dim]`.
+                mrope_cos_sin: #mrope_cos_sin_bytes_lit,
+                draft_rows: METAL_DRAFT_ROWS,
+            };
 
-        /// Byte size of the MRoPE cos/sin override buffer (model dtype
-        /// `[max_bucket_m, rot_dim]`). 0 on 1D-rope arches (the rope
-        /// kernel keeps the static cos/sin cache; `alloc` floors to 16
-        /// bytes and the buffer is never bound).
+        /// A step input set's row and KV inputs for a pool whose buckets the budget caps at
+        /// `bucket_cap` rows (`None`: the compiled ladder's every bucket), over a KV pool of
+        /// `groups` groups and `stride` blocks a row, for a batch of at most `decode_rows`
+        /// sequences (`None`: a bucket's every row): what the factory sizes them by and the memory
+        /// budget prices them at.
         #[cfg(scratchy_target = "metal")]
-        pub const METAL_MROPE_COS_SIN_BYTES: u64 = #mrope_cos_sin_bytes_lit;
+        pub fn metal_input_tables(
+            bucket_cap: ::core::option::Option<u32>,
+            groups: usize,
+            stride: usize,
+            decode_rows: ::core::option::Option<::scratchy_target_metal::tape::ids::DecodeRows>,
+        ) -> ::scratchy_target_metal::interpreter::metal::InputTables {
+            ::scratchy_target_metal::interpreter::metal::InputTables {
+                // The pool keeps the buckets up to the cap.
+                max_m: bucket_cap.map_or(METAL_MAX_BUCKET_M, |cap| cap.min(METAL_MAX_BUCKET_M))
+                    as u64,
+                groups,
+                rows: decode_rows.map_or(METAL_MAX_BUCKET_M, |r| r.get().min(METAL_MAX_BUCKET_M))
+                    as u64,
+                stride: stride as u64,
+                // A full-attention block's tokens: span labels cover a row's blocks. None without
+                // attention.
+                span_page: <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS
+                    .attention()
+                    .map_or(0, |a| a.global().page().get() as u64),
+            }
+        }
 
         /// Width of one row of the terminal arena slot: `vocab_size`
         /// on decoder layouts (the lm_head Gemm's output),
@@ -1895,11 +1915,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 let __int8_kv_layers = <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS
                     .kv_layers()
                     .map(::scratchy_forward_compiler::model_facts::KvLayers::get);
-                // The attention's global class: the full layers' pages and kv heads. `None` for a
-                // model without attention, which has neither.
-                let __global = <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS
-                    .attention()
-                    .map(|a| a.global());
                 let __int8_layers: ::std::vec::Vec<
                     ::std::option::Option<::scratchy_forward_compiler::model_facts::HeadGeometry>,
                 > = {
@@ -1919,18 +1934,21 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 };
                 // The stores register with the device's allocator, whose KV growth maps them.
                 let __int8_allocator = device.allocator.clone();
-                // A step's block tables: a row per sequence, at most the serving batch (every
-                // row of the largest bucket when the worker has not stashed one), each the KV
-                // pool's row stride — the KV cap rung it runs on, which the host pads every row
-                // to.
-                let __bt_stride = ctx.kv_cache.max_blocks_per_seq as u64;
-                let __bt_rows = device.max_decode_rows.map_or(METAL_MAX_BUCKET_M, |r| {
-                    r.get().min(METAL_MAX_BUCKET_M)
-                }) as u64;
+                // A step's row inputs, at the rows of the largest bucket the budget's cap keeps,
+                // and its KV inputs: a slot mapping and a block table a KV-cache group, a row per
+                // sequence, at most the serving batch, each the KV pool's row stride — the KV cap
+                // rung it runs on, which the host pads every row to.
+                let __tables = metal_input_tables(
+                    device.metal_bucket_max_m,
+                    num_kv_groups,
+                    ctx.kv_cache.max_blocks_per_seq,
+                    device.max_decode_rows,
+                );
+                // A DFlash2 drafter's: `ctx` lends it its rings.
+                let __drafter = __draft_rings.is_some();
                 let factory: ::scratchy_target_metal::interpreter::metal::RuntimeFactory =
                     ::scratchy_target_metal::interpreter::metal::RuntimeFactory::new(move |dev, host| {
-                        let max_m = METAL_MAX_BUCKET_M as u64;
-                        let alloc = |bytes: u64| {
+                        let mut alloc = |bytes: u64| {
                             use ::scratchy_target_metal::interpreter::metal::__re::MTLDevice as _;
                             dev.newBufferWithLength_options(
                                 bytes.max(16) as usize,
@@ -1960,103 +1978,15 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                                 host.kv_scratch.as_ref(),
                             )
                         });
-                        // A step input, every byte of it still to pad.
-                        let input = |bytes: u64| {
-                            ::scratchy_target_metal::interpreter::metal::Input::new(alloc(bytes))
-                        };
-                        let lanes = max_m / METAL_DRAFT_ROWS.max(1);
-                        // The buffers one forward's inputs are written into: one set a ring slot
-                        // of the pool's commits, and one its forwards played onto another's
-                        // command buffer read.
-                        let set = || ::scratchy_target_metal::interpreter::metal::InputSet {
-                            input_ids: input(max_m * 4),
-                            positions: input(max_m * 4),
-                            // One slot_mapping + block_table per KV-cache group
-                            // (vLLM hybrid layout). Uniform models have one
-                            // group; gemma4 SWA has full + N sliding. The worker
-                            // sizes the group count + fills layer_to_group from
-                            // the model's HybridKvLayout at runtime (stage 6);
-                            // the default single group is byte-identical to the
-                            // pre-hybrid path.
-                            slot_mappings: (0..num_kv_groups)
-                                .map(|_| ::scratchy_target_metal::interpreter::metal::Input::new(
-                                    alloc(max_m * 4),
-                                ))
-                                .collect(),
-                            cu_seqlens_q: input((max_m + 1) * 4),
-                            seq_used_k: input(max_m * 4),
-                            // Per-token span label for block-diagonal span
-                            // attention, for a step of one sequence: as many as
-                            // its full-attention row reaches, the stride's blocks of
-                            // `GLOBAL_BLOCK_SIZE` tokens. All-zero unless the
-                            // request carries Relocatable spans.
-                            span_ids: input(
-                                __global.map_or(0, |g| __bt_stride * g.page().get() as u64 * 4),
-                            ),
-                            // Each row written up to its live blocks, its written words its own.
-                            block_tables: (0..num_kv_groups)
-                                .map(|_| ::scratchy_target_metal::interpreter::metal::BlockTable::new(
-                                    alloc(__bt_rows * __bt_stride * 4),
-                                    __bt_rows as usize,
-                                ))
-                                .collect(),
-                            // 4 bytes — worker writes the forward's
-                            // `num_tokens` here before dispatch: the MoE
-                            // sort counts the step's live pairs.
-                            num_tokens_u32: input(4),
-                            // 4 bytes — worker writes the sampled rows'
-                            // count here before dispatch so the lm_head
-                            // slice's gather / scatter know how many rows
-                            // to move.
-                            num_sample_rows_u32: input(4),
-                            // [max_m] u32 — worker writes the sampled
-                            // rows here before dispatch.
-                            sample_indices: input(max_m * 4),
-                            // GDN per-forward indices/fresh flags. Sized to the max bucket
-                            // (num_seqs <= num_tokens <= max_m): a 24-byte `GdnSeqSlots`
-                            // record a sequence, a u32 step code.
-                            gdn_state_indices: input(
-                                max_m
-                                    * ::std::mem::size_of::<
-                                        ::scratchy_state_decoder_gdn::pool::GdnSeqSlots,
-                                    >() as u64,
-                            ),
-                            gdn_is_fresh: input(max_m * 4),
-                            // Vision externs: sized from the baked
-                            // METAL_VISION_*_BYTES consts (16-byte floor
-                            // on non-vision arches). Overwritten per
-                            // forward by `write_runtime_inputs`.
-                            vision_rope_freqs: input(METAL_VISION_FREQS_BYTES),
-                            pixels: input(METAL_VISION_PIXELS_BYTES),
-                            vision_pos_embeds: input(METAL_VISION_POSEMB_BYTES),
-                            target_hidden: input(METAL_TARGET_HIDDEN_BYTES),
-                            mm_embeds: input(METAL_MM_EMBEDS_BYTES),
-                            mm_dst_rows: input(METAL_MM_DST_ROWS_BYTES),
-                            mrope_cos_sin: input(METAL_MROPE_COS_SIN_BYTES),
-                            // Qwen2.5-VL windowed-attention externs:
-                            // i32/u32 rows bounded by the max bucket.
-                            // Tiny — sized unconditionally.
-                            vision_cu_seqlens_full: input((METAL_MAX_BUCKET_M as u64 + 8) * 4),
-                            vision_cu_seqlens_window: input((METAL_MAX_BUCKET_M as u64 + 8) * 4),
-                            vision_window_index: input((METAL_MAX_BUCKET_M as u64 + 8) * 4),
-                            vision_reverse_indices: input((METAL_MAX_BUCKET_M as u64 + 8) * 4),
-                            vision_position_ids: input((METAL_MAX_BUCKET_M as u64 + 8) * 4),
-                            // A DFlash2 drafter's cycle inputs, sized for the largest bucket's
-                            // lanes.
-                            draft: __draft_rings.as_ref().map(|_| {
-                                ::scratchy_target_metal::interpreter::metal::DraftInputBuffers {
-                                    ring_slots: input(lanes * 4),
-                                    lane_params: input(
-                                        lanes
-                                            * ::std::mem::size_of::<
-                                                ::scratchy_target_metal::dflash2::DraftLaneParams,
-                                            >() as u64,
-                                    ),
-                                }
-                            }),
-                        };
+                        let lanes = METAL_INPUT_SET.lanes();
                         ::scratchy_target_metal::interpreter::metal::RuntimeBindings {
-                            sets: ::scratchy_target_metal::interpreter::metal::InputSets::new(set),
+                            // The buffers one forward's inputs are written into: one set a ring
+                            // slot of the pool's commits, and one its forwards played onto
+                            // another's command buffer read.
+                            sets: ::scratchy_target_metal::interpreter::metal::InputSets::new(|| {
+                                METAL_INPUT_SET.set(__tables, &mut alloc)
+                            }),
+                            onto_staging: METAL_INPUT_SET.onto_staging(__tables, __drafter),
                             layer_to_group: kv_layer_to_group.clone(),
                             // Int8: when provisioned, every coded layer's KV points at
                             // the one fp16 scratch (the writers and the per-layer
@@ -2108,13 +2038,20 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                             // across forwards, pinned by it), the retained counts the device
                             // writes, and a cycle's outputs, sized for the largest bucket's lanes.
                             draft: __draft_rings.as_ref().map(|(keys, values, windows)| {
-                                ::scratchy_target_metal::interpreter::metal::DraftRuntimeBuffers {
-                                    ring_keys: keys.clone(),
-                                    ring_values: values.clone(),
-                                    windows: windows.clone(),
-                                    retained: alloc(lanes * 4),
-                                    outputs: ::scratchy_target_metal::dflash2::DraftOutput::ALL
-                                        .map(|r| alloc(r.bytes(lanes))),
+                                ::scratchy_target_metal::interpreter::metal::DraftBindings {
+                                    persistent: ::scratchy_target_metal::interpreter::metal::DraftRuntimeBuffers {
+                                        ring_keys: keys.clone(),
+                                        ring_values: values.clone(),
+                                        windows: windows.clone(),
+                                        retained: alloc(lanes * 4),
+                                        outputs: ::scratchy_target_metal::dflash2::DraftOutput::ALL
+                                            .map(|r| alloc(r.bytes(lanes))),
+                                    },
+                                    // Its cycle inputs, sized for the largest bucket's lanes, in
+                                    // each set.
+                                    inputs: ::std::array::from_fn(|_| {
+                                        METAL_INPUT_SET.draft_inputs(&mut alloc)
+                                    }),
                                 }
                             }),
                         }
@@ -2148,6 +2085,8 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     // Whether its owner reads the logits on the host (a draft model's seed).
                     device.terminal_reads,
                     &METAL_OFF_TAPE.select_rows,
+                    // The most a deferred step stages, stashed by the worker that defers them.
+                    device.deferred_staging,
                 )
                 .expect("MetalWorkerPool::for_buckets: pool init failed")
             })

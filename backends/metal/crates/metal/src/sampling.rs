@@ -706,10 +706,30 @@ impl SamplerArena {
             nslices,
         };
         match deferred {
-            Some(deferred) => *deferred = Some(step),
+            Some(deferred) => {
+                // What bounds its staging ([`Self::deferred_staging`]).
+                assert!(
+                    !step.params.any_penalty,
+                    "a deferred step's sampler reads no history: a request reading its history \
+                     takes no drafts and its steps are waited for"
+                );
+                *deferred = Some(step)
+            }
             None => step.write(&mut InPlace),
         }
         pending
+    }
+
+    /// The most a deferred step stages of its sampler inputs ([`StepParams::write`]): its rows'
+    /// indices and host state, and the constants. Never the penalties' coefficients or
+    /// histories: a request reading its history takes no drafts, so no speculative pipeline runs
+    /// it, and every other step holding it is waited for (the worker's `deferrable`).
+    pub fn deferred_staging(&self) -> crate::interpreter::metal::StagingBound {
+        let n = self.max_rows as usize;
+        let consts = [n * 4, n * ROW_STATE_LEN * 4, 4 * 4];
+        #[cfg(feature = "sampler-telemetry")]
+        let consts = [consts[0], consts[1], consts[2], 2 * 4];
+        crate::interpreter::metal::StagingBound::of(consts, 0)
     }
 }
 

@@ -145,6 +145,22 @@ pub trait MetalWeights: ScratchyWeights {
     /// before the pool exists — the KV pool's block-table width, the memory budget.
     fn metal_rungs(&self) -> &'static (dyn core::any::Any + Send + Sync);
 
+    /// The model's step inputs ([`crate::interpreter::metal::InputSetLayout`]) and their rows and
+    /// KV inputs, for a pool whose buckets are capped at `bucket_cap` rows over a KV pool of
+    /// `groups` groups and `stride` blocks a row, for a batch of at most `decode_rows` sequences:
+    /// what each of its pool's step input sets allocates, which the worker prices before the pool
+    /// exists.
+    fn metal_inputs(
+        &self,
+        bucket_cap: Option<u32>,
+        groups: usize,
+        stride: usize,
+        decode_rows: Option<crate::tape::ids::DecodeRows>,
+    ) -> (
+        &'static crate::interpreter::metal::InputSetLayout,
+        crate::interpreter::metal::InputTables,
+    );
+
     /// Make this model's resident pool hold a guest's arena: `guest` a
     /// [`crate::interpreter::metal::GuestArena`] typed `Any` (as [`Self::metal_rungs`]), what a
     /// model whose forwards follow this one's on its command buffer (an MTP head) needs of it.

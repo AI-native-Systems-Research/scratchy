@@ -45,10 +45,9 @@ pub struct Int8KvBuffers {
 /// per layer (`[num_layers]`), kept across forwards; and a cycle's outputs, and the retained
 /// counts its device writes at the head of each commit ([`DeviceInputInto::DraftRetained`]) —
 /// written by the device alone, in command-buffer order, so one serves every forward. A cycle's
-/// host inputs are a step input set's ([`DraftInputBuffers`]).
+/// host inputs are a step input set's ([`DraftBindings::inputs`]).
 ///
 /// [`DeviceInputInto::DraftRetained`]: super::DeviceInputInto::DraftRetained
-#[derive(Clone)]
 pub struct DraftRuntimeBuffers {
     pub ring_keys: Vec<Buffer>,
     pub ring_values: Vec<Buffer>,
@@ -60,6 +59,14 @@ pub struct DraftRuntimeBuffers {
     ///
     /// [`DraftOutput::ALL`]: crate::dflash2::DraftOutput::ALL
     pub outputs: [Buffer; 6],
+}
+
+/// A DFlash2 drafter's bindings: its buffers every forward shares, and its cycle inputs in each
+/// step input set, in set order. One value, so a drafter's per-set inputs exist exactly when its
+/// shared buffers do.
+pub struct DraftBindings {
+    pub persistent: DraftRuntimeBuffers,
+    pub inputs: [DraftInputBuffers; INPUT_SETS],
 }
 
 impl DraftRuntimeBuffers {
@@ -93,6 +100,9 @@ pub struct RuntimeBindings {
     /// The buffers each forward's inputs are written into, one set a ring slot of the pool's
     /// commits and one its forwards played onto another's command buffer read ([`InputSets`]).
     pub sets: InputSets,
+    /// The most a forward played onto another's command buffer stages for the onto set
+    /// ([`InputSetLayout::onto_staging`]): the room each of its worker's onto regions takes.
+    pub onto_staging: StagingBound,
     /// `[num_layers]` u32 — each layer's KV-cache group index, indexing
     /// [`InputSet::slot_mappings`] / [`InputSet::block_tables`]. All-zero on uniform
     /// models (every layer → group 0 → byte-identical to the single-table
@@ -131,9 +141,9 @@ pub struct RuntimeBindings {
     /// compiled beside it (`RuntimeBindingKind::DraftCapture`), kept past the forward for the
     /// drafter's commit. 16-byte placeholder on a model no drafter reads.
     pub draft_capture: Buffer,
-    /// A DFlash2 drafter's buffers — `Some` exactly for a drafter, the only model whose tapes
-    /// bind them.
-    pub draft: Option<DraftRuntimeBuffers>,
+    /// A DFlash2 drafter's buffers and its cycle inputs in each set — `Some` exactly for a
+    /// drafter, the only model whose tapes bind them.
+    pub draft: Option<DraftBindings>,
 }
 
 /// How many ring slots a pool commits its command buffers through
@@ -244,15 +254,390 @@ pub struct InputSet {
     pub vision_reverse_indices: Input,
     /// u32 SigLIP positional-embedding indices (`PosEmbed` gather).
     pub vision_position_ids: Input,
-    /// A DFlash2 drafter's cycle inputs — `Some` exactly for a drafter.
-    pub draft: Option<DraftInputBuffers>,
 }
 
-/// A DFlash2 drafter's per-forward inputs (`crate::dflash2`), sized for its largest bucket's
-/// lanes: each lane's ring slot and policy.
+/// A DFlash2 drafter's per-forward inputs in one step input set (`crate::dflash2`), sized for its
+/// largest bucket's lanes: each lane's ring slot and policy.
 pub struct DraftInputBuffers {
     pub ring_slots: Input,
     pub lane_params: Input,
+}
+
+/// The least bytes a buffer of the step inputs takes: a model without an input still binds a
+/// buffer there, which its kernels never read.
+const LEAST_BUFFER: u64 = 16;
+
+/// The most bytes one command buffer stages for the device to copy at its head (the pool's
+/// `Region`s): each write's bytes in whole words at 16-aligned room, each padding one word's
+/// room, then the ops copying them ([`crate::select_rows::SelectOp`]), one flush's. Minted where
+/// the fact that stops a command buffer's writes is known — the onto set's buffers
+/// ([`InputSetLayout::onto_staging`]), a pool owner's deferred steps — and the room its region
+/// takes once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StagingBound(pub usize);
+
+impl StagingBound {
+    /// One flush's staging of `writes` (each one's bytes) and `pads` paddings, an op each.
+    pub fn of(writes: impl IntoIterator<Item = usize>, pads: usize) -> Self {
+        let (mut bytes, mut ops) = (0, pads);
+        for len in writes {
+            bytes += len.next_multiple_of(16);
+            ops += 1;
+        }
+        let op = size_of::<crate::select_rows::SelectOp>();
+        Self(bytes + 16 * pads + (ops * op).next_multiple_of(16))
+    }
+
+    /// The most ops it stages: each takes room of the bound.
+    pub const fn ops(self) -> usize {
+        self.0 / size_of::<crate::select_rows::SelectOp>()
+    }
+
+    /// The staging of one flush after another's, on one command buffer.
+    pub const fn then(self, next: Self) -> Self {
+        Self(self.0 + next.0)
+    }
+}
+
+/// The bytes of a model's step inputs that follow from the model alone, fixed at expansion
+/// (`METAL_INPUT_SET`): each row input's bytes a row, zero for an input the model reads none of.
+/// With the pool's rows and block tables ([`InputTables`]), the one statement of what each step
+/// input set allocates ([`Self::set`]) and what the memory budget prices ([`Self::sets_bytes`]).
+#[derive(Clone, Copy, Debug)]
+pub struct InputSetLayout {
+    /// The compiled ladder's largest bucket's rows, which a DFlash2 drafter's lanes follow.
+    pub max_m: u64,
+    /// `[vision_head_dim/2]` f32 a row — a vision tower's 2D-RoPE angles.
+    pub vision_rope_freqs: u64,
+    /// `[vision_in_features]` model-dtype a row — a vision tower's patch rows.
+    pub pixels: u64,
+    /// `[vision_embed_dim]` model-dtype a row — a vision tower's learned positional embedding.
+    pub vision_pos_embeds: u64,
+    /// `[target hidden]` model-dtype a row — an MTP head's target hidden rows.
+    pub target_hidden: u64,
+    /// `[hidden]` model-dtype a row — the multimodal splice's embeddings.
+    pub mm_embeds: u64,
+    /// One u32 a row — the multimodal splice's destination rows.
+    pub mm_dst_rows: u64,
+    /// `[ROT_DIM]` model-dtype a row — an MRoPE decoder's cos/sin rows.
+    pub mrope_cos_sin: u64,
+    /// A DFlash2 drafter's block: its drafts and their anchor (1 on any other model).
+    pub draft_rows: u64,
+}
+
+/// What a step input set's row and KV inputs follow: the rows of its pool's largest bucket, the KV
+/// pool its pool binds, and the serving batch.
+#[derive(Clone, Copy, Debug)]
+pub struct InputTables {
+    /// The pool's largest bucket's rows: no forward brings more. The budget's cap (the pool keeps
+    /// the buckets up to it), else the compiled ladder's largest.
+    pub max_m: u64,
+    /// KV-cache groups: a slot mapping and a block table each.
+    pub groups: usize,
+    /// Each block table's rows: the most sequences a step brings.
+    pub rows: u64,
+    /// Each row's blocks: the KV pool's row stride.
+    pub stride: u64,
+    /// The tokens a full-attention block holds, which a span label covers; 0 for a model without
+    /// attention, which reads none.
+    pub span_page: u64,
+}
+
+/// Each buffer of one step input set's bytes ([`InputSetLayout::bytes_of`]): as [`InputSet`]'s
+/// fields, a slot mapping and a block table a KV-cache group.
+struct InputSetBytes {
+    input_ids: u64,
+    positions: u64,
+    slot_mapping: u64,
+    cu_seqlens_q: u64,
+    seq_used_k: u64,
+    span_ids: u64,
+    block_table: u64,
+    num_tokens_u32: u64,
+    num_sample_rows_u32: u64,
+    sample_indices: u64,
+    gdn_state_indices: u64,
+    gdn_is_fresh: u64,
+    vision_rope_freqs: u64,
+    pixels: u64,
+    vision_pos_embeds: u64,
+    target_hidden: u64,
+    mm_embeds: u64,
+    mm_dst_rows: u64,
+    mrope_cos_sin: u64,
+    vision_cu_seqlens_full: u64,
+    vision_cu_seqlens_window: u64,
+    vision_window_index: u64,
+    vision_reverse_indices: u64,
+    vision_position_ids: u64,
+}
+
+impl InputSetLayout {
+    /// A DFlash2 drafter's lanes: the largest bucket's rows, a block each.
+    pub const fn lanes(&self) -> u64 {
+        self.max_m
+            / if self.draft_rows > 0 {
+                self.draft_rows
+            } else {
+                1
+            }
+    }
+
+    /// Each buffer of one set's bytes over `tables`, each at least [`LEAST_BUFFER`].
+    fn bytes_of(&self, tables: InputTables) -> InputSetBytes {
+        let m = tables.max_m;
+        let b = |bytes: u64| bytes.max(LEAST_BUFFER);
+        // Qwen2.5-VL's windowed-attention rows, bounded by the largest bucket: tiny, so every model
+        // holds them.
+        let window = b((m + 8) * 4);
+        let gdn_record = size_of::<scratchy_state_decoder_gdn::pool::GdnSeqSlots>() as u64;
+        InputSetBytes {
+            input_ids: b(m * 4),
+            positions: b(m * 4),
+            slot_mapping: b(m * 4),
+            cu_seqlens_q: b((m + 1) * 4),
+            seq_used_k: b(m * 4),
+            // As many labels as a full-attention row reaches: its blocks' tokens.
+            span_ids: b(tables.stride * tables.span_page * 4),
+            block_table: b(tables.rows * tables.stride * 4),
+            num_tokens_u32: b(4),
+            num_sample_rows_u32: b(4),
+            sample_indices: b(m * 4),
+            // A sequence a record, and no more sequences than rows.
+            gdn_state_indices: b(m * gdn_record),
+            gdn_is_fresh: b(m * 4),
+            vision_rope_freqs: b(m * self.vision_rope_freqs),
+            pixels: b(m * self.pixels),
+            vision_pos_embeds: b(m * self.vision_pos_embeds),
+            target_hidden: b(m * self.target_hidden),
+            mm_embeds: b(m * self.mm_embeds),
+            mm_dst_rows: b(m * self.mm_dst_rows),
+            mrope_cos_sin: b(m * self.mrope_cos_sin),
+            vision_cu_seqlens_full: window,
+            vision_cu_seqlens_window: window,
+            vision_window_index: window,
+            vision_reverse_indices: window,
+            vision_position_ids: window,
+        }
+    }
+
+    /// The bytes of a drafter's cycle inputs in one set: each lane's ring slot and policy.
+    fn draft_bytes(&self) -> (u64, u64) {
+        let lanes = self.lanes();
+        let params = size_of::<crate::dflash2::DraftLaneParams>() as u64;
+        (
+            (lanes * 4).max(LEAST_BUFFER),
+            (lanes * params).max(LEAST_BUFFER),
+        )
+    }
+
+    /// One step input set over `tables`, each buffer made by `alloc`, every byte still to pad.
+    pub fn set(&self, tables: InputTables, alloc: &mut impl FnMut(u64) -> Buffer) -> InputSet {
+        let InputSetBytes {
+            input_ids,
+            positions,
+            slot_mapping,
+            cu_seqlens_q,
+            seq_used_k,
+            span_ids,
+            block_table,
+            num_tokens_u32,
+            num_sample_rows_u32,
+            sample_indices,
+            gdn_state_indices,
+            gdn_is_fresh,
+            vision_rope_freqs,
+            pixels,
+            vision_pos_embeds,
+            target_hidden,
+            mm_embeds,
+            mm_dst_rows,
+            mrope_cos_sin,
+            vision_cu_seqlens_full,
+            vision_cu_seqlens_window,
+            vision_window_index,
+            vision_reverse_indices,
+            vision_position_ids,
+        } = self.bytes_of(tables);
+        let block_tables = (0..tables.groups)
+            .map(|_| BlockTable::new(alloc(block_table), tables.rows as usize))
+            .collect();
+        let slot_mappings = (0..tables.groups)
+            .map(|_| Input::new(alloc(slot_mapping)))
+            .collect();
+        let mut input = |bytes: u64| Input::new(alloc(bytes));
+        InputSet {
+            input_ids: input(input_ids),
+            positions: input(positions),
+            slot_mappings,
+            cu_seqlens_q: input(cu_seqlens_q),
+            seq_used_k: input(seq_used_k),
+            span_ids: input(span_ids),
+            block_tables,
+            num_tokens_u32: input(num_tokens_u32),
+            num_sample_rows_u32: input(num_sample_rows_u32),
+            sample_indices: input(sample_indices),
+            gdn_state_indices: input(gdn_state_indices),
+            gdn_is_fresh: input(gdn_is_fresh),
+            vision_rope_freqs: input(vision_rope_freqs),
+            pixels: input(pixels),
+            vision_pos_embeds: input(vision_pos_embeds),
+            target_hidden: input(target_hidden),
+            mm_embeds: input(mm_embeds),
+            mm_dst_rows: input(mm_dst_rows),
+            mrope_cos_sin: input(mrope_cos_sin),
+            vision_cu_seqlens_full: input(vision_cu_seqlens_full),
+            vision_cu_seqlens_window: input(vision_cu_seqlens_window),
+            vision_window_index: input(vision_window_index),
+            vision_reverse_indices: input(vision_reverse_indices),
+            vision_position_ids: input(vision_position_ids),
+        }
+    }
+
+    /// A drafter's cycle inputs in one set, each buffer made by `alloc`.
+    pub fn draft_inputs(&self, alloc: &mut impl FnMut(u64) -> Buffer) -> DraftInputBuffers {
+        let (ring_slots, lane_params) = self.draft_bytes();
+        DraftInputBuffers {
+            ring_slots: Input::new(alloc(ring_slots)),
+            lane_params: Input::new(alloc(lane_params)),
+        }
+    }
+
+    /// The bytes a worker's step inputs hold over `tables`: [`INPUT_SETS`] sets, each with a
+    /// drafter's cycle inputs when the model is one — what [`Self::set`] and
+    /// [`Self::draft_inputs`] allocate, which the memory budget prices beside the KV cache.
+    pub fn sets_bytes(&self, tables: InputTables, drafter: bool) -> u64 {
+        let InputSetBytes {
+            input_ids,
+            positions,
+            slot_mapping,
+            cu_seqlens_q,
+            seq_used_k,
+            span_ids,
+            block_table,
+            num_tokens_u32,
+            num_sample_rows_u32,
+            sample_indices,
+            gdn_state_indices,
+            gdn_is_fresh,
+            vision_rope_freqs,
+            pixels,
+            vision_pos_embeds,
+            target_hidden,
+            mm_embeds,
+            mm_dst_rows,
+            mrope_cos_sin,
+            vision_cu_seqlens_full,
+            vision_cu_seqlens_window,
+            vision_window_index,
+            vision_reverse_indices,
+            vision_position_ids,
+        } = self.bytes_of(tables);
+        let groups = tables.groups as u64 * (slot_mapping + block_table);
+        let one = [
+            input_ids,
+            positions,
+            cu_seqlens_q,
+            seq_used_k,
+            span_ids,
+            num_tokens_u32,
+            num_sample_rows_u32,
+            sample_indices,
+            gdn_state_indices,
+            gdn_is_fresh,
+            vision_rope_freqs,
+            pixels,
+            vision_pos_embeds,
+            target_hidden,
+            mm_embeds,
+            mm_dst_rows,
+            mrope_cos_sin,
+            vision_cu_seqlens_full,
+            vision_cu_seqlens_window,
+            vision_window_index,
+            vision_reverse_indices,
+            vision_position_ids,
+        ];
+        let draft = match drafter {
+            true => {
+                let (ring_slots, lane_params) = self.draft_bytes();
+                ring_slots + lane_params
+            }
+            false => 0,
+        };
+        INPUT_SETS as u64 * (one.iter().sum::<u64>() + groups + draft)
+    }
+
+    /// The most a forward played onto another's command buffer stages for its set over `tables`
+    /// (the pool's `Staged`): each input written once, at most its buffer's bytes, and its
+    /// stale tail padded once — a block table's, each of its rows — and a drafter's cycle inputs
+    /// so.
+    pub fn onto_staging(&self, tables: InputTables, drafter: bool) -> StagingBound {
+        let InputSetBytes {
+            input_ids,
+            positions,
+            slot_mapping,
+            cu_seqlens_q,
+            seq_used_k,
+            span_ids,
+            block_table: _,
+            num_tokens_u32,
+            num_sample_rows_u32,
+            sample_indices,
+            gdn_state_indices,
+            gdn_is_fresh,
+            vision_rope_freqs,
+            pixels,
+            vision_pos_embeds,
+            target_hidden,
+            mm_embeds,
+            mm_dst_rows,
+            mrope_cos_sin,
+            vision_cu_seqlens_full,
+            vision_cu_seqlens_window,
+            vision_window_index,
+            vision_reverse_indices,
+            vision_position_ids,
+        } = self.bytes_of(tables);
+        let (ring_slots, lane_params) = self.draft_bytes();
+        let draft = match drafter {
+            true => &[ring_slots, lane_params][..],
+            false => &[],
+        };
+        let inputs = [
+            input_ids,
+            positions,
+            cu_seqlens_q,
+            seq_used_k,
+            span_ids,
+            num_tokens_u32,
+            num_sample_rows_u32,
+            sample_indices,
+            gdn_state_indices,
+            gdn_is_fresh,
+            vision_rope_freqs,
+            pixels,
+            vision_pos_embeds,
+            target_hidden,
+            mm_embeds,
+            mm_dst_rows,
+            mrope_cos_sin,
+            vision_cu_seqlens_full,
+            vision_cu_seqlens_window,
+            vision_window_index,
+            vision_reverse_indices,
+            vision_position_ids,
+        ];
+        let groups = tables.groups;
+        // Each group's slot mapping, and each of its block table's rows, a row's blocks.
+        let slots = std::iter::repeat_n(slot_mapping, groups);
+        let rows = std::iter::repeat_n(tables.stride * 4, groups * tables.rows as usize);
+        let writes = (inputs.into_iter().chain(draft.iter().copied()))
+            .chain(slots)
+            .chain(rows);
+        let count = inputs.len() + draft.len() + groups + groups * tables.rows as usize;
+        StagingBound::of(writes.map(|len| len as usize), count)
+    }
 }
 
 impl InputSet {
@@ -283,7 +668,6 @@ impl InputSet {
             vision_window_index,
             vision_reverse_indices,
             vision_position_ids,
-            draft,
         } = self;
         let one = [
             input_ids,
@@ -309,17 +693,9 @@ impl InputSet {
             vision_reverse_indices,
             vision_position_ids,
         ];
-        let draft = (draft.iter()).flat_map(|d| [&d.ring_slots, &d.lane_params]);
-        (one.into_iter().chain(draft).map(Input::buffer))
+        (one.into_iter().map(Input::buffer))
             .chain(slot_mappings.iter().map(Input::buffer))
             .chain(block_tables.iter().map(BlockTable::buffer))
-    }
-
-    /// How many writes one forward may make into the set: each input written (or, for a device
-    /// head, covered) once, and its stale tail padded once — a block table's, each of its rows.
-    pub fn most_writes(&self) -> usize {
-        let rows: usize = self.block_tables.iter().map(|t| t.written.len()).sum();
-        2 * (self.buffers().count() + rows)
     }
 }
 
@@ -576,9 +952,9 @@ impl RuntimeBindings {
             .unwrap_or(0)
     }
 
-    /// The drafter buffers a `Draft*` binding resolves to: only a drafter's tape binds them, and
-    /// its factory always provisions them.
-    fn draft(&self) -> &DraftRuntimeBuffers {
+    /// The drafter bindings a `Draft*` binding, or a drafter's device input, resolves to: only a
+    /// drafter's tape binds them, and its factory always provisions them.
+    pub(super) fn drafter(&self) -> &DraftBindings {
         (self.draft.as_ref())
             .expect("a drafter's binding in the tape of a model that is no drafter")
     }
@@ -603,10 +979,11 @@ impl RuntimeBindings {
     /// model-meta bug, not a data-driven failure mode.
     pub fn bound(&self, kind: RuntimeBindingKind) -> Bound<'_> {
         use Bound::Persistent;
-        fn draft_inputs(set: &InputSet) -> &DraftInputBuffers {
-            (set.draft.as_ref())
-                .expect("a drafter's binding in the tape of a model that is no drafter")
-        }
+        // A drafter's cycle input, `input` picking it from a set's.
+        let draft_input = |input: fn(&DraftInputBuffers) -> &Input| {
+            let inputs = &self.drafter().inputs;
+            Bound::PerSet(std::array::from_fn(|i| input(&inputs[i]).buffer()))
+        };
         match kind {
             RuntimeBindingKind::InputIds => self.per_set(|s| &s.input_ids),
             RuntimeBindingKind::Positions => self.per_set(|s| &s.positions),
@@ -679,16 +1056,18 @@ impl RuntimeBindings {
             RuntimeBindingKind::VisionPositionIds => self.per_set(|s| &s.vision_position_ids),
             RuntimeBindingKind::DraftCapture => Persistent(&self.draft_capture),
             RuntimeBindingKind::DraftRingKeys { layer } => {
-                Persistent(&self.draft().ring_keys[layer.get() as usize])
+                Persistent(&self.drafter().persistent.ring_keys[layer.get() as usize])
             }
             RuntimeBindingKind::DraftRingValues { layer } => {
-                Persistent(&self.draft().ring_values[layer.get() as usize])
+                Persistent(&self.drafter().persistent.ring_values[layer.get() as usize])
             }
-            RuntimeBindingKind::DraftRingSlots => self.per_set(|s| &draft_inputs(s).ring_slots),
-            RuntimeBindingKind::DraftWindow => Persistent(&self.draft().windows),
-            RuntimeBindingKind::DraftRetained => Persistent(&self.draft().retained),
-            RuntimeBindingKind::DraftLaneParams => self.per_set(|s| &draft_inputs(s).lane_params),
-            RuntimeBindingKind::DraftOutputs(region) => Persistent(self.draft().output(region)),
+            RuntimeBindingKind::DraftRingSlots => draft_input(|d| &d.ring_slots),
+            RuntimeBindingKind::DraftWindow => Persistent(&self.drafter().persistent.windows),
+            RuntimeBindingKind::DraftRetained => Persistent(&self.drafter().persistent.retained),
+            RuntimeBindingKind::DraftLaneParams => draft_input(|d| &d.lane_params),
+            RuntimeBindingKind::DraftOutputs(region) => {
+                Persistent(self.drafter().persistent.output(region))
+            }
         }
     }
 }
@@ -731,11 +1110,11 @@ impl RuntimeBindings {
                 vision_window_index: input(bytes),
                 vision_reverse_indices: input(bytes),
                 vision_position_ids: input(bytes),
-                draft: None,
             }
         });
         Self {
             sets,
+            onto_staging: StagingBound(1 << 20),
             layer_to_group: Vec::new(),
             kv_cache_k: (0..num_layers).map(|_| alloc(16)).collect(),
             kv_cache_v: (0..num_layers).map(|_| alloc(16)).collect(),

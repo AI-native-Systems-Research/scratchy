@@ -1010,11 +1010,14 @@ struct MetalBucketPrice {
     bucket_m: u32,
     arena: u64,
     scratch: u64,
+    /// The pools' step inputs and the regions their command buffers stage through
+    /// ([`MetalWorker::metal_input_bytes`]).
+    inputs: u64,
 }
 
 impl MetalBucketPrice {
     fn bytes(self) -> u64 {
-        self.arena.saturating_add(self.scratch)
+        (self.arena.saturating_add(self.scratch)).saturating_add(self.inputs)
     }
 }
 
@@ -1415,9 +1418,12 @@ impl MetalWorker {
             (Some(sel.max_bucket_m), price.arena)
         });
         let rung_scratch = self.metal_rung_scratch(model, dev, max_m, block_cap)?;
-        Ok(usize::try_from(arena.saturating_add(rung_scratch))
-            .unwrap_or(usize::MAX)
-            .saturating_add(64 * 1024 * 1024))
+        let inputs = self.metal_input_bytes(model, dev, max_m, block_cap)?;
+        Ok(
+            usize::try_from(arena.saturating_add(rung_scratch).saturating_add(inputs))
+                .unwrap_or(usize::MAX)
+                .saturating_add(64 * 1024 * 1024),
+        )
     }
 
     /// The prefill bucket the memory `budget` affords with `resident` bytes already allocated: the
@@ -1453,10 +1459,12 @@ impl MetalWorker {
         (self.metal_bucket_costs(target, dev)?.into_iter())
             .map(|(bucket_m, arena)| {
                 let scratch = self.metal_rung_scratch(target, dev, Some(bucket_m), full_cap)?;
+                let inputs = self.metal_input_bytes(target, dev, Some(bucket_m), full_cap)?;
                 Ok(MetalBucketPrice {
                     bucket_m,
                     arena,
                     scratch,
+                    inputs,
                 })
             })
             .collect()
@@ -1553,6 +1561,120 @@ impl MetalWorker {
             None => 0,
         };
         Ok(target_rung.scratch_bytes(rows) + draft_bytes)
+    }
+
+    /// The bytes the pools' step inputs hold beside the KV cache at `block_cap` blocks a
+    /// sequence, their ladders pruned to `max_m` rows: each pool's [`INPUT_SETS`] step input sets
+    /// (`InputSetLayout::sets_bytes`) — the target's; its draft's, a head's over the KV its
+    /// forwards read, a draft model's over its own at its ladder's rows — and the regions their
+    /// command buffers stage through: the target's ring slots', each the most a deferred step
+    /// stages, and a head's two, each the most a forward played onto its target's command
+    /// buffer stages.
+    ///
+    /// [`INPUT_SETS`]: scratchy_target_metal::interpreter::metal::INPUT_SETS
+    fn metal_input_bytes(
+        &self,
+        target: &dyn scratchy_target_metal::MetalWeights,
+        dev: &scratchy_target_metal::GpuDevice,
+        max_m: Option<u32>,
+        block_cap: usize,
+    ) -> ExecutorResult<u64> {
+        type Model<'m> = &'m dyn scratchy_target_metal::MetalWeights;
+        let bs = self.config.block_size;
+        // A KV pool's groups, and its row stride: the KV cap rung it runs on.
+        let groups = |m: Model<'_>| {
+            hybrid_kv_layout(m, bs, METAL_KV_ELEM_BYTES).map_or(1, |l| l.num_groups())
+        };
+        let stride = |m: Model<'_>, max_m, cap| -> ExecutorResult<usize> {
+            Ok(Self::metal_pick(m, dev, max_m, cap)?.cap.get() as usize)
+        };
+        let rows = dev.max_decode_rows;
+        let (layout, tables) = target.metal_inputs(
+            max_m,
+            groups(target),
+            stride(target, max_m, block_cap)?,
+            rows,
+        );
+        let ring = scratchy_target_metal::interpreter::metal::RING_SLOTS * dev.deferred_staging.0;
+        let own = layout.sets_bytes(tables, false) + ring as u64;
+        let draft = match &self.draft {
+            Some(DraftState {
+                model: head,
+                drafter: Drafter::Head(_),
+            }) => {
+                let head = head.as_ref();
+                let (kv, cap) = match self.head_reads_target_kv() || self.dflash2.is_some() {
+                    true => (target, block_cap),
+                    false => (head, self.head_block_cap(block_cap)),
+                };
+                let drafter = self.dflash2.is_some();
+                let (layout, tables) =
+                    head.metal_inputs(max_m, groups(kv), stride(kv, max_m, cap)?, rows);
+                let onto = layout.onto_staging(tables, drafter).0 as u64;
+                layout.sets_bytes(tables, drafter) + 2 * onto
+            }
+            Some(DraftState {
+                model: draft,
+                drafter: Drafter::Model(_),
+            }) => {
+                let draft = draft.as_ref();
+                let ladder =
+                    DraftModelLadder::of(draft, max_m).map_err(ExecutorError::WorkerInit)?;
+                let stride = stride(draft, ladder.max_m, block_cap)?;
+                let (layout, tables) =
+                    draft.metal_inputs(ladder.max_m, groups(draft), stride, ladder.decode_rows);
+                layout.sets_bytes(tables, false)
+            }
+            None => 0,
+        };
+        Ok(own + draft)
+    }
+
+    /// The most one deferred step stages for its command buffer: its sampler's inputs
+    /// (`SamplerArena::deferred_staging`), then — a step behind a speculative one in flight — its
+    /// selections' tables and ops ([`Self::behind_selections`], [`Self::behind_uniforms`]): the
+    /// one request's `k + 1` rows, `k` its head's most drafts, each table a variant per kept
+    /// count `0..=k`.
+    fn deferred_staging(&self) -> scratchy_target_metal::interpreter::metal::StagingBound {
+        use scratchy_target_metal::interpreter::metal::StagingBound;
+        let sampler =
+            (self.sampler_arena.as_ref()).map_or(StagingBound::default(), |a| a.deferred_staging());
+        let (Some(mtp), Some(target)) = (&self.mtp_drafter, self.model.as_deref()) else {
+            return sampler;
+        };
+        let k = mtp.budget.drafts;
+        let (v, rows, window) = (k + 1, k + 1, 2 * k + 1);
+        // A position's rope row, in words: the target's and the head's (0: their rope reads
+        // positions).
+        let rope = |m: Option<&dyn scratchy_target_metal::MetalWeights>| {
+            (m.and_then(|m| m.metal_rope_rows(&[0]))).map_or(0, |row| row.len() / 4)
+        };
+        let (target_rope, head_rope) = (rope(Some(target)), rope(self.draft_model()));
+        let sliding = hybrid_kv_layout(target, self.config.block_size, METAL_KV_ELEM_BYTES)
+            .map_or(0, |l| l.num_groups().saturating_sub(1));
+        // Each table's words: the target's slots (full and each sliding group), used length, rope
+        // rows over the window or positions, Gated-DeltaNet start; the head's pass 1 slots, used
+        // length, rope rows or positions; the chain's next-pass tables and their rope rows (a pass
+        // a draft, `k + 1` entries each); a sampled row's uniform.
+        let next = k * (k + 1);
+        let words = [
+            v * rows,
+            v,
+            window * target_rope + v * rows,
+            v,
+            v * rows,
+            v,
+            window * head_rope + v * rows,
+            v * next * 3,
+            v * next * head_rope,
+        ]
+        .into_iter()
+        .chain(std::iter::repeat_n(v * rows, sliding))
+        .chain(std::iter::repeat_n(v, rows));
+        // And the selections copying an earlier command buffer's output: the target token, its
+        // drafts, and the head's.
+        let behind = StagingBound::of(words.map(|w| 4 * w), 3);
+        sampler.then(behind)
     }
 
     /// What the target's pool holds for its MTP head (`ArenaShare::Hosts`): the head's arena and
@@ -4636,6 +4758,8 @@ impl DraftState {
                     host: None,
                     chain: None,
                     terminal_reads: TerminalReads::Host,
+                    // Its steps are all waited for.
+                    deferred_staging: Default::default(),
                 }))
             }
         };
@@ -4676,6 +4800,8 @@ impl HeadDevice {
             host: None,
             chain: None,
             terminal_reads: TerminalReads::Gpu,
+            // Its forwards follow its target's on that one's command buffer, never deferred.
+            deferred_staging: Default::default(),
         })
     }
 
@@ -6767,6 +6893,12 @@ impl Worker for MetalWorker {
         if let Some(draft) = draft {
             self.load_draft_model_metal(draft)?;
         }
+        // The most one deferred step stages, which the target's pool sizes its ring slot regions
+        // by when it is built.
+        let deferred = self.deferred_staging();
+        if let Some(dev) = self.gpu_device.as_mut() {
+            dev.deferred_staging = deferred;
+        }
 
         Ok(())
     }
@@ -7369,11 +7501,12 @@ impl Worker for MetalWorker {
         if let Some((sel, price)) = selection {
             tracing::info!(
                 "ScratchyWorker(metal): target-reactive prefill bucket = {} \
-                 (arena {:.1} MiB + rung scratch {:.1} MiB at the longest context, KV ~{:.1} \
-                 MiB; pruned to fit {:.2} GiB budget)",
+                 (arena {:.1} MiB + rung scratch {:.1} MiB + step inputs {:.1} MiB at the \
+                 longest context, KV ~{:.1} MiB; pruned to fit {:.2} GiB budget)",
                 sel.max_bucket_m,
                 price.arena as f64 / 1_048_576.0,
                 price.scratch as f64 / 1_048_576.0,
+                price.inputs as f64 / 1_048_576.0,
                 sel.kv_bytes as f64 / 1_048_576.0,
                 total as f64 / 1_073_741_824.0,
             );

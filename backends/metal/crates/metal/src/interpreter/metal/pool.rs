@@ -35,8 +35,8 @@ use super::forward::{
 use super::lowered::PlayedTape;
 use super::pipelines::SpecializedPipelines;
 use super::runtime::{
-    DeviceWrite, DeviceWrites, DraftRuntimeBuffers, Input, InputSet, Int8KvBuffers, LiveBlocks,
-    Padding, Put, RING_SLOTS, RuntimeBindings, Sink,
+    DeviceWrite, DeviceWrites, DraftInputBuffers, Input, InputSet, Int8KvBuffers, LiveBlocks,
+    Padding, Put, RING_SLOTS, RuntimeBindings, Sink, StagingBound,
 };
 use super::worker::{
     ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, BindSources, GuestArena, HostArena, Hosting,
@@ -304,7 +304,7 @@ pub struct PooledWorker<W: CanonicalParams> {
     next_staging: usize,
     /// The copies of a staged forward's input writes, until they are written into its region
     /// ([`Staged`]): one forward's at a time, so their room, taken at the worker's spawn for the
-    /// most one makes ([`InputSet::most_writes`]), is every forward's.
+    /// most one stages ([`RuntimeBindings::onto_staging`]), is every forward's.
     staged_ops: Vec<SelectOp>,
     /// Its forwards' device writes ([`DeviceWrites`]), one forward's at a time: each forward clears
     /// and refills them in place, so their room, once grown, is every later forward's.
@@ -333,76 +333,63 @@ impl SetIx {
 /// A shared buffer whose bytes the device copies at the head of a command buffer — a staged
 /// forward's input writes, a deferred step's sampler inputs, the tables a step's selections pick
 /// from, and the [`SelectOp`]s copying them ([`Staged`]) — taken again only once every command
-/// buffer reading it is done ([`Self::take`]). It grows only when a command buffer's writes
-/// outgrow it: the bytes written so far move with it, and the buffer it replaces is kept until it
-/// is next taken, as command buffers already encoded may read it.
+/// buffer reading it is done ([`Self::take`]). Its room is the most one command buffer stages
+/// through it ([`StagingBound`]), taken once, when it is first taken, and has no way to grow: a
+/// write past it is a slice-index panic, as any write past a slice's end.
 struct Region {
+    /// Its room, once taken: `None` before its first take, and for a region of no room.
     buffer: Option<crate::residency::Pinned>,
-    retired: Vec<crate::residency::Pinned>,
+    bound: StagingBound,
     /// The bytes written since it was last taken.
     used: usize,
     /// The argument table its copies' dispatches bind.
     select: crate::select_rows::SelectTable,
-    allocator: Arc<MetalAllocator>,
 }
 
 impl Region {
-    fn new(
-        device: &ProtocolObject<dyn objc2_metal::MTLDevice>,
-        allocator: &Arc<MetalAllocator>,
-    ) -> Self {
+    /// A region of `bound`'s room, which its first take allocates.
+    fn new(device: &ProtocolObject<dyn objc2_metal::MTLDevice>, bound: StagingBound) -> Self {
         Self {
             buffer: None,
-            retired: Vec::new(),
+            bound,
             used: 0,
             select: select_table(device),
-            allocator: Arc::clone(allocator),
         }
     }
 
-    /// Start over: no command buffer reads any of it, nor a buffer it replaced.
-    fn take(&mut self) {
-        self.retired.clear();
+    /// Start over: no command buffer reads any of it. The first take allocates its room, resident
+    /// in `allocator`'s set.
+    fn take(&mut self, allocator: &MetalAllocator) {
+        if self.buffer.is_none() && self.bound.0 > 0 {
+            let buffer = crate::mtl4_dispatch::shared_zeroed(allocator.device(), self.bound.0);
+            let residency = allocator.residency();
+            self.buffer = Some(residency.pin(buffer));
+            residency.commit();
+        }
         self.used = 0;
     }
 
-    /// `len` bytes past those written, 16-aligned, returning where they start — in a larger
-    /// buffer if this one is too small.
+    /// `len` bytes past those written, 16-aligned, returning where they start.
     fn room(&mut self, len: usize) -> usize {
         let at = self.used.next_multiple_of(16);
-        let size = self.buffer.as_ref().map_or(0, |b| b.length());
-        if at + len > size {
-            let grown = (at + len).max(2 * size).max(4096);
-            let buffer = crate::mtl4_dispatch::shared_zeroed(self.allocator.device(), grown);
-            let residency = self.allocator.residency();
-            let buffer = residency.pin(buffer);
-            residency.commit();
-            if let Some(old) = self.buffer.replace(buffer) {
-                let new = self.buffer.as_ref().expect("just placed");
-                // SAFETY: both shared, `used` bytes inside each; the old one is no longer written.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        old.contents().as_ptr().cast::<u8>(),
-                        new.contents().as_ptr().cast::<u8>(),
-                        self.used,
-                    )
-                };
-                self.retired.push(old);
-            }
-        }
         self.used = at + len;
         at
     }
 
-    /// The `len` bytes at `at`, inside what [`Self::room`] gave.
+    /// The `len` bytes at `at`, inside what [`Self::room`] gave: past the region's room, a
+    /// slice-index panic.
     fn bytes(&mut self, at: usize, len: usize) -> &mut [u8] {
-        let buffer = self.buffer.as_ref().expect("room was taken");
-        assert!(at + len <= buffer.length());
-        // SAFETY: shared storage, inside the buffer (above), and no command buffer reads bytes past
-        // those written before the region was last taken.
-        unsafe {
-            std::slice::from_raw_parts_mut(buffer.contents().as_ptr().cast::<u8>().add(at), len)
-        }
+        let room = self.buffer.as_ref().map_or(&mut [][..], |buffer| {
+            // SAFETY: shared storage of `length()` bytes, and no command buffer reads bytes past
+            // those written before the region was last taken.
+            unsafe {
+                std::slice::from_raw_parts_mut(
+                    buffer.contents().as_ptr().cast::<u8>(),
+                    buffer.length(),
+                )
+            }
+        });
+        &mut room[at..at + len]
     }
 
     /// The GPU address of its buffer.
@@ -638,6 +625,8 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
     diagnostics: PoolDiagnostics,
     /// The kernel copying what a command buffer's head writes from a region ([`Staged`]).
     select: crate::off_tape::OffTapePipeline<{ crate::kernel_bindings::SELECT_ROWS }>,
+    /// The most one of its deferred steps stages: each ring slot region's room.
+    deferred: StagingBound,
 }
 
 /// The diagnostic printouts a pool's forwards make, read from the environment once, when the pool
@@ -700,10 +689,8 @@ struct CommitSlot {
 }
 
 impl CommitSlot {
-    fn new(
-        device: &ProtocolObject<dyn objc2_metal::MTLDevice>,
-        allocator: &Arc<MetalAllocator>,
-    ) -> Self {
+    /// A slot whose region holds the most one deferred step stages (`deferred`).
+    fn new(device: &ProtocolObject<dyn objc2_metal::MTLDevice>, deferred: StagingBound) -> Self {
         let record = CommitRecord::new();
         Self {
             allocator: device
@@ -715,8 +702,8 @@ impl CommitSlot {
             handler: feedback_handler(std::sync::Arc::clone(&record)),
             options: None,
             record,
-            region: Region::new(device, allocator),
-            ops: Vec::new(),
+            region: Region::new(device, deferred),
+            ops: Vec::with_capacity(deferred.ops()),
             signal: 0,
         }
     }
@@ -1082,6 +1069,8 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         sparse_plan: Option<SparsePlan>,
         // The model's kernel copying a command buffer's head writes ([`Staged`]).
         select: crate::off_tape::OffTapePipeline<{ crate::kernel_bindings::SELECT_ROWS }>,
+        // The most one of its deferred steps stages: each ring slot region's room.
+        deferred: StagingBound,
     ) -> Result<Self, WorkerError> {
         assert!(max_workers >= 1, "max_workers must be >= 1");
         let bucket_tapes: Arc<[PlayedTape]> = buckets.iter().map(|&(_, tape)| tape).collect();
@@ -1126,6 +1115,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             role: share.role(),
             diagnostics: PoolDiagnostics::from_env(),
             select,
+            deferred,
         };
         let first = pool.spawn_worker(&share, &ranks)?;
         pool.hosting = Arc::new(HostArena {
@@ -1180,6 +1170,9 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         terminal: TerminalReads,
         // The model's kernel copying a command buffer's head writes ([`Staged`]).
         select: &crate::off_tape::Baked<crate::kernel_bindings::SelectRows>,
+        // The most one of its deferred steps stages ([`StagingBound`]): none for a pool whose
+        // steps are all waited for.
+        deferred: StagingBound,
     ) -> Result<Self, PoolBuildError>
     where
         W: BindSources,
@@ -1232,6 +1225,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             ranks,
             Some(sparse_plan),
             select,
+            deferred,
         )
         .map_err(PoolBuildError::Worker)
     }
@@ -1399,7 +1393,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
                 self.allocator.weights_residency(),
             ],
         );
-        let ring = std::array::from_fn(|_| CommitSlot::new(&self.device, &self.allocator));
+        let ring = std::array::from_fn(|_| CommitSlot::new(&self.device, self.deferred));
         let shared_event = self
             .device
             .newSharedEvent()
@@ -1597,7 +1591,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             let drained = record.drained();
             // No command buffer reads the slot's region, nor a buffer it replaced, nor the set
             // the slot names: the last one that did is done.
-            ring.region.take();
+            ring.region.take(&self.allocator);
             let mut staged = Staged {
                 region: &mut ring.region,
                 ops: &mut ring.ops,
@@ -1910,7 +1904,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         pooled.next_staging ^= 1;
         // The command buffer of the checkout before last, the last that read this slot, is done
         // ([`Onto`]).
-        pooled.staging[slot].take();
+        pooled.staging[slot].take(&self.allocator);
         let mut onto = Onto {
             pool: self,
             worker: std::ptr::NonNull::from(Box::leak(pooled)).cast(),
@@ -2041,15 +2035,14 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             ranks,
             self.sparse_plan.as_ref(),
         )?;
-        // The most copies a staged forward makes: each input written once and its stale tail
-        // padded once ([`InputSet::most_writes`]), in the onto set, the one it writes.
-        let most = runtime.sets.get(SetIx::ONTO).most_writes();
+        // The most a forward played onto another's command buffer stages, in the onto set.
+        let onto = runtime.onto_staging;
         Ok(Spawned(Box::new(PooledWorker {
             worker,
             runtime,
-            staging: std::array::from_fn(|_| Region::new(&self.device, &self.allocator)),
+            staging: std::array::from_fn(|_| Region::new(&self.device, onto)),
             next_staging: 0,
-            staged_ops: Vec::with_capacity(most),
+            staged_ops: Vec::with_capacity(onto.ops()),
             device: DeviceWrites::default(),
         })))
     }
@@ -2208,12 +2201,14 @@ impl Onto<'_> {
             hidden: &arena[self.row.backbone_slot as usize],
             logits: &arena[self.row.terminal_slot as usize],
             vocab: self.pool.vocab(),
-            draft_selection: runtime.draft.as_ref().map(|d| DraftSelection {
-                tokens: d.output(O::Tokens),
-                candidates: d.output(O::Candidates),
-                q_probs: d.output(O::QProbs),
-                confidence: d.output(O::Confidence),
-                verify_rows: d.output(O::VerifyRows),
+            draft_selection: runtime.draft.as_ref().map(|d| &d.persistent).map(|d| {
+                DraftSelection {
+                    tokens: d.output(O::Tokens),
+                    candidates: d.output(O::Candidates),
+                    q_probs: d.output(O::QProbs),
+                    confidence: d.output(O::Confidence),
+                    verify_rows: d.output(O::VerifyRows),
+                }
             }),
         }
     }
@@ -2412,11 +2407,7 @@ fn device_input(runtime: &RuntimeBindings, set: SetIx, into: DeviceInputInto) ->
         DeviceInputInto::SeqUsedK => inputs.seq_used_k.buffer(),
         DeviceInputInto::RopeRows => inputs.mrope_cos_sin.buffer(),
         DeviceInputInto::GdnSteps => inputs.gdn_is_fresh.buffer(),
-        DeviceInputInto::DraftRetained => {
-            &(runtime.draft.as_ref())
-                .expect("a retained-count device input to a forward of no drafter")
-                .retained
-        }
+        DeviceInputInto::DraftRetained => &runtime.drafter().persistent.retained,
     }
 }
 
@@ -2480,6 +2471,8 @@ fn write_inputs<W: CanonicalParams>(
     let RuntimeBindings {
         sets, int8, draft, ..
     } = runtime;
+    // A drafter's cycle inputs in the set.
+    let draft = draft.as_mut().map(|d| &mut d.inputs[set.get()]);
     let set = sets.get_mut(set);
     // The classes' pages: only an attention reads paged KV; a model without one has neither pages
     // nor block tables a reader walks by them.
@@ -2489,7 +2482,7 @@ fn write_inputs<W: CanonicalParams>(
     let smallest = pages.map_or(1, |(base, global)| base.min(global));
     write_runtime_inputs(set, int8.as_ref(), inputs, smallest, diagnostics, sink)?;
     if let Some(d) = inputs.draft {
-        write_draft_inputs(set, draft.as_ref(), d, sink)?;
+        write_draft_inputs(draft, d, sink)?;
     }
     worker
         .draft_cycle
@@ -2578,21 +2571,19 @@ fn write_input_with<P: Padding>(
     })
 }
 
-/// A drafter's per-forward inputs into its step input set: each lane's ring slot and policy. A
-/// lane past them reads zeros: ring slot 0, a greedy policy.
+/// A drafter's per-forward inputs into its cycle inputs in a step input set (`buffers`, `None`
+/// for a model that is no drafter): each lane's ring slot and policy. A lane past them reads
+/// zeros: ring slot 0, a greedy policy.
 fn write_draft_inputs(
-    set: &mut InputSet,
-    drafter: Option<&DraftRuntimeBuffers>,
+    buffers: Option<&mut DraftInputBuffers>,
     draft: super::DraftInputs<'_>,
     sink: &mut impl Sink,
 ) -> Result<(), ForwardError> {
-    let not_a_drafter = ForwardError::BufferTooSmall {
+    let buffers = buffers.ok_or(ForwardError::BufferTooSmall {
         kind: "draft inputs to a model that is no drafter",
         bytes_needed: 1,
         bytes_available: 0,
-    };
-    let buffers = (set.draft.as_mut()).filter(|_| drafter.is_some());
-    let buffers = buffers.ok_or(not_a_drafter)?;
+    })?;
     write_input(
         "draft ring slots",
         &mut buffers.ring_slots,
@@ -3022,6 +3013,9 @@ mod tests {
         .bake()
     }
 
+    /// The most a test pool's deferred step stages: its selections' tables, a few words each.
+    const TEST_DEFERRED: StagingBound = StagingBound(1 << 16);
+
     /// The pool's `select_rows` pipeline, on the test device.
     fn select_kernel() -> crate::off_tape::OffTapePipeline<{ crate::kernel_bindings::SELECT_ROWS }>
     {
@@ -3201,6 +3195,7 @@ mod tests {
             ArenaRanks::NONE,
             None,
             select_kernel(),
+            TEST_DEFERRED,
         )
         .expect("pool builds");
         Some(pool)
@@ -3425,6 +3420,7 @@ mod tests {
             ArenaRanks::NONE,
             None,
             select_kernel(),
+            TEST_DEFERRED,
         )
         .expect("pool builds");
         Some(pool)
@@ -4527,6 +4523,7 @@ mod tests {
             ArenaShare::Own,
             TerminalReads::Gpu,
             &select_baked(),
+            TEST_DEFERRED,
         ))
     }
 
@@ -4562,6 +4559,7 @@ mod tests {
             ArenaShare::Own,
             TerminalReads::Gpu,
             &select_baked(),
+            TEST_DEFERRED,
         );
         match res {
             Err(PoolBuildError::NoBuckets) => {}
@@ -4810,6 +4808,7 @@ mod tests {
                 share,
                 terminal,
                 &select_baked(),
+                TEST_DEFERRED,
             )
         };
         let host_pool = build(host, ArenaShare::Hosts(needs), TerminalReads::Gpu)

@@ -45,6 +45,10 @@ pub struct GpuDevice {
     /// What a K-step chain on this device writes beside its forwards, made by its first chain
     /// ([`crate::chain_advance::ChainScratch::reserve`]); `None` before one.
     pub chain: Option<crate::chain_advance::ChainScratch>,
+    /// The most one deferred step of this device's pool stages for its command buffer, stashed by
+    /// the worker that defers them: each of the lazy pool's ring slot regions' room. None for a
+    /// device whose steps are all waited for.
+    pub deferred_staging: crate::interpreter::metal::StagingBound,
 }
 
 impl GpuDevice {
@@ -62,6 +66,7 @@ impl GpuDevice {
             host: None,
             terminal_reads: Default::default(),
             chain: None,
+            deferred_staging: Default::default(),
         }
     }
 

@@ -30,7 +30,7 @@ use super::lowered::{
     Binding, Fence, KernelId, LoweredCommand, PlayedTape, SourceLayer, StepKernel, TapeCommand,
 };
 use super::pipelines::{PipelineLookupError, SpecializedPipelines};
-use super::runtime::{Bound, INPUT_SETS, RuntimeBindings};
+use super::runtime::{Bound, DraftInputBuffers, INPUT_SETS, RuntimeBindings};
 use crate::sparse_arena::SparseBuffer;
 use crate::tape::ids::SourceSlot;
 use crate::tape::lowered::{PerScratch, ScratchKind};
@@ -975,9 +975,12 @@ impl<W: CanonicalParams> MetalWorker<W> {
                 // A target's captured rows for its drafter: bound by baked gpuAddress (16-byte
                 // placeholder on a model no drafter reads), pinned below.
                 draft_capture,
-                // A drafter's retained counts and outputs, pinned below when Some; its ring pools
-                // are pinned by their owner, as the GDN state pools are.
+                // A drafter's retained counts and outputs, and every set's cycle inputs, pinned
+                // below when Some; its ring pools are pinned by their owner, as the GDN state
+                // pools are.
                 draft,
+                // A size, not a buffer: the bound the onto staging regions are allocated to.
+                onto_staging: _,
             } = runtime;
             // The step inputs. Each is bound by dispatch-baked gpuAddress, never via an encoder
             // `setBuffer`, so without an explicit residency entry Apple's lazy pager hands the GPU
@@ -1003,9 +1006,17 @@ impl<W: CanonicalParams> MetalWorker<W> {
             }
             pin(draft_capture);
             if let Some(d) = draft {
-                pin(&d.retained);
-                for b in &d.outputs {
+                pin(&d.persistent.retained);
+                for b in &d.persistent.outputs {
                     pin(b);
+                }
+                for DraftInputBuffers {
+                    ring_slots,
+                    lane_params,
+                } in &d.inputs
+                {
+                    pin(ring_slots.buffer());
+                    pin(lane_params.buffer());
                 }
             }
             r.commit();

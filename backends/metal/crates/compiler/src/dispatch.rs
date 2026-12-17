@@ -188,6 +188,20 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
         .collect();
 
     // Per-variant `METAL_RUNGS` reads: each model's baked tape rungs.
+    let metal_inputs_arms: Vec<proc_macro2::TokenStream> = arms
+        .iter()
+        .map(|a| {
+            let variant_ident = a.variant_ident.clone();
+            let model_ident = &a.model_ident;
+            quote! {
+                Weights::#variant_ident(_) => (
+                    &#model_ident::METAL_INPUT_SET,
+                    #model_ident::metal_input_tables(bucket_cap, groups, stride, decode_rows),
+                ),
+            }
+        })
+        .collect();
+
     let metal_rungs_arms: Vec<proc_macro2::TokenStream> = arms
         .iter()
         .map(|a| {
@@ -386,6 +400,21 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
             ) -> &'static (dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync) {
                 match self {
                     #(#metal_rungs_arms)*
+                }
+            }
+
+            fn metal_inputs(
+                &self,
+                bucket_cap: ::core::option::Option<u32>,
+                groups: usize,
+                stride: usize,
+                decode_rows: ::core::option::Option<::scratchy_target_metal::tape::ids::DecodeRows>,
+            ) -> (
+                &'static ::scratchy_target_metal::interpreter::metal::InputSetLayout,
+                ::scratchy_target_metal::interpreter::metal::InputTables,
+            ) {
+                match self {
+                    #(#metal_inputs_arms)*
                 }
             }
 
