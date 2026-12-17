@@ -705,6 +705,11 @@ impl Cx<'_, '_> {
         };
         let (wa, wb) = (width(a)?, width(b)?);
         let sum = canonical_add(vec![wa.clone(), wb.clone()]);
+        // The order the sum's type writes the parts in, which the split's `SumOf` law names.
+        let order = match &sum {
+            Dim::Add(parts) if parts[..] == [wa.clone(), wb.clone()] => "InOrder",
+            _ => "Reversed",
+        };
         let mut bounds = std::mem::take(&mut self.bounds);
         let types = (
             dim_type(&wa, &mut bounds)?,
@@ -714,7 +719,7 @@ impl Cx<'_, '_> {
         self.bounds = bounds;
         let (ta, tb, ts) = types;
         Ok(format!(
-            "let ({}, {}) = tr.bind_tuple([{}, {}], ops::split::<_, {ta}, {tb}, {ts}>({}));{}",
+            "let ({}, {}) = tr.bind_tuple([{}, {}], ops::split::<_, {ta}, {tb}, {ts}, {order}>({}));{}",
             self.binder(*a),
             self.binder(*b),
             a.0,

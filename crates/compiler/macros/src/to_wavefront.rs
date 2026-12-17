@@ -1250,9 +1250,9 @@ pub fn lower_decode_to_wavefront(
                     SubOp::rope_rotate(head_dim),
                     vec![q, InputRef::Ext(cos_q), InputRef::Ext(sin_q)],
                 );
-                let pairing = match node.op {
-                    OpKind::RopeAppendInterleaved => RopeFormTag::Interleaved,
-                    _ => RopeFormTag::NeoX,
+                let pairing = match node.op.ropes_adjacent_lanes() {
+                    true => RopeFormTag::Interleaved,
+                    false => RopeFormTag::NeoX,
                 };
                 let ki = bx.push_op(
                     // `Causal` by default; the consuming attention arm backpatches

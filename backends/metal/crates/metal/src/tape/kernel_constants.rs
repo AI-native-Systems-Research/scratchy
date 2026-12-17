@@ -213,7 +213,8 @@ pub struct RopeAppendNormedConstants {
     pub rot_dim: RotDim,
     pub block_size: BlockSize,
     pub blocks_per_chunk: BlocksPerChunk,
-    pub pair_off: RopePairOff,
+    /// How the rope pairs its lanes (slots 6 and 11).
+    pub pairing: RopeLanes,
     pub rms_norm_eps: RmsNormEps,
     pub weight_offset: f32,
     /// Spans rope-on-read (slot 9): when `Some(1)`, K-rotation is skipped
@@ -244,10 +245,12 @@ impl From<RopeAppendNormedConstants> for Vec<ConstantValue> {
             ConstantValue::uint(ConstSlot(3), c.rot_dim.get()),
             ConstantValue::uint(ConstSlot(4), c.block_size.get()),
             ConstantValue::uint(ConstSlot(5), c.blocks_per_chunk.get()),
-            ConstantValue::uint(ConstSlot(6), c.pair_off.get()),
+        ];
+        c.pairing.push(&mut v, ConstSlot(6), ConstSlot(11));
+        v.extend([
             ConstantValue::float(ConstSlot(7), c.rms_norm_eps.get()),
             ConstantValue::float(ConstSlot(8), c.weight_offset),
-        ];
+        ]);
         if let Some(ror) = c.rope_on_read {
             v.push(ConstantValue::uint(ConstSlot(9), ror));
         }

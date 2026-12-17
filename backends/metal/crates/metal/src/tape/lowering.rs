@@ -19,7 +19,7 @@
 use crate::tape::codes::CodesFormat;
 use crate::tape::facts::{
     attention, base, class, drafter, final_softcap, gdn, global, intermediate, kernel_drafts,
-    kernel_window, masked, proportional, q_heads, rope_on_read, target, vision, vocab,
+    kernel_window, masked, q_heads, rope_on_read, target, vision, vocab,
 };
 use crate::tape::ids::ArenaSlotIdx as Slot;
 use crate::tape::ids::{QSize, RowStride, SourceIx};
@@ -29,9 +29,8 @@ use crate::tape::step::{
     AttnMask, CuSeqlens, ExpertBundle, ExpertMatmul, ExpertProj, GainOffset, GatedAct,
     GatherIndices, HiddenSize, IntermediateSize, KDim, KvOperand, KvWrite, LayerId, LogitOp,
     MetalStep, MetalStepTape, MoeBlock, MoeRegion, MoeRows, MoeScores, MoeStep, NDim, PackedBits,
-    PackedGroupSize, PackedMatmul, QmvBatchLimit, QmvEnds, RopeFormTag, RotaryTables, RouterInput,
-    RowSource, RowsDivisor, RowsPerToken, SampleRowsStep, SampledMatmul, Scale, StepRow, UnaryAct,
-    UngatedAct,
+    PackedGroupSize, PackedMatmul, QmvBatchLimit, QmvEnds, RotaryTables, RouterInput, RowSource,
+    RowsDivisor, RowsPerToken, SampleRowsStep, SampledMatmul, Scale, StepRow, UnaryAct, UngatedAct,
 };
 use scratchy_ir::model_facts::{AttnClass, ModelFacts};
 use scratchy_subtile::handoff::WeightKind;
@@ -1910,7 +1909,6 @@ fn route_gdn(
 fn decode_cache(
     p: &ModelFacts,
     of: scratchy_ir::model_facts::AttnClass,
-    form: RopeFormTag,
     chunked: bool,
     w: RowSources<'_>,
 ) -> Result<(super::kernel_constants::DecodeCache, Option<SourceIx>), LoweringError> {
@@ -1921,7 +1919,7 @@ fn decode_cache(
         AttnClass::Full => (0, true),
         AttnClass::Sliding => (kernel_window(p)?, false),
     };
-    let read = rope_on_read_params(p, is_global, form)?;
+    let read = rope_on_read_params(p, is_global)?;
     let hd = class.head_dim().get();
     let rope_on_read = read.map(|(rot_dim, pairing)| RopeOnRead {
         rot_dim,
@@ -1982,7 +1980,7 @@ fn int8_decode_commands(
     w: RowSources<'_>,
     bucket_m: u32,
     block_cap: u32,
-    (q, out, layer, form, mask): (u32, u32, u32, RopeFormTag, AttnMask),
+    (q, out, layer, mask): (u32, u32, u32, AttnMask),
 ) -> Result<[LoweredCommand; 2], LoweringError> {
     use super::kernel_bindings::{AttentionDecodeCombineBindingSet, AttentionDecodeInt8BindingSet};
     use super::kernel_constants::{
@@ -1990,7 +1988,7 @@ fn int8_decode_commands(
     };
     let (class, shape) = int8_decode_shape(p, mask, block_cap)?;
     let hd = class.head_dim().get();
-    let (cache, rope_on_read) = decode_cache(p, mask.class(), form, chunked, w)?;
+    let (cache, rope_on_read) = decode_cache(p, mask.class(), chunked, w)?;
     let query_rows = QueryRows::for_bucket(bucket_m);
     let (sinks, kv_layer) = (w.sinks(), super::ids::LayerId(layer));
     let symbol = |f16, bf16| pick_specialized_symbol(f16, bf16, p.act_dtype());
@@ -2768,44 +2766,33 @@ fn update_shape_state(step: &MetalStep, m_divisor: &mut u32) {
     }
 }
 
-/// How a rope of a class (global or not, of `class`'s geometry) written as `form` pairs its lanes
-/// (`rope_pairs.h`): interleaved, adjacent lanes; else the halves ([`halves`]).
+/// How every rope of a class (global or not, of `class`'s geometry) pairs its lanes
+/// (`rope_pairs.h`), as the model's facts state it (`RopePairing`, from its rope op): adjacent
+/// lanes for an interleaved rope; else the halves, lane `i` with `i + rot_dim/2`, or, for a global
+/// class's proportional rope (Gemma4's, mlx `ProportionalRoPE`, which rotates the first
+/// `rot_dim/2` lanes of EACH head half), with `i + head_dim/2`. Every writer and every rope on
+/// read takes it, so a cache's keys are read as they were written.
 fn rope_lanes(
     p: &ModelFacts,
     class: &scratchy_ir::model_facts::HeadGeometry,
     is_global: bool,
-    form: RopeFormTag,
 ) -> Result<RopeLanes, LoweringError> {
-    Ok(match form {
-        RopeFormTag::NeoX => RopeLanes::Halves(halves(p, class, is_global)?),
-        RopeFormTag::Interleaved => RopeLanes::Adjacent,
+    use scratchy_ir::model_facts::RopePairing;
+    let half = |lanes: u32| RopeLanes::Halves(super::ids::RopePairOff(lanes / 2));
+    Ok(match super::facts::rope(p)?.pairing() {
+        RopePairing::Interleaved => RopeLanes::Adjacent,
+        RopePairing::Proportional if is_global => half(class.head_dim().get()),
+        RopePairing::Proportional | RopePairing::Standard => half(class.rot_dim().get()),
     })
 }
 
-/// The halves' pairing offset (NeoX): lane `i` pairs with `i + rot_dim/2`, or, for a global
-/// class's proportional rope (Gemma4's, mlx `ProportionalRoPE`, which rotates the first
-/// `rot_dim/2` lanes of EACH head half), with `i + head_dim/2`.
-fn halves(
-    p: &ModelFacts,
-    class: &scratchy_ir::model_facts::HeadGeometry,
-    is_global: bool,
-) -> Result<super::ids::RopePairOff, LoweringError> {
-    Ok(super::ids::RopePairOff(
-        match is_global && proportional(p)? {
-            true => class.head_dim().get() / 2,
-            false => class.rot_dim().get() / 2,
-        },
-    ))
-}
-
 /// Spans rope-on-read: the rotated width and lane pairing an attention of the global class (or
-/// the sliding one) re-ropes its span blocks' keys with, as its writer (`form`) rotated them; the
-/// kernels' slots 8, 9 and 15. `None` when the model's keys are rotated at write (or it has no
-/// rope), which is byte-identical to non-spans.
+/// the sliding one) re-ropes its span blocks' keys with, as their writer rotated them
+/// ([`rope_lanes`]); the kernels' slots 8, 9 and 15. `None` when the model's keys are rotated at
+/// write (or it has no rope), which is byte-identical to non-spans.
 fn rope_on_read_params(
     p: &ModelFacts,
     is_global: bool,
-    form: RopeFormTag,
 ) -> Result<Option<(super::ids::RotDim, RopeLanes)>, LoweringError> {
     if !rope_on_read(p)? {
         return Ok(None);
@@ -2819,7 +2806,7 @@ fn rope_on_read_params(
     )?;
     Ok(Some((
         super::ids::RotDim(class.rot_dim().get()),
-        rope_lanes(p, &class, is_global, form)?,
+        rope_lanes(p, &class, is_global)?,
     )))
 }
 
@@ -3102,11 +3089,9 @@ fn lower_one(
     // threadgroups where the decode kernel splits the keys.
     if bucket_m <= crate::op_abi::METAL_VERIFY_ROWS {
         let decode = match inst {
-            I::AttentionPrefillPaged(q, out, layer, pairing) => {
-                Some(I::AttentionViaCache(*q, *out, *layer, *pairing))
-            }
-            I::SlidingAttentionPrefillPaged(q, out, layer, pairing) => {
-                Some(I::SlidingAttentionViaCache(*q, *out, *layer, *pairing))
+            I::AttentionPrefillPaged(q, out, layer) => Some(I::AttentionViaCache(*q, *out, *layer)),
+            I::SlidingAttentionPrefillPaged(q, out, layer) => {
+                Some(I::SlidingAttentionViaCache(*q, *out, *layer))
             }
             _ => None,
         };
@@ -5044,7 +5029,6 @@ fn lower_one(
             Slot(k_out_slot),
             Slot(v_out_slot),
             LayerId(layer),
-            pairing,
             class,
             _kv_offsets,
             write,
@@ -5071,7 +5055,7 @@ fn lower_one(
             // Rotation pairing ([`rope_lanes`]): the halves inside the rot window (full rope
             // and HF-style partial rope, e.g. Qwen3.5 rot 64 of 256) or across the head
             // (Gemma4's proportional rope), or adjacent lanes (interleaved).
-            let pairing = rope_lanes(p, &geometry, is_global, *pairing)?;
+            let pairing = rope_lanes(p, &geometry, is_global)?;
             let n_q_heads = q_heads(p)?;
             let query_only = *write == KvWrite::None;
             // The query alone binds its slot, the rotary table and the positions.
@@ -5181,17 +5165,11 @@ fn lower_one(
             _k_out_slot,
             _v_out_slot,
             LayerId(layer),
-            pairing,
             class,
             write,
         ) => {
             let codec = kv_writer_codec(*write, LayerId(*layer), layer_offset);
-            assert!(
-                *pairing == RopeFormTag::NeoX,
-                "metal lowering: RopeAppendNormed is NeoX-only (the matcher \
-                 requires OpKind::RopeAppend)"
-            );
-            // Same geometry-class selection as the RopeAppend arm.
+            // Same geometry-class selection and pairing as the RopeAppend arm.
             let is_global = *class == AttnMask::Causal;
             let geometry = self::class(p, class.class())?;
             let (hd, n_kv, rd, bs) = (
@@ -5202,7 +5180,7 @@ fn lower_one(
             );
             let staged = super::ids::StagedHeadDim::new(hd)
                 .ok_or(LoweringError::UnstagedHeadDim { head_dim: hd })?;
-            let pair_off = halves(p, &geometry, is_global)?;
+            let pairing = rope_lanes(p, &geometry, is_global)?;
             let n_q_heads = q_heads(p)?;
             LoweredCommand {
                 kernel: KernelId::RopeAppendNormed,
@@ -5215,7 +5193,7 @@ fn lower_one(
                     rot_dim: super::ids::RotDim(rd),
                     block_size: super::ids::BlockSize(bs),
                     blocks_per_chunk: super::ids::BlocksPerChunk(crate::BLOCKS_PER_CHUNK),
-                    pair_off,
+                    pairing,
                     rms_norm_eps: super::ids::RmsNormEps(p.eps().get()),
                     weight_offset: p.norm_offset().get(),
                     // Spans: store relocatable K NORMED-but-unrotated.
@@ -5253,15 +5231,10 @@ fn lower_one(
         }
 
         // ── Decode-bucket attention (single query token / seq) ─────
-        I::AttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer), form) => {
+        I::AttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer)) => {
             // Spans rope-on-read (GLOBAL class). All-None when !ROPE_ON_READ.
-            let (cache, rope_table) = decode_cache(
-                p,
-                scratchy_ir::model_facts::AttnClass::Full,
-                *form,
-                chunked,
-                w,
-            )?;
+            let (cache, rope_table) =
+                decode_cache(p, scratchy_ir::model_facts::AttnClass::Full, chunked, w)?;
             // 2D dispatch: (batch, num_q_heads). Each threadgroup
             // computes one head's attention output for one sequence.
             // `bucket_m == batch` for decode buckets.
@@ -5341,8 +5314,8 @@ fn lower_one(
         // 4 block_table, 5 K cache (per-layer), 6 V cache (per-layer).
         // Dispatch matches `AttentionPrefillSdpa` (1 Q per
         // threadgroup, head on grid X, Q on grid Y, 1024 threads).
-        I::AttentionPrefillPaged(Slot(q_slot), Slot(out_slot), LayerId(layer), form)
-        | I::SlidingAttentionPrefillPaged(Slot(q_slot), Slot(out_slot), LayerId(layer), form) => {
+        I::AttentionPrefillPaged(Slot(q_slot), Slot(out_slot), LayerId(layer))
+        | I::SlidingAttentionPrefillPaged(Slot(q_slot), Slot(out_slot), LayerId(layer)) => {
             // One paged prefill for both attention classes: the GLOBAL class's geometry (on
             // uniform arches the only one), or the SLIDING class's (Gemma's local layers) with its
             // window. A windowed tile kernel skips K-tiles wholly older than the window, making
@@ -5406,7 +5379,7 @@ fn lower_one(
             // independent `&'static str` fields — can't recur.
             use crate::steel_paged::steel_paged_symbol;
             // Spans rope-on-read, the class's, as its writer paired it. None when !ROPE_ON_READ.
-            let read = rope_on_read_params(p, !sliding, *form)?;
+            let read = rope_on_read_params(p, !sliding)?;
             let (ror_rd, ror_on, ror_bind) = (
                 read.map(|(rot_dim, _)| rot_dim),
                 read.map(|_| 1),
@@ -5852,15 +5825,10 @@ fn lower_one(
         // Identical to `AttentionViaCache` except the kernel's
         // `ATTN_WINDOW` function constant carries `p.sliding_window`
         // (the decode kernel skips keys with `kv_len-1 - k >= window`).
-        I::SlidingAttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer), form) => {
+        I::SlidingAttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer)) => {
             // Spans rope-on-read (SLIDING class). All-None when !ROPE_ON_READ.
-            let (cache, rope_table) = decode_cache(
-                p,
-                scratchy_ir::model_facts::AttnClass::Sliding,
-                *form,
-                chunked,
-                w,
-            )?;
+            let (cache, rope_table) =
+                decode_cache(p, scratchy_ir::model_facts::AttnClass::Sliding, chunked, w)?;
             let n_q_heads = q_heads(p)?;
             // The sliding class serves its own GQA group per threadgroup
             // (the global arm's note), on the sliding geometry.
@@ -6151,7 +6119,7 @@ fn lower_one(
         }
         // The decode attention of its class, reading the int8 store, and the combine of its
         // splits' partials.
-        I::AttnPackedKv(Slot(q), Slot(out), layer, form, mask) => {
+        I::AttnPackedKv(Slot(q), Slot(out), layer, mask) => {
             let layer = layer.get() + layer_offset;
             return dispatched(int8_decode_commands(
                 p,
@@ -6159,7 +6127,7 @@ fn lower_one(
                 w,
                 bucket_m,
                 block_cap,
-                (*q, *out, layer, *form, *mask),
+                (*q, *out, layer, *mask),
             )?);
         }
         I::Moe(block, step) => {
@@ -10210,6 +10178,23 @@ mod tests {
         ModelFacts::new(parts)
     }
 
+    /// `p` with its rope's lanes paired as `pairing`.
+    fn paired(p: ModelFacts, pairing: RopePairing) -> ModelFacts {
+        let a = a(&p);
+        let r = a.rope().expect("a roped test model");
+        let rope = Rope::new(pairing, r.kv_rope(), r.mrope());
+        with(p, |x| {
+            x.attention = Some(Attention::new(
+                a.base(),
+                a.global(),
+                a.scale(),
+                a.softcap(),
+                a.window(),
+                Some(rope),
+            ))
+        })
+    }
+
     /// `p` with its attention restated ([`attn`]).
     fn with_attention(
         p: ModelFacts,
@@ -10251,7 +10236,6 @@ mod tests {
     /// gemma value, because these tests assert STRUCTURE (which step a
     /// class lowers to), not numerics.
     use AttnMask::Causal;
-    use RopeFormTag::{Interleaved, NeoX};
     const SW: AttnMask = AttnMask::SlidingWindow {
         window: match std::num::NonZeroU32::new(1024) {
             Some(w) => w,
@@ -10312,7 +10296,6 @@ mod tests {
             k_out,
             v_out,
             LayerId(layer),
-            NeoX,
             class,
             offsets,
             KvWrite::Pool,
@@ -10320,12 +10303,8 @@ mod tests {
     }
 
     /// `layer`'s attention of `kind`, from q slot 3 into slot 6.
-    fn attention(
-        kind: fn(Slot, Slot, LayerId, RopeFormTag) -> MetalStep,
-        layer: u32,
-        pairing: RopeFormTag,
-    ) -> MetalStep {
-        kind(Slot(3), Slot(6), LayerId(layer), pairing)
+    fn attention(kind: fn(Slot, Slot, LayerId) -> MetalStep, layer: u32) -> MetalStep {
+        kind(Slot(3), Slot(6), LayerId(layer))
     }
 
     /// The weight kinds a metal step binds. `src()` numbers a kind's sources `10·k + slot` by its
@@ -10432,15 +10411,15 @@ mod tests {
     ) -> Vec<StepRow> {
         use crate::op_abi::METAL_KV_CODEC;
         use scratchy_subtile::kv_codec::{After, Before};
-        let MetalStep::RopeAppend(q0, k0, v0, q1, k1, v1, wl, wp, wc, offsets, _) = writer else {
+        let MetalStep::RopeAppend(q0, k0, v0, q1, k1, v1, wl, wc, offsets, _) = writer else {
             panic!("a coded writer: {writer:?}");
         };
         use MetalStep as S;
-        let (decode, q, out, layer, pairing, class) = match attention {
-            S::AttentionViaCache(q, o, l, p) => (true, q, o, l, p, Causal),
-            S::SlidingAttentionViaCache(q, o, l, p) => (true, q, o, l, p, SW),
-            S::AttentionPrefillPaged(q, o, l, p) => (false, q, o, l, p, Causal),
-            S::SlidingAttentionPrefillPaged(q, o, l, p) => (false, q, o, l, p, SW),
+        let (decode, q, out, layer, class) = match attention {
+            S::AttentionViaCache(q, o, l) => (true, q, o, l, Causal),
+            S::SlidingAttentionViaCache(q, o, l) => (true, q, o, l, SW),
+            S::AttentionPrefillPaged(q, o, l) => (false, q, o, l, Causal),
+            S::SlidingAttentionPrefillPaged(q, o, l) => (false, q, o, l, SW),
             other => panic!("a coded attention: {other:?}"),
         };
         let gated = |step, guard| match guards.gate(guard) {
@@ -10451,7 +10430,7 @@ mod tests {
         assert_eq!(codec.after_writer.len(), 2, "the writer's K and V encodes");
         let packed = KvWrite::PoolAndPacked;
         let mut rows = plain(&[S::RopeAppend(
-            q0, k0, v0, q1, k1, v1, wl, wp, wc, offsets, packed,
+            q0, k0, v0, q1, k1, v1, wl, wc, offsets, packed,
         )]);
         let around = if decode { codec.decode } else { codec.prefill };
         for g in around.before {
@@ -10463,7 +10442,7 @@ mod tests {
         rows.extend(gated(attention, around.anchor));
         for g in around.after {
             let step = match g.step {
-                After::PackedTwin => S::AttnPackedKv(q, out, layer, pairing, class),
+                After::PackedTwin => S::AttnPackedKv(q, out, layer, class),
             };
             rows.extend(gated(step, g.guard));
         }
@@ -10478,7 +10457,7 @@ mod tests {
     fn a_cache_only_forward_plays_the_rows_the_walk_keeps() {
         let rows = coded(
             kv_writer(0, Causal, LLAMA_KV),
-            attention(MetalStep::AttentionPrefillPaged, 0, NeoX),
+            attention(MetalStep::AttentionPrefillPaged, 0),
         );
         let n = rows.len();
         let mut tape = row_tape(rows.clone());
@@ -10566,7 +10545,7 @@ mod tests {
     #[test]
     fn roped_attention_lowers_to_one_command_in_the_one_row_bucket() {
         use crate::tape::step::RopedAttention;
-        let packed = MetalStep::AttnPackedKv(Slot(3), Slot(6), LayerId(0), NeoX, Causal);
+        let packed = MetalStep::AttnPackedKv(Slot(3), Slot(6), LayerId(0), Causal);
         let fold_tape = |writer: &MetalStep, attention: &MetalStep| MetalStepTape {
             backbone: plain(&[MetalStep::RopedAttention(Box::new(RopedAttention {
                 writer: writer.clone(),
@@ -10578,12 +10557,12 @@ mod tests {
             ..MetalStepTape::default()
         };
         let rewrite = |write| {
-            let MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, pr, c, o, _) =
+            let MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, c, o, _) =
                 kv_writer(0, Causal, LLAMA_KV)
             else {
                 unreachable!()
             };
-            MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, pr, c, o, write)
+            MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, c, o, write)
         };
         let constant = |c: &LoweredCommand, slot: u16| {
             c.constants.iter().find(|k| k.index == slot).map(|k| k.bits)
@@ -10591,7 +10570,7 @@ mod tests {
         // Dense: the one-pass attention running its writer.
         let p = tp();
         let writer = rewrite(KvWrite::Pool);
-        let tape = fold_tape(&writer, &attention(MetalStep::AttentionViaCache, 0, NeoX));
+        let tape = fold_tape(&writer, &attention(MetalStep::AttentionViaCache, 0));
         let lowered = lower_subtile_tape_to_metal(&tape, &p, bake_point(1, None))
             .expect("a one-row fold lowers");
         assert_eq!(lowered.commands.len(), 1, "one command");
@@ -10612,30 +10591,15 @@ mod tests {
         for i in [13, 17, 18, 19, 21] {
             assert!(bound(i), "binding {i}");
         }
-        // An interleaved writer pairs adjacent lanes (step 2, offset 1), and the fold ropes as it.
-        let [q, k, v, qo, ko, vo] = [0, 1, 2, 3, 4, 5].map(Slot);
-        let l = LayerId(0);
-        let interleaved = MetalStep::RopeAppend(
-            q,
-            k,
-            v,
-            qo,
-            ko,
-            vo,
-            l,
-            Interleaved,
-            Causal,
-            LLAMA_KV,
-            KvWrite::Pool,
-        );
-        let tape = fold_tape(
-            &interleaved,
-            &attention(MetalStep::AttentionViaCache, 0, Interleaved),
-        );
+        // An interleaved model's writer pairs adjacent lanes (step 2, offset 1), and the fold
+        // ropes as it.
+        let p = paired(tp(), RopePairing::Interleaved);
+        let writer = rewrite(KvWrite::Pool);
+        let tape = fold_tape(&writer, &attention(MetalStep::AttentionViaCache, 0));
         let lowered = lower_subtile_tape_to_metal(&tape, &p, bake_point(1, None))
             .expect("an interleaved fold lowers");
         let cmd = &lowered.commands.get(0).lowered();
-        let w = lower_int8(&p, plain(&[interleaved]), 1);
+        let w = lower_int8(&p, plain(&[writer]), 1);
         let writer = &w.commands.get(0).lowered();
         assert_eq!(
             (constant(writer, 6), constant(writer, 11)),
@@ -10916,7 +10880,7 @@ mod tests {
         assert!(c.constants.iter().all(|k| k.index < 10));
         assert!(c.bindings.iter().all(|b| b.index() < 16));
         // The layer's int8 decode, after its coded writer: the split pair.
-        let twin = MetalStep::AttnPackedKv(Slot(3), Slot(6), LayerId(0), NeoX, Causal);
+        let twin = MetalStep::AttnPackedKv(Slot(3), Slot(6), LayerId(0), Causal);
         let rows = plain(&[writer(LLAMA_KV, KvWrite::PoolAndPacked), twin]);
         let layer = try_lower_int8(&int8_consts(), rows, 1).expect("the coded layer lowers");
         let kernels: Vec<KernelId> = layer.commands.iter().map(|c| c.lowered().kernel).collect();
@@ -11196,8 +11160,8 @@ mod tests {
     fn dense_codec_lowers_no_int8_commands() {
         assert_eq!(tp().kv_codec(), scratchy_ir::KvCodec::Dense);
         for (attention, bucket_m) in [
-            (attention(MetalStep::AttentionViaCache, 0, Interleaved), 1),
-            (attention(MetalStep::AttentionPrefillPaged, 0, NeoX), 64),
+            (attention(MetalStep::AttentionViaCache, 0), 1),
+            (attention(MetalStep::AttentionPrefillPaged, 0), 64),
         ] {
             let rows = plain(&[kv_writer(0, Causal, LLAMA_KV), attention.clone()]);
             let tape = lower_int8(&tp(), rows, bucket_m);
@@ -11229,7 +11193,7 @@ mod tests {
         );
         let rows = plain(&[
             kv_writer(1, SW, LLAMA_KV),
-            attention(MetalStep::SlidingAttentionViaCache, 1, Interleaved),
+            attention(MetalStep::SlidingAttentionViaCache, 1),
         ]);
         assert!(matches!(
             try_lower_int8(&p, rows, 1),
@@ -11249,7 +11213,7 @@ mod tests {
         use crate::tape::lowered::RuntimeGate::{self, OnlyIfDecodeStep, UnlessDecodeStep};
         let rows = coded(
             kv_writer(0, Causal, LLAMA_KV),
-            attention(MetalStep::AttentionViaCache, 0, Interleaved),
+            attention(MetalStep::AttentionViaCache, 0),
         );
         let steps = |tape: &LoweredMetalTape| {
             tape.commands
@@ -11368,7 +11332,7 @@ mod tests {
         use crate::tape::lowered::{Binding, WeightTensor};
         let tape = sinks_tape(coded(
             kv_writer(0, Causal, LLAMA_KV),
-            attention(MetalStep::AttentionViaCache, 0, Interleaved),
+            attention(MetalStep::AttentionViaCache, 0),
         ));
         let tape = lower_subtile_tape_to_metal(&tape, &int8_consts(), bake_point(1, None))
             .expect("lower_subtile_tape_to_metal");
@@ -11409,7 +11373,7 @@ mod tests {
         use crate::tape::lowered::{Binding, WeightTensor};
         let tape = sinks_tape(coded(
             kv_writer(0, Causal, LLAMA_KV),
-            attention(MetalStep::AttentionViaCache, 0, Interleaved),
+            attention(MetalStep::AttentionViaCache, 0),
         ));
         let tape = lower_subtile_tape_to_metal(&tape, &int8_consts(), bake_point(1, None))
             .expect("lower_subtile_tape_to_metal");
@@ -11571,7 +11535,7 @@ mod tests {
         let rows = || {
             coded(
                 kv_writer(0, Causal, LLAMA_KV),
-                attention(MetalStep::AttentionViaCache, 0, Interleaved),
+                attention(MetalStep::AttentionViaCache, 0),
             )
         };
         let tape = lower_int8(&p, rows(), 1);
@@ -11684,7 +11648,7 @@ mod tests {
         let verify_rows = coded_with(
             crate::op_abi::metal_guard_gates(4),
             kv_writer(0, Causal, LLAMA_KV),
-            attention(MetalStep::AttentionViaCache, 0, Interleaved),
+            attention(MetalStep::AttentionViaCache, 0),
         );
         let verify = lower_int8(&p, verify_rows, 4);
         assert_eq!(
@@ -11721,16 +11685,14 @@ mod tests {
 
         // Running its KV writer (Gemma 4's global layers), it is the tape's only encoder.
         use crate::tape::step::RopedAttention;
-        let MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, pr, c, o, _) =
-            kv_writer(0, Causal, LLAMA_KV)
+        let MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, c, o, _) = kv_writer(0, Causal, LLAMA_KV)
         else {
             unreachable!()
         };
-        let writer =
-            MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, pr, c, o, KvWrite::PoolAndPacked);
+        let writer = MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, c, o, KvWrite::PoolAndPacked);
         let fused = MetalStep::RopedAttention(Box::new(RopedAttention {
             writer,
-            attention: MetalStep::AttnPackedKv(Slot(3), Slot(6), LayerId(0), NeoX, Causal),
+            attention: MetalStep::AttnPackedKv(Slot(3), Slot(6), LayerId(0), Causal),
             writer_sources: TEST_SITE.len(),
         }));
         let folded = MetalStepTape {
@@ -11778,7 +11740,7 @@ mod tests {
         let rows = || {
             coded(
                 kv_writer(0, Causal, LLAMA_KV),
-                attention(MetalStep::AttentionViaCache, 0, Interleaved),
+                attention(MetalStep::AttentionViaCache, 0),
             )
         };
         let tape = lower_int8(&p, rows(), 1);
@@ -11950,7 +11912,7 @@ mod tests {
             Some(1024),
             KvRope::OnRead,
         );
-        let rows = plain(&[attention(MetalStep::SlidingAttentionPrefillPaged, 0, NeoX)]);
+        let rows = plain(&[attention(MetalStep::SlidingAttentionPrefillPaged, 0)]);
         let lower = |profile| {
             lower_subtile_tape_to_metal(&row_tape(rows.clone()), &p, bake_point(64, profile))
                 .expect("lower_subtile_tape_to_metal")
@@ -12009,7 +11971,7 @@ mod tests {
             None,
             KvRope::OnRead,
         );
-        let rows = plain(&[attention(MetalStep::AttentionPrefillPaged, 0, NeoX)]);
+        let rows = plain(&[attention(MetalStep::AttentionPrefillPaged, 0)]);
         let lower = |bucket, profile| {
             lower_subtile_tape_to_metal(&row_tape(rows.clone()), &p, bake_point(bucket, profile))
                 .expect("lowers")
@@ -12092,8 +12054,8 @@ mod tests {
         );
         let global_writer = kv_writer(0, Causal, LLAMA_KV);
         let sliding_writer = kv_writer(1, SW, LLAMA_KV);
-        let global = attention(MetalStep::AttentionViaCache, 0, Interleaved);
-        let sliding = attention(MetalStep::SlidingAttentionViaCache, 1, Interleaved);
+        let global = attention(MetalStep::AttentionViaCache, 0);
+        let sliding = attention(MetalStep::SlidingAttentionViaCache, 1);
         let rows = [
             coded(global_writer.clone(), global),
             coded(sliding_writer.clone(), sliding),
@@ -12120,8 +12082,8 @@ mod tests {
             .clamp(1, crate::kv_int8::DECODE_MAX_SPLITS);
         assert_eq!(sliding_split.dispatch.threadgroups.2, window_splits);
 
-        let global_attention = attention(MetalStep::AttentionPrefillPaged, 0, NeoX);
-        let sliding_attention = attention(MetalStep::SlidingAttentionPrefillPaged, 1, NeoX);
+        let global_attention = attention(MetalStep::AttentionPrefillPaged, 0);
+        let sliding_attention = attention(MetalStep::SlidingAttentionPrefillPaged, 1);
         // An int8 attention compresses its layer's writer's operands, so its own commands are
         // read off a tape that has the writer.
         let own = |w: &MetalStep, i: MetalStep| {
@@ -13419,7 +13381,7 @@ mod tests {
     /// it. On a decode step it yields to the int8 decode: the split pair.
     #[test]
     fn prefill_int8_attends_the_staged_scratch() {
-        let prefill = attention(MetalStep::AttentionPrefillPaged, 0, NeoX);
+        let prefill = attention(MetalStep::AttentionPrefillPaged, 0);
         let tape = lower_int8_layer(prefill, 64);
         let mut want = vec![(KernelId::RopeAppend, None)];
         let own = own_attention_steps(&tape);
@@ -13467,7 +13429,7 @@ mod tests {
                 .map(|c| c.lowered())
                 .expect("the split")
         };
-        let decode_form = lower_int8_layer(attention(MetalStep::AttentionViaCache, 0, NeoX), 64);
+        let decode_form = lower_int8_layer(attention(MetalStep::AttentionViaCache, 0), 64);
         assert!(
             split(&tape) == split(&decode_form),
             "the split is the decode kernel's form of the same attention"
@@ -13493,8 +13455,8 @@ mod tests {
         let reroping =
             RuntimeGate::All(&[UnlessDecodeStep, UnlessOneSequence, OnlyIfUnrotatedBlocks]);
         for attention in [
-            attention(MetalStep::AttentionPrefillPaged, 0, NeoX),
-            attention(MetalStep::SlidingAttentionPrefillPaged, 0, NeoX),
+            attention(MetalStep::AttentionPrefillPaged, 0),
+            attention(MetalStep::SlidingAttentionPrefillPaged, 0),
         ] {
             let tape = lower_int8(
                 &p,
@@ -13552,8 +13514,8 @@ mod tests {
         let reroping =
             RuntimeGate::All(&[UnlessDecodeStep, UnlessOneSequence, OnlyIfUnrotatedBlocks]);
         for attention in [
-            attention(MetalStep::AttentionPrefillPaged, 0, NeoX),
-            attention(MetalStep::SlidingAttentionPrefillPaged, 0, NeoX),
+            attention(MetalStep::AttentionPrefillPaged, 0),
+            attention(MetalStep::SlidingAttentionPrefillPaged, 0),
         ] {
             let mut tape = row_tape(coded(kv_writer(0, Causal, LLAMA_KV), attention.clone()));
             let mut site = TEST_SITE.clone();
@@ -13634,7 +13596,7 @@ mod tests {
                 ),
                 |x| x.kv_codec = codec,
             );
-            let attention = attention(MetalStep::AttentionPrefillPaged, 0, NeoX);
+            let attention = attention(MetalStep::AttentionPrefillPaged, 0);
             let writer = kv_writer(0, Causal, LLAMA_KV);
             // A dense model's tape carries the layer as written; a coded one's, as the codec
             // pass expands it.
@@ -13698,7 +13660,7 @@ mod tests {
                 ),
                 |x| x.kv_codec = codec,
             );
-            let attention = attention(MetalStep::AttentionPrefillPaged, 0, NeoX);
+            let attention = attention(MetalStep::AttentionPrefillPaged, 0);
             let writer = kv_writer(0, Causal, LLAMA_KV);
             let rows = match crate::MetalKvCodec::of(codec) {
                 crate::MetalKvCodec::Dense => plain(&[writer, attention]),
@@ -13720,7 +13682,7 @@ mod tests {
     fn a_row_zero_command_without_a_reroping_per_row_twin_is_refused() {
         use crate::tape::lowered::SeqScope;
         let p = with_attention(int8_consts(), TP_GEOM, TP_GEOM, None, KvRope::OnRead);
-        let attention = attention(MetalStep::AttentionPrefillPaged, 0, NeoX);
+        let attention = attention(MetalStep::AttentionPrefillPaged, 0);
         let tape = lower_int8(&p, coded(kv_writer(0, Causal, LLAMA_KV), attention), 64);
         let cmds: Vec<GatedCommand> = tape
             .commands
@@ -13750,26 +13712,31 @@ mod tests {
         assert!(route_by_sequence_count(7, vec![rope_once, scratch, reroping]).is_ok());
     }
 
-    /// A spans model's attention re-ropes its span blocks' keys as their writer paired them
-    /// (`rope_pairs.h`): the halves set their offset alone (slot 9), and a decode lane holds
-    /// them co-resident (slot 12); adjacent lanes set offset 1 and step 2 (slot 15) on every
-    /// command reading the rotation — the decode's slice, the prefill's rope-once scratch and its
-    /// twins — and keep the decode's contiguous slice.
+    /// A spans model's attention re-ropes its span blocks' keys as their writer paired them, both
+    /// from the model's facts (`RopePairing`, `rope_pairs.h`): the halves set their offset alone
+    /// (the writer's slot 6, a reader's slot 9), and a decode lane holds them co-resident (slot
+    /// 12); adjacent lanes set offset 1 and step 2 (the writer's slot 11, a reader's 15) on the
+    /// writer and every command reading the rotation — the decode's slice, the prefill's rope-once
+    /// scratch and its twins — and keep the decode's contiguous slice.
     #[test]
     fn rope_on_read_pairs_lanes_as_their_writer() {
-        let p = with_attention(tp(), TP_GEOM, TP_GEOM, None, KvRope::OnRead);
+        let spans = with_attention(tp(), TP_GEOM, TP_GEOM, None, KvRope::OnRead);
         let constant = |c: &LoweredCommand, slot: u16| {
             c.constants.iter().find(|k| k.index == slot).map(|k| k.bits)
         };
         let halves = TP_GEOM.rot_dim().get() / 2;
         for (form, pairing, coresident) in [
-            (NeoX, (Some(halves), None), Some(1)),
-            (Interleaved, (Some(1), Some(2)), None),
+            (RopePairing::Standard, (Some(halves), None), Some(1)),
+            (RopePairing::Interleaved, (Some(1), Some(2)), None),
         ] {
-            let decode = attention(MetalStep::AttentionViaCache, 0, form);
-            let prefill = attention(MetalStep::AttentionPrefillPaged, 0, form);
+            let p = paired(spans, form);
+            let decode = attention(MetalStep::AttentionViaCache, 0);
+            let prefill = attention(MetalStep::AttentionPrefillPaged, 0);
             for (step, bucket_m) in [(decode, 1), (prefill, 64)] {
                 let tape = lower_int8(&p, plain(&[kv_writer(0, Causal, LLAMA_KV), step]), bucket_m);
+                let writer = tape.commands.get(0).lowered();
+                assert_eq!(writer.kernel, KernelId::RopeAppend);
+                assert_eq!((constant(&writer, 6), constant(&writer, 11)), pairing);
                 let reading: Vec<LoweredCommand> = (tape.commands.iter())
                     .map(|c| c.lowered())
                     .filter(|c| constant(c, 8).is_some())
@@ -13811,7 +13778,7 @@ mod tests {
             kind,
             binding_index,
         };
-        let tape = lower_int8_layer(attention(MetalStep::AttentionViaCache, 0, Interleaved), 1);
+        let tape = lower_int8_layer(attention(MetalStep::AttentionViaCache, 0), 1);
         let writer = tape.commands.get(0).lowered();
         assert_eq!(writer.kernel, KernelId::RopeAppend);
         assert_eq!(

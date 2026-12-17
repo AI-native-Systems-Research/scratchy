@@ -687,6 +687,13 @@ impl OpKind {
         matches!(self, Self::MlaAppend)
     }
 
+    /// The op's rope pairs adjacent lanes `(2i, 2i + 1)` rather than the halves of its rot window:
+    /// [`Self::RopeAppendInterleaved`] (Command R's) and [`Self::MlaAppend`]. The one rule both
+    /// the tape's rope ops and the model's facts (`RopePairing`) take their pairing from.
+    pub fn ropes_adjacent_lanes(self) -> bool {
+        matches!(self, Self::RopeAppendInterleaved | Self::MlaAppend)
+    }
+
     /// Map a DSL op-call ident to its `OpKind`. Binary operators
     /// (currently just `*`) do not flow through this path.
     pub fn from_name(name: &str) -> Option<Self> {

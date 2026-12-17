@@ -111,14 +111,6 @@ pub(crate) fn masked(p: &ModelFacts, mask: AttnMask) -> Result<HeadGeometry, Low
     class(p, of)
 }
 
-/// Whether the global class's rope pairs across the head's halves (Gemma 4's proportional rope).
-pub(crate) fn proportional(p: &ModelFacts) -> Result<bool, LoweringError> {
-    attention(p).map(|a| {
-        (a.rope())
-            .is_some_and(|r| r.pairing() == scratchy_ir::model_facts::RopePairing::Proportional)
-    })
-}
-
 /// The sliding window as the attention kernels' `ATTN_WINDOW` constant spells it: a signed `int`,
 /// whose 0 (no window) only a full layer passes. The window is a positive count read from the
 /// config's signed bound, so it fits.

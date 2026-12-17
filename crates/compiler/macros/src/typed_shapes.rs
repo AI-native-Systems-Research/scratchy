@@ -90,6 +90,26 @@ impl<A: DimType, B: DimType> DimType for Add<A, B> {
     }
 }
 
+/// A sum written in its parts' order (`Add<A, B>`), as [`canonical_add`] orders `A` before `B`.
+pub enum InOrder {}
+
+/// A sum written in its parts' reverse order (`Add<B, A>`), as [`canonical_add`] orders `B`
+/// before `A`.
+pub enum Reversed {}
+
+/// `Self` is the sum of exactly `A` and `B`, its parts in `Order` ([`InOrder`] or [`Reversed`]):
+/// the law a split's source states. A sum is written in [`canonical_add`]'s order, which need not
+/// be the split's, so the order is a parameter of the law rather than a second sum type.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not the sum of `{A}` and `{B}`",
+    label = "a split's source is exactly its two parts side by side"
+)]
+pub trait SumOf<A, B, Order> {}
+
+impl<A, B> SumOf<A, B, InOrder> for Add<A, B> {}
+
+impl<A, B> SumOf<A, B, Reversed> for Add<B, A> {}
+
 /// A literal dim, `N`.
 pub enum Lit<const N: u64> {}
 
@@ -419,7 +439,7 @@ pub mod ops {
     use super::{Act, Add, BlockTable, CuSeqlens, Div, KvCache, Lit, MaxSeqlen, Mul, PhantomData};
     use super::{ExpertBank, ExpertBiases, Experts, GdnMixer, LatentExperts, MambaMixer};
     use super::{KvLoraRank, NumAttentionHeads, QkNopeHeadDim, QkRopeHeadDim};
-    use super::{Rotary, RowIndex, Scalar, Tokens, W1, W2, W3};
+    use super::{Rotary, RowIndex, Scalar, SumOf, Tokens, W1, W2, W3};
     use super::{RoutedAt, ScaledRouter, Swiglu};
 
     // ── Weight bundles: each kind's constructor over its roles (derived by `bundles::derive`,
@@ -836,9 +856,9 @@ pub mod ops {
     }
 
     /// `split(x: [T, A + B], [A, B]) -> ([T, A], [T, B])`: `x`'s first `A` columns, then its next
-    /// `B`. `S` is `A + B` written in [`canonical_add`]'s order (the typed emit states it), so `x`
-    /// must be exactly that wide.
-    pub fn split<T, A, B, S>(_x: Act<T, S>) -> (Act<T, A>, Act<T, B>) {
+    /// `B`. `x` is exactly `A + B` wide (`S: SumOf<A, B, O>`), written in [`canonical_add`]'s
+    /// order `O`, which the typed emit states.
+    pub fn split<T, A, B, S: SumOf<A, B, O>, O>(_x: Act<T, S>) -> (Act<T, A>, Act<T, B>) {
         (Act(PhantomData), Act(PhantomData))
     }
 

@@ -453,17 +453,17 @@ template <typename T_act, typename T_scale>
     // All raw-q reads complete before any q_inout write below.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (d < half_dim) {
-        const float c  = float(cos_row[d]);
-        const float s  = float(sin_row[d]);
-        const float x0 = float(q_tg[d]);
-        const float x1 = float(q_tg[pair_off + d]);
-        const float2 r = rope_rotate(x0, x1, c, s);
-        q_row[d]            = T_act(r.x);
-        q_row[pair_off + d] = T_act(r.y);
-    } else if (d < pair_off || d >= pair_off + half_dim) {
-        // Lanes outside every rotation pair pass the normed value
-        // through (proportional rope: lanes [half, pair_off) and
-        // [pair_off + half, head_dim)).
+        // Pair `d` (`rope_pairs.h`): lanes `d · STEP` and `d · STEP + PAIR_OFF`.
+        const uint a   = d * ROPE_PAIR_STEP;
+        const float2 r = rope_rotate(float(q_tg[a]), float(q_tg[a + pair_off]), float(cos_row[d]),
+                                     float(sin_row[d]));
+        q_row[a]            = T_act(r.x);
+        q_row[a + pair_off] = T_act(r.y);
+    } else if (!rope_first(d, half_dim, ROPE_PAIR_STEP) &&
+               !rope_second(d, half_dim, ROPE_PAIR_STEP, pair_off)) {
+        // A lane in no rotation pair passes the normed value through (a partial rope's tail, a
+        // proportional rope's lanes [half, pair_off) and [pair_off + half, head_dim)). Every such
+        // lane is at or past `half_dim`, so its own thread rotates no pair.
         q_row[d] = q_tg[d];
     }
 
@@ -496,13 +496,7 @@ template <typename T_act, typename T_scale>
     // K rotation in TG memory (each pair touched by one thread), unless
     // this block is stored unrotated (spans): k_tg keeps the NORMED K.
     if (d < half_dim && !skip_k_rot) {
-        const float c  = float(cos_row[d]);
-        const float s  = float(sin_row[d]);
-        const float x0 = float(k_tg[d]);
-        const float x1 = float(k_tg[pair_off + d]);
-        const float2 r = rope_rotate(x0, x1, c, s);
-        k_tg[d]            = T_act(r.x);
-        k_tg[pair_off + d] = T_act(r.y);
+        rope_pair_rotate<T_act>(k_tg, d, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
