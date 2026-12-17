@@ -148,6 +148,13 @@ jobs:
       # the serve path — rag alone leaves its engine embedder dead code.
       - name: Lint the rag augment door
         run: cargo clippy -p scratchy-serving-api --features serve,rag -- -D warnings
+      # The server-TLS door (`scratchy-serving-api/tls`, server.rs's `build_tls_config`)
+      # and its tests: no other clippy step lints it. The metal e2e crate compiles it by
+      # default, but there serving-api is not a workspace member, so `-D warnings` never
+      # reaches it — a rustls deprecation (or a provider-less builder installing a second
+      # process-default provider) would pass unseen.
+      - name: Lint the server-TLS door
+        run: cargo clippy -p scratchy-serving-api --features tls --all-targets -- -D warnings
       - name: Lint the probe-weights door
         run: cargo clippy -p scratchy-forward-compiler --features probe -- -D warnings
 
@@ -276,11 +283,35 @@ jobs:
           --features scratchy-serving-engine/guided-decoding
 
       # The serving layer's unit tests with `guided-decoding`, as every `scr serve` build has it:
-      # its tests of a grammar the server builds, such as `tool_choice: "required"`'s (#765), run
-      # it through that guide. The macOS serving-layer step builds without the feature, so it
-      # compiles those tests out. No backend feature, as above.
-      - name: Serving-layer unit tests (guided-decoding)
-        run: cargo test -p scratchy-serving-api --features serve,guided-decoding --lib
+      # tool-call parsers (Hermes / Llama / Kimi / Mistral / Jamba / Granite / Gemma-4),
+      # chat-template rendering, the Anthropic `/v1/messages` translation, and its tests of a
+      # grammar the server builds, such as `tool_choice: "required"`'s (#765), run through that
+      # guide. `serve` is required: without it `anthropic` and `server` are not compiled. `tls`
+      # (which implies `serve`) adds the TLS server's tests: two loopback handshakes on the tree's
+      # provider and the config refusals. `guided-decoding` and `tls` only add code, so this is
+      # the one run of these tests: a run with fewer features would be a subset. No backend
+      # feature, as above.
+      - name: Serving-layer unit tests (guided-decoding, tls)
+        run: cargo test -p scratchy-serving-api --features tls,guided-decoding --lib
+
+      # The quarantined per-tool-spans path (#193) is off by default, so nothing above compiles
+      # it. Type-check it and run its gated tests so it cannot rot. No backend feature.
+      - name: Serving-layer unit tests (tool-spans quarantine)
+        run: cargo test -p scratchy-serving-api --features serve,tool-spans --lib
+
+      # The runtime half of the variant-selection gates (#202, `affine_pattern_matches`,
+      # `affine_widths_agree_in`). These decide WHICH compiled model variant claims a checkpoint,
+      # and both halves fail OPEN: a broken pattern matcher or a dropped per-layer row rejects
+      # nothing, so the symptom is a silent mis-load, not a red test. Pure logic, no GPU.
+      - name: Variant-gate tests (scratchy-layers)
+        run: cargo test -p scratchy-layers --lib
+
+      # Tab completion's build-time Hub query (`hf-completions`, hf_registry_build.rs): no
+      # model-stem scope turns it on, so no other step lints its build-script path. Scoped to the
+      # smallest stem: one arch, one Hub query. Runners have network; a Hub outage degrades to an
+      # empty registry rather than failing the build.
+      - name: Clippy (hf-completions)
+        run: cargo clippy -p scratchy-models --features smollm2-135m,hf-completions -- -D warnings
 
   # ---------------------------------------------------------------------------
   # Which backends' jobs this run needs. A PR skips a backend's jobs when every
@@ -411,18 +442,13 @@ jobs:
         with:
           key: macos-metal-tests
           workspaces: |
-            . -> target
             backends/metal -> target
             backends/spyre -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # `all` is model stems only, so the macos-metal-clippy job never turns
-      # `hf-completions` on and its build-script path (the huggingface.co query
-      # in hf_registry_build.rs) would otherwise go entirely unlinted. Scoped to
-      # the smallest stem: one arch, one Hub query. Runners have network; a Hub
-      # outage degrades to an empty registry rather than failing the build.
-      - name: Clippy (hf-completions)
-        run: cargo clippy -p scratchy-models --features smollm2-135m,hf-completions -- -D warnings
+      # Only what needs Apple silicon, Metal or objc2 runs here. The root workspace's
+      # target-neutral tests (the serving layer, the variant gates, the hf-completions lint)
+      # run in linux-workspace, and ktir-optimizer's in linux-spyre-emu.
 
       # One `cargo test` over one feature set, so each crate of the metal workspace builds once in
       # the test profile: separate `-p`/`--features` runs rebuild what they share. A dependency's
@@ -443,10 +469,9 @@ jobs:
         run: cargo test -p scratchy-target-metal -p scratchy-target-metal-compiler
           -p scratchy-target-metal-models --tests --features scratchy-models/smollm2-135m --no-fail-fast
 
-      # KTIR (Spyre IR) test suites: the emulator's dialect/interpreter/Metal-
-      # backend unit + integration tests, and the optimizer's IR->IR pass
-      # tests (fusion, tile-coalesce, head-rewrite, flash-attn). Both crates'
-      # tests were silently rotted (888 compile errors) behind an MTL3->MTL4
+      # KTIR (Spyre IR) emulator tests: its dialect/interpreter/Metal-backend
+      # unit + integration tests (the optimizer's pure-Rust pass tests run in
+      # linux-spyre-emu). Both crates' tests were silently rotted (888 compile errors) behind an MTL3->MTL4
       # migration that never updated them; this locks them back into CI so
       # that can't happen again. `--features metal` runs the real
       # Metal-4-backed emulator tests (nax/amx/simdgroup matmul vs oracle) on
@@ -462,25 +487,9 @@ jobs:
         working-directory: backends/spyre
         run: cargo test -p ktir-emulator --features metal,ktir-core/snt1p0 --lib --tests
 
-      - name: KTIR optimizer tests
-        working-directory: backends/spyre
-        run: cargo test -p ktir-optimizer --features ktir-core/snt1p0
-
       # The Metal matrix's energy sampler on macOS 26; power-sampler-macos-27 runs it on 27.
       - name: Power sampler
         run: backends/metal/scripts/ci-power-sampler.sh
-
-      # The root workspace's tests, in one `cargo test` so their shared crates build once:
-      # - scratchy-layers: the runtime half of the variant-selection gates (#202,
-      #   `affine_pattern_matches`, `affine_widths_agree_in`). These decide WHICH compiled model
-      #   variant claims a checkpoint, and both halves fail OPEN: a broken pattern matcher or a
-      #   dropped per-layer row rejects nothing, so the symptom is a silent mis-load, not a red test.
-      # - scratchy-serving-api: tool-call parsers (Hermes / Llama / Kimi / Mistral / Jamba /
-      #   Granite / Gemma-4), chat-template rendering, the Anthropic `/v1/messages` translation.
-      #   Pure logic, no GPU and no real model. `serve` is required: without it `anthropic` and
-      #   `server` are not compiled, so their tests cannot run.
-      - name: Tests (variant gates, serving)
-        run: cargo test -p scratchy-layers -p scratchy-serving-api --features scratchy-serving-api/serve --lib
 
       # The metal workspace's test code at -D warnings, in one clippy so the models crate expands
       # once: the metal compiler's test targets, which no other step lints; the models crate's
@@ -498,12 +507,6 @@ jobs:
         run: cargo clippy -p scratchy-target-metal-compiler -p scratchy-target-metal-models -p scratchy-e2e --tests
           --features scratchy-models/qwen3.5-35b-a3b,scratchy-models/qwen3.6-35b-a3b,scratchy-models/qwen3-0.6b,scratchy-models/smollm2-135m,scratchy-e2e/e2e,scratchy-e2e/metal
           --keep-going -- -D warnings
-
-      # The quarantined per-tool-spans path (#193) is off by default, so
-      # nothing above compiles it. Type-check it and run its gated tests so it
-      # cannot rot. Cheap: the serving step's deps, one extra cfg.
-      - name: Serving-layer unit tests (tool-spans quarantine)
-        run: cargo test -p scratchy-serving-api --features serve,tool-spans --lib
 
       # `scr`, the metal binary over the common CLI core, with every core command compiled in
       # (`claude` pulls `serve`) and every network client (`fetch`: Hub downloads, the client for a
@@ -588,6 +591,11 @@ jobs:
         run: cargo clippy -p ktir-emulator --no-default-features --features optimizer,openblas-system,ktir-core/snt1p0 -- -D warnings
       - name: Test (openblas-system)
         run: cargo test -p ktir-emulator --no-default-features --features optimizer,openblas-system,ktir-core/snt1p0 --lib --tests
+      # The optimizer's own IR->IR pass tests (fusion, tile-coalesce, head-rewrite, flash-attn):
+      # pure Rust, and the emulator's `optimizer` feature above compiles the crate but runs none
+      # of them.
+      - name: KTIR optimizer tests
+        run: cargo test -p ktir-optimizer --features ktir-core/snt1p0
 
   # ⭐ THE TRITON SPLICE'S OWN GATE. The splice is now the ONLY producer for the
   # spliced op kinds (unconditional in `lower_one_node`), so every job that builds
