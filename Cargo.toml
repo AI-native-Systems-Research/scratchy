@@ -13,6 +13,7 @@ members = [
     "crates/core/hf-hub-downloader",
     "crates/core/hub",
     "crates/core/tls",
+    "crates/core/tls-provider",
     "crates/serving/transport",
     "crates/benches",
     "crates/cli/scr",
@@ -64,11 +65,14 @@ tokio = "1"
 # HTTP/gRPC
 axum = "0.8"
 # tls-rustls-no-provider (not tls-rustls) so axum-server does NOT force
-# rustls/aws-lc-rs — server.rs supplies its own ServerConfig built with the
-# ring provider. The client side (scratchy-tls) runs on the same ring provider:
-# one TLS provider for the whole tree.
+# rustls/aws-lc-rs — server.rs supplies its own ServerConfig built on
+# scratchy-tls-provider. The client side (scratchy-tls) runs on the same
+# provider: one TLS provider for the whole tree.
 axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# 0.23.49 is a floor, not a pin: scratchy-tls-provider's key-exchange order is
+# chosen for 0.23.49's key-share selection (client `KeyShareSelector`, server
+# group ranking) — see its "Group preference" docs.
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 tower = "0.5"
 
@@ -200,8 +204,14 @@ rcgen = "0.14"
 # `main()`.
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
-# The tree's one client-TLS door: ureq agents with rustls's ring provider.
+# The tree's one client-TLS door: ureq agents on the tree's one CryptoProvider.
 scratchy-tls = { version = "0.1.0", path = "crates/core/tls" }
+# The tree's one rustls CryptoProvider (ring + the RFC 10024 X25519MLKEM768
+# hybrid): every TLS door — scratchy-tls's agents, the serving server, the
+# e2e entry points — takes its provider from here. Not ring's deprecated
+# `default_provider` and not aws-lc-rs (aws-lc-sys would put a cmake/C
+# toolchain requirement in every build environment, pods included).
+scratchy-tls-provider = { version = "0.1.0", path = "crates/core/tls-provider" }
 reqwest = { version = "0.13", default-features = false, features = ["charset", "http2", "json", "stream", "rustls-no-provider"] }
 
 # Internal workspace crates: one row each, the one place an internal crate's path and

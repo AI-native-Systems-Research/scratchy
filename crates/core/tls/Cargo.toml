@@ -11,5 +11,8 @@ description = "The tree's one client-TLS door: ureq agents with rustls's ring pr
 
 [dependencies]
 ureq = { workspace = true }
-# The workspace row: rustls with its ring provider, the server's too.
+# The workspace row: rustls with the tree's one provider crate.
 rustls = { workspace = true }
+# The provider this crate installs in every agent: ring + the RFC 10024
+# X25519MLKEM768 hybrid.
+scratchy-tls-provider = { workspace = true }
