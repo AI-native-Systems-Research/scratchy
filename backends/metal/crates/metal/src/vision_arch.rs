@@ -321,7 +321,7 @@ impl<W: VisionArchWeights> MultimodalForward for VisionWrapper<W> {
         let cos_view = unsafe { cos.as_view() };
         let sin_view = unsafe { sin.as_view() };
         // Each image's last patch row: the rows a tower's forward names as sampled.
-        let sampled = scratchy_core_common::sampled_rows::SampledRows::of(&cu_seqlens_q, |_| false)
+        let sampled = scratchy_core_common::sampled_rows::SampledRows::last_rows(&cu_seqlens_q)
             .expect("every image has patches");
         // A vision encoder has no token ids, positions or paged KV cache.
         let ctx = ForwardCtx {

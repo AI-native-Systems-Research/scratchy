@@ -283,18 +283,35 @@ impl std::fmt::Display for GpuExecutionFailed {
 
 impl std::error::Error for GpuExecutionFailed {}
 
-/// A Metal forward-encoder tail hook, borrowed from the caller (nothing boxes it). Invoked once,
-/// on the same MTL4 compute encoder used to encode the forward, AFTER the forward dispatches and
-/// BEFORE `endEncoding`. The callee can append additional dispatches (e.g. argmax sampling, an MTP
-/// head's forward) so they run inside the same command buffer with one commit and one host wait.
-/// Receives the MTL4 compute encoder to append dispatches onto and what the forward left
-/// ([`FollowupOutputs`]).
+/// What a [`MetalForwardFollowup`] runs: appends dispatches onto the MTL4 compute encoder the
+/// forward was encoded on, reading what the forward left ([`FollowupOutputs`]).
+pub type FollowupHook<'a> = dyn FnMut(&ProtocolObject<dyn MTL4ComputeCommandEncoder>, FollowupOutputs<'_>) -> Result<(), String>
+    + 'a;
+
+/// A Metal forward-encoder tail hook, borrowed from the caller (nothing boxes it), run at most
+/// once: [`Self::call`] takes it by value, and nothing else reaches the hook it holds. Run on the
+/// same MTL4 compute encoder used to encode the forward, AFTER the forward dispatches and BEFORE
+/// `endEncoding`. The callee can append additional dispatches (e.g. argmax sampling, an MTP head's
+/// forward) so they run inside the same command buffer with one commit and one host wait.
 ///
 /// MTL4 only.
-pub type MetalForwardFollowup<'a> = &'a mut dyn FnMut(
-    &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-    FollowupOutputs<'_>,
-) -> Result<(), String>;
+pub struct MetalForwardFollowup<'a>(&'a mut FollowupHook<'a>);
+
+impl<'a> MetalForwardFollowup<'a> {
+    /// The followup that runs `hook`, once.
+    pub fn new(hook: &'a mut FollowupHook<'a>) -> Self {
+        Self(hook)
+    }
+
+    /// Run the hook on `enc`, after the forward that left `outputs` — its one run.
+    pub fn call(
+        self,
+        enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        outputs: FollowupOutputs<'_>,
+    ) -> Result<(), String> {
+        (self.0)(enc, outputs)
+    }
+}
 
 /// What a forward leaves its caller: the bucket's terminal arena slot — the logits of the rows the
 /// step samples, at its front, `[rows, width]` in `dtype`; a pooling encoder's hidden states —

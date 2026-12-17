@@ -95,6 +95,17 @@ impl SampledRows {
         Ok(())
     }
 
+    /// The sampled rows of a step that samples each sequence's last row (every one a step names
+    /// no rows of samples): [`Self::of`] with no sequence sampling every row.
+    pub fn last_rows(cu_seqlens_q: &[u32]) -> Result<Self, EmptySequence> {
+        Self::of(cu_seqlens_q, |_| false)
+    }
+
+    /// [`Self::last_rows`], written over this one's in its room ([`Self::refill`]).
+    pub fn refill_last_rows(&mut self, cu_seqlens_q: &[u32]) -> Result<(), EmptySequence> {
+        self.refill(cu_seqlens_q, |_| false)
+    }
+
     /// Each sampled row's step row, ascending.
     pub fn rows(&self) -> &[u32] {
         &self.rows

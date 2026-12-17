@@ -3476,7 +3476,7 @@ fn metal_chain_dispatch(
     // runs over every row with no slice to gate.
     // Draft K-step chain is single-group (no SWA ring) — no sliding groups.
     // Its iter-0 inputs are the request's host slices, one position a token.
-    (sampled.refill(req.cu_seqlens_q, |_| false)).map_err(|e| e.to_string())?;
+    (sampled.refill_last_rows(req.cu_seqlens_q)).map_err(|e| e.to_string())?;
     let ctx = scratchy_target_metal::ForwardCtx {
         step: scratchy_target_metal::StepInputs::Tokens(scratchy_target_metal::StepTokens {
             num_tokens: req.num_tokens,
@@ -3944,14 +3944,8 @@ impl MetalWorker {
         });
         let hidden_capture = std::cell::RefCell::new(Vec::new());
         // The step's sampled rows: the request's, or, where it names none, each sequence's last.
-        let sampled_rows = match req.sampled_rows {
-            Some(rows) => rows,
-            None => {
-                (self.forward_sampled.refill(req.cu_seqlens_q, |_| false))
-                    .map_err(|e| BackendError::Backend(e.to_string()))?;
-                self.forward_sampled.rows()
-            }
-        };
+        let sampled_rows = (req.sampled_into(&mut self.forward_sampled))
+            .map_err(|e| BackendError::Backend(e.to_string()))?;
         // The step's inputs are the request's host slices: its own positions (MRoPE's `[3, n]`
         // on an image-bearing step) and every KV-cache group's tables.
         let ctx = scratchy_target_metal::ForwardCtx {
@@ -4210,7 +4204,7 @@ impl MetalWorker {
             }
             pass => pass,
         };
-        let followup: scratchy_target_metal::model::MetalForwardFollowup<'_> =
+        let hook: &mut scratchy_target_metal::model::FollowupHook<'_> =
             &mut move |enc, outputs| -> Result<(), String> {
                 let scratchy_target_metal::model::FollowupOutputs {
                     logits: logits_buf,
@@ -4246,13 +4240,13 @@ impl MetalWorker {
                     pass.set_aside(enc, logits_buf);
                 }
                 #[cfg(feature = "guided-decoding")]
-                if let Some(gm) = grammar_mask_ctx.take() {
+                if let Some(gm) = grammar_mask_ctx.as_mut() {
                     // Mask the FULL logits width. The shader treats any slot
                     // beyond the bitset (the lm_head's vocab padding past the
                     // tokenizer vocab) as disallowed, so padded tokens can never
                     // be sampled and the bits[] read stays in bounds.
                     scratchy_target_metal::grammar_mask::encode_grammar_mask_into_mtl4(
-                        gm.kernels,
+                        &mut *gm.kernels,
                         enc,
                         &[
                             logits_addr,
@@ -4273,7 +4267,7 @@ impl MetalWorker {
                 // Fused sampler: encode cast → [penalties] → sample onto THIS
                 // encoder, after argmax, reading the (grammar-masked) logits;
                 // each sampled token overwrites its row's argmax.
-                if let (Some(ps), Some(kernels)) = (sampler, sampler_kernels.take()) {
+                if let (Some(ps), Some(kernels)) = (sampler, sampler_kernels.as_deref_mut()) {
                     ps.encode_into(enc, logits_addr, argmax_out_for_closure, kernels);
                 }
                 // The step's logprobs, of the tokens the sampler left.
@@ -4293,7 +4287,9 @@ impl MetalWorker {
                 scratchy_target_metal::ForwardCtxHandle::new(&ctx),
                 scratchy_target_metal::ForwardDeviceHandle::new(device_mut),
                 req.num_tokens as u64,
-                Some(followup),
+                Some(scratchy_target_metal::model::MetalForwardFollowup::new(
+                    hook,
+                )),
             )
         }
         .map_err(|e| BackendError::Backend(e.0))?;
@@ -4937,7 +4933,7 @@ impl<'a> HeadPassesEncoder<'a> {
         ];
         for depth in 1..=layout.passes {
             if depth > 1 {
-                let rows = pass_rows(&creq, self.sampled)?;
+                let rows = (creq.sampled_into(self.sampled)).map_err(|e| e.to_string())?;
                 let ctx = head_ctx(self.kv_cache, &creq, &inputs, Reads::Outputs, rows);
                 // SAFETY: as pass 1's.
                 unsafe { onto.then(&ctx, n as u64, enc) }
@@ -5058,7 +5054,7 @@ impl<'a> HeadPassesEncoder<'a> {
         let (table_refs, slot_refs) = (refs(&tables), refs(&slots));
         req.sliding_block_tables = &table_refs;
         req.sliding_slot_mappings = &slot_refs;
-        let rows = pass_rows(&req, self.sampled)?;
+        let rows = (req.sampled_into(self.sampled)).map_err(|e| e.to_string())?;
         let ctx = head_ctx(self.kv_cache, &req, &device_inputs, reads, rows);
         let n = req.num_tokens;
         if let Some(onto) = self.onto.as_mut() {
@@ -5440,7 +5436,7 @@ impl<'a> BlockPassesEncoder<'a> {
                 lane_params: &[],
                 cycle: false,
             };
-            let rows = pass_rows(&req, self.sampled)?;
+            let rows = (req.sampled_into(self.sampled)).map_err(|e| e.to_string())?;
             let mut ctx = head_ctx(self.kv_cache, &req, &[], Reads::Rebuild, rows);
             ctx.draft_ring = Some(&self.dflash2.rings);
             ctx.draft = Some(draft);
@@ -5491,7 +5487,7 @@ impl<'a> BlockPassesEncoder<'a> {
                     lane_params: &[],
                     cycle: commit.cycle,
                 };
-                let rows = pass_rows(&req, self.sampled)?;
+                let rows = (req.sampled_into(self.sampled)).map_err(|e| e.to_string())?;
                 let mut ctx = head_ctx(self.kv_cache, &req, inputs, Reads::CacheWrites, rows);
                 ctx.draft_ring = Some(&self.dflash2.rings);
                 ctx.draft = Some(draft);
@@ -5553,7 +5549,7 @@ impl<'a> BlockPassesEncoder<'a> {
                 lane_params: &step.lane_params,
                 cycle: false,
             };
-            let rows = pass_rows(&req, self.sampled)?;
+            let rows = (req.sampled_into(self.sampled)).map_err(|e| e.to_string())?;
             let mut ctx = head_ctx(self.kv_cache, &req, &inputs, Reads::Result, rows);
             ctx.draft_ring = Some(&self.dflash2.rings);
             ctx.draft = Some(draft);
@@ -5801,22 +5797,7 @@ fn refs(v: &[Vec<u32>]) -> Vec<&[u32]> {
     v.iter().map(Vec::as_slice).collect()
 }
 
-/// The rows a pass's forward of `req` samples: `req`'s, or, where it names none, each sequence's
-/// last, refilled into `sampled` — the passes' scratch, whose room is the step's.
-fn pass_rows<'s>(
-    req: &::scratchy_serving_engine::spec_decode::ForwardArgmaxRequest<'s>,
-    sampled: &'s mut ::scratchy_serving_engine::spec_decode::SampledRows,
-) -> Result<&'s [u32], String> {
-    match req.sampled_rows {
-        Some(rows) => Ok(rows),
-        None => {
-            (sampled.refill(req.cu_seqlens_q, |_| false)).map_err(|e| e.to_string())?;
-            Ok(sampled.rows())
-        }
-    }
-}
-
-/// A pass's forward of `req`, sampling `sampled_rows` ([`pass_rows`]).
+/// A pass's forward of `req`, sampling `sampled_rows` ([`scratchy_serving_engine::spec_decode::ForwardArgmaxRequest::sampled_into`]).
 fn head_ctx<'c>(
     kv_cache: &'c KvCachePool,
     req: &'c ::scratchy_serving_engine::spec_decode::ForwardArgmaxRequest<'c>,
@@ -8878,7 +8859,7 @@ impl Worker for MetalWorker {
                     let lock_num_tokens = num_tokens;
                     let lock_num_reqs = num_reqs;
                     // Each sequence's last row: the rows the draft samples.
-                    (draft_sampled.refill(lock_cu_seqlens, |_| false))
+                    (draft_sampled.refill_last_rows(lock_cu_seqlens))
                         .map_err(|e| ExecutorError::WorkerExecution(e.to_string()))?;
                     let lock_sampled_rows = draft_sampled.rows();
 

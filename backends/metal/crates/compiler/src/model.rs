@@ -2338,7 +2338,8 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 let rows = #terminal_rows;
                 // Adapter: pool's tail receives `(encoder, worker, runtime, bucket)`
                 // and returns `Result<(), ForwardError>`. The public hook, the caller's borrowed
-                // `FnMut`, is `(encoder, FollowupOutputs) -> Result<(), String>`.
+                // `FnMut` (`MetalForwardFollowup::call`, by value: once), is
+                // `(encoder, FollowupOutputs) -> Result<(), String>`.
                 // Resolve the outputs from the worker's arena, its runtime bindings and the
                 // canonical's compile-time vocab; map error variants.
                 let tail_adapter = followup.map(|f| {
@@ -2363,7 +2364,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                             rows: rows as u32,
                             vocab: METAL_VOCAB_SIZE as u32,
                         };
-                        f(enc, outputs).map_err(
+                        f.call(enc, outputs).map_err(
                             ::scratchy_target_metal::interpreter::metal::ForwardError::Followup,
                         )
                     }
