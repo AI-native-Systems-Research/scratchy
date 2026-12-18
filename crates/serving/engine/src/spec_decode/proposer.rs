@@ -239,7 +239,7 @@ impl Proposer for NgramProposer {
             }
             let drafts = self.propose(history);
             if !drafts.is_empty() {
-                out.put(req_id, &drafts);
+                out.put(req_id, drafts);
             }
         }
     }

@@ -5,6 +5,7 @@
 //!
 //! Direct port of Python's FastIncrementalDetokenizer from vllm/v1/engine/detokenizer.py
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use scratchy_core_common::{Bound, SamplingParams};
@@ -444,38 +445,57 @@ impl IncrementalDetokenizer {
         &self.output_text[..self.last_output_text_offset]
     }
 
-    /// The next delta ([`Self::next_output_text`] in delta mode), in a buffer `lender` lends: the
-    /// end of [`Self::emitted_text`] from here until the next one is taken.
+    /// The next delta ([`Self::next_output_text`] in delta mode), in a buffer `lender` lends,
+    /// beside the bytes of [`Self::emitted_text`] it is: from the end of the deltas before it to
+    /// the end of the emitted text as this one leaves it.
     pub fn next_delta(&mut self, finished: bool, lender: &Arc<TextLender>) -> Emitted {
-        Emitted(lender.lend(self.next_output_text(finished, true)))
+        let start = self.last_output_text_offset;
+        let text = lender.lend(self.next_output_text(finished, true));
+        Emitted {
+            text,
+            range: start..self.last_output_text_offset,
+        }
     }
 }
 
-/// ⭐ TEXT A DETOKENIZER EMITTED: the end of its [`IncrementalDetokenizer::emitted_text`] as it
-/// stands until its next delta is taken. Made only by [`IncrementalDetokenizer::next_delta`], and
-/// cut only to an end of itself ([`Emitted::suffix`]), so a holder reads its bytes as the last of
-/// the emitted text's.
+/// ⭐ TEXT A DETOKENIZER EMITTED, AND WHERE IT LIES IN THAT DETOKENIZER'S
+/// [`IncrementalDetokenizer::emitted_text`]: a range minted with the text by
+/// [`IncrementalDetokenizer::next_delta`] and narrowed with it by [`Emitted::suffix`], so a holder
+/// reads the text's place off the range it carries, never off lengths. Text is emitted only past
+/// the stop strings' holdback, so a stop string never cuts what was emitted: the range holds after
+/// later deltas are taken.
 #[derive(Debug)]
-pub struct Emitted(DeltaText);
+pub struct Emitted {
+    text: DeltaText,
+    range: Range<usize>,
+}
 
 impl Emitted {
     /// The text.
     pub fn text(&self) -> &DeltaText {
-        &self.0
+        &self.text
     }
 
     /// The text, no longer known to be emitted.
     pub fn into_text(self) -> DeltaText {
-        self.0
+        self.text
     }
 
-    /// Its bytes from `from` on, a character boundary: the whole moves, a part is copied into a
-    /// buffer `lender` lends.
+    /// The bytes of its detokenizer's emitted text it is.
+    pub fn range(&self) -> Range<usize> {
+        self.range.clone()
+    }
+
+    /// Its bytes from `from` on, a character boundary, and their range: the whole moves, a part is
+    /// copied into a buffer `lender` lends.
     pub fn suffix(self, from: usize, lender: &Arc<TextLender>) -> Self {
         if from == 0 {
             self
         } else {
-            Emitted(lender.lend(&self.0[from..]))
+            Emitted {
+                text: lender.lend(&self.text[from..]),
+                range: self.range.start + from..self.range.end,
+            }
         }
     }
 }

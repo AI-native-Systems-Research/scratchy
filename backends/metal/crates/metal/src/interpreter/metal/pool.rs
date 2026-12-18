@@ -3940,6 +3940,10 @@ mod tests {
     /// command buffer, feedback handler, record and region all the slot's, built once — takes no
     /// room. What the Apple driver allocates for a commit (libmalloc, unseen here) is
     /// [`CommitSlot`]'s floor, measured out of tree.
+    ///
+    /// Not a CI lock: CI's macOS runner has no Metal 4 GPU (#636) and runs the test profile, so
+    /// there it is ignored or returns on "no device". It gates when run by hand, with `--release`,
+    /// on a Mac that has one.
     #[test]
     #[cfg_attr(
         debug_assertions,
@@ -3974,6 +3978,10 @@ mod tests {
     /// onto its command buffer (`begin_onto`, then `encode_onto` on the same worker) reading their
     /// own device inputs, recycled into the room of the step before it — on every ring slot, once
     /// each has run a step.
+    ///
+    /// Not a CI lock: CI's macOS runner has no Metal 4 GPU (#636) and runs the test profile, so
+    /// there it is ignored or returns on "no device". It gates when run by hand, with `--release`,
+    /// on a Mac that has one.
     #[test]
     #[cfg_attr(
         debug_assertions,

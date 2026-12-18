@@ -875,17 +875,23 @@ impl EngineCore {
                     continue;
                 }
                 // Still running, and drafting (`takes_drafts`).
-                let keeps_drafts = self.scheduler.get_request(req_id).is_some_and(|r| {
-                    !r.status.is_finished()
-                        && !r.all_token_ids.is_empty()
-                        && !r.sampling_params.reads_history()
-                });
-                if !keeps_drafts {
+                let Some(request) = self.scheduler.get_request_mut(req_id) else {
+                    continue;
+                };
+                if request.status.is_finished()
+                    || request.all_token_ids.is_empty()
+                    || request.sampling_params.reads_history()
+                {
                     continue;
                 }
-                // The scheduler takes each request's drafts by value: a list a drafting request a
-                // step, its API's to change.
-                self.scheduler.set_spec_token_ids(req_id, drafts.to_vec());
+                // The scheduler takes each request's drafts by value: they go to it in the
+                // request's own draft list, cleared since the scheduler last scheduled them — the
+                // copy of them it made for the request the step before. Its own copies, for the
+                // request and for the step it schedules them in, are its own to drop.
+                let mut list = std::mem::take(&mut request.spec_token_ids);
+                list.clear();
+                list.extend_from_slice(drafts);
+                self.scheduler.set_spec_token_ids(req_id, list);
             }
         }
 

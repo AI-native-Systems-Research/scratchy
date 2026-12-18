@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! ⭐ WHAT A STEADY TARGET STEP ALLOCATES, per pinned workload: one model, one drafting path, one
-//! greedy request, stepped in-process in the server's order ([`ServeOrder`]: `EngineService`'s
-//! serve loop, up to [`STEPS_IN_FLIGHT`] steps in flight, the next scheduled and executed before
-//! the one ahead of it is resolved and finalized) with no server, no tokio and no HTTP thread. The
+//! greedy request, stepped in-process in the server's order ([`SerialServeLoop`], over the serve
+//! loop's own `StepPipeline`: up to `STEPS_IN_FLIGHT` steps in flight, the next scheduled and
+//! executed before the one ahead of it is resolved and finalized) with no server, no tokio and no
+//! HTTP thread. The
 //! count is every Rust heap allocation the process makes from the start of one turn of the loop
 //! to the start of the next — the stepping thread's and every thread a step runs and joins (the
 //! draft model's lockstep forward) — summed over a window of steady turns, and pinned per
@@ -19,7 +20,10 @@
 //!
 //! Counted on the build that ships: under debug assertions objc2 verifies every message's
 //! signature, allocating, so it counts in release and skips under debug assertions. It needs a
-//! Metal 4 GPU, which CI's macOS runner lacks (#636), so it runs on a Mac that has one:
+//! Metal 4 GPU, which CI's macOS runner lacks (#636): IT IS NOT A CI LOCK. CI returns on "no
+//! device" here; it gates only when run by hand on a Mac that has one. The step path's meter CI
+//! does run is the serving crate's, on the no-op executor (`scratchy-serving-api`'s
+//! `alloc_count`), over the same [`SerialServeLoop`]. On a Mac with Metal 4:
 //!
 //! ```text
 //! cd backends/metal && cargo test --release -p scratchy-target-metal-models -p scratchy-e2e \
@@ -27,14 +31,10 @@
 //!   --features scratchy-models/smollm2-135m,scratchy-e2e/e2e,scratchy-e2e/metal
 //! ```
 
-use std::collections::VecDeque;
-
-use scratchy_core_common::{EngineCoreOutputs, Request, RequestId, SamplingParams};
+use scratchy_core_common::{Request, RequestId, SamplingParams};
 use scratchy_e2e::TestModels;
 use scratchy_serving_api::init::{VllmConfig, initialize_stack_sync};
-use scratchy_serving_engine::core_client::STEPS_IN_FLIGHT;
-use scratchy_serving_engine::engine_core::EngineCore;
-use scratchy_serving_engine::executor::{Executor, SettledStep, StepCarrier};
+use scratchy_serving_engine::core_client::SerialServeLoop;
 
 scratchy_alloc_count::install!(process fn allocations);
 
@@ -70,61 +70,6 @@ const WORKLOADS: [Workload; 3] = [
     },
 ];
 
-/// The server's step loop (`EngineService`'s serve loop), its order kept, on one thread: each
-/// turn finalizes the step that came back last turn, schedules behind the steps still in flight
-/// up to [`STEPS_IN_FLIGHT`] — none behind a speculative step until it is finalized — and takes
-/// back the oldest, resolved and settled. A step is executed as it is sent, before the step ahead
-/// of it resolves, as the loop's executor thread runs it while the loop waits.
-struct ServeOrder {
-    executor: Box<dyn Executor>,
-    in_flight: VecDeque<Box<StepCarrier>>,
-    came_back: Option<SettledStep>,
-    spent: Option<Box<StepCarrier>>,
-    awaits_step: bool,
-    outputs: EngineCoreOutputs,
-}
-
-impl ServeOrder {
-    fn new(engine: &mut EngineCore) -> Self {
-        Self {
-            executor: engine.take_executor().expect("an executor"),
-            in_flight: VecDeque::with_capacity(STEPS_IN_FLIGHT.get()),
-            came_back: None,
-            spent: None,
-            awaits_step: false,
-            outputs: EngineCoreOutputs::default(),
-        }
-    }
-
-    /// One turn of the loop: whether the step it finalized decoded a token for the request.
-    fn turn(&mut self, engine: &mut EngineCore) -> bool {
-        let decoded = self.came_back.take().is_some_and(|step| {
-            let finalized =
-                engine.finalize_step_into(step.sched(), step.output(), &mut self.outputs);
-            let decoded = finalized.is_some_and(|outputs| outputs.outputs.len() == 1);
-            self.spent = Some(step.spend());
-            decoded
-        });
-        while self.in_flight.len() < STEPS_IN_FLIGHT.get() && !self.awaits_step {
-            let mut carrier = StepCarrier::reuse(self.spent.take(), engine.output_bound());
-            if !engine.schedule_next_into(&mut carrier.sched) {
-                self.spent = Some(carrier);
-                break;
-            }
-            self.awaits_step = carrier.sched.is_speculative() && !carrier.sched.spec_pipeline.leads;
-            carrier.execute(&mut *self.executor);
-            self.in_flight.push_back(carrier);
-        }
-        if let Some(mut carrier) = self.in_flight.pop_front() {
-            carrier.resolve();
-            let settled = carrier.settle().map_err(|(failed, _)| failed);
-            self.came_back = Some(settled.expect("the step runs"));
-            self.awaits_step &= !self.in_flight.is_empty();
-        }
-        decoded
-    }
-}
-
 /// The allocations of each of `workload`'s [`STEPS`] steady turns, from a fresh load.
 fn steady_steps(workload: &Workload) -> Vec<u64> {
     let config = VllmConfig {
@@ -158,14 +103,19 @@ fn steady_steps(workload: &Workload) -> Vec<u64> {
         token_bound,
     );
     engine.add_request(request);
-    let mut serve = ServeOrder::new(engine);
+    let mut serve = SerialServeLoop::new(engine).expect("an executor");
     for _ in 0..WARM_UP {
-        serve.turn(engine);
+        serve.turn(engine).expect("the step runs");
     }
     let mut steps = Vec::with_capacity(STEPS);
     for _ in 0..STEPS {
-        let (decoded, n) = allocations(|| serve.turn(engine));
-        assert!(decoded, "{}: a steady step decodes", workload.name);
+        let (finalized, n) = allocations(|| serve.turn(engine));
+        let finalized = finalized.expect("the step runs");
+        assert!(
+            finalized.is_some_and(|step| step.decoded == 1),
+            "{}: a steady step decodes",
+            workload.name
+        );
         steps.push(n);
     }
     steps

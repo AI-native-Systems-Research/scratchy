@@ -44,7 +44,7 @@ use scratchy_core_common::{
     EngineCoreOutput, EngineCoreRequest, FinishReason, RequestId, SamplingParams, StopReason,
     TokenBound, TokenWindow,
 };
-use scratchy_serving_engine::core_client::{DrainDoor, EngineCoreClient, STEPS_IN_FLIGHT};
+use scratchy_serving_engine::core_client::{DrainDoor, EngineCoreClient, StepPipeline};
 use scratchy_serving_engine::engine_core::StepOutcome;
 use scratchy_serving_engine::error::EngineError;
 use scratchy_serving_engine::executor::{Executor, Pumped, SettledStep, StepCarrier};
@@ -295,7 +295,9 @@ enum ToolContent {
 
 impl ToolContent {
     /// Adds `content`, the request's emitted text so far being `emitted`, and reads `read` the
-    /// content before it and through it.
+    /// content before it and through it. Emitted content is read where its range says it lies
+    /// ([`Emitted::range`](crate::detokenizer::Emitted::range)), and joins the content before it
+    /// as a range only where that range ends.
     fn add<R>(
         &mut self,
         content: &Content,
@@ -304,8 +306,8 @@ impl ToolContent {
         read: impl FnOnce(&str, &str) -> R,
     ) -> R {
         let text: &str = content.text();
-        if let Content::Emitted(_) = content {
-            let (from, end) = (emitted.len() - text.len(), emitted.len());
+        if let Content::Emitted(piece) = content {
+            let std::ops::Range { start: from, end } = piece.range();
             match *self {
                 ToolContent::Empty => {
                     *self = ToolContent::Emitted { start: from, end };
@@ -2298,19 +2300,16 @@ impl AsyncEngine {
             let mut deferred: Option<SettledStep> = None;
             // Step 4's wait, on the thread this loop owns ([`StepThread`]).
             let mut step_thread = StepThread::spawn();
-            // ⭐ A FINALIZED STEP'S CARRIER IS SPENT, NOT DROPPED ([`StepCarrier`]): the next step
-            // sent rides in this box, its schedule and output written over the finalized one's.
-            let mut spent: Option<Box<StepCarrier>> = None;
-            let output_bound = client.output_bound();
+            // ⭐ THE STEPS IN FLIGHT, AND WHAT MAY GO OUT BEHIND THEM ([`StepPipeline`]): up to
+            // `STEPS_IN_FLIGHT`, none behind a step that drafts (the worker's head drafts the next
+            // step's tokens) or verifies (the next step's positions depend on how many drafts it
+            // keeps) until it is finalized; a finalized step's carrier is spent, not dropped, the
+            // next step sent riding in its box.
+            let mut steps = StepPipeline::new(client.output_bound());
             // ⭐ AND SO ARE ITS OUTPUTS: routed, they stay for the next finalized step to write
             // over, and their texts go out in buffers earlier steps' streams gave back
             // ([`TextLender`]).
             let mut step_outputs = scratchy_core_common::EngineCoreOutputs::default();
-            let mut gpu_in_flight: usize = 0;
-            // A step in flight that drafts (the worker's head drafts the next step's tokens) or
-            // verifies (the next step's positions depend on how many drafts it keeps): nothing is
-            // scheduled behind it until it is finalized.
-            let mut awaits_step = false;
             let mut last_progress = Instant::now();
             // TTFT ATTRIBUTION (SCRATCHY_TTFT_PHASE): the `[ttft-step]` breakdown lives in
             // `EngineCore::step` (sync) and `InprocClient::get_output` (pipelined), and this loop
@@ -2368,14 +2367,16 @@ impl AsyncEngine {
                     let t_finalize = Instant::now();
                     let finalized_tokens = prev.sched().total_num_scheduled_tokens;
                     let finalized_reqs = prev.sched().num_scheduled_tokens.len();
-                    match client.finalize_step_into(prev.sched(), prev.output(), &mut step_outputs)
-                    {
-                        Ok(outputs) => {
-                            let stop_string_finished = match outputs {
-                                Some(_) => {
-                                    route_step_outputs(&requests, &step_outputs, &lender).await
-                                }
-                                None => Vec::new(),
+                    let finalized = steps.finalize(prev, |sched, output| {
+                        (client.finalize_step_into(sched, output, &mut step_outputs))
+                            .map(|outputs| outputs.is_some())
+                    });
+                    match finalized {
+                        Ok(routed) => {
+                            let stop_string_finished = if routed {
+                                route_step_outputs(&requests, &step_outputs, &lender).await
+                            } else {
+                                Vec::new()
                             };
                             // A stop string finished a request the engine is still decoding —
                             // abort it there, or it runs on to max_tokens under the next
@@ -2408,19 +2409,15 @@ impl AsyncEngine {
                         );
                     }
                     notify.notify_waiters();
-                    spent = Some(prev.spend());
                 }
 
                 // 3. Pre-schedule: fill the pipeline up to `STEPS_IN_FLIGHT`
                 //    batches. With placeholder tracking, the scheduler
                 //    correctly accounts for tokens still on the GPU.
                 let t_schedule = Instant::now();
-                while gpu_in_flight < STEPS_IN_FLIGHT.get() && !awaits_step {
-                    let mut carrier = StepCarrier::reuse(spent.take(), output_bound);
-                    match client.schedule_next_into(&mut carrier.sched) {
-                        Ok(true) => {
-                            let speculative = carrier.sched.is_speculative()
-                                && !carrier.sched.spec_pipeline.leads;
+                loop {
+                    match steps.next_step(|sched| client.schedule_next_into(sched)) {
+                        Ok(Some(carrier)) => {
                             if executor_pipe
                                 .tx()
                                 .send(ExecutorWork::Execute(carrier))
@@ -2430,16 +2427,10 @@ impl AsyncEngine {
                                 // The executor thread exited: nothing will run a step again.
                                 break 'step;
                             }
-                            gpu_in_flight += 1;
-                            awaits_step = speculative;
                         }
-                        Ok(false) => {
-                            // Nothing to schedule.
-                            spent = Some(carrier);
-                            break;
-                        }
+                        // Nothing more goes out, or nothing to schedule.
+                        Ok(None) => break,
                         Err(e) => {
-                            spent = Some(carrier);
                             error!("schedule_next error: {}", e);
                             break;
                         }
@@ -2457,7 +2448,7 @@ impl AsyncEngine {
                 //    the worker's LIFO slot, which no other worker steals)
                 //    until the loop next yielded, and their chunks went out
                 //    in bursts.
-                if gpu_in_flight > 0 {
+                if steps.in_flight() > 0 {
                     let t_recv = Instant::now();
                     let received = match model_rx.recv().await {
                         Some(ExecutorResult(carrier)) => step_thread.resolve(carrier).await,
@@ -2467,7 +2458,7 @@ impl AsyncEngine {
                     match received.map(StepCarrier::settle) {
                         Some(Ok(settled)) => {
                             deferred = Some(settled);
-                            gpu_in_flight -= 1;
+                            steps.came_back();
                         }
                         Some(Err((e, carrier))) => {
                             error!("Executor error: {}", e);
@@ -2479,19 +2470,14 @@ impl AsyncEngine {
                                 aborted.contains(&id)
                             });
                             notify.notify_waiters();
-                            gpu_in_flight -= 1;
+                            steps.came_back();
+                            steps.keep(carrier);
                         }
                         None => {
                             // The executor thread exited, or the step thread with the step.
                             break;
                         }
                     }
-                    // The last step sent has come back once none is in flight, so nothing is left
-                    // to wait on. Here, not in step 2's finalize: a failed step is never
-                    // finalized, and a wait it set would block step 3 for good (#477). Step 2
-                    // still finalizes a returned step before step 3 schedules the next.
-                    awaits_step &= gpu_in_flight > 0;
-
                     // Drain requests that arrived while waiting for GPU.
                     while let Ok(ec_request) = request_rx.try_recv() {
                         if let Err(e) = client.add_request(ec_request) {
