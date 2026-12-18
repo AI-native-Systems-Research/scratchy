@@ -370,6 +370,192 @@ impl Joined<'_> {
     }
 }
 
+/// ⭐ A STREAMING DECODE PAST A WHOLE-CHARACTER PREFIX: what `tokenizers`' `step_decode_stream`
+/// emits for each next token, once the text it last emitted renders on its own to a prefix that
+/// is not empty and does not end in U+FFFD ([`Joined::resume`]). From there that stream's render of
+/// its window is the prefix followed by the render of the tokens since, so a token's bytes are
+/// copied once, into the text, and a stream holds only the bytes of a character not yet whole.
+///
+/// What it can not follow it says so ([`Next::Window`]): a byte-fallback emission whose own
+/// render its `Strip` empties, after which the window's strip reaches the next tokens.
+pub struct Past {
+    /// Byte fallback: the byte run the last emission's tokens end on, whole characters (empty
+    /// when they end on a text piece). A run that continues it is one run with it in the window's
+    /// render.
+    tail: Vec<u8>,
+    /// Byte fallback: the text of the tokens since the last emission, up to their open byte run.
+    text: String,
+    /// The bytes since the last emission not yet in `text`: byte level, every kept piece's; byte
+    /// fallback, the open run's.
+    run: Vec<u8>,
+    /// Byte fallback: a text piece came since the last emission, so `run` no longer continues
+    /// `tail`.
+    cut: bool,
+    /// A run that continued `tail` is not UTF-8: the window renders it, `tail` with it, as
+    /// U+FFFDs, so no later render starts with the prefix and the stream emits nothing again.
+    stuck: bool,
+}
+
+/// What a token did to a [`Past`] stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// It emitted nothing: its text is not yet a whole character, or renders none.
+    Held,
+    /// It emitted the text since the last emission.
+    Emitted,
+    /// It emitted, and that emission's own render is what a byte-fallback `Strip` takes whole:
+    /// the window's next render strips the tokens after it, which only the window follows. The
+    /// caller resumes the window over the tokens of this emission, with an empty prefix.
+    Window,
+}
+
+impl Joined<'_> {
+    /// An idle [`Past`] stream, with room for `room` bytes of a character not yet whole: what
+    /// [`Self::resume`] sets going.
+    pub fn past(&self, room: usize) -> Past {
+        Past {
+            tail: Vec::with_capacity(room),
+            text: String::with_capacity(room),
+            run: Vec::with_capacity(room),
+            cut: false,
+            stuck: false,
+        }
+    }
+
+    /// `past`, set going past the emission of `ids`: the tokens whose render the window last
+    /// locked as its prefix, which is not empty and does not end in U+FFFD.
+    pub fn resume(&self, past: &mut Past, ids: &[u32], skip_special: bool) {
+        past.tail.clear();
+        past.text.clear();
+        past.run.clear();
+        past.cut = false;
+        past.stuck = false;
+        if let Join::ByteFallback { .. } = self.join {
+            let kept = (ids.iter().rev())
+                .filter_map(|&id| self.pieces.piece(id))
+                .filter(|&(_, flags)| !(skip_special && flags & SPECIAL != 0));
+            for (bytes, flags) in kept {
+                if flags & BYTE == 0 {
+                    break;
+                }
+                past.tail.extend_from_slice(bytes);
+            }
+            past.tail.reverse();
+        }
+    }
+
+    /// Token `id` on a [`Past`] stream: its text, once it ends a whole character, appended to
+    /// `out`, as the window's render past its prefix would be.
+    pub fn next(&self, past: &mut Past, id: u32, skip_special: bool, out: &mut String) -> Next {
+        let Some((bytes, flags)) = self.pieces.piece(id) else {
+            return Next::Held;
+        };
+        if past.stuck || (skip_special && flags & SPECIAL != 0) {
+            return Next::Held;
+        }
+        let start = out.len();
+        match self.join {
+            Join::ByteLevel => {
+                // A piece that is whole characters on its own, after none held: its text.
+                if past.run.is_empty()
+                    && let Ok(text) = std::str::from_utf8(bytes)
+                    && !text.is_empty()
+                    && !text.ends_with(char::REPLACEMENT_CHARACTER)
+                {
+                    out.push_str(text);
+                    return Next::Emitted;
+                }
+                past.run.extend_from_slice(bytes);
+                if past.run.is_empty() || lossy_ends_in_fffd(&past.run) {
+                    return Next::Held;
+                }
+                lossy_into(&past.run, out);
+                past.run.clear();
+                Next::Emitted
+            }
+            Join::ByteFallback { strip_start } => {
+                if flags & BYTE != 0 {
+                    past.run.extend_from_slice(bytes);
+                } else {
+                    if !past.run.is_empty() {
+                        if past.continues_tail() && std::str::from_utf8(&past.run).is_err() {
+                            past.stuck = true;
+                            return Next::Held;
+                        }
+                        flush(&mut past.run, &mut past.text);
+                    }
+                    past.cut = true;
+                    // Always UTF-8 (the bake wrote a `String`), read as `decode_into` reads it.
+                    match std::str::from_utf8(bytes) {
+                        // A piece that is whole characters, after none held: its text.
+                        Ok(piece)
+                            if past.text.is_empty()
+                                && !piece.is_empty()
+                                && !piece.ends_with(char::REPLACEMENT_CHARACTER) =>
+                        {
+                            out.push_str(piece);
+                            return past.emitted(&out[start..], strip_start);
+                        }
+                        Ok(piece) => past.text.push_str(piece),
+                        Err(_) => lossy_into(bytes, &mut past.text),
+                    }
+                }
+                let run = match std::str::from_utf8(&past.run) {
+                    Ok(run) => run,
+                    Err(e) => {
+                        // A run that is not UTF-8 and never will be, continuing the tail.
+                        past.stuck = past.continues_tail() && e.error_len().is_some();
+                        return Next::Held;
+                    }
+                };
+                let last = run.chars().next_back().or(past.text.chars().next_back());
+                if last.is_none_or(|c| c == char::REPLACEMENT_CHARACTER) {
+                    return Next::Held;
+                }
+                out.push_str(&past.text);
+                out.push_str(run);
+                past.text.clear();
+                past.emitted(&out[start..], strip_start)
+            }
+        }
+    }
+}
+
+impl Past {
+    /// Byte fallback: the open run continues the last emission's run.
+    fn continues_tail(&self) -> bool {
+        !self.cut && !self.tail.is_empty()
+    }
+
+    /// A byte-fallback emission of `text`: the run it ends on, if any, is the next one's tail.
+    fn emitted(&mut self, text: &str, strip_start: u32) -> Next {
+        self.tail.clear();
+        if !self.run.is_empty() {
+            self.tail.extend_from_slice(&self.run);
+            self.run.clear();
+        }
+        self.cut = false;
+        // The emission's own render, past the `Strip` of up to `strip_start` leading spaces.
+        let spaces = text.len() - text.trim_start_matches(' ').len();
+        if spaces == text.len() && spaces <= strip_start as usize {
+            Next::Window
+        } else {
+            Next::Emitted
+        }
+    }
+}
+
+/// Whether `bytes` read as `String::from_utf8_lossy` reads them end in U+FFFD.
+fn lossy_ends_in_fffd(bytes: &[u8]) -> bool {
+    match bytes.utf8_chunks().last() {
+        Some(chunk) if chunk.invalid().is_empty() => {
+            chunk.valid().ends_with(char::REPLACEMENT_CHARACTER)
+        }
+        Some(_) => true,
+        None => false,
+    }
+}
+
 /// A piece table this process built ([`of`], for a tokenizer the build did not bake), owning its
 /// bytes.
 pub struct PieceBuf {

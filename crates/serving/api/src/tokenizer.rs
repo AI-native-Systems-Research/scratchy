@@ -232,7 +232,7 @@ impl Tokenizer {
         run: &mut Vec<u8>,
         out: &mut String,
     ) -> ServeResult<()> {
-        match Self::joined(&self.inner) {
+        match self.joined() {
             Some(joined) => joined.decode_into(ids, skip_special_tokens, run, out),
             None => *out = self.decode(ids, skip_special_tokens)?,
         }
@@ -245,8 +245,13 @@ impl Tokenizer {
         self.longest_render
     }
 
-    /// The piece table [`Self::decode_into`] decodes through, if any.
-    fn joined(inner: &Inner) -> Option<Joined<'static>> {
+    /// The piece table [`Self::decode_into`] decodes through, if any: what a streaming decode
+    /// follows past a whole-character prefix ([`Joined::next`]).
+    pub(crate) fn joined(&self) -> Option<Joined<'static>> {
+        Self::joined_of(&self.inner)
+    }
+
+    fn joined_of(inner: &Inner) -> Option<Joined<'static>> {
         match inner {
             Inner::Baked(_, Some(pieces)) => pieces.joined(),
             _ => None,
@@ -254,7 +259,7 @@ impl Tokenizer {
     }
 
     fn longest_render_of(inner: &Inner) -> Option<usize> {
-        Self::joined(inner).map(|joined| joined.longest_render())
+        Self::joined_of(inner).map(|joined| joined.longest_render())
     }
 
     /// Get the string representation of a single token ID.

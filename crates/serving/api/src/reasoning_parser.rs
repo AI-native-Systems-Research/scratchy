@@ -16,7 +16,10 @@
 use std::collections::HashMap;
 
 use scratchy_core_common::sampling::ThinkTokens;
+use std::ops::Range;
 use std::sync::Arc;
+
+use crate::text_lender::{DeltaText, TextLender};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -31,63 +34,177 @@ pub struct ExtractedReasoning {
     pub content: Option<String>,
 }
 
-/// A streaming reasoning delta — indicates what portion of a delta is
-/// reasoning vs. content.
+/// ⭐ WHERE A STREAMED DELTA'S TEXT GOES. A parser that routes the delta it is given names parts
+/// of that delta — byte ranges of it — and writes no text of its own, so the engine moves the
+/// delta's one buffer to where it goes ([`ReasoningDelta::route`]) and copies only the delta the
+/// reasoning ends in. Only a parser that holds text across deltas (harmony's unclosed `<`, Gemma
+/// 4's channel-name hold) writes text, into buffers the engine lends ([`Held`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReasoningDelta {
-    /// Delta is purely reasoning content.
-    Reasoning(String),
-    /// Delta is purely regular content.
-    Content(String),
-    /// Delta contains both reasoning and content (end-of-think within delta).
+    /// The delta's `range` is reasoning (the rest of it a marker): the reasoning goes on.
+    Reasoning(Range<usize>),
+    /// The delta from this byte on is content (what is before it a marker): the reasoning is over.
+    Content(usize),
+    /// The reasoning ends in this delta: its `reasoning` range is reasoning, and from `content` on
+    /// it is content. Either may be empty.
     Split {
-        reasoning: Option<String>,
-        content: Option<String>,
+        reasoning: Range<usize>,
+        content: usize,
     },
+    /// Text the parser wrote, holding text across deltas.
+    Held(Held),
     /// Nothing to emit (e.g. start/end token was the only content).
     None,
 }
 
-impl ReasoningDelta {
-    /// Split into (reasoning, content) parts.
-    fn into_parts(self) -> (Option<String>, Option<String>) {
+/// Text a parser that holds text across deltas wrote, each part in a buffer the engine lent: its
+/// delta's split, or what its end-of-stream flush releases.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Held {
+    pub reasoning: Option<DeltaText>,
+    pub content: Option<DeltaText>,
+}
+
+/// A delta's text where it goes: as reasoning, as content, and whether that ends the reasoning.
+#[derive(Debug, Default)]
+pub struct Routing {
+    pub reasoning: Option<DeltaText>,
+    pub content: Option<Content>,
+    /// The routing said the reasoning is over (content came, or its end marker did).
+    pub ends: bool,
+}
+
+/// A delta's content: the end of the text the detokenizer emitted, or text a parser wrote.
+#[derive(Debug)]
+pub enum Content {
+    /// A suffix of the step's delta, so of the request's emitted text.
+    Emitted(DeltaText),
+    /// Text that is not where the detokenizer emitted it: a parser's, or a fold of two.
+    Written(DeltaText),
+}
+
+impl Content {
+    /// The text.
+    pub fn text(&self) -> &DeltaText {
         match self {
-            ReasoningDelta::Reasoning(r) => (Some(r), None),
-            ReasoningDelta::Content(c) => (None, Some(c)),
-            ReasoningDelta::Split { reasoning, content } => (reasoning, content),
-            ReasoningDelta::None => (None, None),
+            Content::Emitted(text) | Content::Written(text) => text,
         }
     }
 
-    /// Concatenate two deltas into one. The engine folds a parser's
-    /// end-of-stream [`StreamingReasoningParserState::flush`] into the final
-    /// output delta with this.
-    pub fn merge(self, other: ReasoningDelta) -> ReasoningDelta {
-        let combine = |a: Option<String>, b: Option<String>| match (a, b) {
-            (Some(mut x), Some(y)) => {
-                x.push_str(&y);
-                Some(x)
-            }
-            // Covers (Some, None), (None, Some) and (None, None).
-            (x, None) | (None, x) => x,
-        };
-        let (reasoning, content) = match (self, other) {
-            (ReasoningDelta::None, x) | (x, ReasoningDelta::None) => return x,
-            (a, b) => {
-                let (ar, ac) = a.into_parts();
-                let (br, bc) = b.into_parts();
-                (combine(ar, br), combine(ac, bc))
-            }
-        };
-        match (reasoning, content) {
-            (None, None) => ReasoningDelta::None,
-            (Some(r), None) => ReasoningDelta::Reasoning(r),
-            (None, Some(c)) => ReasoningDelta::Content(c),
-            (Some(r), Some(c)) => ReasoningDelta::Split {
-                reasoning: Some(r),
-                content: Some(c),
-            },
+    /// The text, whatever its source.
+    pub fn into_text(self) -> DeltaText {
+        match self {
+            Content::Emitted(text) | Content::Written(text) => text,
         }
+    }
+}
+
+impl ReasoningDelta {
+    /// `delta`, the text this routing was made from, where it goes. The whole delta moves where
+    /// it goes; a part of it is copied into a buffer `lender` lends.
+    pub fn route(self, delta: DeltaText, lender: &Arc<TextLender>) -> Routing {
+        match self {
+            ReasoningDelta::Reasoning(range) => Routing {
+                reasoning: Some(if range == (0..delta.len()) {
+                    delta
+                } else {
+                    lender.lend(&delta[range])
+                }),
+                content: None,
+                ends: false,
+            },
+            ReasoningDelta::Content(from) => Routing {
+                reasoning: None,
+                content: Some(Content::Emitted(if from == 0 {
+                    delta
+                } else {
+                    lender.lend(&delta[from..])
+                })),
+                ends: true,
+            },
+            ReasoningDelta::Split { reasoning, content } => Routing {
+                reasoning: (!reasoning.is_empty()).then(|| lender.lend(&delta[reasoning])),
+                content: (content < delta.len())
+                    .then(|| Content::Emitted(lender.lend(&delta[content..]))),
+                ends: true,
+            },
+            ReasoningDelta::Held(held) => held.route(),
+            ReasoningDelta::None => Routing::default(),
+        }
+    }
+}
+
+impl Held {
+    /// Each part, routed: content ends the reasoning.
+    pub fn route(self) -> Routing {
+        let Held { reasoning, content } = self;
+        Routing {
+            ends: content.is_some(),
+            reasoning,
+            content: content.map(Content::Written),
+        }
+    }
+
+    /// `reasoning` and `content`, each part `None` when empty, its buffer back to its lender.
+    fn of(reasoning: DeltaText, content: DeltaText) -> Self {
+        Held {
+            reasoning: (!reasoning.is_empty()).then_some(reasoning),
+            content: (!content.is_empty()).then_some(content),
+        }
+    }
+}
+
+impl Routing {
+    /// This routing, followed by `then`'s (an end-of-stream flush): each part's texts in one
+    /// buffer, the second copied onto the first.
+    pub fn then(self, then: Routing) -> Routing {
+        let join = |a: Option<DeltaText>, b: Option<DeltaText>| match (a, b) {
+            (Some(mut a), Some(b)) => {
+                a.push_str(&b);
+                Some(a)
+            }
+            (a, None) => a,
+            (None, b) => b,
+        };
+        let content = match (self.content, then.content) {
+            (Some(a), Some(b)) => {
+                join(Some(a.into_text()), Some(b.into_text())).map(Content::Written)
+            }
+            (a, None) => a,
+            (None, b) => b,
+        };
+        Routing {
+            reasoning: join(self.reasoning, then.reasoning),
+            content,
+            ends: self.ends || then.ends,
+        }
+    }
+}
+
+/// Where a scanner writes the text it routes: a `String` for a complete reply, a lent buffer for a
+/// streamed delta.
+trait Sink {
+    fn push_str(&mut self, text: &str);
+    fn push(&mut self, c: char);
+}
+
+impl Sink for String {
+    fn push_str(&mut self, text: &str) {
+        String::push_str(self, text);
+    }
+
+    fn push(&mut self, c: char) {
+        String::push(self, c);
+    }
+}
+
+impl Sink for DeltaText {
+    fn push_str(&mut self, text: &str) {
+        DeltaText::push_str(self, text);
+    }
+
+    fn push(&mut self, c: char) {
+        DeltaText::push(self, c);
     }
 }
 
@@ -126,21 +243,17 @@ pub trait ReasoningParser: Send + Sync {
 pub trait StreamingReasoningParserState: Send {
     /// Process a streaming delta and return the reasoning/content routing.
     ///
-    /// Arguments mirror Python's `extract_reasoning_streaming`:
-    /// - `previous_text`: accumulated text before this delta
-    /// - `current_text`: accumulated text including this delta
-    /// - `delta_text`: the new text in this delta
+    /// Arguments are those of Python's `extract_reasoning_streaming` a parser reads:
+    /// - `delta_text`: the new text in this delta, which the routing names ranges of
     /// - `previous_token_ids`: token IDs before this delta
-    /// - `current_token_ids`: token IDs including this delta
     /// - `delta_token_ids`: new token IDs in this delta
+    /// - `lender`: the engine's buffers, for the text a parser that holds text writes ([`Held`])
     fn process_delta(
         &mut self,
-        previous_text: &str,
-        current_text: &str,
         delta_text: &str,
         previous_token_ids: &[u32],
-        current_token_ids: &[u32],
         delta_token_ids: &[u32],
+        lender: &Arc<TextLender>,
     ) -> ReasoningDelta;
 
     /// Whether reasoning can re-open after content in a single generation.
@@ -163,8 +276,8 @@ pub trait StreamingReasoningParserState: Send {
     /// here, so a reply ending on held text is not truncated.
     ///
     /// [`interleaved`]: StreamingReasoningParserState::interleaved
-    fn flush(&mut self) -> ReasoningDelta {
-        ReasoningDelta::None
+    fn flush(&mut self, _lender: &Arc<TextLender>) -> Held {
+        Held::default()
     }
 }
 
@@ -266,13 +379,12 @@ struct DeepSeekR1StreamingState {
 impl StreamingReasoningParserState for DeepSeekR1StreamingState {
     fn process_delta(
         &mut self,
-        _previous_text: &str,
-        _current_text: &str,
         delta_text: &str,
         previous_token_ids: &[u32],
-        _current_token_ids: &[u32],
         delta_token_ids: &[u32],
+        _lender: &Arc<TextLender>,
     ) -> ReasoningDelta {
+        let whole = 0..delta_text.len();
         // Skip single special tokens (start or end token alone).
         if delta_token_ids.len() == 1
             && (delta_token_ids[0] == self.start_token_id
@@ -290,34 +402,22 @@ impl StreamingReasoningParserState for DeepSeekR1StreamingState {
         if start_in_prev {
             if end_in_delta {
                 // Split: reasoning before </think>, content after.
-                let end_index = delta_text.find(self.end_token).unwrap_or(delta_text.len());
-                let reasoning = &delta_text[..end_index];
-                let content = &delta_text[end_index + self.end_token.len()..];
-                return ReasoningDelta::Split {
-                    reasoning: non_empty(reasoning),
-                    content: non_empty(content),
-                };
+                return self.split(delta_text, 0);
             } else if end_in_prev {
                 // After thinking ended — content.
-                return ReasoningDelta::Content(delta_text.to_string());
+                return ReasoningDelta::Content(0);
             } else {
                 // Still in thinking block — reasoning.
-                return ReasoningDelta::Reasoning(delta_text.to_string());
+                return ReasoningDelta::Reasoning(whole);
             }
         } else if start_in_delta {
             if end_in_delta {
                 // Both start and end in this delta.
                 let start_index = delta_text.find(self.start_token).unwrap_or(0);
-                let end_index = delta_text.find(self.end_token).unwrap_or(delta_text.len());
-                let reasoning = &delta_text[start_index + self.start_token.len()..end_index];
-                let content = &delta_text[end_index + self.end_token.len()..];
-                return ReasoningDelta::Split {
-                    reasoning: non_empty(reasoning),
-                    content: non_empty(content),
-                };
+                return self.split(delta_text, start_index + self.start_token.len());
             } else {
                 // Start in delta, no end yet — reasoning.
-                return ReasoningDelta::Reasoning(delta_text.to_string());
+                return ReasoningDelta::Reasoning(whole);
             }
         }
 
@@ -325,22 +425,28 @@ impl StreamingReasoningParserState for DeepSeekR1StreamingState {
         // reasoning without <think>.
         if !start_in_prev && !start_in_delta {
             if end_in_delta {
-                let end_index = delta_text.find(self.end_token).unwrap_or(delta_text.len());
-                let reasoning = &delta_text[..end_index];
-                let content = &delta_text[end_index + self.end_token.len()..];
-                return ReasoningDelta::Split {
-                    reasoning: non_empty(reasoning),
-                    content: non_empty(content),
-                };
+                return self.split(delta_text, 0);
             } else if end_in_prev {
-                return ReasoningDelta::Content(delta_text.to_string());
+                return ReasoningDelta::Content(0);
             } else {
-                return ReasoningDelta::Reasoning(delta_text.to_string());
+                return ReasoningDelta::Reasoning(whole);
             }
         }
 
         // Fallback: content.
-        ReasoningDelta::Content(delta_text.to_string())
+        ReasoningDelta::Content(0)
+    }
+}
+
+impl DeepSeekR1StreamingState {
+    /// `delta_text` split at its end token: reasoning from `from` to it, content after it. With no
+    /// end token in the text (its id came, its text did not), all of it from `from` is reasoning.
+    fn split(&self, delta_text: &str, from: usize) -> ReasoningDelta {
+        let end_index = delta_text.find(self.end_token).unwrap_or(delta_text.len());
+        ReasoningDelta::Split {
+            reasoning: from..end_index,
+            content: (end_index + self.end_token.len()).min(delta_text.len()),
+        }
     }
 }
 
@@ -443,49 +549,45 @@ struct Qwen3StreamingState {
 impl StreamingReasoningParserState for Qwen3StreamingState {
     fn process_delta(
         &mut self,
-        _previous_text: &str,
-        _current_text: &str,
         delta_text: &str,
         previous_token_ids: &[u32],
-        _current_token_ids: &[u32],
         delta_token_ids: &[u32],
+        _lender: &Arc<TextLender>,
     ) -> ReasoningDelta {
-        // Strip <think> from delta if present (old template / edge case).
-        let delta_text = if delta_token_ids.contains(&self.start_token_id) {
-            if let Some(start_idx) = delta_text.find(self.start_token) {
-                &delta_text[start_idx + self.start_token.len()..]
-            } else {
-                delta_text
-            }
-        } else {
+        // Strip <think> from delta if present (old template / edge case): the text from `from`.
+        let from = if delta_token_ids.contains(&self.start_token_id) {
             delta_text
+                .find(self.start_token)
+                .map_or(0, |start_idx| start_idx + self.start_token.len())
+        } else {
+            0
         };
+        let text = &delta_text[from..];
 
         if delta_token_ids.contains(&self.end_token_id) {
             // End token in this delta: split reasoning from content.
-            if let Some(end_index) = delta_text.find(self.end_token) {
-                let reasoning = &delta_text[..end_index];
-                let content = &delta_text[end_index + self.end_token.len()..];
-                if reasoning.is_empty() && content.is_empty() {
+            if let Some(end_index) = text.find(self.end_token) {
+                let content = from + end_index + self.end_token.len();
+                if end_index == 0 && content == delta_text.len() {
                     return ReasoningDelta::None;
                 }
                 ReasoningDelta::Split {
-                    reasoning: non_empty(reasoning),
-                    content: non_empty(content),
+                    reasoning: from..from + end_index,
+                    content,
                 }
             } else {
                 // end_token_id in IDs but not in text (already stripped).
                 ReasoningDelta::None
             }
-        } else if delta_text.is_empty() {
+        } else if text.is_empty() {
             // Nothing left after stripping start token.
             ReasoningDelta::None
         } else if previous_token_ids.contains(&self.end_token_id) {
             // End token already passed: everything is content now.
-            ReasoningDelta::Content(delta_text.to_string())
+            ReasoningDelta::Content(from)
         } else {
             // No end token yet: still in reasoning phase.
-            ReasoningDelta::Reasoning(delta_text.to_string())
+            ReasoningDelta::Reasoning(from..delta_text.len())
         }
     }
 }
@@ -583,7 +685,7 @@ struct HarmonyScanner {
 impl HarmonyScanner {
     /// Scan `text`, appending reasoning-channel bodies to `reasoning` and the rest of the bodies
     /// to `content`. Markers, channel names and roles are consumed.
-    fn feed(&mut self, text: &str, reasoning: &mut String, content: &mut String) {
+    fn feed<S: Sink>(&mut self, text: &str, reasoning: &mut S, content: &mut S) {
         let buf = std::mem::take(&mut self.carry) + text;
         let mut rest = buf.as_str();
         while let Some(lt) = rest.find('<') {
@@ -614,7 +716,7 @@ impl HarmonyScanner {
     }
 
     /// The end of the text: a held `<` that opened no marker is text.
-    fn finish(&mut self, reasoning: &mut String, content: &mut String) {
+    fn finish<S: Sink>(&mut self, reasoning: &mut S, content: &mut S) {
         let carry = std::mem::take(&mut self.carry);
         self.push(&carry, reasoning, content);
     }
@@ -632,25 +734,12 @@ impl HarmonyScanner {
         };
     }
 
-    fn push(&mut self, text: &str, reasoning: &mut String, content: &mut String) {
+    fn push<S: Sink>(&mut self, text: &str, reasoning: &mut S, content: &mut S) {
         match self.part {
             HarmonyPart::Body if self.reasoning_channel => reasoning.push_str(text),
             HarmonyPart::Body => content.push_str(text),
             HarmonyPart::ChannelName | HarmonyPart::Role => self.header.push_str(text),
         }
-    }
-}
-
-/// One streamed delta's split.
-fn reasoning_delta(reasoning: String, content: String) -> ReasoningDelta {
-    match (reasoning.is_empty(), content.is_empty()) {
-        (true, true) => ReasoningDelta::None,
-        (false, true) => ReasoningDelta::Reasoning(reasoning),
-        (true, false) => ReasoningDelta::Content(content),
-        (false, false) => ReasoningDelta::Split {
-            reasoning: Some(reasoning),
-            content: Some(content),
-        },
     }
 }
 
@@ -696,22 +785,20 @@ struct GptOssStreamingState(HarmonyScanner);
 impl StreamingReasoningParserState for GptOssStreamingState {
     fn process_delta(
         &mut self,
-        _previous_text: &str,
-        _current_text: &str,
         delta_text: &str,
         _previous_token_ids: &[u32],
-        _current_token_ids: &[u32],
         _delta_token_ids: &[u32],
+        lender: &Arc<TextLender>,
     ) -> ReasoningDelta {
-        let (mut reasoning, mut content) = (String::new(), String::new());
+        let (mut reasoning, mut content) = (lender.lend(""), lender.lend(""));
         self.0.feed(delta_text, &mut reasoning, &mut content);
-        reasoning_delta(reasoning, content)
+        ReasoningDelta::Held(Held::of(reasoning, content))
     }
 
-    fn flush(&mut self) -> ReasoningDelta {
-        let (mut reasoning, mut content) = (String::new(), String::new());
+    fn flush(&mut self, lender: &Arc<TextLender>) -> Held {
+        let (mut reasoning, mut content) = (lender.lend(""), lender.lend(""));
         self.0.finish(&mut reasoning, &mut content);
-        reasoning_delta(reasoning, content)
+        Held::of(reasoning, content)
     }
 
     /// Every delta goes through the scanner, content included: a harmony reply can open another
@@ -818,7 +905,7 @@ impl Gemma4StreamingState {
     /// Scan `text`, appending reasoning-channel bodies to `reasoning` and
     /// everything else to `content`. Marker spans and channel names are
     /// consumed and never emitted.
-    fn scan(&mut self, text: &str, reasoning: &mut String, content: &mut String) {
+    fn scan<S: Sink>(&mut self, text: &str, reasoning: &mut S, content: &mut S) {
         let mut i = 0;
         while i < text.len() {
             match self.mode {
@@ -949,7 +1036,7 @@ impl Gemma4StreamingState {
                     }
                 }
                 // `is_reasoning` (not `reasoning`) so the binding does not
-                // shadow the `&mut String` sink of the same name.
+                // shadow the sink of the same name.
                 Gemma4ChannelMode::Body {
                     reasoning: is_reasoning,
                 } => {
@@ -1047,7 +1134,7 @@ impl Gemma4StreamingState {
     /// Flush the carry as trailing text (a complete generation cannot end
     /// inside a marker). A newline still held back at flush time is body
     /// text — the separator it might have been part of never arrived.
-    fn scan_carry(&mut self, reasoning: &mut String, content: &mut String) {
+    fn scan_carry<S: Sink>(&mut self, reasoning: &mut S, content: &mut S) {
         // A name still held back never met its close marker: it was content.
         let held = std::mem::take(&mut self.held);
         content.push_str(&held);
@@ -1121,12 +1208,10 @@ fn is_exact_reasoning_name(line: &str) -> bool {
 impl StreamingReasoningParserState for Gemma4StreamingState {
     fn process_delta(
         &mut self,
-        _previous_text: &str,
-        _current_text: &str,
         delta_text: &str,
         _previous_token_ids: &[u32],
-        _current_token_ids: &[u32],
         _delta_token_ids: &[u32],
+        lender: &Arc<TextLender>,
     ) -> ReasoningDelta {
         let mut text = std::mem::take(&mut self.carry);
         text.push_str(delta_text);
@@ -1136,40 +1221,22 @@ impl StreamingReasoningParserState for Gemma4StreamingState {
         let split_at = text.len() - hold;
         self.carry = text.split_off(split_at);
 
-        let mut reasoning = String::new();
-        let mut content = String::new();
+        let (mut reasoning, mut content) = (lender.lend(""), lender.lend(""));
         self.scan(&text, &mut reasoning, &mut content);
-        match (non_empty(&reasoning), non_empty(&content)) {
-            (None, None) => ReasoningDelta::None,
-            (Some(r), None) => ReasoningDelta::Reasoning(r),
-            (None, Some(c)) => ReasoningDelta::Content(c),
-            (Some(r), Some(c)) => ReasoningDelta::Split {
-                reasoning: Some(r),
-                content: Some(c),
-            },
-        }
+        ReasoningDelta::Held(Held::of(reasoning, content))
     }
 
     fn interleaved(&self) -> bool {
         true
     }
 
-    fn flush(&mut self) -> ReasoningDelta {
+    fn flush(&mut self, lender: &Arc<TextLender>) -> Held {
         // Whatever is held back — a channel name that never met its close
         // marker, a body-final newline, a partial marker — is trailing text
         // once the generation is over.
-        let mut reasoning = String::new();
-        let mut content = String::new();
+        let (mut reasoning, mut content) = (lender.lend(""), lender.lend(""));
         self.scan_carry(&mut reasoning, &mut content);
-        match (non_empty(&reasoning), non_empty(&content)) {
-            (None, None) => ReasoningDelta::None,
-            (Some(r), None) => ReasoningDelta::Reasoning(r),
-            (None, Some(c)) => ReasoningDelta::Content(c),
-            (Some(r), Some(c)) => ReasoningDelta::Split {
-                reasoning: Some(r),
-                content: Some(c),
-            },
-        }
+        Held::of(reasoning, content)
     }
 }
 
@@ -1262,8 +1329,77 @@ fn non_empty(s: &str) -> Option<String> {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// A streamed delta's routing as the text a test reads.
+#[cfg(test)]
+mod route_text {
+    use super::*;
+
+    /// A routed delta: each part's text, in the routing's shape.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Text {
+        Reasoning(String),
+        Content(String),
+        Split {
+            reasoning: Option<String>,
+            content: Option<String>,
+        },
+        None,
+    }
+
+    impl Text {
+        /// Split into (reasoning, content) parts.
+        pub(super) fn into_parts(self) -> (Option<String>, Option<String>) {
+            match self {
+                Text::Reasoning(r) => (Some(r), None),
+                Text::Content(c) => (None, Some(c)),
+                Text::Split { reasoning, content } => (reasoning, content),
+                Text::None => (None, None),
+            }
+        }
+
+        /// `held`'s parts, in the shape of the one or two it has.
+        fn of_held(held: Held) -> Self {
+            let part = |t: Option<DeltaText>| t.map(|t| t.to_string());
+            match (part(held.reasoning), part(held.content)) {
+                (None, None) => Text::None,
+                (Some(r), None) => Text::Reasoning(r),
+                (None, Some(c)) => Text::Content(c),
+                (reasoning, content) => Text::Split { reasoning, content },
+            }
+        }
+    }
+
+    /// `state`'s routing of `delta`, as text.
+    pub(super) fn step(
+        state: &mut (dyn StreamingReasoningParserState + Send),
+        delta: &str,
+        previous_ids: &[u32],
+        delta_ids: &[u32],
+    ) -> Text {
+        let lender = Arc::default();
+        let part = |range: Range<usize>| delta.get(range).unwrap_or_default().to_string();
+        let non_empty = |text: String| (!text.is_empty()).then_some(text);
+        match state.process_delta(delta, previous_ids, delta_ids, &lender) {
+            ReasoningDelta::Reasoning(range) => Text::Reasoning(part(range)),
+            ReasoningDelta::Content(from) => Text::Content(part(from..delta.len())),
+            ReasoningDelta::Split { reasoning, content } => Text::Split {
+                reasoning: non_empty(part(reasoning)),
+                content: non_empty(part(content..delta.len())),
+            },
+            ReasoningDelta::Held(held) => Text::of_held(held),
+            ReasoningDelta::None => Text::None,
+        }
+    }
+
+    /// What `state`'s end-of-stream flush releases, as text.
+    pub(super) fn flushed(state: &mut (dyn StreamingReasoningParserState + Send)) -> Text {
+        Text::of_held(state.flush(&Arc::default()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::route_text::*;
     use super::*;
 
     type StreamStep<'a> = (&'a str, &'a str, &'a str, &'a [u32], &'a [u32], &'a [u32]);
@@ -1374,45 +1510,24 @@ mod tests {
         let mut state = parser.create_streaming_state();
 
         // First delta: <think> token alone — should be None.
-        let r = state.process_delta("", "<think>", "<think>", &[], &[100], &[100]);
-        assert_eq!(r, ReasoningDelta::None);
+        let r = step(&mut *state, "<think>", &[], &[100]);
+        assert_eq!(r, Text::None);
 
         // Second delta: reasoning text.
-        let r = state.process_delta("<think>", "<think>hello", "hello", &[100], &[100, 1], &[1]);
-        assert_eq!(r, ReasoningDelta::Reasoning("hello".to_string()));
+        let r = step(&mut *state, "hello", &[100], &[1]);
+        assert_eq!(r, Text::Reasoning("hello".to_string()));
 
         // Third delta: more reasoning.
-        let r = state.process_delta(
-            "<think>hello",
-            "<think>hello world",
-            " world",
-            &[100, 1],
-            &[100, 1, 2],
-            &[2],
-        );
-        assert_eq!(r, ReasoningDelta::Reasoning(" world".to_string()));
+        let r = step(&mut *state, " world", &[100, 1], &[2]);
+        assert_eq!(r, Text::Reasoning(" world".to_string()));
 
         // Fourth delta: </think> token alone — should be None.
-        let r = state.process_delta(
-            "<think>hello world",
-            "<think>hello world</think>",
-            "</think>",
-            &[100, 1, 2],
-            &[100, 1, 2, 101],
-            &[101],
-        );
-        assert_eq!(r, ReasoningDelta::None);
+        let r = step(&mut *state, "</think>", &[100, 1, 2], &[101]);
+        assert_eq!(r, Text::None);
 
         // Fifth delta: content after thinking.
-        let r = state.process_delta(
-            "<think>hello world</think>",
-            "<think>hello world</think>answer",
-            "answer",
-            &[100, 1, 2, 101],
-            &[100, 1, 2, 101, 3],
-            &[3],
-        );
-        assert_eq!(r, ReasoningDelta::Content("answer".to_string()));
+        let r = step(&mut *state, "answer", &[100, 1, 2, 101], &[3]);
+        assert_eq!(r, Text::Content("answer".to_string()));
     }
 
     #[test]
@@ -1422,23 +1537,16 @@ mod tests {
         let mut state = parser.create_streaming_state();
 
         // <think> first.
-        let _ = state.process_delta("", "<think>", "<think>", &[], &[100], &[100]);
+        let _ = step(&mut *state, "<think>", &[], &[100]);
 
         // Delta with reasoning text.
-        let _ = state.process_delta("<think>", "<think>hi", "hi", &[100], &[100, 1], &[1]);
+        let _ = step(&mut *state, "hi", &[100], &[1]);
 
         // Delta containing </think> and content after it.
-        let r = state.process_delta(
-            "<think>hi",
-            "<think>hi</think>answer",
-            "</think>answer",
-            &[100, 1],
-            &[100, 1, 101, 3],
-            &[101, 3],
-        );
+        let r = step(&mut *state, "</think>answer", &[100, 1], &[101, 3]);
         assert_eq!(
             r,
-            ReasoningDelta::Split {
+            Text::Split {
                 reasoning: None,
                 content: Some("answer".to_string()),
             }
@@ -1453,40 +1561,26 @@ mod tests {
         let mut state = parser.create_streaming_state();
 
         // First delta: reasoning without <think>.
-        let r = state.process_delta("", "think", "think", &[], &[1], &[1]);
-        assert_eq!(r, ReasoningDelta::Reasoning("think".to_string()));
+        let r = step(&mut *state, "think", &[], &[1]);
+        assert_eq!(r, Text::Reasoning("think".to_string()));
 
         // More reasoning.
-        let r = state.process_delta("think", "thinking", "ing", &[1], &[1, 2], &[2]);
-        assert_eq!(r, ReasoningDelta::Reasoning("ing".to_string()));
+        let r = step(&mut *state, "ing", &[1], &[2]);
+        assert_eq!(r, Text::Reasoning("ing".to_string()));
 
         // End token appears.
-        let r = state.process_delta(
-            "thinking",
-            "thinking</think>done",
-            "</think>done",
-            &[1, 2],
-            &[1, 2, 101, 3],
-            &[101, 3],
-        );
+        let r = step(&mut *state, "</think>done", &[1, 2], &[101, 3]);
         assert_eq!(
             r,
-            ReasoningDelta::Split {
+            Text::Split {
                 reasoning: None,
                 content: Some("done".to_string()),
             }
         );
 
         // Content after.
-        let r = state.process_delta(
-            "thinking</think>done",
-            "thinking</think>done!",
-            "!",
-            &[1, 2, 101, 3],
-            &[1, 2, 101, 3, 4],
-            &[4],
-        );
-        assert_eq!(r, ReasoningDelta::Content("!".to_string()));
+        let r = step(&mut *state, "!", &[1, 2, 101, 3], &[4]);
+        assert_eq!(r, Text::Content("!".to_string()));
     }
 
     // -- Streaming: Qwen3 --
@@ -1498,8 +1592,8 @@ mod tests {
         let parser = Qwen3ReasoningParser::new(&vocab).unwrap();
         let mut state = parser.create_streaming_state();
 
-        let r = state.process_delta("", "hello", "hello", &[], &[1], &[1]);
-        assert_eq!(r, ReasoningDelta::Reasoning("hello".to_string()));
+        let r = step(&mut *state, "hello", &[], &[1]);
+        assert_eq!(r, Text::Reasoning("hello".to_string()));
         // Note: Without end token in previous_token_ids, Qwen3 treats as reasoning.
         // This matches Python: when thinking is disabled, the serving layer
         // detects via prompt_is_reasoning_end and routes as content.
@@ -1515,36 +1609,22 @@ mod tests {
         let mut state = parser.create_streaming_state();
 
         // Reasoning phase (no end token yet).
-        let r = state.process_delta("", "thinking", "thinking", &[], &[1], &[1]);
-        assert_eq!(r, ReasoningDelta::Reasoning("thinking".to_string()));
+        let r = step(&mut *state, "thinking", &[], &[1]);
+        assert_eq!(r, Text::Reasoning("thinking".to_string()));
 
         // End token with content.
-        let r = state.process_delta(
-            "thinking",
-            "thinking</think>answer",
-            "</think>answer",
-            &[1],
-            &[1, 101, 2],
-            &[101, 2],
-        );
+        let r = step(&mut *state, "</think>answer", &[1], &[101, 2]);
         assert_eq!(
             r,
-            ReasoningDelta::Split {
+            Text::Split {
                 reasoning: None,
                 content: Some("answer".to_string()),
             }
         );
 
         // More content.
-        let r = state.process_delta(
-            "thinking</think>answer",
-            "thinking</think>answer!",
-            "!",
-            &[1, 101, 2],
-            &[1, 101, 2, 3],
-            &[3],
-        );
-        assert_eq!(r, ReasoningDelta::Content("!".to_string()));
+        let r = step(&mut *state, "!", &[1, 101, 2], &[3]);
+        assert_eq!(r, Text::Content("!".to_string()));
     }
 
     #[test]
@@ -1554,12 +1634,12 @@ mod tests {
         let mut state = parser.create_streaming_state();
 
         // Delta contains <think> — should be stripped.
-        let r = state.process_delta("", "<think>", "<think>", &[], &[100], &[100]);
-        assert_eq!(r, ReasoningDelta::None); // Empty after stripping.
+        let r = step(&mut *state, "<think>", &[], &[100]);
+        assert_eq!(r, Text::None); // Empty after stripping.
 
         // Reasoning continues.
-        let r = state.process_delta("<think>", "<think>hi", "hi", &[100], &[100, 1], &[1]);
-        assert_eq!(r, ReasoningDelta::Reasoning("hi".to_string()));
+        let r = step(&mut *state, "hi", &[100], &[1]);
+        assert_eq!(r, Text::Reasoning("hi".to_string()));
     }
 
     // -- Registry tests --
@@ -1688,17 +1768,15 @@ mod tests {
         let parser = DeepSeekR1ReasoningParser::new(&vocab).unwrap();
         let mut state = parser.create_streaming_state();
 
-        let r = state.process_delta(
-            "",
-            "<think>reasoning</think>content",
+        let r = step(
+            &mut *state,
             "<think>reasoning</think>content",
             &[],
-            &[100, 1, 101, 2],
             &[100, 1, 101, 2],
         );
         assert_eq!(
             r,
-            ReasoningDelta::Split {
+            Text::Split {
                 reasoning: Some("reasoning".to_string()),
                 content: Some("content".to_string()),
             }
@@ -1713,20 +1791,13 @@ mod tests {
         let mut state = parser.create_streaming_state();
 
         // <think> first.
-        let _ = state.process_delta("", "<think>", "<think>", &[], &[100], &[100]);
+        let _ = step(&mut *state, "<think>", &[], &[100]);
 
         // Delta with reasoning + </think> + content.
-        let r = state.process_delta(
-            "<think>",
-            "<think>more</think>result",
-            "more</think>result",
-            &[100],
-            &[100, 1, 101, 2],
-            &[1, 101, 2],
-        );
+        let r = step(&mut *state, "more</think>result", &[100], &[1, 101, 2]);
         assert_eq!(
             r,
-            ReasoningDelta::Split {
+            Text::Split {
                 reasoning: Some("more".to_string()),
                 content: Some("result".to_string()),
             }
@@ -1741,20 +1812,13 @@ mod tests {
         let mut state = parser.create_streaming_state();
 
         // Reasoning first.
-        let r = state.process_delta("", "thinking", "thinking", &[], &[1], &[1]);
-        assert_eq!(r, ReasoningDelta::Reasoning("thinking".to_string()));
+        let r = step(&mut *state, "thinking", &[], &[1]);
+        assert_eq!(r, Text::Reasoning("thinking".to_string()));
 
         // Just </think>, nothing else.
-        let r = state.process_delta(
-            "thinking",
-            "thinking</think>",
-            "</think>",
-            &[1],
-            &[1, 101],
-            &[101],
-        );
+        let r = step(&mut *state, "</think>", &[1], &[101]);
         // </think> with nothing before or after → no content to emit.
-        assert_eq!(r, ReasoningDelta::None);
+        assert_eq!(r, Text::None);
     }
 
     #[test]
@@ -1765,39 +1829,18 @@ mod tests {
         let mut state = parser.create_streaming_state();
 
         // Reasoning.
-        let _ = state.process_delta("", "think", "think", &[], &[1], &[1]);
+        let _ = step(&mut *state, "think", &[], &[1]);
 
         // End token.
-        let _ = state.process_delta(
-            "think",
-            "think</think>",
-            "</think>",
-            &[1],
-            &[1, 101],
-            &[101],
-        );
+        let _ = step(&mut *state, "</think>", &[1], &[101]);
 
         // Content delta 1.
-        let r = state.process_delta(
-            "think</think>",
-            "think</think>hello",
-            "hello",
-            &[1, 101],
-            &[1, 101, 2],
-            &[2],
-        );
-        assert_eq!(r, ReasoningDelta::Content("hello".to_string()));
+        let r = step(&mut *state, "hello", &[1, 101], &[2]);
+        assert_eq!(r, Text::Content("hello".to_string()));
 
         // Content delta 2.
-        let r = state.process_delta(
-            "think</think>hello",
-            "think</think>hello world",
-            " world",
-            &[1, 101, 2],
-            &[1, 101, 2, 3],
-            &[3],
-        );
-        assert_eq!(r, ReasoningDelta::Content(" world".to_string()));
+        let r = step(&mut *state, " world", &[1, 101, 2], &[3]);
+        assert_eq!(r, Text::Content(" world".to_string()));
     }
 
     #[test]
@@ -1808,7 +1851,7 @@ mod tests {
         let mut state = parser.create_streaming_state();
 
         // <think>
-        let _ = state.process_delta("", "<think>", "<think>", &[], &[100], &[100]);
+        let _ = step(&mut *state, "<think>", &[], &[100]);
 
         // Multiple reasoning tokens.
         for i in 0..5 {
@@ -1817,11 +1860,9 @@ mod tests {
                 ids.extend(1..=i);
                 ids
             };
-            let mut curr_ids = prev_ids.clone();
-            curr_ids.push(i + 1);
             let delta_text = format!("word{i} ");
-            let r = state.process_delta("", "", &delta_text, &prev_ids, &curr_ids, &[i + 1]);
-            assert_eq!(r, ReasoningDelta::Reasoning(delta_text));
+            let r = step(&mut *state, &delta_text, &prev_ids, &[i + 1]);
+            assert_eq!(r, Text::Reasoning(delta_text));
         }
     }
 
@@ -1944,12 +1985,12 @@ mod tests {
         let mut reasoning_parts = Vec::new();
         let mut content_parts = Vec::new();
 
-        for (prev_text, curr_text, delta, prev_ids, curr_ids, delta_ids) in steps {
-            let r = state.process_delta(prev_text, curr_text, delta, prev_ids, curr_ids, delta_ids);
+        for (_, _, delta, prev_ids, _, delta_ids) in steps {
+            let r = step(&mut *state, delta, prev_ids, delta_ids);
             match r {
-                ReasoningDelta::Reasoning(s) => reasoning_parts.push(s),
-                ReasoningDelta::Content(s) => content_parts.push(s),
-                ReasoningDelta::Split { reasoning, content } => {
+                Text::Reasoning(s) => reasoning_parts.push(s),
+                Text::Content(s) => content_parts.push(s),
+                Text::Split { reasoning, content } => {
                     if let Some(r) = reasoning {
                         reasoning_parts.push(r);
                     }
@@ -1957,7 +1998,7 @@ mod tests {
                         content_parts.push(c);
                     }
                 }
-                ReasoningDelta::None => {}
+                Text::None => {}
             }
         }
 
@@ -2005,12 +2046,12 @@ mod tests {
         let mut reasoning_parts = Vec::new();
         let mut content_parts = Vec::new();
 
-        for (prev_text, curr_text, delta, prev_ids, curr_ids, delta_ids) in steps {
-            let r = state.process_delta(prev_text, curr_text, delta, prev_ids, curr_ids, delta_ids);
+        for (_, _, delta, prev_ids, _, delta_ids) in steps {
+            let r = step(&mut *state, delta, prev_ids, delta_ids);
             match r {
-                ReasoningDelta::Reasoning(s) => reasoning_parts.push(s),
-                ReasoningDelta::Content(s) => content_parts.push(s),
-                ReasoningDelta::Split { reasoning, content } => {
+                Text::Reasoning(s) => reasoning_parts.push(s),
+                Text::Content(s) => content_parts.push(s),
+                Text::Split { reasoning, content } => {
                     if let Some(r) = reasoning {
                         reasoning_parts.push(r);
                     }
@@ -2018,7 +2059,7 @@ mod tests {
                         content_parts.push(c);
                     }
                 }
-                ReasoningDelta::None => {}
+                Text::None => {}
             }
         }
 
@@ -2035,30 +2076,22 @@ mod tests {
         let mut state = parser.create_streaming_state();
 
         // previous_token_ids includes end_token_id (from prompt).
-        let r = state.process_delta(
-            "",
-            "Hello",
-            "Hello",
-            &[100, 50, 50, 101, 50, 50], // prompt included <think>\n\n</think>\n\n
-            &[100, 50, 50, 101, 50, 50, 10],
-            &[10],
-        );
-        assert_eq!(r, ReasoningDelta::Content("Hello".to_string()));
+        let r = step(&mut *state, "Hello", &[100, 50, 50, 101, 50, 50], &[10]);
+        assert_eq!(r, Text::Content("Hello".to_string()));
 
-        let r = state.process_delta(
-            "Hello",
-            "Hello world",
+        let r = step(
+            &mut *state,
             " world",
             &[100, 50, 50, 101, 50, 50, 10],
-            &[100, 50, 50, 101, 50, 50, 10, 11],
             &[11],
         );
-        assert_eq!(r, ReasoningDelta::Content(" world".to_string()));
+        assert_eq!(r, Text::Content(" world".to_string()));
     }
 }
 
 #[cfg(test)]
 mod gpt_oss_tests {
+    use super::route_text::*;
     use super::*;
 
     #[test]
@@ -2076,16 +2109,13 @@ mod gpt_oss_tests {
     fn stream(pieces: &[&str]) -> (String, String) {
         let mut state = GptOssReasoningParser.create_streaming_state();
         let (mut reasoning, mut content) = (String::new(), String::new());
-        let mut text = String::new();
         for piece in pieces {
-            let previous = text.clone();
-            text.push_str(piece);
-            let delta = state.process_delta(&previous, &text, piece, &[], &[], &[]);
+            let delta = step(&mut *state, piece, &[], &[]);
             let (r, c) = delta.into_parts();
             reasoning.extend(r);
             content.extend(c);
         }
-        let (r, c) = state.flush().into_parts();
+        let (r, c) = flushed(&mut *state).into_parts();
         reasoning.extend(r);
         content.extend(c);
         (reasoning, content)
@@ -2186,6 +2216,7 @@ mod gpt_oss_tests {
 
 #[cfg(test)]
 mod gemma4_tests {
+    use super::route_text::*;
     use super::*;
 
     /// Drive a streaming state token-by-token (one delta per piece) and
@@ -2196,22 +2227,22 @@ mod gemma4_tests {
         let mut reasoning = String::new();
         let mut content = String::new();
         for p in pieces {
-            let r = state.process_delta("", p, p, &[], &[], &[]);
+            let r = step(&mut *state, p, &[], &[]);
             match r {
-                ReasoningDelta::Reasoning(s) => reasoning.push_str(&s),
-                ReasoningDelta::Content(c) => content.push_str(&c),
-                ReasoningDelta::Split {
+                Text::Reasoning(s) => reasoning.push_str(&s),
+                Text::Content(c) => content.push_str(&c),
+                Text::Split {
                     reasoning: Some(r),
                     content: Some(c),
                 } => {
                     reasoning.push_str(&r);
                     content.push_str(&c);
                 }
-                ReasoningDelta::Split {
+                Text::Split {
                     reasoning: Some(r),
                     content: None,
                 } => reasoning.push_str(&r),
-                ReasoningDelta::Split {
+                Text::Split {
                     reasoning: None,
                     content: Some(c),
                 } => content.push_str(&c),
@@ -2488,11 +2519,11 @@ mod gemma4_tests {
         // folds the parser's flush into the final delta.
         let parser = Gemma4ReasoningParser;
         let mut state = parser.create_streaming_state();
-        let _ = state.process_delta("", "", "one ", &[], &[], &[]);
-        let _ = state.process_delta("", "", "thought", &[], &[], &[]);
-        let flushed = state.flush();
+        let _ = step(&mut *state, "one ", &[], &[]);
+        let _ = step(&mut *state, "thought", &[], &[]);
+        let flushed = flushed(&mut *state);
         match flushed {
-            ReasoningDelta::Content(c) => assert_eq!(c, "thought"),
+            Text::Content(c) => assert_eq!(c, "thought"),
             other => panic!("expected flushed content, got {other:?}"),
         }
     }

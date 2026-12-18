@@ -34,6 +34,16 @@ impl DeltaText {
     pub fn truncate(&mut self, len: usize) {
         self.text.truncate(len);
     }
+
+    /// Appends `c`.
+    pub fn push(&mut self, c: char) {
+        self.text.push(c);
+    }
+
+    /// The text, to append to in place: a decode that writes a `String` writes it here.
+    pub(crate) fn as_mut_string(&mut self) -> &mut String {
+        &mut self.text
+    }
 }
 
 impl std::fmt::Write for DeltaText {
@@ -92,6 +102,14 @@ impl Clone for DeltaText {
         self.lender.lend(&self.text)
     }
 }
+
+impl PartialEq for DeltaText {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for DeltaText {}
 
 impl std::fmt::Debug for DeltaText {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

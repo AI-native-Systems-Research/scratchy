@@ -22,6 +22,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, Sleep};
 
 use crate::engine::StreamDelta;
+use crate::protocol::{ChunkHead, UsageInfo};
 
 /// How long a stream stays silent before it sends a keep-alive comment.
 const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(15);
@@ -44,9 +45,28 @@ impl SseWriter<'_> {
             self.0.put_slice(event.as_bytes());
             self.0.put_u8(b'\n');
         }
+        self.data(|out| serde_json::to_writer(out, data));
+    }
+
+    /// An OpenAI stream's chunk, unnamed: `head`'s stream's `choices`, and its `usage` when
+    /// given ([`ChunkHead::write`]).
+    pub(crate) fn chunk(
+        &mut self,
+        head: &ChunkHead,
+        choices: &(impl Serialize + ?Sized),
+        usage: Option<&UsageInfo>,
+    ) {
+        self.data(|out| head.write(out, choices, usage));
+    }
+
+    /// `data: <json>\n\n`, the JSON `write` writes; empty data when it fails.
+    fn data(
+        &mut self,
+        write: impl FnOnce(bytes::buf::Writer<&mut BytesMut>) -> serde_json::Result<()>,
+    ) {
         self.0.put_slice(b"data: ");
         let start = self.0.len();
-        if serde_json::to_writer((&mut *self.0).writer(), data).is_err() {
+        if write((&mut *self.0).writer()).is_err() {
             self.0.truncate(start);
         }
         self.0.put_slice(b"\n\n");

@@ -55,7 +55,7 @@ use crate::chat_template::ChatTemplate;
 use crate::detokenizer::IncrementalDetokenizer;
 use crate::error::{ServeError, ServeResult};
 use crate::protocol;
-use crate::reasoning_parser::{ReasoningDelta, ReasoningParser, StreamingReasoningParserState};
+use crate::reasoning_parser::{Content, ReasoningParser, Routing, StreamingReasoningParserState};
 pub use crate::text_lender::{DeltaText, TextLender};
 use crate::tokenizer::Tokenizer;
 use crate::tool_parser::{
@@ -251,15 +251,9 @@ struct RequestState {
     /// Whether to include reasoning content in the response.
     include_reasoning: bool,
 
-    /// Accumulated generated text so far (for streaming reasoning parsing; empty without it).
-    accumulated_text: String,
-
-    /// The generated text past the reasoning so far: what the streaming tool parser reads when a
-    /// reasoning parser routes text first.
-    accumulated_content: String,
-
-    /// Accumulated generated token IDs (for streaming reasoning parsing; empty without it).
-    accumulated_token_ids: Vec<u32>,
+    /// The content the streaming tool parser has read: past the reasoning, which it would
+    /// otherwise emit as content (`</think>` included).
+    tool_content: ToolContent,
 
     /// Whether any tool call deltas have been emitted (for setting finish_reason).
     tool_calls_emitted: bool,
@@ -280,6 +274,60 @@ impl RequestState {
             cached_tokens: self.num_cached_tokens,
             completion_tokens: self.generated_token_ids.len() as u32,
         }
+    }
+}
+
+/// ⭐ THE CONTENT A STREAMING TOOL PARSER HAS READ, KEPT ONCE. While every piece of it is the end of
+/// the text the request's detokenizer emitted, each following the last, it is a range of that
+/// text, read where the detokenizer keeps it; content that is not (a parser wrote it, or no
+/// detokenizer holds the request's text) is copied, from then on, into a buffer the engine lends.
+#[derive(Debug)]
+enum ToolContent {
+    /// No content yet.
+    Empty,
+    /// The emitted text's bytes `start..end`.
+    Emitted { start: usize, end: usize },
+    /// The content, kept here.
+    Written(DeltaText),
+}
+
+impl ToolContent {
+    /// Adds `content`, the request's emitted text so far being `emitted`, and reads `read` the
+    /// content before it and through it.
+    fn add<R>(
+        &mut self,
+        content: &Content,
+        emitted: &str,
+        lender: &Arc<TextLender>,
+        read: impl FnOnce(&str, &str) -> R,
+    ) -> R {
+        let text: &str = content.text();
+        if let Content::Emitted(_) = content
+            && emitted.ends_with(text)
+        {
+            let (from, end) = (emitted.len() - text.len(), emitted.len());
+            match *self {
+                ToolContent::Empty => {
+                    *self = ToolContent::Emitted { start: from, end };
+                    return read("", &emitted[from..end]);
+                }
+                ToolContent::Emitted { start, end: last } if last == from => {
+                    *self = ToolContent::Emitted { start, end };
+                    return read(&emitted[start..from], &emitted[start..end]);
+                }
+                _ => {}
+            }
+        }
+        let mut kept = match std::mem::replace(self, ToolContent::Empty) {
+            ToolContent::Empty => lender.lend(""),
+            ToolContent::Emitted { start, end } => lender.lend(&emitted[start..end]),
+            ToolContent::Written(kept) => kept,
+        };
+        let previous = kept.len();
+        kept.push_str(text);
+        let read = read(&kept[..previous], &kept);
+        *self = ToolContent::Written(kept);
+        read
     }
 }
 
@@ -337,8 +385,9 @@ pub struct StreamDelta {
     pub logprobs: Option<Vec<scratchy_core_common::LogprobsOutput>>,
     /// Tool call deltas for streaming tool parsing.
     pub tool_call_deltas: Option<Vec<DeltaToolCall>>,
-    /// Reasoning content delta (for streaming reasoning parsing).
-    pub reasoning: Option<String>,
+    /// Reasoning content delta (for streaming reasoning parsing), in a buffer the engine lends:
+    /// the step's own text when the whole of it is reasoning.
+    pub reasoning: Option<DeltaText>,
     /// Token counts, repeated on every delta — see [`StreamUsage`].
     pub usage: StreamUsage,
 }
@@ -2633,9 +2682,7 @@ impl AsyncEngine {
                     reasoning_parser_state,
                     reasoning_ended: false,
                     include_reasoning,
-                    accumulated_text: String::new(),
-                    accumulated_content: String::new(),
-                    accumulated_token_ids: Vec::new(),
+                    tool_content: ToolContent::Empty,
                     tool_calls_emitted: false,
                     tool_calls,
                     pooler_output: None,
@@ -2710,7 +2757,7 @@ impl AsyncEngine {
     // ------------------------------------------------------------------
 
     /// Route a step's `outputs` to their requests, under the lock the caller holds, one output at
-    /// a time: [`Self::record_output`], the request's own detokenizer, [`Self::emit_output`].
+    /// a time: the request's own detokenizer, then [`Self::emit_output`], which records it.
     /// Every text goes out in a buffer `lender` lends. Returns the requests a stop string alone
     /// finished ([`Self::emit_output`]).
     fn process_outputs(
@@ -2723,7 +2770,6 @@ impl AsyncEngine {
             let Some(req_state) = Self::live_state(requests, output) else {
                 continue;
             };
-            Self::record_output(req_state, output);
             let detokenized = req_state
                 .detokenizer
                 .as_mut()
@@ -2870,11 +2916,11 @@ impl AsyncEngine {
         }
     }
 
-    /// Apply `output`'s detokenized text to its request: send its streaming deltas, and record its
-    /// finish. A request this output finishes by a STOP STRING alone is pushed onto
-    /// `stop_string_finished` — the engine kept decoding it, because a stop string is not an
-    /// engine-side criterion (engine_core's `check_stop_criteria` knows EOS, stop tokens and
-    /// max_tokens only). The caller must abort each one engine-side or it decodes on to max_tokens
+    /// Record `output` on its request ([`Self::record_output`]) and apply its detokenized text:
+    /// send its streaming deltas, and record its finish. A request this output finishes by a STOP
+    /// STRING alone is pushed onto `stop_string_finished` — the engine kept decoding it, because a
+    /// stop string is not an engine-side criterion (engine_core's `check_stop_criteria` knows EOS,
+    /// stop tokens and max_tokens only). The caller must abort each one engine-side or it decodes on to max_tokens
     /// while the client believes it done: the next request is then admitted under a still-running
     /// row, sharing its steps (a 3.3x first-token latency), and its eventual retirement changes the
     /// batch's composition under whoever is still decoding (#711).
@@ -2885,6 +2931,9 @@ impl AsyncEngine {
         lender: &Arc<TextLender>,
         stop_string_finished: &mut Vec<RequestId>,
     ) -> Routed {
+        // Recorded first, here: the request's history holds this step's tokens from here on, as
+        // the reasoning parser reads it.
+        Self::record_output(req_state, output);
         // No result here means no detokenizer, so the engine has no tokenizer
         // ([`RequestState`]): a step's text is its token ids' placeholders, as the
         // non-streaming response's is. Filled here, the one place that knows why the text is
@@ -2923,17 +2972,6 @@ impl AsyncEngine {
         let usage = req_state.stream_usage();
 
         if let Some(tx) = &req_state.stream_tx {
-            // Track accumulated text and token IDs for reasoning parsing, its one reader: a
-            // stream with no reasoning parser keeps no history.
-            if req_state.reasoning_parser_state.is_some() {
-                if let Some(ref text) = delta_text {
-                    req_state.accumulated_text.push_str(text);
-                }
-                req_state
-                    .accumulated_token_ids
-                    .extend_from_slice(&output.new_token_ids);
-            }
-
             // Phase 1: Reasoning parsing (runs before tool parsing).
             // If reasoning parser is active and reasoning hasn't ended yet,
             // route through reasoning parser first. Interleaved parsers
@@ -2948,70 +2986,35 @@ impl AsyncEngine {
                         // The final delta folds in the parser's
                         // end-of-stream flush: text it held back against
                         // a marker that never arrived must not vanish.
-                        let rd = if let Some(ref text) = delta_text {
-                            let prev_len =
-                                req_state.accumulated_token_ids.len() - output.new_token_ids.len();
-                            let previous_ids = &req_state.accumulated_token_ids[..prev_len];
-                            let current_ids = &req_state.accumulated_token_ids;
-                            let previous_text = &req_state.accumulated_text
-                                [..req_state.accumulated_text.len() - text.len()];
-                            let current_text = &req_state.accumulated_text;
-
-                            let rd = rp_state.process_delta(
-                                previous_text,
-                                current_text,
-                                text,
-                                previous_ids,
-                                current_ids,
-                                &output.new_token_ids,
-                            );
+                        let routed = if let Some(text) = delta_text {
+                            // The request's tokens before this step's, which it already holds.
+                            let ids = &req_state.generated_token_ids;
+                            let previous_ids = &ids[..ids.len() - output.new_token_ids.len()];
+                            let routed = rp_state
+                                .process_delta(&text, previous_ids, &output.new_token_ids, lender)
+                                .route(text, lender);
                             if is_finished {
-                                rd.merge(rp_state.flush())
+                                routed.then(rp_state.flush(lender).route())
                             } else {
-                                rd
+                                routed
                             }
                         } else if is_finished {
                             // Finished with no text (e.g. a stop-token-only
                             // final step): still release held-back text.
-                            rp_state.flush()
+                            rp_state.flush(lender).route()
                         } else {
-                            ReasoningDelta::None
+                            Routing::default()
                         };
-
-                        match rd {
-                            ReasoningDelta::Reasoning(r) => {
-                                // Still in reasoning — emit reasoning delta.
-                                let reasoning_out = if req_state.include_reasoning {
-                                    Some(r)
-                                } else {
-                                    None
-                                };
-                                (reasoning_out, None)
-                            }
-                            ReasoningDelta::Content(c) => {
-                                // Reasoning ended previously, this is content.
-                                req_state.reasoning_ended = true;
-                                (None, Some(lender.lend(&c)))
-                            }
-                            ReasoningDelta::Split { reasoning, content } => {
-                                // Reasoning ends in this delta.
-                                req_state.reasoning_ended = true;
-                                let reasoning_out = if req_state.include_reasoning {
-                                    reasoning
-                                } else {
-                                    None
-                                };
-                                (reasoning_out, content.map(|c| lender.lend(&c)))
-                            }
-                            ReasoningDelta::None => (None, None),
-                        }
+                        req_state.reasoning_ended |= routed.ends;
+                        let reasoning = routed.reasoning.filter(|_| req_state.include_reasoning);
+                        (reasoning, routed.content)
                     } else {
                         // Reasoning already ended — pass text to tool parser or as content.
-                        (None, delta_text)
+                        (None, delta_text.map(Content::Emitted))
                     }
                 } else {
                     // No reasoning parser — pass text through as-is.
-                    (None, delta_text)
+                    (None, delta_text.map(Content::Emitted))
                 };
 
             // Phase 2: Tool parsing on content portion (only after reasoning ends).
@@ -3019,12 +3022,15 @@ impl AsyncEngine {
                 if let Some(ref content_text) = content_text {
                     // The tool parser reads the content alone: past the reasoning, which
                     // it would otherwise emit as content (`</think>` included).
-                    let previous_len = req_state.accumulated_content.len();
-                    req_state.accumulated_content.push_str(content_text);
-                    let parser_result = parser_state.process_delta(
-                        &req_state.accumulated_content[..previous_len],
-                        &req_state.accumulated_content,
+                    let emitted = (req_state.detokenizer.as_ref())
+                        .map_or("", IncrementalDetokenizer::emitted_text);
+                    let parser_result = req_state.tool_content.add(
                         content_text,
+                        emitted,
+                        lender,
+                        |previous, current| {
+                            parser_state.process_delta(previous, current, content_text.text())
+                        },
                     );
 
                     // Whether an arm below already sent this output's finish on a
@@ -3170,7 +3176,7 @@ impl AsyncEngine {
                 if content_text.is_some() || reasoning_delta.is_some() || is_finished {
                     let delta = StreamDelta {
                         index: req_state.choice.index,
-                        text: content_text,
+                        text: content_text.map(Content::into_text),
                         finish_reason: delta_finish_reason,
                         stop_reason: delta_stop_reason.clone(),
                         logprobs: step_logprobs.clone(),
@@ -4649,7 +4655,7 @@ mod tests {
         }
     }
 
-    use super::test_support::{Record, lent, route_text};
+    use super::test_support::{lent, route_text};
     use super::*;
     use crate::tokenizer::make_test_tokenizer;
     use scratchy_core_config::{SchedulerConfig, SchedulerPolicy};
@@ -4669,7 +4675,7 @@ mod tests {
         output: EngineCoreOutput,
         text: Option<DetokResult>,
     ) -> Vec<RequestId> {
-        route_text(requests, &output, text, Record::Nothing)
+        route_text(requests, &output, text)
     }
 
     pub(super) fn make_test_request_state(
@@ -4696,9 +4702,7 @@ mod tests {
             reasoning_parser_state: None,
             reasoning_ended: false,
             include_reasoning: true,
-            accumulated_text: String::new(),
-            accumulated_content: String::new(),
-            accumulated_token_ids: Vec::new(),
+            tool_content: ToolContent::Empty,
             tool_calls_emitted: false,
             tool_calls: ToolCallStream::default(),
             pooler_output: None,
@@ -9076,7 +9080,7 @@ mod tests {
                 pooler_output: None,
             };
             let text = Some((None, Some(lent(text))));
-            route_text(&mut requests, &output, text, Record::Output);
+            route_text(&mut requests, &output, text);
         }
         let mut content = String::new();
         while let Ok(delta) = rx.try_recv() {
@@ -9143,21 +9147,17 @@ pub(crate) mod test_support {
         Arc::<TextLender>::default().lend(text)
     }
 
-    /// One engine output, `text` its detokenized step, applied to its request
-    /// ([`AsyncEngine::emit_output`]) — recorded first when `record` is [`Record::Output`].
+    /// One engine output, `text` its detokenized step, recorded on its request and applied to it
+    /// ([`AsyncEngine::emit_output`]).
     pub(super) fn route_text(
         requests: &mut HashMap<RequestId, RequestState>,
         output: &EngineCoreOutput,
         text: Option<DetokResult>,
-        record: Record,
     ) -> Vec<RequestId> {
         let mut stop_string_finished = Vec::new();
         let Some(req_state) = AsyncEngine::live_state(requests, output) else {
             return stop_string_finished;
         };
-        if let Record::Output = record {
-            AsyncEngine::record_output(req_state, output);
-        }
         let routed = AsyncEngine::emit_output(
             req_state,
             output,
@@ -9169,12 +9169,6 @@ pub(crate) mod test_support {
             requests.remove(&output.request_id);
         }
         stop_string_finished
-    }
-
-    /// Whether [`route_text`] records its output on the request before applying its text.
-    pub(super) enum Record {
-        Output,
-        Nothing,
     }
 
     /// The deltas the engine streams for a qwen3_coder tool call the parser buffers for most of
@@ -9245,7 +9239,7 @@ pub(crate) mod test_support {
                 pooler_output: None,
             };
             let text = Some((None, Some(lent(text))));
-            route_text(&mut requests, &output, text, Record::Output);
+            route_text(&mut requests, &output, text);
         }
         let mut deltas = Vec::new();
         while let Ok(delta) = rx.try_recv() {
