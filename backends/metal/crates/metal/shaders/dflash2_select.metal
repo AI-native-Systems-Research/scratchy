@@ -14,6 +14,10 @@
 //   - The verify-rows model (every row, or the budget with its acceptance model) is baked, and a
 //     budget's costs are Splash's seed (runtime/model/VerifyBudget.cpp `VerifyBudget::seed`),
 //     where Splash passes the table of the line it refits online once it has timed its cycles.
+//   - `draft_verify_rows` keeps its per-lane rows and ranked survivals in threadgroup memory, not
+//     in its one thread's stack: a pipeline's stack is scratch the driver provisions for every
+//     thread the GPU can hold, whether or not it runs, and these arrays grow with the bucket's
+//     lanes.
 
 #include <metal_stdlib>
 #include "baked.h"
@@ -457,18 +461,19 @@ template <typename T>
                                   uint index [[thread_position_in_grid]]) {
   constexpr uint Positions = SELECT_POSITIONS;
   constexpr uint Lanes = SELECT_LANES;
+  // Its one thread's arrays, in threadgroup memory: no stack (the header's last change).
+  threadgroup uint rows[Lanes];
+  threadgroup float survivals[SELECT_EVERY_ROW ? 1 : Lanes * Positions];
+  threadgroup uint owners[SELECT_EVERY_ROW ? 1 : Lanes * Positions];
   if (index != 0)
     return;
   const uint lanes = min(num_tokens[0] / SELECT_ROWS, Lanes);
-  uint rows[Lanes];
   uint total = 0;
   for (uint lane = 0; lane < lanes; ++lane) {
     rows[lane] = SELECT_EVERY_ROW ? lane_params[lane].maximum : 1;
     total += rows[lane];
   }
   if (!SELECT_EVERY_ROW) {
-    float survivals[Lanes * Positions];
-    uint owners[Lanes * Positions];
     uint count = 0;
     for (uint lane = 0; lane < lanes; ++lane) {
       float survival = 1.0f;
