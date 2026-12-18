@@ -23,7 +23,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
-use scratchy_core_common::bounded::Bounded;
+use scratchy_core_common::bounded::{Bound, Bounded};
 use scratchy_core_common::{
     EngineCoreOutput, EngineCoreOutputs, FinishReason, KvBlockTokens, Request, RequestId,
     RequestStatus, SchedulerStats, StopReason,
@@ -336,8 +336,10 @@ impl EngineCore {
         // Every step's output, and the proposer's drafts, take their room from the scheduler's
         // running width and the drafts the proposer makes a sequence.
         let output_bound = OutputBound::new(
-            scheduler.max_num_running_reqs(),
-            (config.proposer_config.as_ref()).map_or(0, ProposerConfig::num_speculative_tokens),
+            Bound::new(scheduler.max_num_running_reqs()),
+            Bound::new(
+                (config.proposer_config.as_ref()).map_or(0, ProposerConfig::num_speculative_tokens),
+            ),
         );
         let proposer: Option<Box<dyn Proposer + Send>> =
             config.proposer_config.map(|cfg| -> Box<dyn Proposer + Send> {
@@ -1937,12 +1939,10 @@ mod tests {
             let req = test_request(rid("req-1"), vec![10, 20], params);
             engine.add_request(req);
             let scheduler_output = engine.scheduler.schedule();
-            let mut carrier = StepCarrier::new(OutputBound::new(1, 3));
+            let mut carrier = StepCarrier::new(OutputBound::new(Bound::new(1), Bound::new(3)));
             let out = carrier.output_mut();
             out.lay([rid("req-1")]);
-            out.sampled_mut()
-                .row_mut(0)
-                .extend_from_slice(&[42, 1000, 43, 44]);
+            out.sampled_mut().rows_mut()[0].extend_from_slice(&[42, 1000, 43, 44]);
             let model_output = &**carrier.output_mut();
 
             let mut outputs = EngineCoreOutputs::default();
@@ -2082,10 +2082,10 @@ mod tests {
             ],
         );
 
-        let mut carrier = StepCarrier::new(OutputBound::new(1, 3));
+        let mut carrier = StepCarrier::new(OutputBound::new(Bound::new(1), Bound::new(3)));
         let out = carrier.output_mut();
         out.lay([rid("req-1")]);
-        out.sampled_mut().row_mut(0).extend_from_slice(&[42]);
+        out.sampled_mut().rows_mut()[0].extend_from_slice(&[42]);
         out.prompt_logprobs_dict = prompt_logprobs_dict;
         let model_output = &**carrier.output_mut();
 
@@ -2522,7 +2522,7 @@ mod tests {
         let mut pooler_output = HashMap::new();
         pooler_output.insert(rid("pool-1"), embedding.clone());
 
-        let mut carrier = StepCarrier::new(OutputBound::new(1, 3));
+        let mut carrier = StepCarrier::new(OutputBound::new(Bound::new(1), Bound::new(3)));
         let out = carrier.output_mut();
         out.lay([rid("pool-1")]);
         out.pooler_output = Some(pooler_output);
@@ -2573,7 +2573,7 @@ mod tests {
         let mut pooler_output = HashMap::new();
         pooler_output.insert(rid("mv-1"), multi_emb.clone());
 
-        let mut carrier = StepCarrier::new(OutputBound::new(1, 3));
+        let mut carrier = StepCarrier::new(OutputBound::new(Bound::new(1), Bound::new(3)));
         let out = carrier.output_mut();
         out.lay([rid("mv-1")]);
         out.pooler_output = Some(pooler_output);
@@ -2612,7 +2612,7 @@ mod tests {
         let scheduler_output = engine.scheduler.schedule();
 
         // Model output with empty pooler_output map.
-        let mut carrier = StepCarrier::new(OutputBound::new(1, 3));
+        let mut carrier = StepCarrier::new(OutputBound::new(Bound::new(1), Bound::new(3)));
         let out = carrier.output_mut();
         out.lay([rid("pool-2")]);
         out.pooler_output = Some(HashMap::new());

@@ -52,7 +52,7 @@ use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tracing::{debug, error, info, warn};
 
 use crate::chat_template::ChatTemplate;
-use crate::detokenizer::IncrementalDetokenizer;
+use crate::detokenizer::{IncrementalDetokenizer, StreamState};
 use crate::error::{ServeError, ServeResult};
 use crate::protocol;
 use crate::reasoning_parser::{Content, ReasoningParser, Routing, StreamingReasoningParserState};
@@ -2448,7 +2448,7 @@ impl AsyncEngine {
                 //    the worker's LIFO slot, which no other worker steals)
                 //    until the loop next yielded, and their chunks went out
                 //    in bursts.
-                if steps.in_flight() > 0 {
+                if steps.any_in_flight() {
                     let t_recv = Instant::now();
                     let received = match model_rx.recv().await {
                         Some(ExecutorResult(carrier)) => step_thread.resolve(carrier).await,
@@ -2860,10 +2860,13 @@ impl AsyncEngine {
     ) -> DetokResult {
         let stop_terminated = output.finish_reason == Some(FinishReason::Stop);
         let detok_stop = detok.update(&output.new_token_ids, stop_terminated);
-        let is_finished = output.finish_reason.is_some() || detok_stop.is_some();
+        let stream = match output.finish_reason.is_some() || detok_stop.is_some() {
+            true => StreamState::Finished,
+            false => StreamState::Open,
+        };
         (
             detok_stop,
-            Some(Content::Emitted(detok.next_delta(is_finished, lender))),
+            Some(Content::Emitted(detok.next_delta(stream, lender))),
         )
     }
 
@@ -7264,7 +7267,10 @@ mod tests {
 
         // It schedules nothing: its outputs hold one request's token.
         fn output_bound(&self) -> scratchy_serving_engine::executor::OutputBound {
-            scratchy_serving_engine::executor::OutputBound::new(1, 0)
+            scratchy_serving_engine::executor::OutputBound::new(
+                scratchy_core_common::Bound::new(1),
+                scratchy_core_common::Bound::new(0),
+            )
         }
 
         fn abort_running_requests(&mut self) {}
@@ -7438,7 +7444,10 @@ mod tests {
 
         // It schedules nothing: its outputs hold one request's token.
         fn output_bound(&self) -> scratchy_serving_engine::executor::OutputBound {
-            scratchy_serving_engine::executor::OutputBound::new(1, 0)
+            scratchy_serving_engine::executor::OutputBound::new(
+                scratchy_core_common::Bound::new(1),
+                scratchy_core_common::Bound::new(0),
+            )
         }
 
         fn abort_running_requests(&mut self) {}
@@ -7820,7 +7829,7 @@ mod tests {
             step: &DeviceRead,
             rows: &mut scratchy_serving_engine::executor::StepTokens,
             _drafts: &mut scratchy_serving_engine::executor::DraftRows,
-        ) -> Result<(), String> {
+        ) -> Result<(), scratchy_serving_engine::executor::StepReadFailed> {
             step.read_into(rows);
             Ok(())
         }
@@ -7935,9 +7944,11 @@ mod tests {
             read: &KnockedRead,
             rows: &mut scratchy_serving_engine::executor::StepTokens,
             _drafts: &mut scratchy_serving_engine::executor::DraftRows,
-        ) -> Result<(), String> {
+        ) -> Result<(), scratchy_serving_engine::executor::StepReadFailed> {
+            use scratchy_serving_engine::executor::StepReadFailed;
             let step = read.step;
-            let landed = (read.landed.lock().unwrap().take()).ok_or("read twice")?;
+            let landed = (read.landed.lock().unwrap().take())
+                .ok_or_else(|| StepReadFailed::new("read twice"))?;
             read.events.lock().unwrap().push(format!("knock:{step}"));
             // A refused knock is the teardown race, not a lost step: the door's weak sender
             // refuses exactly when the executor thread has finished its shutdown, and the
@@ -7946,7 +7957,7 @@ mod tests {
             read.events.lock().unwrap().push(format!("answer:{step}"));
             read.answered
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            answer
+            answer.map_err(StepReadFailed::new)
         }
     }
 

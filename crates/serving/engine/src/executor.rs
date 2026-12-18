@@ -309,12 +309,9 @@ pub struct OutputBound {
 }
 
 impl OutputBound {
-    /// The room of a step of at most `max_num_seqs` sequences, each verifying at most `drafts`.
-    pub const fn new(max_num_seqs: usize, drafts: usize) -> Self {
-        Self {
-            seqs: Bound::new(max_num_seqs),
-            drafts: Bound::new(drafts),
-        }
+    /// The room of a step of at most `seqs` sequences, each verifying at most `drafts`.
+    pub const fn new(seqs: Bound, drafts: Bound) -> Self {
+        Self { seqs, drafts }
     }
 
     /// The most sequences a step runs.
@@ -368,13 +365,8 @@ impl StepTokens {
         &mut self.rows[..self.live]
     }
 
-    /// Sequence `i`'s row, for the worker to write.
-    pub fn row_mut(&mut self, i: usize) -> &mut Bounded<u32> {
-        &mut self.rows_mut()[i]
-    }
-
     /// Sequence `i`'s tokens, if the step ran an `i`-th sequence.
-    pub fn get(&self, i: usize) -> Option<&[u32]> {
+    pub(crate) fn get(&self, i: usize) -> Option<&[u32]> {
         self.rows[..self.live].get(i).map(|r| r.as_slice())
     }
 
@@ -384,7 +376,7 @@ impl StepTokens {
     }
 
     /// How many sequences the step ran.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.live
     }
 
@@ -398,7 +390,10 @@ impl StepTokens {
 impl StepTokens {
     /// Rows holding `rows`, with room for `drafts` drafts a row.
     pub(crate) fn of(rows: &[&[u32]], drafts: usize) -> Self {
-        let mut t = Self::with_room(OutputBound::new(rows.len().max(1), drafts));
+        let mut t = Self::with_room(OutputBound::new(
+            Bound::new(rows.len().max(1)),
+            Bound::new(drafts),
+        ));
         t.lay(rows.len());
         for (row, tokens) in t.rows_mut().iter_mut().zip(rows) {
             row.extend_from_slice(tokens);
@@ -483,11 +478,6 @@ impl DraftRows {
     /// Each sequence's drafts, in the order they were written.
     pub fn iter(&self) -> impl Iterator<Item = (RequestId, &[u32])> + '_ {
         (self.ids.iter().copied()).zip(self.rows.iter().map(|r| r.as_slice()))
-    }
-
-    /// How many sequences have a row.
-    pub fn len(&self) -> usize {
-        self.ids.len()
     }
 
     /// No sequence has a row.
@@ -627,7 +617,25 @@ pub trait StepReadback: Send + Sync + 'static {
         step: &Self::Step,
         rows: &mut StepTokens,
         drafts: &mut DraftRows,
-    ) -> Result<(), String>;
+    ) -> Result<(), StepReadFailed>;
+}
+
+/// ⭐ A DEFERRED STEP'S READ FAILED: its device work did, and its tokens are not to be used. It
+/// carries the worker's own error, whatever its type, and reads as that error does.
+#[derive(Debug)]
+pub struct StepReadFailed(Box<dyn std::error::Error + Send + Sync>);
+
+impl StepReadFailed {
+    /// The read failed with `error`.
+    pub fn new(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self(error.into())
+    }
+}
+
+impl std::fmt::Display for StepReadFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
 /// ⭐ HOW MANY STEPS' READS CAN BE HELD AT ONCE, the engine's fact, stated once for every worker:
@@ -650,11 +658,19 @@ struct ReadSlot<R: StepReadback> {
 
 /// A held read as an output's resolve reads it, whatever its worker ([`D2hResolve::Readback`]).
 trait HeldRead: Send + Sync {
-    fn read_into(&self, rows: &mut StepTokens, drafts: &mut DraftRows) -> Result<(), String>;
+    fn read_into(
+        &self,
+        rows: &mut StepTokens,
+        drafts: &mut DraftRows,
+    ) -> Result<(), StepReadFailed>;
 }
 
 impl<R: StepReadback> HeldRead for ReadSlot<R> {
-    fn read_into(&self, rows: &mut StepTokens, drafts: &mut DraftRows) -> Result<(), String> {
+    fn read_into(
+        &self,
+        rows: &mut StepTokens,
+        drafts: &mut DraftRows,
+    ) -> Result<(), StepReadFailed> {
         self.room.read_into(&self.step, rows, drafts)
     }
 }
@@ -681,7 +697,11 @@ impl<R: StepReadback> Armed<R> {
     }
 
     /// Its step's tokens into `rows` and drafts into `drafts` ([`StepReadback::read_into`]).
-    pub fn read_into(&self, rows: &mut StepTokens, drafts: &mut DraftRows) -> Result<(), String> {
+    pub fn read_into(
+        &self,
+        rows: &mut StepTokens,
+        drafts: &mut DraftRows,
+    ) -> Result<(), StepReadFailed> {
         self.0.read_into(rows, drafts)
     }
 }
@@ -799,7 +819,7 @@ impl ModelRunnerOutput {
             None => {}
             Some(D2hResolve::Landed(landed)) => landed.resolve(&mut self.tokens)?,
             Some(D2hResolve::Readback(HeldReadback(read))) => {
-                read.read_into(&mut self.tokens, &mut self.drafts)?
+                (read.read_into(&mut self.tokens, &mut self.drafts)).map_err(|e| e.to_string())?
             }
         }
         Ok(())
@@ -1496,7 +1516,7 @@ mod tests {
         });
         let landed = step.defer(door);
         let resolver = std::thread::spawn(move || {
-            let mut rows = StepTokens::with_room(OutputBound::new(2, 0));
+            let mut rows = StepTokens::with_room(OutputBound::new(Bound::new(2), Bound::new(0)));
             rows.lay(2);
             landed
                 .resolve(&mut rows)
@@ -1548,7 +1568,7 @@ mod tests {
     /// into it, and a later step of fewer requests keeps every row it does not use.
     #[test]
     fn an_output_lays_its_rows_in_the_room_it_took() {
-        let mut carrier = StepCarrier::new(OutputBound::new(4, 1));
+        let mut carrier = StepCarrier::new(OutputBound::new(Bound::new(4), Bound::new(1)));
         let out = &mut carrier.out;
         assert!(out.is_empty());
         assert_eq!(out.num_requests(), 0);
@@ -1556,8 +1576,8 @@ mod tests {
 
         let [r1, r2, r3] = std::array::from_fn(|_| RequestId::mint());
         out.lay([r1, r2]);
-        out.sampled_mut().row_mut(0).extend_from_slice(&[100, 101]);
-        out.sampled_mut().row_mut(1).push(200);
+        out.sampled_mut().rows_mut()[0].extend_from_slice(&[100, 101]);
+        out.sampled_mut().rows_mut()[1].push(200);
         assert_eq!(out.num_requests(), 2);
         assert!(!out.is_empty());
         assert_eq!(out.get_tokens(r1).unwrap(), &[100, 101]);
@@ -1580,7 +1600,7 @@ mod tests {
     #[test]
     #[should_panic]
     fn an_output_never_grows_past_its_room() {
-        let mut carrier = StepCarrier::new(OutputBound::new(1, 0));
+        let mut carrier = StepCarrier::new(OutputBound::new(Bound::new(1), Bound::new(0)));
         carrier.out.lay([RequestId::mint(), RequestId::mint()]);
     }
 
@@ -1588,7 +1608,7 @@ mod tests {
     /// or not any keeps a draft, and laying the output clears both.
     #[test]
     fn draft_rows_are_written_in_place() {
-        let mut carrier = StepCarrier::new(OutputBound::new(2, 3));
+        let mut carrier = StepCarrier::new(OutputBound::new(Bound::new(2), Bound::new(3)));
         let [r1, r2] = std::array::from_fn(|_| RequestId::mint());
         let drafts = carrier.out.drafts_mut();
         assert!(!drafts.drafted());
@@ -1614,7 +1634,7 @@ mod tests {
                 step: &u32,
                 rows: &mut StepTokens,
                 drafts: &mut DraftRows,
-            ) -> Result<(), String> {
+            ) -> Result<(), StepReadFailed> {
                 push_one_per_row(rows, [*step]);
                 drafts.mark_drafted();
                 Ok(())
@@ -1622,7 +1642,7 @@ mod tests {
         }
         let mut ring = Readbacks::new(|| Fixed);
         let r1 = RequestId::mint();
-        let mut held = StepCarrier::new(OutputBound::new(1, 0));
+        let mut held = StepCarrier::new(OutputBound::new(Bound::new(1), Bound::new(0)));
         let read = ring.open(|_| 7);
         held.out.rearm_readback([r1], read);
         held.resolve();
@@ -1641,7 +1661,7 @@ mod tests {
         }
         let (mut rows, mut drafts) = (
             StepTokens::of(&[&[]], 0),
-            DraftRows::with_room(OutputBound::new(1, 0)),
+            DraftRows::with_room(OutputBound::new(Bound::new(1), Bound::new(0))),
         );
         held.read_into(&mut rows, &mut drafts).expect("reads");
         assert_eq!(&rows[0], &[9], "a held readback is never re-armed");
@@ -1696,7 +1716,7 @@ mod tests {
             ..SchedulerOutput::make_empty()
         };
 
-        let mut carrier = StepCarrier::new(OutputBound::new(4, 0));
+        let mut carrier = StepCarrier::new(OutputBound::new(Bound::new(4), Bound::new(0)));
         carrier.sched = sched_output;
         carrier.execute(&mut executor);
         let settled = carrier.settle().expect("the noop executes");
@@ -1734,7 +1754,7 @@ mod tests {
             ..SchedulerOutput::make_empty()
         };
 
-        let mut carrier = StepCarrier::new(OutputBound::new(4, 0));
+        let mut carrier = StepCarrier::new(OutputBound::new(Bound::new(4), Bound::new(0)));
         carrier.sched = sched_output;
         carrier.execute(&mut executor);
         let settled = carrier.settle().expect("the noop executes");

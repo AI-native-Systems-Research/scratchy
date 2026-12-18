@@ -320,7 +320,7 @@ pub struct History<'a> {
 
 impl<'a> History<'a> {
     /// How many tokens it holds.
-    pub fn len(self) -> usize {
+    pub(crate) fn len(self) -> usize {
         self.prompt.len() + self.reply.len()
     }
 
@@ -330,7 +330,7 @@ impl<'a> History<'a> {
     }
 
     /// Token `i`, if it holds one.
-    pub fn get(self, i: usize) -> Option<u32> {
+    pub(crate) fn get(self, i: usize) -> Option<u32> {
         match i.checked_sub(self.prompt.len()) {
             None => Some(self.prompt[i]),
             Some(r) => self.reply.get(r).copied(),
@@ -338,7 +338,7 @@ impl<'a> History<'a> {
     }
 
     /// Its tokens from `at` on.
-    pub fn from(self, at: usize) -> impl DoubleEndedIterator<Item = u32> + 'a {
+    pub(crate) fn from(self, at: usize) -> impl DoubleEndedIterator<Item = u32> + 'a {
         let prompt = self.prompt.get(at..).unwrap_or_default();
         let reply = (self.reply)
             .get(at.saturating_sub(self.prompt.len())..)
@@ -1339,7 +1339,10 @@ pub(crate) mod tests {
         for kept in 0..4u32 {
             let a: Vec<u32> = (0..=kept).collect();
             let produced = StepTokens::of(&[&a, &[]], 3);
-            let mut drafts = DraftRows::with_room(crate::executor::OutputBound::new(2, 3));
+            let mut drafts = DraftRows::with_room(crate::executor::OutputBound::new(
+                scratchy_core_common::Bound::new(2),
+                scratchy_core_common::Bound::new(3),
+            ));
             let rows = step.rows();
             DRAFTER.drafts(
                 &chain,
@@ -1362,7 +1365,10 @@ pub(crate) mod tests {
         };
         let produced = StepTokens::of(&[&[0, 1, 2, 3], &[]], 3);
         let drafts = |max_model_len| {
-            let mut d = DraftRows::with_room(crate::executor::OutputBound::new(2, 3));
+            let mut d = DraftRows::with_room(crate::executor::OutputBound::new(
+                scratchy_core_common::Bound::new(2),
+                scratchy_core_common::Bound::new(3),
+            ));
             near(max_model_len).drafts(
                 &chain,
                 &picked,
@@ -1505,7 +1511,10 @@ pub(crate) mod tests {
             ids(&["a"])
         );
 
-        let bound = crate::executor::OutputBound::new(2, 2);
+        let bound = crate::executor::OutputBound::new(
+            scratchy_core_common::Bound::new(2),
+            scratchy_core_common::Bound::new(2),
+        );
         let mut drafts = DraftRows::with_room(bound);
         drafts.put(RequestId::named("a"), &[7, 8]);
         let none = |_: RequestId| None;

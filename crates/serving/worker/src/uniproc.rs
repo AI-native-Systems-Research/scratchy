@@ -305,7 +305,10 @@ mod tests {
             ..SchedulerOutput::make_empty()
         };
 
-        let mut carrier = StepCarrier::new(OutputBound::new(4, 0));
+        let mut carrier = StepCarrier::new(OutputBound::new(
+            scratchy_core_common::Bound::new(4),
+            scratchy_core_common::Bound::new(0),
+        ));
         exec.execute_model(&sched_output, carrier.output_mut())
             .unwrap();
         let output = carrier.output_mut();
@@ -390,7 +393,10 @@ mod tests {
             ..SchedulerOutput::make_empty()
         };
 
-        let mut carrier = StepCarrier::new(OutputBound::new(4, 0));
+        let mut carrier = StepCarrier::new(OutputBound::new(
+            scratchy_core_common::Bound::new(4),
+            scratchy_core_common::Bound::new(0),
+        ));
         exec.execute_model(&sched_output, carrier.output_mut())
             .unwrap();
         let t1 = carrier

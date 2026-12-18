@@ -704,7 +704,10 @@ mod tests {
     /// The drafts for `sampled` (index-wise with [`seed`]'s requests), and the forwards the draft
     /// ran for them.
     fn propose(rows: &[Vec<u32>]) -> (HashMap<RequestId, Vec<u32>>, Vec<Forward>) {
-        let bound = crate::executor::OutputBound::new(rows.len(), 2);
+        let bound = crate::executor::OutputBound::new(
+            scratchy_core_common::Bound::new(rows.len()),
+            scratchy_core_common::Bound::new(2),
+        );
         let mut sampled = StepTokens::with_room(bound);
         sampled.lay(rows.len());
         for (row, tokens) in sampled.rows_mut().iter_mut().zip(rows) {

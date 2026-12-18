@@ -84,18 +84,30 @@ pub enum DraftContextError {
     },
 }
 
+/// HOW MANY POSITIONS A BLOCK DRAFTER'S RINGS HOLD: the last window of rows a boundary captures.
+/// Minted by the drafter that keeps the rings, from its own window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DraftWindow(u32);
+
+impl DraftWindow {
+    /// Rings of `positions` positions.
+    pub(crate) const fn new(positions: u32) -> Self {
+        Self(positions)
+    }
+}
+
 impl DraftContextPlan {
-    /// Replanned, in place, for a prefill over `[replay_begin, replay_end)` that snapshots its state
-    /// at each of `materializations` (ascending, each inside `(replay_begin, replay_end]`), for rings
-    /// of `window` positions (Splash `planDraftContext`, DraftContextPlan.cpp:7-80). On `Err` the plan
-    /// holds nothing to read.
+    /// Replanned, in place, for a prefill over rows `replay` that snapshots its state at each of
+    /// `materializations` (ascending, each inside `(replay.start, replay.end]`), for rings of
+    /// `window` (Splash `planDraftContext`, DraftContextPlan.cpp:7-80). On `Err` the plan holds
+    /// nothing to read.
     pub fn plan(
         &mut self,
-        replay_begin: u32,
-        replay_end: u32,
+        replay: std::ops::Range<u32>,
         materializations: &[u32],
-        window: u32,
+        window: DraftWindow,
     ) -> Result<(), DraftContextError> {
+        let (replay_begin, replay_end, DraftWindow(window)) = (replay.start, replay.end, window);
         self.spans.clear();
         self.boundaries.clear();
         if replay_end < replay_begin {
@@ -235,7 +247,7 @@ mod tests {
         window: u32,
     ) -> Result<DraftContextPlan, DraftContextError> {
         let mut plan = DraftContextPlan::default();
-        plan.plan(begin, end, boundaries, window)?;
+        plan.plan(begin..end, boundaries, DraftWindow::new(window))?;
         Ok(plan)
     }
 
@@ -249,7 +261,7 @@ mod tests {
             (4096, 9000, &[4096 + W]),
             (0, 7000, &[4096]),
         ] {
-            plan.plan(begin, end, boundaries, W).expect("a valid plan");
+            (plan.plan(begin..end, boundaries, DraftWindow::new(W))).expect("a valid plan");
             assert_eq!(plan, of(begin, end, boundaries, W).expect("a valid plan"));
         }
     }

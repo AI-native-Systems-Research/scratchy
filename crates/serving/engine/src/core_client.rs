@@ -194,9 +194,9 @@ impl StepPipeline {
         }
     }
 
-    /// Steps sent that have not come back.
-    pub fn in_flight(&self) -> usize {
-        self.in_flight
+    /// Whether a step sent has not come back.
+    pub fn any_in_flight(&self) -> bool {
+        self.in_flight > 0
     }
 
     /// Whether the last step sent drafts or verifies and is in flight.
@@ -279,9 +279,20 @@ pub struct SerialServeLoop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Finalized {
     /// The requests it decoded a token for.
-    pub decoded: usize,
+    pub decoded: Decoded,
     /// Whether it verified drafts.
     pub speculative: bool,
+}
+
+/// How many requests a finalized step decoded a token for: counted off the step's outputs, and
+/// compared with the count a caller expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decoded(usize);
+
+impl PartialEq<usize> for Decoded {
+    fn eq(&self, requests: &usize) -> bool {
+        self.0 == *requests
+    }
 }
 
 impl SerialServeLoop {
@@ -305,7 +316,7 @@ impl SerialServeLoop {
                 let decoded = (engine.finalize_step_into(sched, output, &mut self.outputs))
                     .map_or(0, |outputs| outputs.outputs.len());
                 Finalized {
-                    decoded,
+                    decoded: Decoded(decoded),
                     speculative: sched.is_speculative(),
                 }
             })),
@@ -619,7 +630,7 @@ impl InprocClient {
             return true;
         }
         if let Some(ref pipeline) = self.pipeline
-            && pipeline.steps.in_flight() > 0
+            && pipeline.steps.any_in_flight()
         {
             return true;
         }
@@ -677,7 +688,7 @@ impl InprocClient {
         if pipe_trace {
             eprintln!(
                 "[pipe-trace] call gif={} awaits={}",
-                pipeline.steps.in_flight(),
+                pipeline.steps.in_flight,
                 pipeline.steps.awaits_step()
             );
         }
@@ -689,20 +700,20 @@ impl InprocClient {
                 return Err(EngineError::Executor("executor thread exited".into()));
             }
             if pipe_trace {
-                eprintln!("[pipe-trace]   sent gif={}", pipeline.steps.in_flight());
+                eprintln!("[pipe-trace]   sent gif={}", pipeline.steps.in_flight);
             }
         }
         if pipe_trace {
             eprintln!(
                 "[pipe-trace]   none more gif={} awaits={}",
-                pipeline.steps.in_flight(),
+                pipeline.steps.in_flight,
                 pipeline.steps.awaits_step()
             );
         }
 
         // 2. Block on the oldest batch. A deferred output resolves here: its
         //    device work is done, and the batch behind it is already queued.
-        if pipeline.steps.in_flight() > 0 {
+        if pipeline.steps.any_in_flight() {
             let PipelineResult::Step(mut carrier) = pipeline
                 .result_rx
                 .recv()

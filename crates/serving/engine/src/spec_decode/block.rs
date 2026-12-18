@@ -38,7 +38,7 @@ use scratchy_core_common::RequestId;
 use crate::executor::{DraftRows, StepTokens};
 
 use super::backend::ForwardArgmaxRequest;
-use super::draft_context::{DraftContextError, DraftContextPlan};
+use super::draft_context::{DraftContextError, DraftContextPlan, DraftWindow};
 use super::mtp::{DraftBudget, StepRows};
 
 /// A block drafter's passes over one step (module docs), run by the worker that ran it.
@@ -376,6 +376,7 @@ impl BlockDrafter {
         }
         let rows_of = |i: usize| step.cu_seqlens_q[i] as usize..step.cu_seqlens_q[i + 1] as usize;
         let window = self.window as u32;
+        let rings = DraftWindow::new(window);
         out.commit(0).cycle = true;
         out.rebuild.cu_seqlens_q.push(0);
         let block_rows = self.budget.drafts + 1;
@@ -391,7 +392,7 @@ impl BlockDrafter {
             let resume = context.resume.min(end);
             // The save points are ascending: those in `(resume, end]` are one run of them.
             let boundaries = within(context.save_points, resume, end);
-            out.plan.plan(resume, end, boundaries, window)?;
+            out.plan.plan(resume..end, boundaries, rings)?;
             if context.restored && out.plan.restores_draft_state {
                 let n = resume.min(window);
                 let rebuild = &mut out.rebuild;
@@ -701,7 +702,10 @@ mod tests {
         let proposals: Vec<u32> = (900..907).collect();
         let drafts = |verify_rows: u32, produced: &[u32]| {
             let produced = StepTokens::of(&[produced], 7);
-            let mut out = DraftRows::with_room(crate::executor::OutputBound::new(1, 7));
+            let mut out = DraftRows::with_room(crate::executor::OutputBound::new(
+                scratchy_core_common::Bound::new(1),
+                scratchy_core_common::Bound::new(7),
+            ));
             let rows = step.rows();
             DRAFTER.drafts(
                 &block,
