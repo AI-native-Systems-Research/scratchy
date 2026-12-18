@@ -105,10 +105,8 @@ impl Eq for PipelineKey {}
 pub trait PipelineKeyView {
     fn library_name(&self) -> &'static str;
     fn kernel_name(&self) -> &'static str;
-    /// How many constants the set holds.
-    fn constant_count(&self) -> usize;
-    /// The set's `i`th constant, as the pipeline is specialized on it.
-    fn constant(&self, i: usize) -> ConstantValue;
+    /// Each constant of the set, as the pipeline is specialized on it, in the order it holds them.
+    fn each_constant(&self, f: &mut dyn FnMut(ConstantValue));
 }
 
 impl PipelineKeyView for PipelineKey {
@@ -118,22 +116,24 @@ impl PipelineKeyView for PipelineKey {
     fn kernel_name(&self) -> &'static str {
         self.kernel_name
     }
-    fn constant_count(&self) -> usize {
-        self.constants.len()
-    }
-    fn constant(&self, i: usize) -> ConstantValue {
-        self.constants[i]
+    fn each_constant(&self, f: &mut dyn FnMut(ConstantValue)) {
+        self.constants.iter().copied().for_each(f);
     }
 }
 
 impl dyn PipelineKeyView + '_ {
-    fn constants(&self) -> impl Iterator<Item = ConstantValue> + '_ {
-        (0..self.constant_count()).map(|i| self.constant(i))
+    /// How many constants the set holds.
+    fn constant_count(&self) -> usize {
+        let mut n = 0;
+        self.each_constant(&mut |_| n += 1);
+        n
     }
 
     /// How many times `c` is in the set.
     fn count_of(&self, c: ConstantValue) -> usize {
-        self.constants().filter(|&d| d == c).count()
+        let mut n = 0;
+        self.each_constant(&mut |d| n += usize::from(d == c));
+        n
     }
 }
 
@@ -143,8 +143,9 @@ impl std::hash::Hash for dyn PipelineKeyView + '_ {
         use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
         self.library_name().hash(state);
         self.kernel_name().hash(state);
-        let set = self.constants().fold(0u64, |sum, c| {
-            sum.wrapping_add(BuildHasherDefault::<DefaultHasher>::default().hash_one(c))
+        let mut set = 0u64;
+        self.each_constant(&mut |c| {
+            set = set.wrapping_add(BuildHasherDefault::<DefaultHasher>::default().hash_one(c));
         });
         state.write_usize(self.constant_count());
         state.write_u64(set);
@@ -157,9 +158,11 @@ impl PartialEq for dyn PipelineKeyView + '_ {
         self.library_name() == other.library_name()
             && self.kernel_name() == other.kernel_name()
             && self.constant_count() == other.constant_count()
-            && self
-                .constants()
-                .all(|c| self.count_of(c) == other.count_of(c))
+            && {
+                let mut each = true;
+                self.each_constant(&mut |c| each &= self.count_of(c) == other.count_of(c));
+                each
+            }
     }
 }
 
@@ -170,7 +173,11 @@ impl std::fmt::Debug for dyn PipelineKeyView + '_ {
         f.debug_struct("PipelineKey")
             .field("library_name", &self.library_name())
             .field("kernel_name", &self.kernel_name())
-            .field("constants", &self.constants().collect::<Vec<_>>())
+            .field("constants", &{
+                let mut constants = Vec::new();
+                self.each_constant(&mut |c| constants.push(c));
+                constants
+            })
             .finish()
     }
 }
@@ -193,11 +200,8 @@ impl PipelineKeyView for CachedKey {
     fn kernel_name(&self) -> &'static str {
         self.kernel_name
     }
-    fn constant_count(&self) -> usize {
-        self.constants.len()
-    }
-    fn constant(&self, i: usize) -> ConstantValue {
-        self.constants[i]
+    fn each_constant(&self, f: &mut dyn FnMut(ConstantValue)) {
+        self.constants.iter().copied().for_each(f);
     }
 }
 

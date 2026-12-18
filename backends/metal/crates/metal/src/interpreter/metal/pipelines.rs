@@ -231,11 +231,8 @@ impl<L: crate::tape::lowered::SourceLayer> PipelineKeyView for CommandKey<'_, L>
     fn kernel_name(&self) -> &'static str {
         self.cmd.function
     }
-    fn constant_count(&self) -> usize {
-        self.cmd.constants.len()
-    }
-    fn constant(&self, i: usize) -> ConstantValue {
-        self.cmd.constants[i].resolve(self.variant)
+    fn each_constant(&self, f: &mut dyn FnMut(ConstantValue)) {
+        (self.cmd.constants.iter()).for_each(|c| f(c.resolve(self.variant)));
     }
 }
 
@@ -262,11 +259,8 @@ impl PipelineKeyView for GemmKey {
     fn kernel_name(&self) -> &'static str {
         self.kernel_name
     }
-    fn constant_count(&self) -> usize {
-        self.constants.len()
-    }
-    fn constant(&self, i: usize) -> ConstantValue {
-        self.constants[i]
+    fn each_constant(&self, f: &mut dyn FnMut(ConstantValue)) {
+        self.constants.iter().copied().for_each(f);
     }
 }
 
