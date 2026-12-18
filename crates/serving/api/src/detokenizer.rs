@@ -921,7 +921,7 @@ mod tests {
             deltas, "ab",
             "the holdback ends inside '—': the cut is before it"
         );
-        detok.text.append(|out| out.push_str("c"));
+        detok.text.append(|out| out.push('c'));
         deltas += &detok.get_next_output_text(false, true);
         assert_eq!(deltas, "ab", "still inside '—'");
         detok.text.append(|out| out.push_str("de"));
