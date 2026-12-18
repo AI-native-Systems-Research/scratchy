@@ -11,6 +11,7 @@
 use half::bf16;
 use objc2_metal::{MTLBuffer as _, MTLSize};
 use scratchy_target_metal::aot::baked_build;
+use scratchy_target_metal::argmax::ARGMAX_DEFAULT_TG_SIZE;
 use scratchy_target_metal::detect_device;
 use scratchy_target_metal::mtl4_dispatch::{
     Buffer, Mtl4DispatchBatch, read_slice, shared_slice, shared_zeroed,
@@ -19,10 +20,11 @@ use scratchy_target_metal::off_tape::VocabSuffix;
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
+use scratchy_target_metal::tape::ids::LogitsWidth;
 use scratchy_target_metal::tape::ids::{KDimI32, MDimI32, NDimI32};
 use scratchy_target_metal::tape::ids::{PackedBits, PackedGroupSize};
 use scratchy_target_metal::tape::kernel_constants::{
-    CodesLayout, PackedQmvConstants, PackedQmvWideConstants,
+    ArgmaxConstants, CodesLayout, PackedQmvConstants, PackedQmvWideConstants,
 };
 use scratchy_target_metal::tape::lowered::MetalDtype;
 use scratchy_target_metal::tape::quantized::{
@@ -152,7 +154,10 @@ fn a_pass_past_the_prefix_picks_what_the_whole_vocabulary_picks() {
             let argmax = build(&PipelineKey::new(
                 "argmax",
                 "argmax_bf16",
-                vec![ConstantValue::uint(0, V)],
+                ArgmaxConstants {
+                    vocab: LogitsWidth(V),
+                }
+                .into(),
             ));
             let one = |w: usize| MTLSize {
                 width: w,
@@ -166,7 +171,7 @@ fn a_pass_past_the_prefix_picks_what_the_whole_vocabulary_picks() {
                 &[],
                 &[],
                 one(m as usize),
-                one(1024),
+                one(ARGMAX_DEFAULT_TG_SIZE),
             );
             batch.commit(true);
             // The prefix's matvec, then the pass past it.

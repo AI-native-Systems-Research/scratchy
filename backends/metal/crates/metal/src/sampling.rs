@@ -34,13 +34,18 @@ pub type ComputePipelineState = Retained<ProtocolObject<dyn MTLComputePipelineSt
 pub type Device = Retained<ProtocolObject<dyn MTLDevice>>;
 type ArgumentTable = Retained<ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>>;
 
-/// Threads per threadgroup — MUST equal `SAMPLING_BLOCK_SIZE` in
-/// `shaders/sampling.metal` (the kernels stride the vocab axis by exactly this
-/// and size their `warp_buf` for `SAMPLING_BLOCK_SIZE / 32` warps).
+/// Threads per threadgroup: the kernels take it compiled in, as `SAMPLING_BLOCK_SIZE`
+/// (`SamplerConstants`, slot 2). They stride the vocab axis by exactly this and size their
+/// `warp_buf` for `SAMPLING_BLOCK_SIZE / WARP_SIZE` warps.
 pub const SAMPLER_TG_SIZE: usize = 256;
 
-/// Simdgroup width the block reductions assume — MUST equal `WARP_SIZE` in
-/// `shaders/sampling.metal`. The reductions derive `simdgroup = tid / 32`,
+/// The candidates a row's descent keeps at most, and the cap of a row whose `top_k` is 0: the
+/// kernels take it compiled in, as `MAX_CANDIDATES` (`SamplerConstants`, slot 3). A slice stages
+/// `4 * SAMPLER_MAX_CANDIDATES` words.
+pub const SAMPLER_MAX_CANDIDATES: usize = 1024;
+
+/// Simdgroup width the block reductions assume: the kernels take it compiled in, as `WARP_SIZE`
+/// (`SamplerConstants`, slot 4). The reductions derive `simdgroup = tid / 32`,
 /// `lane = tid % 32`, shuffle across 32 lanes, and size `warp_buf` for
 /// `SAMPLER_TG_SIZE / 32` slots. Every shipping Apple GPU is 32-wide, but the
 /// width is a device property (not a compile-time constant), so
@@ -317,9 +322,9 @@ pub fn gather_gpu_sample_params<'h>(
 #[cfg(feature = "sampler-telemetry")]
 const SAMPLER_TELEM_K: u32 = 8;
 
-/// `row_state` word count per row — MUST equal `ROW_STATE_LEN` in
-/// `shaders/sampling.metal`.
-const ROW_STATE_LEN: usize = 16;
+/// `row_state` word count per row: the kernels take it compiled in, as `ROW_STATE_LEN`
+/// (`SamplerConstants`, slot 5).
+pub const ROW_STATE_LEN: usize = 16;
 /// The `row_state` word holding a row's uniform draw.
 const UNIFORM_WORD: usize = 6;
 
@@ -454,14 +459,14 @@ impl SamplerArena {
         // `mk(n * vocab * 4, "scratch")` + penalty counts (the same) +
         // row_idx/reps/freqs/press (4·n) + out_ids + prompt_ids (2·n·h) +
         // row_state (16·n) + hist.
-        n * (2 * vocab as usize * 4 + 4 * 3 + 2 * h * 4 + 16 * 4 + DESCENT_HIST_LEN * 4)
+        n * (2 * vocab as usize * 4 + 4 * 3 + 2 * h * 4 + ROW_STATE_LEN * 4 + DESCENT_HIST_LEN * 4)
             // The sliced buffers scale with `sliced_max(nrows)` — the slice
             // target while rows are interior, `nrows` once they alone fill
             // the machine. Their per-row slope at small `n` is the slice
             // target; count it so a width near the slice boundary cannot
             // out-run the estimate. (partials 3 + counts 4 words + staging
             // 4 KiB, all × 4 B per slice.)
-            + (3 * 4 + 4 * 4 + 4 * 1024 * 4)
+            + (3 * 4 + 4 * 4 + 4 * SAMPLER_MAX_CANDIDATES * 4)
     }
 
     /// Allocate + bind everything the sampler pipeline needs, once. Sizes are
@@ -516,7 +521,7 @@ impl SamplerArena {
         let hist_buf = mk(n * DESCENT_HIST_LEN * 4, "hist");
         let penalty_counts_buf = mk(n * vocab as usize * 4, "penalty_counts");
         let counts_buf = mk(sliced_max * 4 * 4, "counts");
-        let staging_buf = mk(sliced_max * 4 * 1024 * 4, "staging");
+        let staging_buf = mk(sliced_max * 4 * SAMPLER_MAX_CANDIDATES * 4, "staging");
         let consts_buf = mk(4 * 4, "consts");
         #[cfg(feature = "sampler-telemetry")]
         let telem_k: u32 = SAMPLER_TELEM_K;
@@ -717,13 +722,13 @@ impl SamplerArena {
             s[4] = params.top_ps[r].to_bits();
             s[5] = params.min_ps[r].to_bits();
             s[UNIFORM_WORD] = params.uniforms[r].to_bits();
-            // cap = effective k; top_k == 0 → MAX_CANDIDATES (the shader's
+            // cap = effective k; top_k == 0 → SAMPLER_MAX_CANDIDATES (the shader's
             // `effective_k` fallback, computed host-side so the descent's
             // `pick` kernel never needs vocab).
             let k = if params.top_ks[r] > 0 {
                 (params.top_ks[r] as u32).min(self.vocab)
             } else {
-                1024u32.min(self.vocab)
+                (SAMPLER_MAX_CANDIDATES as u32).min(self.vocab)
             };
             s[8] = k;
         }
@@ -1125,7 +1130,7 @@ mod tests {
     // an out-of-support token, or a robust case that mismatches, fails.
     // =======================================================================
 
-    const MAX_CANDIDATES: usize = 1024;
+    const MAX_CANDIDATES: usize = SAMPLER_MAX_CANDIDATES;
 
     /// Deterministic SplitMix64 -> reproducible pseudo-random cases.
     struct Rng(u64);
