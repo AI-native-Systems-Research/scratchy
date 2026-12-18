@@ -682,35 +682,10 @@ pub struct MetalWorkerPool<W: CanonicalParams + BakedBuckets> {
     hosting: Arc<HostArena>,
     /// What the pool is to the arena it runs in ([`Self::role`]).
     role: ArenaRole,
-    /// Which diagnostic printouts its forwards make, read once when the pool is built.
-    diagnostics: PoolDiagnostics,
     /// The kernel copying what a command buffer's head writes from a region ([`Staged`]).
     select: crate::off_tape::OffTapePipeline<{ crate::kernel_bindings::SELECT_ROWS }>,
     /// The most one of its deferred steps stages: each ring slot region's room.
     deferred: StagingBound,
-}
-
-/// The diagnostic printouts a pool's forwards make, read from the environment once, when the pool
-/// is built ([`MetalWorkerPool::new`]): a step reads these, never the environment.
-#[derive(Clone, Copy)]
-struct PoolDiagnostics {
-    /// `SCRATCHY_METAL_TRACE`: each forward's dispatch count and timings, and its runtime inputs.
-    trace: bool,
-    /// `VLLM_DUMP_ARENA`: each arena slot's non-zero byte count after a forward.
-    dump_arena: bool,
-    /// `VLLM_DUMP_ARENA_BF16`: each arena slot's first 16 values, as bf16, after a forward.
-    dump_arena_bf16: bool,
-}
-
-impl PoolDiagnostics {
-    fn from_env() -> Self {
-        let set = |name: &str| std::env::var_os(name).is_some();
-        Self {
-            trace: set("SCRATCHY_METAL_TRACE"),
-            dump_arena: set("VLLM_DUMP_ARENA"),
-            dump_arena_bf16: set("VLLM_DUMP_ARENA_BF16"),
-        }
-    }
 }
 
 /// Pool-owned MTL4 surface, built once ([`MetalWorkerPool::ensure_mtl4`]): its queue, holding the
@@ -797,7 +772,7 @@ struct Committed {
     commit: std::time::Duration,
 }
 
-/// Where one [`MetalWorkerPool::submit`] spent its time, for `SCRATCHY_METAL_TRACE`.
+/// Where one [`MetalWorkerPool::submit`] spent its time, printed by the `metal-trace` feature.
 struct Submitted {
     encode: std::time::Duration,
     commit: std::time::Duration,
@@ -1222,7 +1197,6 @@ impl<W: CanonicalParams + BakedBuckets> MetalWorkerPool<W> {
             cv: Condvar::new(),
             hosting: Arc::default(),
             role: share.role(),
-            diagnostics: PoolDiagnostics::from_env(),
             select,
             deferred,
         };
@@ -1582,11 +1556,11 @@ impl<W: CanonicalParams + BakedBuckets<Sets = RingSets>> MetalWorkerPool<W> {
             while start < total {
                 let end = (start + k).min(total);
                 let range = start..end;
-                let (taken, diagnostics) = (&mut *pooled, &self.diagnostics);
+                let taken = &mut *pooled;
                 let (read, _) = self.submit(
                     move |ix, staged| match set {
                         Some(set) => Ok(Written::Before(set, &*taken)),
-                        None => write_step(taken, ix, staged, inputs, diagnostics),
+                        None => write_step(taken, ix, staged, inputs),
                     },
                     |enc, read, _, pooled| {
                         (pooled.worker)
@@ -1600,12 +1574,11 @@ impl<W: CanonicalParams + BakedBuckets<Sets = RingSets>> MetalWorkerPool<W> {
             }
             return Ok(());
         }
-        let diagnostics = &self.diagnostics;
         let taken = &mut *pooled;
         let write = move |ix, staged: &mut Staged<'_>| {
             // The worker moves in: a forward's inputs are written once.
             let taken = taken;
-            write_step(taken, ix, staged, inputs, diagnostics)
+            write_step(taken, ix, staged, inputs)
         };
         let encode = |enc: &::objc2::runtime::ProtocolObject<
             dyn ::objc2_metal::MTL4ComputeCommandEncoder,
@@ -1631,12 +1604,13 @@ impl<W: CanonicalParams + BakedBuckets<Sets = RingSets>> MetalWorkerPool<W> {
             deferral.committed(committed.in_flight);
             return Ok(());
         }
-        let ((), took) = self.submit(write, encode)?;
-        if self.diagnostics.trace {
+        let ((), _took) = self.submit(write, encode)?;
+        #[cfg(feature = "metal-trace")]
+        {
             let dispatches = pooled.worker.count_dispatches(bucket);
             let (m, num_tokens) = (bucket.row().bucket_m, bucket.tokens());
             eprintln!(
-                "[forward bucket_m={m} num_tokens={num_tokens} mtl4 dispatches={dispatches}] {took}"
+                "[forward bucket_m={m} num_tokens={num_tokens} mtl4 dispatches={dispatches}] {_took}"
             );
         }
         Ok(())
@@ -1826,16 +1800,15 @@ impl<W: CanonicalParams + BakedBuckets<Sets = RingSets>> MetalWorkerPool<W> {
         self.attach_residency();
 
         let mut guard = self.checkout()?;
-        let (pooled, diagnostics) = (&mut *guard, &self.diagnostics);
+        let pooled = &mut *guard;
         // Caller's body encodes the entire chain onto the encoder, reading the set iter 0's inputs
         // were written into.
-        let (body_result, took) = self.submit(
-            move |ix, staged| write_step(pooled, ix, staged, inputs, diagnostics),
+        let (body_result, _took) = self.submit(
+            move |ix, staged| write_step(pooled, ix, staged, inputs),
             |enc, set, _, pooled| body(&pooled.worker, &pooled.runtime, set, enc),
         )?;
-        if self.diagnostics.trace {
-            eprintln!("[chain encoder mtl4] {took}");
-        }
+        #[cfg(feature = "metal-trace")]
+        eprintln!("[chain encoder mtl4] {_took}");
         Ok(body_result)
     }
 
@@ -1927,7 +1900,8 @@ impl<W: CanonicalParams + BakedBuckets<Sets = RingSets>> MetalWorkerPool<W> {
 
         // DIAGNOSTIC: dump non-zero counts for each arena slot. Tells
         // us where in the chain values transition from real to zero.
-        if self.diagnostics.dump_arena {
+        #[cfg(feature = "metal-dump-arena")]
+        {
             for (slot, buf) in guard.worker.arena.iter().enumerate() {
                 let len_bytes = buf.length();
                 let ptr = crate::sparse_arena::host_ptr(buf);
@@ -1950,7 +1924,8 @@ impl<W: CanonicalParams + BakedBuckets<Sets = RingSets>> MetalWorkerPool<W> {
         // DIAGNOSTIC: dump first/last 4 bf16 values of every arena
         // slot. Used to bisect where forward N's outputs diverge from
         // forward N+1's across runs. Reads bytes directly as bf16.
-        if self.diagnostics.dump_arena_bf16 {
+        #[cfg(feature = "metal-dump-arena-bf16")]
+        {
             fn bf16_bits_to_f32(bits: u16) -> f32 {
                 f32::from_bits((bits as u32) << 16)
             }
@@ -2074,7 +2049,7 @@ impl<W: CanonicalParams + BakedBuckets<Sets = OntoSets>> MetalWorkerPool<W> {
         };
         device.clear();
         let set = SetIx::ONTO;
-        write_inputs(worker, runtime, set, &mut staged, inputs, &self.diagnostics)?;
+        write_inputs(worker, runtime, set, &mut staged, inputs)?;
         device.staged = staged.flush();
         // Then, over what the host wrote, what earlier forwards wrote on the device.
         device_copies(runtime, set, inputs, &mut staged);
@@ -2099,7 +2074,8 @@ impl<W: CanonicalParams + BakedBuckets<Sets = OntoSets>> MetalWorkerPool<W> {
                 set,
             )
             .map_err(ForwardError::Worker)?;
-        if self.diagnostics.trace {
+        #[cfg(feature = "metal-trace")]
+        {
             let dispatches = worker.count_dispatches(&bucket);
             eprintln!(
                 "[forward-onto bucket_m={} num_tokens={} mtl4 dispatches={dispatches}]",
@@ -2465,7 +2441,6 @@ fn write_step<'w, W: CanonicalParams + BakedBuckets<Sets = RingSets>>(
     set: SetIx<RingSets>,
     staged: &mut Staged<'_>,
     inputs: &ForwardInputs<'_>,
-    diagnostics: &PoolDiagnostics,
 ) -> Result<Written<'w, PooledWorker<W>>, ForwardError> {
     {
         let PooledWorker {
@@ -2479,7 +2454,7 @@ fn write_step<'w, W: CanonicalParams + BakedBuckets<Sets = RingSets>>(
             params.write(staged);
             device.staged = staged.flush();
         }
-        write_inputs(worker, runtime, set, &mut InPlace(()), inputs, diagnostics)?;
+        write_inputs(worker, runtime, set, &mut InPlace(()), inputs)?;
         // Each in a dispatch of its own, behind the one before (a selection may land a uniform
         // over the sampler inputs', or a token over a device input's): the bytes earlier forwards
         // wrote on the device, then the selections.
@@ -2570,7 +2545,6 @@ fn write_inputs<W: CanonicalParams + BakedBuckets>(
     set: SetIx<W::Sets>,
     sink: &mut impl Sink,
     inputs: &ForwardInputs<'_>,
-    diagnostics: &PoolDiagnostics,
 ) -> Result<(), ForwardError> {
     use std::sync::atomic::Ordering::Relaxed;
     let RuntimeBindings {
@@ -2585,7 +2559,7 @@ fn write_inputs<W: CanonicalParams + BakedBuckets>(
         .attention()
         .map(|a| (a.base().page().get(), a.global().page().get()));
     let smallest = pages.map_or(1, |(base, global)| base.min(global));
-    write_runtime_inputs(set, int8.as_ref(), inputs, smallest, diagnostics, sink)?;
+    write_runtime_inputs(set, int8.as_ref(), inputs, smallest, sink)?;
     if let Some(d) = inputs.draft {
         write_draft_inputs(draft, d, sink)?;
     }
@@ -2770,7 +2744,6 @@ fn write_runtime_inputs(
     inputs: &ForwardInputs<'_>,
     // The smallest page any KV-cache group's blocks hold, in tokens.
     page: u32,
-    diagnostics: &PoolDiagnostics,
     sink: &mut impl Sink,
 ) -> Result<(), ForwardError> {
     // A vision tower has no tokens: its ids and positions are empty, so past nothing, zero.
@@ -2811,7 +2784,8 @@ fn write_runtime_inputs(
     // fully-masked rows → NaN/crash. Label 0 = attends-all = mask inert.
     let spans = inputs.span_ids.unwrap_or(&[]);
     write_input("span_ids", &mut set.span_ids, bytes_of(spans), sink)?;
-    if diagnostics.trace {
+    #[cfg(feature = "metal-trace")]
+    {
         if let Some(s) = tokens.map(|t| t.block_table()) {
             eprintln!(
                 "[runtime] block_table[0][0..min(8,len)] = {:?} (len={})",
@@ -3145,9 +3119,8 @@ mod tests {
         pooled: &mut PooledWorker<TestWeights>,
         inputs: &ForwardInputs<'_>,
     ) -> SetIx<RingSets> {
-        let diagnostics = &pool.diagnostics;
         let (set, committed) = (pool.commit(
-            move |ix, staged| write_step(pooled, ix, staged, inputs, diagnostics),
+            move |ix, staged| write_step(pooled, ix, staged, inputs),
             |_, set, _, _| Ok(set),
         ))
         .expect("commits");

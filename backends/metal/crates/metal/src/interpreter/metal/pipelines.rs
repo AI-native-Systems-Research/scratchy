@@ -1973,7 +1973,7 @@ mod tests {
         }
 
         // Position 36 — what the runtime feeds at decode-1 after a
-        // 36-token prefill (matches the SCRATCHY_METAL_TRACE log on
+        // 36-token prefill (matches the `metal-trace` log on
         // the "Hi" prompt). Slot 36 = block 2, offset 4.
         let positions = vec![36u32];
         let slot_mapping = vec![(2u32) * (block_size as u32) + 4u32];

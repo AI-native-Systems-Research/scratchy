@@ -16,6 +16,13 @@ sampler-telemetry = ["scratchy-core-common/sampler-telemetry"]
 # compiles the image-decode crates. Forwarded from `scr`'s `multimodal`
 # feature via scratchy-serving-api -> scratchy-serving-worker.
 vision = ["scratchy-forward-compiler/vision", "dep:scratchy-vision"]
+# Diagnostic printouts of a pool's forwards, compiled in only when named: each forward's
+# dispatch count and timings and its runtime inputs (`metal-trace`); each arena slot's non-zero
+# byte count after a forward (`metal-dump-arena`); each arena slot's first 16 values, as bf16
+# (`metal-dump-arena-bf16`).
+metal-trace = []
+metal-dump-arena = []
+metal-dump-arena-bf16 = []
 
 [dependencies]
 scratchy-tensors = { workspace = true }

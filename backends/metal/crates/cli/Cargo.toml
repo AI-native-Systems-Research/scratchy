@@ -44,6 +44,10 @@ guided-decoding = ["scratchy-cli/guided-decoding", "scratchy-target-metal-worker
 # The image-decode stack, and the vision towers' runtime the metal worker and its models crate
 # compile under it.
 multimodal = ["scratchy-cli/multimodal", "scratchy-target-metal-worker/vision"]
+# The metal target's diagnostic printouts of each forward, compiled in only when named.
+metal-trace = ["scratchy-target-metal-worker/metal-trace"]
+metal-dump-arena = ["scratchy-target-metal-worker/metal-dump-arena"]
+metal-dump-arena-bf16 = ["scratchy-target-metal-worker/metal-dump-arena-bf16"]
 tls = ["scratchy-cli/tls"]
 metrics = ["scratchy-cli/metrics"]
 tool-spans = ["scratchy-cli/tool-spans"]
