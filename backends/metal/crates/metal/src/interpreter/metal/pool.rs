@@ -17,6 +17,7 @@
 //! side is sync (one forward per checked-out worker), so async
 //! primitives buy nothing.
 
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::interpreter::metal::__re::{Buffer, Device, MTLBuffer};
@@ -659,7 +660,7 @@ pub struct MetalWorkerPool<W: CanonicalParams + BakedBuckets> {
     /// allocates every activation in full.
     sparse_plan: Option<SparsePlan>,
     runtime_factory: RuntimeFactory<W::Sets>,
-    max_workers: usize,
+    max_workers: NonZeroUsize,
     /// The most rows a decode or verify step brings: a worker's MoE scratch holds the decode split's
     /// partials for at most these ([`LoweredMetalTape::scratch_bytes`]).
     decode_rows: Option<DecodeRows>,
@@ -1141,7 +1142,7 @@ impl<W: CanonicalParams + BakedBuckets> MetalWorkerPool<W> {
         block_table_stride: MaxBlocksPerSeq,
         arena_layout: ArenaLayout,
         runtime_factory: RuntimeFactory<W::Sets>,
-        max_workers: usize,
+        max_workers: NonZeroUsize,
         decode_rows: Option<DecodeRows>,
         share: ArenaShare,
         ranks: ArenaRanks,
@@ -1151,7 +1152,6 @@ impl<W: CanonicalParams + BakedBuckets> MetalWorkerPool<W> {
         // The most one of its deferred steps stages: each ring slot region's room.
         deferred: StagingBound,
     ) -> Result<Self, WorkerError> {
-        assert!(max_workers >= 1, "max_workers must be >= 1");
         let bucket_tapes: Arc<[PlayedTape]> = buckets.iter().map(|&(_, tape)| tape).collect();
         let bucket_specs: Arc<[&'static MetalBucketSpec]> =
             buckets.iter().map(|&(spec, _)| spec).collect();
@@ -1186,7 +1186,7 @@ impl<W: CanonicalParams + BakedBuckets> MetalWorkerPool<W> {
             residency_attached: std::sync::atomic::AtomicBool::new(false),
             mtl4: Mutex::new(None),
             inner: Mutex::new(PoolInner {
-                available: Vec::with_capacity(max_workers),
+                available: Vec::with_capacity(max_workers.get()),
                 total_created: 0,
             }),
             cv: Condvar::new(),
@@ -1232,7 +1232,7 @@ impl<W: CanonicalParams + BakedBuckets> MetalWorkerPool<W> {
         // The model's buckets and arena ranks, one model's both.
         rungs: &MetalRungs,
         runtime_factory: RuntimeFactory<W::Sets>,
-        max_workers: usize,
+        max_workers: NonZeroUsize,
         max_bucket_m: Option<u32>,
         // Runtime per-sequence block-table capacity
         // (`KvCachePool::max_blocks_per_seq`), a KV cap rung itself (see
@@ -1310,7 +1310,7 @@ impl<W: CanonicalParams + BakedBuckets> MetalWorkerPool<W> {
     }
 
     pub fn max_workers(&self) -> usize {
-        self.max_workers
+        self.max_workers.get()
     }
 
     /// The Metal device the pool's workers were allocated on. Callers
@@ -1358,7 +1358,7 @@ impl<W: CanonicalParams + BakedBuckets> MetalWorkerPool<W> {
             if let Some(pooled) = inner.available.pop() {
                 return Ok(pooled);
             }
-            if inner.total_created < self.max_workers {
+            if inner.total_created < self.max_workers.get() {
                 inner.total_created += 1;
                 drop(inner);
                 match self.spawn_worker(&ArenaShare::Own, &ArenaRanks::NONE) {
@@ -1393,7 +1393,7 @@ impl<W: CanonicalParams + BakedBuckets> MetalWorkerPool<W> {
                 inner: Some(pooled),
             }));
         }
-        if inner.total_created < self.max_workers {
+        if inner.total_created < self.max_workers.get() {
             inner.total_created += 1;
             drop(inner);
             match self.spawn_worker(&ArenaShare::Own, &ArenaRanks::NONE) {
@@ -3277,7 +3277,7 @@ mod tests {
             MaxBlocksPerSeq(128),
             arena_layout,
             runtime_factory,
-            max,
+            NonZeroUsize::new(max).expect("a worker"),
             None,
             ArenaShare::Own,
             ArenaRanks::NONE,
@@ -3532,7 +3532,7 @@ mod tests {
             MaxBlocksPerSeq(128),
             arena_layout,
             runtime_factory,
-            max_workers,
+            NonZeroUsize::new(max_workers).expect("a worker"),
             None,
             ArenaShare::Own,
             ArenaRanks::NONE,
@@ -5136,7 +5136,7 @@ mod tests {
             allocator,
             test_rungs(bucket_specs, ArenaRanks::NONE),
             runtime_factory,
-            max_workers,
+            NonZeroUsize::new(max_workers).expect("a worker"),
             None,
             128, // block_cap (test default — matches the legacy MAX_BLOCKS_PER_SEQ)
             KvAddressing::Direct,
@@ -5173,7 +5173,7 @@ mod tests {
             allocator,
             test_rungs(&[], ArenaRanks::NONE),
             runtime_factory,
-            1,
+            NonZeroUsize::MIN,
             None,
             128, // block_cap (unused — NoBuckets fires first)
             KvAddressing::Direct,
@@ -5422,7 +5422,7 @@ mod tests {
                 allocator.clone(),
                 rungs,
                 factory,
-                1,
+                NonZeroUsize::MIN,
                 None,
                 128,
                 KvAddressing::Direct,
