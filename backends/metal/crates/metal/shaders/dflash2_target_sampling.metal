@@ -39,14 +39,15 @@ SCRATCHY_CONSTANT(uint, TSAMPLE_ROWS, 1);
 
 constant constexpr uint kProposals = TSAMPLE_ROWS - 1;
 // SPLASH_TARGET_SAMPLING_SHARDS, SPLASH_TARGET_VOCABULARY_THREADS, SPLASH_TARGET_VOCABULARY_GROUPS,
-// SPLASH_TARGET_VOCABULARY_RANGES, SPLASH_DRAFT_CANDIDATES (runtime/metal/abi/ExecutionGeometry.h).
-constant constexpr uint kShards = 16;
-constant constexpr uint kVocabularyThreads = 1024;
+// SPLASH_TARGET_VOCABULARY_RANGES, SPLASH_DRAFT_CANDIDATES (runtime/metal/abi/ExecutionGeometry.h):
+// slots 2-5, `dflash2::{TARGET_SAMPLING_SHARDS, VOCABULARY_THREADS, VOCABULARY_GROUPS, CANDIDATES}`.
+SCRATCHY_CONSTANT(uint, kShards, 2);
+SCRATCHY_CONSTANT(uint, kVocabularyThreads, 3);
 constant constexpr uint kVocabularySimdgroups = kVocabularyThreads / 32;
-constant constexpr uint kVocabularyGroups = 8;
+SCRATCHY_CONSTANT(uint, kVocabularyGroups, 4);
 constant constexpr uint kVocabularyRanges = kVocabularyGroups * (kVocabularyThreads / 32);
 static_assert(kVocabularyRanges <= kVocabularyThreads, "a group holds one draw range per thread");
-constant constexpr uint kDraftCandidates = 16;
+SCRATCHY_CONSTANT(uint, kDraftCandidates, 5);
 // Pivots per pass: each pass splits a bracket sixteen ways. In logit order kKeyPivots of them
 // split its keys evenly and the others follow the logits' scale (place_pivots).
 constant constexpr uint kPivots = 15;
