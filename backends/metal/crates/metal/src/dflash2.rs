@@ -588,15 +588,13 @@ impl CycleLayout {
         let words = Self::candidates_of(self.rows);
         let mut count = 0;
         for (from, from_at, to_at) in copies {
-            for op in SelectOp::copies(&DeviceSpan::new(from, from_at, words), buffer, to_at) {
+            for op in SelectOp::copies(&DeviceSpan::new(from, from_at.into(), words), buffer, to_at)
+            {
                 ops[count] = op;
                 count += 1;
             }
         }
-        CycleCopies {
-            at: section,
-            count,
-        }
+        CycleCopies { at: section, count }
     }
 
     /// The acceptance's bindings in a buffer at `base`, the target's tokens (one a sampled row) at

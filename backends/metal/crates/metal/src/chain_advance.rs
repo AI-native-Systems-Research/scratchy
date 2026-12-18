@@ -99,15 +99,18 @@ pub struct ChainScratch {
 }
 
 impl ChainScratch {
-    /// The scratch in `slot`, replaced by one with room for `out_bytes` of argmax if it has less
-    /// (and the residency set committed with the new buffers in it).
+    /// The scratch in `slot`, replaced by one with room for the argmax of `steps` steps of `rows`
+    /// rows (a `u32` each) if it has less (and the residency set committed with the new buffers in
+    /// it).
     pub fn reserve<'a>(
         slot: &'a mut Option<Self>,
         device: &Device,
         residency: &crate::residency::MetalResidencySet,
-        out_bytes: usize,
+        steps: std::num::NonZeroUsize,
+        rows: crate::tape::ids::NumTokens,
     ) -> &'a Self {
         use objc2_metal::MTLBuffer as _;
+        let out_bytes = steps.get() * rows.get() as usize * size_of::<u32>();
         if slot.as_ref().is_some_and(|s| s.out.length() < out_bytes) {
             *slot = None;
         }

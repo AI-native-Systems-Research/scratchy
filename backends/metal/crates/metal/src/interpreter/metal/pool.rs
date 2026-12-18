@@ -355,7 +355,7 @@ impl<K: SetRole> Eq for SetIx<K> {}
 
 impl<K: SetRole> SetIx<K> {
     /// The set's index among a worker's sets: less than its role's [`SetRole::COUNT`].
-    pub fn get(self) -> usize {
+    pub(crate) fn get(self) -> usize {
         self.0
     }
 }
@@ -448,15 +448,15 @@ type OntoRegions = PerSet<RingSets, Region>;
 /// The bytes a pool's commit ring stages through, priced by the memory budget beside its step input
 /// sets before the pool exists: a region a ring slot, each the most one of its deferred steps
 /// stages (`deferred`), as the pool holds them.
-pub fn ring_staging_bytes(deferred: StagingBound) -> u64 {
-    (CommitRing::COUNT * deferred.bytes()) as u64
+pub fn ring_staging_bytes(deferred: StagingBound) -> super::runtime::HeldBytes {
+    super::runtime::HeldBytes::of((CommitRing::COUNT * deferred.bytes()) as u64)
 }
 
 /// The bytes a worker's forwards played onto another's command buffers stage through, priced as
 /// [`ring_staging_bytes`]: a region a ring slot of that pool, each the most the forwards it plays
 /// onto one command buffer stage (`onto`), as the worker holds them.
-pub fn onto_staging_bytes(onto: StagingBound) -> u64 {
-    (OntoRegions::COUNT * onto.bytes()) as u64
+pub fn onto_staging_bytes(onto: StagingBound) -> super::runtime::HeldBytes {
+    super::runtime::HeldBytes::of((OntoRegions::COUNT * onto.bytes()) as u64)
 }
 
 /// What a commit's `write` leaves its `encode` ([`MetalWorkerPool::commit`]): the set the forward
@@ -522,7 +522,7 @@ impl Put for Staged<'_> {
         let out = self.region.bytes(from, 4 * words);
         out[len..].fill(byte);
         fill(&mut out[..len]);
-        let dst = DeviceSpan::new(to, at, Words::new(words));
+        let dst = DeviceSpan::new(to, at.into(), Words::new(words));
         self.ops.push(SelectOp::copy(from, &dst));
     }
 }
@@ -538,7 +538,7 @@ impl Sink for Staged<'_> {
         }
         let at = self.region.staging.pad();
         self.region.bytes(at, 4).fill(byte);
-        let dst = DeviceSpan::new(to, start, Words::new((end - start) / 4));
+        let dst = DeviceSpan::new(to, start.into(), Words::new((end - start) / 4));
         self.ops.push(SelectOp::fill(at, &dst));
     }
 }
@@ -825,14 +825,44 @@ unsafe impl<W: CanonicalParams + BakedBuckets + Send + Sync> Send for MetalWorke
 unsafe impl<W: CanonicalParams + BakedBuckets + Send + Sync> Sync for MetalWorkerPool<W> {}
 
 struct PoolInner<W: CanonicalParams + BakedBuckets> {
-    /// Workers ready to be handed out. `pop()` order is FIFO-ish
-    /// (vec semantics: LIFO), which is fine — pool callers don't
-    /// care about ordering. Its room is `max_workers`, taken when the pool is built: a checkin
-    /// never grows it.
-    available: Vec<Spawned<W>>,
+    /// Workers ready to be handed out, last in first out — pool callers don't care about
+    /// ordering. Its room is `max_workers`, taken when the pool is built ([`Shelf`]).
+    available: Shelf<Spawned<W>>,
     /// Total workers ever created. `in_use = total_created - available.len()`.
     /// Capped at `max_workers`.
     total_created: usize,
+}
+
+/// A stack of room taken once, which no push grows: a push past its room is a slice-index panic,
+/// as any write past a slice's end. A pool's waiting workers ([`PoolInner::available`]): it
+/// spawns at most its room's, so a checkin never allocates.
+struct Shelf<T> {
+    slots: Box<[Option<T>]>,
+    len: usize,
+}
+
+impl<T> Shelf<T> {
+    /// Empty, with room for `room`.
+    fn with_room(room: usize) -> Self {
+        Self {
+            slots: (0..room).map(|_| None).collect(),
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, value: T) {
+        self.slots[self.len] = Some(value);
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        self.len = self.len.checked_sub(1)?;
+        self.slots[self.len].take()
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
 }
 
 /// Probe MTL4 availability once at pool construction. Logs the
@@ -1186,7 +1216,7 @@ impl<W: CanonicalParams + BakedBuckets> MetalWorkerPool<W> {
             residency_attached: std::sync::atomic::AtomicBool::new(false),
             mtl4: Mutex::new(None),
             inner: Mutex::new(PoolInner {
-                available: Vec::with_capacity(max_workers.get()),
+                available: Shelf::with_room(max_workers.get()),
                 total_created: 0,
             }),
             cv: Condvar::new(),
@@ -2151,8 +2181,6 @@ impl<W: CanonicalParams + BakedBuckets> MetalWorkerPool<W> {
 
     fn checkin(&self, pooled: Spawned<W>) {
         let mut inner = self.inner.lock().unwrap();
-        // At most `max_workers` were ever spawned, the room `available` was built with.
-        debug_assert!(inner.available.len() < inner.available.capacity());
         inner.available.push(pooled);
         // Wake exactly one waiter — at most one of them can claim
         // this worker, the others stay blocked.
@@ -2264,7 +2292,7 @@ impl Onto<'_> {
         OntoOutputs {
             hidden: &arena[self.row.backbone_slot as usize],
             logits: &arena[self.row.terminal_slot as usize],
-            vocab: self.pool.vocab(),
+            vocab: crate::tape::ids::LogitsWidth(self.pool.vocab()),
             draft_selection: runtime.draft.as_ref().map(|d| &d.persistent).map(|d| {
                 DraftSelection {
                     tokens: d.output(O::Tokens),
@@ -2954,8 +2982,8 @@ mod tests {
     };
     use crate::interpreter::metal::runtime::RING_SLOTS;
     use crate::interpreter::metal::{
-        DraftBindings, DraftRuntimeBuffers, ForwardRows, InputSetLayout, InputSets, InputTables,
-        KvSlots, OntoPlays, Positions, StepTokens,
+        DraftBindings, DraftRuntimeBuffers, DrafterInputs, ForwardRows, InputSetLayout, InputSets,
+        InputTables, KvSlots, OntoPlays, Positions, StepTokens,
     };
     use crate::tape::ids::{LayerId, SourceIx};
     use scratchy_layers::RmsNorm;
@@ -4081,12 +4109,12 @@ mod tests {
             deferral.selections.table(
                 |words| words.copy_from_slice(&[60, 61, 70, 71, 80, 81]),
                 crate::select_rows::Pick {
-                    stride: 2,
-                    len: 2,
-                    selector: crate::select_rows::DeviceSpan::word(&picked, 0),
-                    variants: 3,
+                    stride: 2.into(),
+                    len: 2.into(),
+                    selector: crate::select_rows::DeviceSpan::word(&picked, 0.into()),
+                    variants: 3.into(),
                     to: crate::select_rows::SelectInto::Input(DeviceInputInto::InputIds),
-                    at: size_of::<u32>(),
+                    at: size_of::<u32>().into(),
                 },
             );
             {
@@ -4192,12 +4220,12 @@ mod tests {
         deferral.selections.table(
             |words| words.copy_from_slice(&[60, 61, 70, 71, 80, 81]),
             crate::select_rows::Pick {
-                stride: 2,
-                len: 2,
-                selector: crate::select_rows::DeviceSpan::word(&picked, 0),
-                variants: 3,
+                stride: 2.into(),
+                len: 2.into(),
+                selector: crate::select_rows::DeviceSpan::word(&picked, 0.into()),
+                variants: 3.into(),
                 to: crate::select_rows::SelectInto::Input(DeviceInputInto::InputIds),
-                at: size_of::<u32>(),
+                at: size_of::<u32>().into(),
             },
         );
         let inputs = ForwardInputs {
@@ -4588,13 +4616,13 @@ mod tests {
         d: &Device,
         layout: InputSetLayout,
         tables: InputTables,
-        drafter: bool,
+        drafter: DrafterInputs,
         onto: StagingBound,
     ) -> RuntimeBindings<OntoSets> {
         let mut alloc = |n| alloc(d, n);
         let mut runtime = RuntimeBindings::placeholder(&mut alloc, 1, 16, onto);
         runtime.sets = InputSets::new(|_| layout.set(tables, &mut alloc));
-        runtime.draft = drafter.then(|| DraftBindings {
+        runtime.draft = (drafter == DrafterInputs::Held).then(|| DraftBindings {
             persistent: DraftRuntimeBuffers {
                 ring_keys: Vec::new(),
                 ring_values: Vec::new(),
@@ -4682,14 +4710,14 @@ mod tests {
             .chain(std::iter::repeat_n(SEQS, commits as usize - 1))
             .collect();
         block.push(SEQS * (DRAFTS as u64 + 1));
-        let schedules: [(OntoPlays, Vec<u64>, bool); 2] = [
+        let schedules: [(OntoPlays, Vec<u64>, DrafterInputs); 2] = [
             (
                 OntoPlays::Chained {
                     drafts: DRAFTS,
                     whole_inputs: WHOLE,
                 },
                 chained,
-                false,
+                DrafterInputs::None,
             ),
             (
                 OntoPlays::Block {
@@ -4698,7 +4726,7 @@ mod tests {
                     whole_inputs: WHOLE,
                 },
                 block,
-                true,
+                DrafterInputs::Held,
             ),
         ];
         for (plays, schedule, drafter) in schedules {
@@ -4709,7 +4737,7 @@ mod tests {
             let table = vec![0u32; (SEQS * tables.stride) as usize];
             let ring_slots = [0u32; SEQS as usize];
             let lane_params = [crate::dflash2::DraftLaneParams::default(); SEQS as usize];
-            let draft = drafter.then_some(DraftInputs {
+            let draft = (drafter == DrafterInputs::Held).then_some(DraftInputs {
                 ring_slots: &ring_slots,
                 lane_params: &lane_params,
                 cycle: false,
@@ -5108,7 +5136,7 @@ mod tests {
         unsafe fn with_forward_inputs<R>(
             _: TokenStride,
             _: &ForwardCtx<'_>,
-            _: u64,
+            _: crate::tape::ids::NumTokens,
             _: impl FnOnce(&ForwardInputs<'_>) -> R,
         ) -> R {
             unreachable!("no pool test builds a model's forward context")

@@ -568,7 +568,7 @@ mod imp {
             let scratchy_target_metal::Forwards::Ring(forwards) = model.forwards() else {
                 panic!("{}: a head runs only beside its target", case.stem);
             };
-            let out = unsafe { forwards.forward(ctx_h, dev_h, len as u64) };
+            let out = unsafe { forwards.forward(ctx_h, dev_h, scratchy_target_metal::tape::ids::NumTokens(len as u32)) };
 
             // ── readback: logits bf16 [1, vocab], the one sampled row: the LAST token's ──
             let t = out.as_gpu_tensor();

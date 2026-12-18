@@ -454,54 +454,70 @@ impl Staging {
 pub struct StagingBound(usize);
 
 impl StagingBound {
+    /// One flush: its ops' room's alignment.
+    pub const FLUSH: Self = Self::flushes(1);
+
     /// `count` writes of `bytes` in all, each its op: each's whole words and its room's alignment.
-    pub const fn writes(count: usize, bytes: usize) -> Self {
+    pub(crate) const fn writes(count: usize, bytes: usize) -> Self {
         Self(bytes + count * (Staging::WORD - 1 + Staging::ALIGN - 1 + Staging::OP))
     }
 
     /// `count` paddings, each its word and its op.
-    pub const fn pads(count: usize) -> Self {
+    pub(crate) const fn pads(count: usize) -> Self {
         Self(count * (Staging::WORD + Staging::ALIGN - 1 + Staging::OP))
     }
 
     /// `count` selections' tables of `bytes` in all, each its op.
-    pub const fn tables(count: usize, bytes: usize) -> Self {
+    pub(crate) const fn tables(count: usize, bytes: usize) -> Self {
         Self(bytes + count * (Staging::ALIGN - 1 + Staging::OP))
     }
 
     /// `count` selections copying from the device, each its op and no room of its own.
-    pub const fn selections(count: usize) -> Self {
+    pub(crate) const fn selections(count: usize) -> Self {
         Self(count * Staging::OP)
     }
 
     /// `copies` copies of what earlier forwards wrote on the device, of `words` in all: each one's
     /// ops ([`crate::select_rows::CHUNK_WORDS`] words an op, its last a part) and no room of their
     /// own.
-    pub const fn device(copies: usize, words: usize) -> Self {
+    pub(crate) const fn device_counts(copies: usize, words: usize) -> Self {
         Self((copies + words / crate::select_rows::CHUNK_WORDS) * Staging::OP)
     }
 
-    /// One flush's staging of selections: `tables` (each one's bytes) and `device` copying from
+    /// Copies of what earlier forwards wrote on the device, `copies` (each one's words), as
+    /// [`Self::device_counts`].
+    pub fn device(copies: impl IntoIterator<Item = crate::select_rows::Words>) -> Self {
+        let (mut count, mut words) = (0, 0);
+        for len in copies {
+            count += 1;
+            words += len.get();
+        }
+        Self::device_counts(count, words)
+    }
+
+    /// One flush's staging of selections: `tables` (each one's words) and `DEVICE` copying from
     /// the device.
-    pub fn select(tables: impl IntoIterator<Item = usize>, device: usize) -> Self {
+    pub fn select<const DEVICE: usize>(
+        tables: impl IntoIterator<Item = crate::select_rows::Words>,
+    ) -> Self {
         let (mut count, mut bytes) = (0, 0);
         for len in tables {
             count += 1;
-            bytes += len;
+            bytes += len.bytes();
         }
         Self::tables(count, bytes)
-            .then(Self::selections(device))
-            .then(Self::flushes(1))
+            .then(Self::selections(DEVICE))
+            .then(Self::FLUSH)
     }
 
     /// `count` flushes: each its ops' room's alignment (their bytes are their writes', pads' and
     /// tables').
-    pub const fn flushes(count: usize) -> Self {
+    pub(crate) const fn flushes(count: usize) -> Self {
         Self(count * (Staging::ALIGN - 1))
     }
 
     /// One flush's staging of `writes` (each one's bytes), each its op, and `pads` paddings.
-    pub fn of(writes: impl IntoIterator<Item = usize>, pads: usize) -> Self {
+    pub(crate) fn of(writes: impl IntoIterator<Item = usize>, pads: usize) -> Self {
         let (mut count, mut bytes) = (0, 0);
         for len in writes {
             count += 1;
@@ -518,17 +534,17 @@ impl StagingBound {
     }
 
     /// `n` of its stagings, on one command buffer.
-    pub const fn times(self, n: usize) -> Self {
+    pub(crate) const fn times(self, n: usize) -> Self {
         Self(self.0 * n)
     }
 
     /// Its bytes: the room its region takes.
-    pub const fn bytes(self) -> usize {
+    pub(crate) const fn bytes(self) -> usize {
         self.0
     }
 
     /// The most ops it stages: each takes room of the bound.
-    pub const fn ops(self) -> usize {
+    pub(crate) const fn ops(self) -> usize {
         self.0 / Staging::OP
     }
 }
@@ -541,25 +557,45 @@ impl StagingBound {
 pub struct InputSetLayout {
     /// How many step input sets its workers hold: its role's ([`SetRole::COUNT`] of
     /// [`super::BakedBuckets::Sets`]).
-    pub sets: usize,
+    pub(crate) sets: usize,
     /// The compiled ladder's largest bucket's rows, which a DFlash2 drafter's lanes follow.
-    pub max_m: u64,
+    pub(crate) max_m: u64,
     /// `[vision_head_dim/2]` f32 a row — a vision tower's 2D-RoPE angles.
-    pub vision_rope_freqs: u64,
+    pub(crate) vision_rope_freqs: u64,
     /// `[vision_in_features]` model-dtype a row — a vision tower's patch rows.
-    pub pixels: u64,
+    pub(crate) pixels: u64,
     /// `[vision_embed_dim]` model-dtype a row — a vision tower's learned positional embedding.
-    pub vision_pos_embeds: u64,
+    pub(crate) vision_pos_embeds: u64,
     /// `[target hidden]` model-dtype a row — an MTP head's target hidden rows.
-    pub target_hidden: u64,
+    pub(crate) target_hidden: u64,
     /// `[hidden]` model-dtype a row — the multimodal splice's embeddings.
-    pub mm_embeds: u64,
+    pub(crate) mm_embeds: u64,
     /// One u32 a row — the multimodal splice's destination rows.
-    pub mm_dst_rows: u64,
+    pub(crate) mm_dst_rows: u64,
     /// `[ROT_DIM]` model-dtype a row — an MRoPE decoder's cos/sin rows.
-    pub mrope_cos_sin: u64,
+    pub(crate) mrope_cos_sin: u64,
     /// A DFlash2 drafter's block: its drafts and their anchor (1 on any other model).
-    pub draft_rows: u64,
+    pub(crate) draft_rows: u64,
+}
+
+/// The KV-cache groups of a KV pool: a slot mapping and a block table a step input set holds each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvGroups(usize);
+
+impl From<usize> for KvGroups {
+    fn from(groups: usize) -> Self {
+        Self(groups)
+    }
+}
+
+/// Whether a step input set holds a DFlash2 drafter's cycle inputs
+/// ([`InputSetLayout::draft_inputs`]): a drafter's pool's sets do, every other pool's none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrafterInputs {
+    /// A drafter's: each set holds its lanes' ring slots and policies.
+    Held,
+    /// Any other model's.
+    None,
 }
 
 /// What a step input set's row and KV inputs follow: the rows of its pool's largest bucket, the KV
@@ -568,16 +604,16 @@ pub struct InputSetLayout {
 pub struct InputTables {
     /// The pool's largest bucket's rows: no forward brings more. The budget's cap (the pool keeps
     /// the buckets up to it), else the compiled ladder's largest.
-    pub max_m: u64,
+    pub(crate) max_m: u64,
     /// KV-cache groups: a slot mapping and a block table each.
-    pub groups: usize,
+    pub(crate) groups: usize,
     /// Each block table's rows: the most sequences a step brings.
-    pub rows: u64,
+    pub(crate) rows: u64,
     /// Each row's blocks: the KV pool's row stride.
-    pub stride: u64,
+    pub(crate) stride: u64,
     /// The tokens a full-attention block holds, which a span label covers; 0 for a model without
     /// attention, which reads none.
-    pub span_page: u64,
+    pub(crate) span_page: u64,
 }
 
 /// Each buffer of one step input set's bytes ([`InputSetLayout::bytes_of`]): as [`InputSet`]'s
@@ -667,9 +703,88 @@ impl InputSetBytes {
     }
 }
 
+/// The bytes a worker's step inputs and staging regions hold beside the KV cache, which the memory
+/// budget prices ([`InputSetLayout::sets_bytes`], [`super::ring_staging_bytes`],
+/// [`super::onto_staging_bytes`]): summed, they leave only as the budget's `u64`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeldBytes(u64);
+
+impl HeldBytes {
+    pub(crate) const fn of(bytes: u64) -> Self {
+        Self(bytes)
+    }
+}
+
+impl std::ops::Add for HeldBytes {
+    type Output = Self;
+    fn add(self, other: Self) -> Self {
+        Self(self.0 + other.0)
+    }
+}
+
+impl From<HeldBytes> for u64 {
+    fn from(bytes: HeldBytes) -> Self {
+        bytes.0
+    }
+}
+
 impl InputSetLayout {
+    /// The layout of a model whose workers are of role `R` ([`SetRole::COUNT`] sets each), whose
+    /// compiled ladder's largest bucket is `MAX_M` rows, whose row inputs take the bytes a row
+    /// each const names (zero for an input it reads none of) and whose DFlash2 block is
+    /// `DRAFT_ROWS` rows (1 on any other model): each a fact of the model, fixed at expansion.
+    pub const fn of<
+        R: SetRole,
+        const MAX_M: u32,
+        const VISION_ROPE_FREQS: u64,
+        const PIXELS: u64,
+        const VISION_POS_EMBEDS: u64,
+        const TARGET_HIDDEN: u64,
+        const MM_EMBEDS: u64,
+        const MM_DST_ROWS: u64,
+        const MROPE_COS_SIN: u64,
+        const DRAFT_ROWS: u64,
+    >() -> Self {
+        Self {
+            sets: R::COUNT,
+            max_m: MAX_M as u64,
+            vision_rope_freqs: VISION_ROPE_FREQS,
+            pixels: PIXELS,
+            vision_pos_embeds: VISION_POS_EMBEDS,
+            target_hidden: TARGET_HIDDEN,
+            mm_embeds: MM_EMBEDS,
+            mm_dst_rows: MM_DST_ROWS,
+            mrope_cos_sin: MROPE_COS_SIN,
+            draft_rows: DRAFT_ROWS,
+        }
+    }
+
+    /// A step input set's row and KV inputs for a pool whose buckets the budget caps at
+    /// `bucket_cap` rows (`None`: the compiled ladder's every bucket), over a KV pool of `groups`
+    /// and `stride` blocks a row, for a batch of at most `decode_rows` sequences (`None`: a
+    /// bucket's every row), whose full-attention blocks hold `span_page` tokens (`None`: a model
+    /// without attention, which reads no span labels).
+    pub fn tables(
+        &self,
+        bucket_cap: Option<u32>,
+        groups: KvGroups,
+        stride: crate::tape::ids::MaxBlocksPerSeq,
+        decode_rows: Option<crate::tape::ids::DecodeRows>,
+        span_page: Option<scratchy_ir::model_facts::BlockSize>,
+    ) -> InputTables {
+        let max_m = self.max_m as u32;
+        InputTables {
+            // The pool keeps the buckets up to the cap.
+            max_m: u64::from(bucket_cap.map_or(max_m, |cap| cap.min(max_m))),
+            groups: groups.0,
+            rows: u64::from(decode_rows.map_or(max_m, |r| r.get().min(max_m))),
+            stride: u64::from(stride.get()),
+            span_page: span_page.map_or(0, |page| u64::from(page.get())),
+        }
+    }
+
     /// A DFlash2 drafter's lanes: the largest bucket's rows, a block each.
-    pub const fn lanes(&self) -> u64 {
+    const fn lanes(&self) -> u64 {
         self.max_m
             / if self.draft_rows > 0 {
                 self.draft_rows
@@ -789,6 +904,16 @@ impl InputSetLayout {
         }
     }
 
+    /// A drafter's buffers every forward shares, sized for the largest bucket's lanes, each made
+    /// by `alloc`: the retained counts its device writes, then a cycle's outputs, a buffer each
+    /// [`crate::dflash2::DraftOutput`] region in [`crate::dflash2::DraftOutput::ALL`]'s order.
+    pub fn draft_outputs(&self, alloc: &mut impl FnMut(u64) -> Buffer) -> (Buffer, [Buffer; 6]) {
+        let lanes = self.lanes();
+        let retained = alloc(lanes * 4);
+        let outputs = crate::dflash2::DraftOutput::ALL.map(|r| alloc(r.bytes(lanes)));
+        (retained, outputs)
+    }
+
     /// A drafter's cycle inputs in one set, each buffer made by `alloc`.
     pub fn draft_inputs(&self, alloc: &mut impl FnMut(u64) -> Buffer) -> DraftInputBuffers {
         let (ring_slots, lane_params) = self.draft_bytes();
@@ -801,17 +926,17 @@ impl InputSetLayout {
     /// The bytes a worker's step inputs hold over `tables`: its role's sets ([`Self::sets`]),
     /// each with a drafter's cycle inputs when the model is one — what [`Self::set`] and
     /// [`Self::draft_inputs`] allocate, which the memory budget prices beside the KV cache.
-    pub fn sets_bytes(&self, tables: InputTables, drafter: bool) -> u64 {
+    pub fn sets_bytes(&self, tables: InputTables, drafter: DrafterInputs) -> HeldBytes {
         let bytes = self.bytes_of(tables);
         let groups = tables.groups as u64 * (bytes.slot_mapping + bytes.block_table);
         let draft = match drafter {
-            true => {
+            DrafterInputs::Held => {
                 let (ring_slots, lane_params) = self.draft_bytes();
                 ring_slots + lane_params
             }
-            false => 0,
+            DrafterInputs::None => 0,
         };
-        self.sets as u64 * (bytes.singles().iter().sum::<u64>() + groups + draft)
+        HeldBytes(self.sets as u64 * (bytes.singles().iter().sum::<u64>() + groups + draft))
     }
 
     /// The most the forwards one [`super::Onto`] plays stage for its set over `tables`, all of
@@ -826,7 +951,7 @@ impl InputSetLayout {
     pub fn onto_staging(
         &self,
         tables: InputTables,
-        drafter: bool,
+        drafter: DrafterInputs,
         plays: OntoPlays,
     ) -> StagingBound {
         let PlayTotals {
@@ -839,7 +964,7 @@ impl InputSetLayout {
             return StagingBound::default();
         }
         let groups = tables.groups as u64;
-        let draft = u64::from(drafter);
+        let draft = u64::from(drafter == DrafterInputs::Held);
         let n = |n: u64| usize::try_from(n).expect("an onto region's bytes fit usize");
         // Each play writes and pads each input of the set once — its slot mappings and its block
         // tables' rows each theirs, a drafter's two — its counts' words and `cu_seqlens_q`'s
@@ -861,7 +986,7 @@ impl InputSetLayout {
         // length, Gated-DeltaNet step and retained count — each landing once a play.
         let copies = rows + seqs + plays * whole;
         let row_words = 2 + groups + (self.target_hidden + self.mrope_cos_sin) / 4;
-        let device = StagingBound::device(n(copies), n(rows * row_words + 3 * seqs))
+        let device = StagingBound::device_counts(n(copies), n(rows * row_words + 3 * seqs))
             .then(StagingBound::flushes(n(plays)));
         play.times(n(plays))
             .then(StagingBound::writes(0, n(rows * row + seqs * seq)))
@@ -1112,7 +1237,7 @@ pub struct BlockTable {
 
 impl BlockTable {
     /// `buffer`, of `rows` rows, every word of it still to pad.
-    pub fn new(buffer: Buffer, rows: usize) -> Self {
+    pub(crate) fn new(buffer: Buffer, rows: usize) -> Self {
         Self {
             buffer,
             written: vec![u32::MAX; rows],
@@ -1182,13 +1307,13 @@ pub struct LiveBlocks<'a> {
 }
 
 impl<'a> LiveBlocks<'a> {
-    pub fn new(seq_used_k: &'a [u32], page: u32) -> Self {
+    pub(crate) fn new(seq_used_k: &'a [u32], page: u32) -> Self {
         Self { seq_used_k, page }
     }
 
     /// The blocks sequence `i`'s used KV spans, at the smallest page: what every reader that
     /// exits past `seq_used_k` walks of its row, at most.
-    pub fn used(&self, i: usize) -> usize {
+    pub(crate) fn used(&self, i: usize) -> usize {
         let kv = self.seq_used_k.get(i).copied().unwrap_or(0);
         kv.div_ceil(self.page.max(1)) as usize
     }
@@ -1204,7 +1329,7 @@ impl<'a> LiveBlocks<'a> {
 /// set, once that slot's last command buffer is done), or staged for the device to copy at the
 /// head of the step's command buffer (the onto set; a deferred step's sampler inputs). Each
 /// write's bytes are built once, where they are written.
-pub trait Put {
+pub(crate) trait Put {
     /// `len` bytes `fill` writes, `at` bytes (a whole word) into `to`; a writer of whole words
     /// pads the last with `byte`.
     fn put(&mut self, to: &Buffer, at: usize, len: usize, byte: u8, fill: impl FnOnce(&mut [u8]));
@@ -1212,7 +1337,7 @@ pub trait Put {
 
 /// A [`Put`] of step inputs, which also re-pads what an earlier forward wrote past this one's
 /// ([`Input`]).
-pub trait Sink: Put {
+pub(crate) trait Sink: Put {
     /// `range` of `to`, every byte `byte`.
     fn pad(&mut self, to: &Buffer, range: std::ops::Range<usize>, byte: u8);
 }

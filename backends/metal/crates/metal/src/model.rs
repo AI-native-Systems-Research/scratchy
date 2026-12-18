@@ -137,14 +137,14 @@ pub trait MetalWeights: ScratchyWeights {
 
     /// The model's step inputs ([`crate::interpreter::metal::InputSetLayout`]) and their rows and
     /// KV inputs, for a pool whose buckets are capped at `bucket_cap` rows over a KV pool of
-    /// `groups` groups and `stride` blocks a row, for a batch of at most `decode_rows` sequences:
+    /// `groups` and `stride` blocks a row, for a batch of at most `decode_rows` sequences:
     /// what each of its pool's step input sets allocates, which the worker prices before the pool
     /// exists.
     fn metal_inputs(
         &self,
         bucket_cap: Option<u32>,
-        groups: usize,
-        stride: usize,
+        groups: crate::interpreter::metal::KvGroups,
+        stride: crate::tape::ids::MaxBlocksPerSeq,
         decode_rows: Option<crate::tape::ids::DecodeRows>,
     ) -> (
         &'static crate::interpreter::metal::InputSetLayout,
@@ -417,7 +417,10 @@ impl std::error::Error for GpuExecutionFailed {}
 
 /// What a [`MetalForwardFollowup`] runs: appends dispatches onto the MTL4 compute encoder the
 /// forward was encoded on, reading what the forward left ([`FollowupOutputs`]).
-pub type FollowupHook<'a> = dyn FnMut(&ProtocolObject<dyn MTL4ComputeCommandEncoder>, FollowupOutputs<'_>) -> Result<(), FollowupError>
+pub type FollowupHook<'a> = dyn FnMut(
+        &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        FollowupOutputs<'_>,
+    ) -> Result<(), FollowupError>
     + 'a;
 
 /// What a forward's followup ([`MetalForwardFollowup`]) or chain body ([`MetalChainBody`]) failed
@@ -476,13 +479,43 @@ impl<'a> MetalForwardFollowup<'a> {
 /// step samples, at its front, `[rows, width]` in `dtype`; a pooling encoder's hidden states —
 /// held by its buffer's reference count, the arena slot the next forward on the worker overwrites.
 pub struct TerminalSlot {
-    pub buffer: crate::mtl4_dispatch::Buffer,
-    pub rows: usize,
-    pub width: usize,
-    pub dtype: crate::dtype::DType,
+    pub(crate) buffer: crate::mtl4_dispatch::Buffer,
+    pub(crate) rows: usize,
+    pub(crate) width: usize,
+    pub(crate) dtype: crate::dtype::DType,
 }
 
 impl TerminalSlot {
+    /// A decoder's: in `buffer`, the logits of the `rows` its step samples, `width` wide.
+    pub fn logits(
+        buffer: crate::mtl4_dispatch::Buffer,
+        rows: SampledRowCount,
+        width: crate::tape::ids::LogitsWidth,
+        dtype: crate::dtype::DType,
+    ) -> Self {
+        Self {
+            buffer,
+            rows: rows.get() as usize,
+            width: width.get() as usize,
+            dtype,
+        }
+    }
+
+    /// An encoder's: in `buffer`, its hidden state at each of its `rows` tokens, `width` wide.
+    pub fn hidden(
+        buffer: crate::mtl4_dispatch::Buffer,
+        rows: NumTokens,
+        width: crate::tape::ids::HiddenSize,
+        dtype: crate::dtype::DType,
+    ) -> Self {
+        Self {
+            buffer,
+            rows: rows.get() as usize,
+            width: width.get() as usize,
+            dtype,
+        }
+    }
+
     /// The slot's bytes as the host reads them; null where the slot is sparse (private), which a
     /// pool whose owner reads it on the host keeps shared (`TerminalReads::Host`).
     pub fn host_ptr(&self) -> *mut u8 {
@@ -536,7 +569,7 @@ pub struct OntoOutputs<'a> {
     /// sampled, at its front, `vocab` wide.
     pub logits: &'a ProtocolObject<dyn MTLBuffer>,
     /// The logits' row width.
-    pub vocab: u32,
+    pub vocab: crate::tape::ids::LogitsWidth,
     /// What a DFlash2 drafter's last block draft selected; `None` for any other model.
     pub draft_selection: Option<DraftSelection<'a>>,
 }

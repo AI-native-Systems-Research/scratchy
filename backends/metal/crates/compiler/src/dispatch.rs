@@ -262,8 +262,8 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
             fn metal_inputs(
                 &self,
                 bucket_cap: ::core::option::Option<u32>,
-                groups: usize,
-                stride: usize,
+                groups: ::scratchy_target_metal::interpreter::metal::KvGroups,
+                stride: ::scratchy_target_metal::tape::ids::MaxBlocksPerSeq,
                 decode_rows: ::core::option::Option<::scratchy_target_metal::tape::ids::DecodeRows>,
             ) -> (
                 &'static ::scratchy_target_metal::interpreter::metal::InputSetLayout,

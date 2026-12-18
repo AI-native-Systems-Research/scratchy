@@ -508,7 +508,7 @@ pub struct DeviceInput {
 impl DeviceInput {
     /// `input_ids[flat_index]`: the `u32` token `offset` bytes into `src`.
     pub fn token(src: &super::__re::Buffer, offset: usize, flat_index: usize) -> Self {
-        let src = DeviceSpan::word(src, offset);
+        let src = DeviceSpan::word(src, offset.into());
         let at = flat_index * src.words().bytes();
         Self {
             src,
@@ -525,7 +525,7 @@ impl DeviceInput {
         into: DeviceInputInto,
     ) -> Self {
         Self {
-            src: DeviceSpan::new(src, offset, Words::of_bytes(len)),
+            src: DeviceSpan::new(src, offset.into(), Words::of_bytes(len)),
             into,
             at: 0,
         }
@@ -540,7 +540,11 @@ impl DeviceInput {
         row_bytes: usize,
     ) -> Self {
         Self {
-            src: DeviceSpan::new(src, src_row * row_bytes, Words::of_bytes(rows * row_bytes)),
+            src: DeviceSpan::new(
+                src,
+                (src_row * row_bytes).into(),
+                Words::of_bytes(rows * row_bytes),
+            ),
             into: DeviceInputInto::TargetHidden,
             at: row * row_bytes,
         }

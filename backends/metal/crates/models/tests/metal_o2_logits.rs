@@ -556,15 +556,17 @@ fn run_step(l: &mut Loaded, path: ExecPath, s: &StepInputs) -> (Vec<u8>, usize) 
             forwards.forward_with_metal_followup(
                 ForwardCtxHandle::new(&ctx),
                 ForwardDeviceHandle::new(&mut l.gpu),
-                n as u64,
+                scratchy_target_metal::tape::ids::NumTokens(n as u32),
                 None,
             )
         }
         .expect("forward"),
     };
-    let (rows, width) = (out.rows, out.width);
     let at = out.host_ptr();
     assert!(!at.is_null(), "the terminal slot is host-readable");
+    let owned = out.into_owned();
+    let slot = owned.as_gpu_tensor();
+    let (rows, width) = (slot.shape()[0] as usize, slot.shape()[1] as usize);
     let bytes = unsafe { std::slice::from_raw_parts(at.cast_const(), rows * width * 2) };
     (bytes.to_vec(), width)
 }

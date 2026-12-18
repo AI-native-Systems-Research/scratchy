@@ -24,12 +24,12 @@ pub struct Words(usize);
 
 impl Words {
     /// `n` words.
-    pub const fn new(n: usize) -> Self {
+    pub(crate) const fn new(n: usize) -> Self {
         Self(n)
     }
 
     /// The words of a run of `bytes` bytes: whole words, as every device-copied run is.
-    pub const fn of_bytes(bytes: usize) -> Self {
+    pub(crate) const fn of_bytes(bytes: usize) -> Self {
         assert!(
             bytes.is_multiple_of(size_of::<u32>()),
             "a device-copied run is whole words"
@@ -38,13 +38,40 @@ impl Words {
     }
 
     /// How many.
-    pub const fn get(self) -> usize {
+    pub(crate) const fn get(self) -> usize {
         self.0
     }
 
     /// Their bytes.
-    pub const fn bytes(self) -> usize {
+    pub(crate) const fn bytes(self) -> usize {
         self.0 * size_of::<u32>()
+    }
+}
+
+impl From<usize> for Words {
+    fn from(n: usize) -> Self {
+        Self(n)
+    }
+}
+
+/// A byte offset into a buffer: where a [`DeviceSpan`] starts, or a [`Pick`] lands. Bytes, where
+/// a pick's stride and length are [`Words`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ByteAt(usize);
+
+impl From<usize> for ByteAt {
+    fn from(at: usize) -> Self {
+        Self(at)
+    }
+}
+
+/// How many variants a [`Pick`] picks among: the device clamps its selector to them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Variants(usize);
+
+impl From<usize> for Variants {
+    fn from(n: usize) -> Self {
+        Self(n)
     }
 }
 
@@ -66,7 +93,8 @@ pub struct DeviceSpan {
 
 impl DeviceSpan {
     /// `words` words `at` bytes into `buffer`, which holds them.
-    pub fn new(buffer: &ProtocolObject<dyn MTLBuffer>, at: usize, words: Words) -> Self {
+    pub fn new(buffer: &ProtocolObject<dyn MTLBuffer>, at: ByteAt, words: Words) -> Self {
+        let ByteAt(at) = at;
         assert!(
             at + words.bytes() <= buffer.length(),
             "a span lies inside its buffer"
@@ -79,7 +107,7 @@ impl DeviceSpan {
     }
 
     /// The one word `at` bytes into `buffer`.
-    pub fn word(buffer: &ProtocolObject<dyn MTLBuffer>, at: usize) -> Self {
+    pub fn word(buffer: &ProtocolObject<dyn MTLBuffer>, at: ByteAt) -> Self {
         Self::new(buffer, at, Words::new(1))
     }
 
@@ -122,21 +150,21 @@ impl Words {
 /// `stride < len`; stride 0, a plain copy — to `at` bytes into `to`.
 #[derive(Clone, Debug)]
 pub struct Pick {
-    pub stride: usize,
-    pub len: usize,
+    pub stride: Words,
+    pub len: Words,
     /// The variant's index: a `u32` an earlier command buffer wrote.
     pub selector: DeviceSpan,
     /// How many variants there are: the device clamps the selector to them, since a failed
     /// command buffer leaves a stale word there.
-    pub variants: usize,
+    pub variants: Variants,
     pub to: SelectInto,
-    pub at: usize,
+    pub at: ByteAt,
 }
 
 impl Pick {
     /// The words its variants span in its source: the last's end.
     fn extent(&self) -> Words {
-        Words::new((self.variants.max(1) - 1) * self.stride + self.len)
+        Words::new((self.variants.0.max(1) - 1) * self.stride.0 + self.len.0)
     }
 }
 
@@ -150,7 +178,7 @@ pub struct Selection {
 impl Selection {
     /// Where it lands in `to`, the buffer its [`Pick::to`] names: its `len` words `at` bytes in.
     pub fn lands(&self, to: &ProtocolObject<dyn MTLBuffer>) -> DeviceSpan {
-        DeviceSpan::new(to, self.pick.at, Words::new(self.pick.len))
+        DeviceSpan::new(to, self.pick.at, self.pick.len)
     }
 }
 
@@ -204,7 +232,7 @@ impl Selections {
 
     /// A selection from an earlier command buffer's output, `at` bytes into `src`: its variants'
     /// words there ([`DeviceSpan`]).
-    pub fn device(&mut self, src: &ProtocolObject<dyn MTLBuffer>, at: usize, pick: Pick) {
+    pub fn device(&mut self, src: &ProtocolObject<dyn MTLBuffer>, at: ByteAt, pick: Pick) {
         self.list.push(Selection {
             source: SelectFrom::Device(DeviceSpan::new(src, at, pick.extent())),
             pick,
@@ -253,9 +281,9 @@ impl SelectOp {
         let pick = &s.pick;
         Self {
             src_at: words(src_at),
-            stride: words(pick.stride),
+            stride: words(pick.stride.0),
             len: words(dst.words.get()),
-            variants: words(pick.variants.max(1)),
+            variants: words(pick.variants.0.max(1)),
             src,
             dst: dst.address(),
             sel: pick.selector.address(),
@@ -264,12 +292,12 @@ impl SelectOp {
 
     /// The ops copying all of `src`, an earlier forward's output, `at` bytes into `to`: one a
     /// [`Chunk`], so a long run spreads over as many threadgroups.
-    pub fn copies(
+    pub(crate) fn copies(
         src: &DeviceSpan,
         to: &ProtocolObject<dyn MTLBuffer>,
         at: usize,
     ) -> impl Iterator<Item = Self> + use<> {
-        let dst = DeviceSpan::new(to, at, src.words).address();
+        let dst = DeviceSpan::new(to, ByteAt(at), src.words).address();
         let src_at = src.address();
         src.words
             .chunks()
@@ -368,7 +396,7 @@ mod tests {
         let words = 2 * CHUNK_WORDS + 3;
         let src = crate::mtl4_dispatch::shared_zeroed(&di.device, 4 * (words + 1));
         let dst = crate::mtl4_dispatch::shared_zeroed(&di.device, 4 * (words + 2));
-        let span = DeviceSpan::new(&src, 4, Words::new(words));
+        let span = DeviceSpan::new(&src, ByteAt(4), Words::new(words));
         let ops: Vec<(u64, u32, u64)> = (SelectOp::copies(&span, &dst, 8))
             .map(|o| (o.src, o.len, o.dst))
             .collect();

@@ -1496,6 +1496,26 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         BackboneLayout::Decoder => quote! { inputs.sampled_rows.len() },
         BackboneLayout::Encoder => quote! { inputs.num_tokens().get() as usize },
     };
+    // The terminal slot a forward leaves, of `buffer` in `dtype`: a decoder's logits of its `rows`
+    // sampled rows, an encoder's hidden state at each of its `rows` tokens.
+    let terminal_slot = match layout {
+        BackboneLayout::Decoder => quote! {
+            ::scratchy_target_metal::model::TerminalSlot::logits(
+                buffer,
+                ::scratchy_target_metal::model::SampledRowCount(rows as u32),
+                ::scratchy_target_metal::tape::ids::LogitsWidth(METAL_VOCAB_SIZE as u32),
+                dtype,
+            )
+        },
+        BackboneLayout::Encoder => quote! {
+            ::scratchy_target_metal::model::TerminalSlot::hidden(
+                buffer,
+                ::scratchy_target_metal::tape::ids::NumTokens(rows as u32),
+                ::scratchy_target_metal::tape::ids::HiddenSize(METAL_VOCAB_SIZE as u32),
+                dtype,
+            )
+        },
+    };
 
     // Per-forward MRoPE cos/sin override builder, spliced into the metal
     // `forward` / `forward_with_metal_followup` bodies just before
@@ -1866,17 +1886,14 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                         // A sparse (private) slot the host cannot read is the GPU's argmax and
                         // sampler's to bind; a pool whose owner reads it on the host keeps the slot
                         // shared (`TerminalReads::Host`).
-                        ::scratchy_target_metal::model::TerminalSlot {
-                            buffer: worker.arena[spec.terminal_slot as usize].clone(),
-                            rows,
-                            width: METAL_VOCAB_SIZE as usize,
-                            dtype: match <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS.act_dtype() {
-                                ::scratchy_target_metal::interpreter::metal::MetalDtype::F16 =>
-                                    crate::__gpu::dtype::DType::F16,
-                                ::scratchy_target_metal::interpreter::metal::MetalDtype::Bf16 =>
-                                    crate::__gpu::dtype::DType::BF16,
-                            },
-                        }
+                        let buffer = worker.arena[spec.terminal_slot as usize].clone();
+                        let dtype = match <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS.act_dtype() {
+                            ::scratchy_target_metal::interpreter::metal::MetalDtype::F16 =>
+                                crate::__gpu::dtype::DType::F16,
+                            ::scratchy_target_metal::interpreter::metal::MetalDtype::Bf16 =>
+                                crate::__gpu::dtype::DType::BF16,
+                        };
+                        #terminal_slot
                     },
                     tail_adapter,
                 )
@@ -2106,26 +2123,25 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         /// the memory budget prices.
         #[cfg(scratchy_target = "metal")]
         pub const METAL_INPUT_SET: ::scratchy_target_metal::interpreter::metal::InputSetLayout =
-            ::scratchy_target_metal::interpreter::metal::InputSetLayout {
+            ::scratchy_target_metal::interpreter::metal::InputSetLayout::of::<
                 // Its role's ([`SetRole`]): a ring slot's each, or a head's one.
-                sets: <<Weights as ::scratchy_target_metal::interpreter::metal::BakedBuckets>::Sets
-                    as ::scratchy_target_metal::interpreter::metal::SetRole>::COUNT,
-                max_m: METAL_MAX_BUCKET_M as u64,
+                <Weights as ::scratchy_target_metal::interpreter::metal::BakedBuckets>::Sets,
+                METAL_MAX_BUCKET_M,
                 // A vision tower's: f32 `[max_m, vision_head_dim/2]` angles, model-dtype
                 // `[max_m, vision_in_features]` patches and `[max_m, vision_embed_dim]` learned
                 // positional embeddings.
-                vision_rope_freqs: #vision_freqs_bytes_lit,
-                pixels: #vision_pixels_bytes_lit,
-                vision_pos_embeds: #vision_posemb_bytes_lit,
+                #vision_freqs_bytes_lit,
+                #vision_pixels_bytes_lit,
+                #vision_posemb_bytes_lit,
                 // An MTP head's: model-dtype `[max_m, target hidden]`.
-                target_hidden: #target_hidden_bytes_lit,
+                #target_hidden_bytes_lit,
                 // A body with the multimodal splice: bf16 `[max_m, hidden]` and u32 `[max_m]`.
-                mm_embeds: #mm_embeds_bytes_lit,
-                mm_dst_rows: #mm_dst_rows_bytes_lit,
+                #mm_embeds_bytes_lit,
+                #mm_dst_rows_bytes_lit,
                 // An MRoPE text decoder's: model-dtype `[max_m, rot_dim]`.
-                mrope_cos_sin: #mrope_cos_sin_bytes_lit,
-                draft_rows: METAL_DRAFT_ROWS,
-            };
+                #mrope_cos_sin_bytes_lit,
+                METAL_DRAFT_ROWS,
+            >();
 
         /// A step input set's row and KV inputs for a pool whose buckets the budget caps at
         /// `bucket_cap` rows (`None`: the compiled ladder's every bucket), over a KV pool of
@@ -2135,24 +2151,21 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         #[cfg(scratchy_target = "metal")]
         pub fn metal_input_tables(
             bucket_cap: ::core::option::Option<u32>,
-            groups: usize,
-            stride: usize,
+            groups: ::scratchy_target_metal::interpreter::metal::KvGroups,
+            stride: ::scratchy_target_metal::tape::ids::MaxBlocksPerSeq,
             decode_rows: ::core::option::Option<::scratchy_target_metal::tape::ids::DecodeRows>,
         ) -> ::scratchy_target_metal::interpreter::metal::InputTables {
-            ::scratchy_target_metal::interpreter::metal::InputTables {
-                // The pool keeps the buckets up to the cap.
-                max_m: bucket_cap.map_or(METAL_MAX_BUCKET_M, |cap| cap.min(METAL_MAX_BUCKET_M))
-                    as u64,
+            METAL_INPUT_SET.tables(
+                bucket_cap,
                 groups,
-                rows: decode_rows.map_or(METAL_MAX_BUCKET_M, |r| r.get().min(METAL_MAX_BUCKET_M))
-                    as u64,
-                stride: stride as u64,
+                stride,
+                decode_rows,
                 // A full-attention block's tokens: span labels cover a row's blocks. None without
                 // attention.
-                span_page: <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS
+                <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS
                     .attention()
-                    .map_or(0, |a| a.global().page().get() as u64),
-            }
+                    .map(|a| a.global().page()),
+            )
         }
 
         /// Width of one row of the terminal arena slot: `vocab_size`
@@ -2323,12 +2336,17 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 // rung it runs on, which the host pads every row to.
                 let __tables = metal_input_tables(
                     device.metal_bucket_max_m,
-                    num_kv_groups,
-                    ctx.kv_cache.max_blocks_per_seq,
+                    ::scratchy_target_metal::interpreter::metal::KvGroups::from(num_kv_groups),
+                    ::scratchy_target_metal::tape::ids::MaxBlocksPerSeq::from(
+                        ctx.kv_cache.max_blocks_per_seq as u32,
+                    ),
                     device.max_decode_rows,
                 );
                 // A DFlash2 drafter's: `ctx` lends it its rings.
-                let __drafter = __draft_rings.is_some();
+                let __drafter = match __draft_rings.is_some() {
+                    true => ::scratchy_target_metal::interpreter::metal::DrafterInputs::Held,
+                    false => ::scratchy_target_metal::interpreter::metal::DrafterInputs::None,
+                };
                 // How the forwards one `Onto` plays come, stashed by the worker that plays them.
                 let __onto_plays = device.onto_plays;
                 let factory: ::scratchy_target_metal::interpreter::metal::RuntimeFactory<
@@ -2365,7 +2383,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                                 host.kv_scratch.as_ref(),
                             )
                         });
-                        let lanes = METAL_INPUT_SET.lanes();
                         ::scratchy_target_metal::interpreter::metal::RuntimeBindings {
                             // The buffers one forward's inputs are written into: one set a ring
                             // slot of the pool's commits, or the one its forwards played onto
@@ -2429,14 +2446,14 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                             // across forwards, pinned by it), the retained counts the device
                             // writes, and a cycle's outputs, sized for the largest bucket's lanes.
                             draft: __draft_rings.as_ref().map(|(keys, values, windows)| {
+                                let (retained, outputs) = METAL_INPUT_SET.draft_outputs(&mut alloc);
                                 ::scratchy_target_metal::interpreter::metal::DraftBindings {
                                     persistent: ::scratchy_target_metal::interpreter::metal::DraftRuntimeBuffers {
                                         ring_keys: keys.clone(),
                                         ring_values: values.clone(),
                                         windows: windows.clone(),
-                                        retained: alloc(lanes * 4),
-                                        outputs: ::scratchy_target_metal::dflash2::DraftOutput::ALL
-                                            .map(|r| alloc(r.bytes(lanes))),
+                                        retained,
+                                        outputs,
                                     },
                                     // Its cycle inputs, sized for the largest bucket's lanes, in
                                     // each set.

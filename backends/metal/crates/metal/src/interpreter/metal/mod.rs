@@ -53,10 +53,11 @@ pub use pool::{
     WorkerGuard, device_class, host_guest, onto_staging_bytes, pick_rung, ring_staging_bytes,
 };
 pub use runtime::{
-    BlockTable, DraftBindings, DraftInputBuffers, DraftRuntimeBuffers, Input, InputSet,
-    InputSetLayout, InputSets, InputTables, LiveBlocks, NoSlot, OntoPlays, OntoSets, Padding,
-    PerSet, Put, RingSets, RuntimeBindings, SetRole, Sink, StagingBound, Zero,
+    BlockTable, DraftBindings, DraftInputBuffers, DraftRuntimeBuffers, DrafterInputs, HeldBytes,
+    Input, InputSet, InputSetLayout, InputSets, InputTables, KvGroups, LiveBlocks, NoSlot,
+    OntoPlays, OntoSets, Padding, PerSet, RingSets, RuntimeBindings, SetRole, StagingBound, Zero,
 };
+pub(crate) use runtime::Put;
 pub use worker::{
     Activation, ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, BindSources, BoundBuffer,
     BucketBaking, BucketStep, ByRank, GuestArena, HostArena, HostPart, Hosting, MetalWorker, Rank,

@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 
 use scratchy_core_common::{RequestId, SamplingParams};
 use scratchy_target_metal::interpreter::metal::Onto;
+use scratchy_target_metal::interpreter::metal::{GuestArena, TerminalReads};
 use scratchy_target_metal::model::FollowupError;
 use scratchy_target_metal::tape::ids::NumTokens;
-use scratchy_target_metal::interpreter::metal::{GuestArena, TerminalReads};
 // Read only by the metal embeddings path below (it walks a
 // StorageModeShared arena slot via `buf.contents()`), so the import follows
 // that gate rather than being carried on every backend.
@@ -729,9 +729,9 @@ fn recycled<'b>(
     mut v: Vec<::scratchy_serving_engine::spec_decode::block::SequenceContext<'_>>,
 ) -> Vec<::scratchy_serving_engine::spec_decode::block::SequenceContext<'b>> {
     v.clear();
-    v.into_iter()
-        .map(|_| unreachable!("an emptied vector holds no context"))
-        .collect()
+    // Nothing of `v` is kept: the collect reuses its room in place (`filter_map` over its own
+    // `IntoIter`), whatever it held.
+    v.into_iter().filter_map(|_| None).collect()
 }
 
 impl StepScratch {
@@ -1529,8 +1529,7 @@ impl MetalWorker {
                     }
                     Some(DraftState::Model { model: draft, .. }) => {
                         let draft = draft.as_ref();
-                        let ladder = (DraftModelLadder::of(draft, Some(bucket_m)))
-                            .map_err(ExecutorError::WorkerInit)?;
+                        let ladder = DraftModelLadder::of(draft, Some(bucket_m))?;
                         match ladder.max_m {
                             Some(m) => layout(draft, m, ladder.decode_rows)?.iter().sum(),
                             None => 0,
@@ -1566,8 +1565,7 @@ impl MetalWorker {
             }
             Some(DraftState::Model { model: draft, .. }) => {
                 let draft = draft.as_ref();
-                let ladder =
-                    DraftModelLadder::of(draft, max_m).map_err(ExecutorError::WorkerInit)?;
+                let ladder = DraftModelLadder::of(draft, max_m)?;
                 (Self::metal_pick(draft, dev, ladder.max_m, block_cap)?)
                     .scratch_bytes(ladder.decode_rows)
             }
@@ -1592,13 +1590,17 @@ impl MetalWorker {
         block_cap: usize,
     ) -> ExecutorResult<u64> {
         type Model<'m> = &'m dyn scratchy_target_metal::MetalWeights;
+        use scratchy_target_metal::interpreter::metal::{DrafterInputs, HeldBytes, KvGroups};
+        use scratchy_target_metal::tape::ids::MaxBlocksPerSeq;
         let bs = self.config.block_size;
         // A KV pool's groups, and its row stride: the KV cap rung it runs on.
         let groups = |m: Model<'_>| {
-            hybrid_kv_layout(m, bs, METAL_KV_ELEM_BYTES).map_or(1, |l| l.num_groups())
+            KvGroups::from(
+                hybrid_kv_layout(m, bs, METAL_KV_ELEM_BYTES).map_or(1, |l| l.num_groups()),
+            )
         };
-        let stride = |m: Model<'_>, max_m, cap| -> ExecutorResult<usize> {
-            Ok(Self::metal_pick(m, dev, max_m, cap)?.cap.get() as usize)
+        let stride = |m: Model<'_>, max_m, cap| -> ExecutorResult<MaxBlocksPerSeq> {
+            Ok(Self::metal_pick(m, dev, max_m, cap)?.cap)
         };
         let rows = dev.max_decode_rows;
         let (layout, tables) = target.metal_inputs(
@@ -1608,7 +1610,8 @@ impl MetalWorker {
             rows,
         );
         use scratchy_target_metal::interpreter::metal::{onto_staging_bytes, ring_staging_bytes};
-        let own = layout.sets_bytes(tables, false) + ring_staging_bytes(dev.deferred_staging);
+        let own = layout.sets_bytes(tables, DrafterInputs::None)
+            + ring_staging_bytes(dev.deferred_staging);
         let draft = match &self.draft {
             Some(DraftState::Head { model: head, .. }) => {
                 let head = head.as_ref();
@@ -1616,7 +1619,10 @@ impl MetalWorker {
                     true => (target, block_cap),
                     false => (head, self.head_block_cap(block_cap)),
                 };
-                let drafter = self.dflash2.is_some();
+                let drafter = match self.dflash2.is_some() {
+                    true => DrafterInputs::Held,
+                    false => DrafterInputs::None,
+                };
                 let (layout, tables) =
                     head.metal_inputs(max_m, groups(kv), stride(kv, max_m, cap)?, rows);
                 let onto = layout.onto_staging(tables, drafter, self.onto_plays());
@@ -1624,16 +1630,15 @@ impl MetalWorker {
             }
             Some(DraftState::Model { model: draft, .. }) => {
                 let draft = draft.as_ref();
-                let ladder =
-                    DraftModelLadder::of(draft, max_m).map_err(ExecutorError::WorkerInit)?;
+                let ladder = DraftModelLadder::of(draft, max_m)?;
                 let stride = stride(draft, ladder.max_m, block_cap)?;
                 let (layout, tables) =
                     draft.metal_inputs(ladder.max_m, groups(draft), stride, ladder.decode_rows);
-                layout.sets_bytes(tables, false)
+                layout.sets_bytes(tables, DrafterInputs::None)
             }
-            None => 0,
+            None => HeldBytes::default(),
         };
-        Ok(own + draft)
+        Ok(u64::from(own + draft))
     }
 
     /// How a step plays its head's forwards onto its target's command buffer: an MTP head's
@@ -1665,16 +1670,17 @@ impl MetalWorker {
         // Then, a dispatch each, the tokens still on the device — one a sequence — and a step
         // behind a speculative one's selections.
         let seqs = self.max_num_seqs_resolved();
-        let tokens =
-            (sampler.then(StagingBound::device(seqs, seqs))).then(StagingBound::flushes(1));
+        let one = scratchy_target_metal::select_rows::Words::from(1);
+        let tokens = (sampler.then(StagingBound::device(std::iter::repeat_n(one, seqs))))
+            .then(StagingBound::FLUSH);
         let Some(mtp) = &self.mtp_drafter else {
             return tokens;
         };
         let k = mtp.budget.drafts;
         let behind = self.behind_layout(k, Some(k * (k + 1)));
-        tokens.then(StagingBound::select(
-            (behind.tables().chain(behind.uniforms())).map(|w| 4 * w),
-            BehindLayout::DEVICE,
+        tokens.then(StagingBound::select::<{ BehindLayout::DEVICE }>(
+            (behind.tables().chain(behind.uniforms()))
+                .map(scratchy_target_metal::select_rows::Words::from),
         ))
     }
 
@@ -2320,10 +2326,7 @@ impl MetalWorker {
         // prefill overlap the target's verify (separate KV pools → no contention). A
         // multi-token-prediction head reads the target's output, so nothing of it can overlap the
         // target: it runs on the main queue.
-        self.draft = Some(
-            DraftState::new(draft_model, target_device)
-                .map_err(|e| ExecutorError::WorkerInit(format!("draft: {e}")))?,
-        );
+        self.draft = Some(DraftState::new(draft_model, target_device)?);
         Ok(())
     }
 
@@ -2657,15 +2660,15 @@ impl MetalWorker {
         let behind = self.behind_layout(k, chain.map(|(_, _, c)| entries(c)));
         let rows = behind.rows();
         // The selector is how many of its `k` drafts the step before kept: `0..=k`.
-        let selector = DeviceSpan::word(&tail.chain.0, tail.accepted_at);
+        let selector = DeviceSpan::word(&tail.chain.0, tail.accepted_at.into());
         let kept_counts = behind.variants();
         let pick = |stride: usize, len: usize, to: SelectInto, at: usize| Pick {
-            stride,
-            len,
+            stride: stride.into(),
+            len: len.into(),
             selector: selector.clone(),
-            variants: kept_counts,
+            variants: kept_counts.into(),
             to,
-            at,
+            at: at.into(),
         };
         let slot_in = |group: &[usize], bs: usize, p: u32| -> u32 {
             let p = p as usize;
@@ -2691,13 +2694,13 @@ impl MetalWorker {
         let input = SelectInto::Input;
         out.device(
             &tail.argmax.out,
-            tail.first * 4,
+            (tail.first * 4).into(),
             pick(1, 1, input(Into::InputIds), first * 4),
         );
         let drafts = (&*tail.chain.0, tail.drafts_at);
         out.device(
             drafts.0,
-            drafts.1,
+            drafts.1.into(),
             pick(0, k, input(Into::InputIds), (first + 1) * 4),
         );
         out.table(
@@ -2747,7 +2750,7 @@ impl MetalWorker {
         let to = || SelectInto::Buffer(buffer.0.clone());
         let at = |section: usize| layout.at[section];
         let drafted = pick(0, k, to(), at(ChainLayout::DRAFTED) + first * 4);
-        out.device(drafts.0, drafts.1, drafted);
+        out.device(drafts.0, drafts.1.into(), drafted);
         // A head reading its target's KV writes none, its query one past the row it reads.
         let target_kv = self.head_reads_target_kv();
         let lift = u32::from(target_kv);
@@ -2828,7 +2831,7 @@ impl MetalWorker {
         };
         let tail = (self.spec_tail.as_ref()).ok_or_else(|| fail("no step before it"))?;
         let arena = (self.sampler_arena.as_ref()).ok_or_else(|| fail("no sampler"))?;
-        let selector = DeviceSpan::word(&tail.chain.0, tail.accepted_at);
+        let selector = DeviceSpan::word(&tail.chain.0, tail.accepted_at.into());
         for (n, &(i, _)) in jobs.iter().enumerate() {
             let req_id = req_ids[i];
             if self.seeded_rngs.contains_key(&req_id) {
@@ -2847,13 +2850,13 @@ impl MetalWorker {
                 }
             };
             let pick = Pick {
-                stride: 1,
-                len: 1,
+                stride: 1.into(),
+                len: 1.into(),
                 selector: selector.clone(),
                 // One uniform per kept count `0..=k`.
-                variants: k + 1,
+                variants: (k + 1).into(),
                 to: SelectInto::Buffer(buffer.clone()),
-                at,
+                at: at.into(),
             };
             out.table(uniforms, pick);
         }
@@ -3534,7 +3537,7 @@ impl MetalWorker {
                     &mut self.seeded_rngs,
                     generated,
                 );
-                let (pending, params) = arena.defer_step(rows, njobs);
+                let (pending, params) = arena.defer_step(rows);
                 deferral.params = Some(params);
                 Ok(pending)
             }
@@ -3580,9 +3583,9 @@ fn metal_chain_dispatch(
 ) -> Result<Vec<Vec<u32>>, String> {
     use ::objc2_metal::MTLBuffer;
 
-    if k == 0 {
+    let Some(steps) = std::num::NonZeroUsize::new(k) else {
         return Ok(Vec::new());
-    }
+    };
     let num_reqs = req.cu_seqlens_q.len().saturating_sub(1);
     if num_reqs == 0 || num_reqs != req.num_tokens {
         return Err(format!(
@@ -3602,7 +3605,8 @@ fn metal_chain_dispatch(
         &mut device_mut.chain,
         &device_mut.device,
         &residency,
-        k * rows * size_of::<u32>(),
+        steps,
+        NumTokens::from(rows as u32),
     );
     let (out_buf, consts_buf) = ((*scratch.out).clone(), (*scratch.consts).clone());
 
@@ -4910,16 +4914,19 @@ impl DraftState {
     fn new(
         model: Box<dyn scratchy_target_metal::MetalWeights>,
         target: &GpuDevice,
-    ) -> Result<Self, String> {
+    ) -> ExecutorResult<Self> {
+        let fail = |what: String| ExecutorError::WorkerInit(format!("draft: {what}"));
         Ok(match scratchy_target_metal::Loaded::of(model) {
             scratchy_target_metal::Loaded::Onto(model) => Self::Head {
                 model,
                 device: HeadDevice::of(target),
             },
             scratchy_target_metal::Loaded::Ring(model) => {
-                let ladder = DraftModelLadder::of(&*model, target.metal_bucket_max_m)?;
-                let queue = (target.device.newCommandQueue())
-                    .ok_or("newCommandQueue for the draft model returned nil")?;
+                let ladder = DraftModelLadder::of(&*model, target.metal_bucket_max_m)
+                    .map_err(|e| fail(e.to_string()))?;
+                let queue = (target.device.newCommandQueue()).ok_or_else(|| {
+                    fail("newCommandQueue for the draft model returned nil".into())
+                })?;
                 info!("ScratchyWorker(metal): allocated dedicated draft MTLCommandQueue");
                 let device = Box::new(GpuDevice {
                     device: target.device.clone(),
@@ -4951,11 +4958,13 @@ impl DraftState {
 
     /// Store the target's prefill bucket cap, `target_m`, on the draft's device: a head's is the
     /// target's; a draft model's, its bucket that holds the target's rows ([`DraftModelLadder`]).
-    fn cap_at(&mut self, target_m: u32) -> Result<(), String> {
+    fn cap_at(&mut self, target_m: u32) -> ExecutorResult<()> {
         match self {
             Self::Head { device, .. } => device.0.metal_bucket_max_m = Some(target_m),
             Self::Model { model, device } => {
-                device.metal_bucket_max_m = DraftModelLadder::of(&**model, Some(target_m))?.max_m;
+                device.metal_bucket_max_m = (DraftModelLadder::of(&**model, Some(target_m)))
+                    .map_err(|e| ExecutorError::WorkerInit(format!("draft: {e}")))?
+                    .max_m;
             }
         }
         Ok(())
@@ -5019,9 +5028,9 @@ impl DraftModelLadder {
     fn of(
         draft: &dyn scratchy_target_metal::MetalWeights,
         target_m: Option<u32>,
-    ) -> Result<Self, String> {
+    ) -> ExecutorResult<Self> {
         let rungs = scratchy_target_metal::interpreter::metal::MetalRungs::of(draft.metal_rungs())
-            .map_err(|e| format!("draft model's ladder: {e}"))?;
+            .map_err(|e| ExecutorError::WorkerInit(format!("draft model's ladder: {e}")))?;
         let buckets = rungs.bucket_ms();
         let max_m = target_m.and_then(|target_m| {
             (buckets.iter().find(|&&m| m >= target_m))
@@ -5154,7 +5163,7 @@ impl OntoLeft {
         Self {
             hidden: o.hidden.gpuAddress(),
             logits: o.logits.gpuAddress(),
-            vocab: o.vocab,
+            vocab: o.vocab.get(),
         }
     }
 }
@@ -5395,16 +5404,18 @@ impl<'a> HeadPassesEncoder<'a> {
         let device = self.device.in_arena(hosted);
         // SAFETY: every view points at the passes' vectors, alive for the call; the forward is
         // encoded onto `enc`, which the target's command buffer outlives.
-        self.onto = Some(unsafe {
-            self.model.forwards().metal_forward_onto(
-                &ctx,
-                scratchy_target_metal::ForwardDeviceHandle::new(device),
-                NumTokens::from(n as u32),
-                enc,
-                slot,
-            )
-        }
-        .map_err(|e| e.to_string())?);
+        self.onto = Some(
+            unsafe {
+                self.model.forwards().metal_forward_onto(
+                    &ctx,
+                    scratchy_target_metal::ForwardDeviceHandle::new(device),
+                    NumTokens::from(n as u32),
+                    enc,
+                    slot,
+                )
+            }
+            .map_err(|e| e.to_string())?,
+        );
         Ok(())
     }
 
@@ -5897,16 +5908,18 @@ impl<'a> BlockPassesEncoder<'a> {
         // whose forward this rides; its forwards stage by that forward's ring slot.
         let device = device.in_arena(target.hosted);
         // SAFETY: the caller's.
-        *onto = Some(unsafe {
-            model.forwards().metal_forward_onto(
-                ctx,
-                scratchy_target_metal::ForwardDeviceHandle::new(device),
-                num_tokens,
-                enc,
-                target.slot,
-            )
-        }
-        .map_err(|e| e.to_string())?);
+        *onto = Some(
+            unsafe {
+                model.forwards().metal_forward_onto(
+                    ctx,
+                    scratchy_target_metal::ForwardDeviceHandle::new(device),
+                    num_tokens,
+                    enc,
+                    target.slot,
+                )
+            }
+            .map_err(|e| e.to_string())?,
+        );
         Ok(())
     }
 
@@ -5938,7 +5951,10 @@ impl<'a> BlockPassesEncoder<'a> {
             // SAFETY: the drafter's outputs hold its bucket's lanes' selection, and the command
             // buffer that wrote them is done.
             let confidence = unsafe { BlockSelection::read(left.confidence, selection.proposals) };
-            let confidence = confidence.iter().map(|&c| f32::from_bits(c)).collect::<Vec<f32>>();
+            let confidence = confidence
+                .iter()
+                .map(|&c| f32::from_bits(c))
+                .collect::<Vec<f32>>();
             tracing::debug!("DFlash2 confidence {confidence:?}");
         }
         Some(selection)
@@ -7801,8 +7817,7 @@ impl Worker for MetalWorker {
                 dev.metal_bucket_max_m = Some(sel.max_bucket_m);
             }
             if let Some(draft) = self.draft.as_mut() {
-                (draft.cap_at(sel.max_bucket_m))
-                    .map_err(|e| ExecutorError::WorkerInit(format!("draft: {e}")))?;
+                draft.cap_at(sel.max_bucket_m)?;
             }
             self.metal_prefill_bucket_max_m = Some(sel.max_bucket_m);
         }
@@ -9854,33 +9869,34 @@ impl Worker for MetalWorker {
             // chain in `finalize_step`. Each arm writes the output in place: a step with no draft
             // model never builds a bundle to move into it.
             if self.mtp_drafter.is_none() && self.draft.is_some() && self.draft_kv_cache.is_some() {
-                out.draft_seed_inputs = Some(::scratchy_serving_engine::spec_decode::DraftSeedInputs {
-                input_ids: input_ids_u32.to_vec(),
-                positions: positions_u32.to_vec(),
-                slot_mapping: slot_mapping_u32.to_vec(),
-                cu_seqlens_q: cu_seqlens_u32.to_vec(),
-                seqused_k: seqused_k_u32.to_vec(),
-                block_table: block_table_u32.to_vec(),
-                block_table_stride: max_blocks_eff,
-                max_seqlen_q,
-                max_seqlen_k,
-                num_tokens,
-                req_ids: req_ids_in_order.to_vec(),
-                block_ids: (attn.block_ids.iter())
-                    .map(|row| row.iter().map(|&b| b as u32).collect())
-                    .collect(),
-                tokens_before: attn.tokens_before.clone(),
-                q_lens: q_lens.to_vec(),
-                was_spec_decode: was_spec_decode.to_vec(),
-                block_size,
-                // Phase 8: when target verify ran in parallel
-                // with lockstep prefill on the draft model's queue (above),
-                // the worker has already waited for both — the
-                // proposer skips its in-proposer lockstep call.
-                async_lockstep_done,
-                speculative_seeds: spec9_seeds_final.clone(),
-                speculative_chain_drafts: spec9_drafts_final.clone(),
-                });
+                out.draft_seed_inputs =
+                    Some(::scratchy_serving_engine::spec_decode::DraftSeedInputs {
+                        input_ids: input_ids_u32.to_vec(),
+                        positions: positions_u32.to_vec(),
+                        slot_mapping: slot_mapping_u32.to_vec(),
+                        cu_seqlens_q: cu_seqlens_u32.to_vec(),
+                        seqused_k: seqused_k_u32.to_vec(),
+                        block_table: block_table_u32.to_vec(),
+                        block_table_stride: max_blocks_eff,
+                        max_seqlen_q,
+                        max_seqlen_k,
+                        num_tokens,
+                        req_ids: req_ids_in_order.to_vec(),
+                        block_ids: (attn.block_ids.iter())
+                            .map(|row| row.iter().map(|&b| b as u32).collect())
+                            .collect(),
+                        tokens_before: attn.tokens_before.clone(),
+                        q_lens: q_lens.to_vec(),
+                        was_spec_decode: was_spec_decode.to_vec(),
+                        block_size,
+                        // Phase 8: when target verify ran in parallel
+                        // with lockstep prefill on the draft model's queue (above),
+                        // the worker has already waited for both — the
+                        // proposer skips its in-proposer lockstep call.
+                        async_lockstep_done,
+                        speculative_seeds: spec9_seeds_final.clone(),
+                        speculative_chain_drafts: spec9_drafts_final.clone(),
+                    });
             } else {
                 out.draft_seed_inputs = None;
             }

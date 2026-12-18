@@ -1061,15 +1061,14 @@ impl<W: CanonicalParams + BakedBuckets> MetalWorker<W> {
             draft_cycle: std::sync::atomic::AtomicBool::new(false),
             lane_rows: std::sync::atomic::AtomicBool::new(true),
             // `SCRATCHY_METAL_KERNEL_TIME=order` also prints each window's dispatches in order.
-            kernel_time_heap: std::env::var_os("SCRATCHY_METAL_KERNEL_TIME")
-                .map(|v| {
-                    use super::mtl4::KernelTimePrint;
-                    let print = match v == "order" {
-                        true => KernelTimePrint::Order,
-                        false => KernelTimePrint::Timings,
-                    };
-                    super::mtl4::new_registered_kernel_time_heap(&device, print)
-                }),
+            kernel_time_heap: std::env::var_os("SCRATCHY_METAL_KERNEL_TIME").map(|v| {
+                use super::mtl4::KernelTimePrint;
+                let print = match v == "order" {
+                    true => KernelTimePrint::Order,
+                    false => KernelTimePrint::Timings,
+                };
+                super::mtl4::new_registered_kernel_time_heap(&device, print)
+            }),
             _marker: std::marker::PhantomData,
         })
     }

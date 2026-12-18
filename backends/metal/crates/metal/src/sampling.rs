@@ -805,12 +805,13 @@ impl SamplerArena {
     /// THIS step's sampler inputs, of rows that read no history ([`RowPolicy`]), and the handle
     /// the forward followup encodes: an earlier command buffer may still be sampling from the
     /// arena's buffers, so they are left for the step's commit to have the device write at the
-    /// head of its command buffer ([`DeferredParams::write`]). No allocation.
+    /// head of its command buffer ([`DeferredParams::write`]). No allocation. Its jobs are its
+    /// rows', one a row.
     pub fn defer_step(
         self: &std::sync::Arc<Self>,
         rows: RowPolicy,
-        njobs: u32,
     ) -> (PendingSampler, DeferredParams) {
+        let njobs = rows.row_indices.len() as u32;
         let nslices = self.shape(njobs);
         let pending = PendingSampler {
             arena: self.clone(),

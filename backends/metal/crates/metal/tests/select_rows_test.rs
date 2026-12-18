@@ -40,14 +40,15 @@ fn select_rows_copies_the_variant_each_selector_names() {
     let tokens = shared_slice(&device, &[300u32, 301, 302, 303]);
     let drafts = shared_slice(&device, &[400u32, 401]);
     let dsts: Vec<_> = (0..5).map(|_| shared_zeroed(&device, 64)).collect();
-    let pick = |stride, len, selector: usize, variants, to: usize, at| Pick {
-        stride,
-        len,
-        selector: DeviceSpan::word(&selectors, selector),
-        variants,
-        to: SelectInto::Buffer(dsts[to].clone()),
-        at,
-    };
+    let pick =
+        |stride: usize, len: usize, selector: usize, variants: usize, to: usize, at: usize| Pick {
+            stride: stride.into(),
+            len: len.into(),
+            selector: DeviceSpan::word(&selectors, selector.into()),
+            variants: variants.into(),
+            to: SelectInto::Buffer(dsts[to].clone()),
+            at: at.into(),
+        };
     let table = |words: std::ops::Range<u32>| {
         move |out: &mut [u32]| (out.iter_mut().zip(words)).for_each(|(o, w)| *o = w)
     };
@@ -57,9 +58,9 @@ fn select_rows_copies_the_variant_each_selector_names() {
     // A window over five two-word rows, three rows a copy, 8 bytes into its destination.
     selections.table(table(200..210), pick(2, 6, 4, 3, 1, 8));
     // The token at the row sequence 0 kept up to, from row 1 on.
-    selections.device(&tokens, 4, pick(1, 1, 0, 3, 2, 0));
+    selections.device(&tokens, 4.into(), pick(1, 1, 0, 3, 2, 0));
     // The drafts whole: stride 0.
-    selections.device(&drafts, 0, pick(0, 2, 4, 1, 3, 4));
+    selections.device(&drafts, 0.into(), pick(0, 2, 4, 1, 3, 4));
     // Sequence 0's selector (2) past two variants of two words: the last, variant 1.
     selections.table(table(500..504), pick(2, 2, 0, 2, 4, 0));
     // The staged region: the ops, then the tables, one run.
@@ -142,12 +143,12 @@ fn one_table_rebound_between_dispatches_feeds_each_its_own() {
         .map(|(dst, i)| {
             let mut selections = Selections::default();
             let pick = Pick {
-                stride: 0,
-                len: 2,
-                selector: DeviceSpan::word(&selector, 0),
-                variants: 1,
+                stride: 0.into(),
+                len: 2.into(),
+                selector: DeviceSpan::word(&selector, 0.into()),
+                variants: 1.into(),
                 to: SelectInto::Buffer(dst.clone()),
-                at: 0,
+                at: 0.into(),
             };
             selections.table(|out| out.copy_from_slice(&words(i)), pick);
             let selection = selections.iter().next().expect("one selection");
