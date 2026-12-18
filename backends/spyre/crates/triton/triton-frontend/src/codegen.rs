@@ -30,6 +30,7 @@ use crate::py::ast::{
 use crate::py::census::{self, CallTarget};
 use crate::semantic::{Bitwise, CmpOp, Semantic, Val};
 use crate::target::Target;
+use crate::ttir::op::TtOp;
 use crate::ttir::{
     Ext, FloatKind, Func, Loc, Module, ParamIx, Shape, Signedness, Type, Visibility,
 };
@@ -391,7 +392,7 @@ impl<'a> CodeGen<'a> {
             // A kernel's `tt.return` carries the FUNCTION's location, not the last
             // statement's -- the goldens show `tt.return loc(#loc)` with `#loc` the `def`
             // line.
-            let op = crate::ttir::Op::new("tt.return", func_loc.clone());
+            let op = crate::ttir::Op::new(TtOp::Return, func_loc.clone());
             self.sem.emit_raw(op);
             return Ok(Vec::new());
         }
@@ -412,7 +413,7 @@ impl<'a> CodeGen<'a> {
         let handles = site.value.ir_handles();
         let ret_types: Vec<Type> = handles.iter().map(|h| self.sem.ty(*h)).collect();
 
-        let mut ret = crate::ttir::Op::new("tt.return", site.loc.clone());
+        let mut ret = crate::ttir::Op::new(TtOp::Return, site.loc.clone());
         ret.operands = handles;
         self.sem.emit_in_block(site.block, ret);
 
@@ -423,7 +424,7 @@ impl<'a> CodeGen<'a> {
         for t in &ret_types {
             poisons.push(self.sem.poison(t.clone()));
         }
-        let mut dead = crate::ttir::Op::new("tt.return", func_loc.clone());
+        let mut dead = crate::ttir::Op::new(TtOp::Return, func_loc.clone());
         dead.operands = poisons;
         self.sem.emit_raw(dead);
         Ok(ret_types)
@@ -815,7 +816,7 @@ impl<'a> CodeGen<'a> {
             })
             .collect::<Result<Vec<_>>>()?;
         if !yields.is_empty() {
-            let mut y = crate::ttir::Op::new("scf.yield", for_loc.clone());
+            let mut y = crate::ttir::Op::new(TtOp::Yield, for_loc.clone());
             y.operands = yields;
             self.sem.emit_raw(y);
         }
@@ -833,7 +834,7 @@ impl<'a> CodeGen<'a> {
         operands.extend_from_slice(&init);
         let results =
             self.sem
-                .emit_with_region("scf.for", &operands, &carry_types, &[], blocks, for_loc);
+                .emit_with_region(TtOp::For, &operands, &carry_types, &[], blocks, for_loc);
 
         // Bind results, and name each in turn. `_maybe_set_loc_to_name` NESTS, and setting a
         // result's location sets the OP's, so a two-carry loop's `scf.for` ends up located
@@ -2371,14 +2372,14 @@ impl<'a> CodeGen<'a> {
         // `handle_returns` puts a poison per result and a second terminator.
         let ret_block = self.sem.current_block();
         self.sem.loc = at(129, 5);
-        let mut ret = crate::ttir::Op::new("tt.return", self.sem.loc.clone());
+        let mut ret = crate::ttir::Op::new(TtOp::Return, self.sem.loc.clone());
         ret.operands = vec![body_val];
         self.sem.emit_in_block(ret_block, ret);
 
         self.sem.start_block(Vec::new());
         self.sem.loc = at(120, 1);
         let poison = self.sem.poison(ret_ty.clone());
-        let mut dead_ret = crate::ttir::Op::new("tt.return", self.sem.loc.clone());
+        let mut dead_ret = crate::ttir::Op::new(TtOp::Return, self.sem.loc.clone());
         dead_ret.operands = vec![poison];
         self.sem.emit_raw(dead_ret);
 
@@ -2797,11 +2798,11 @@ impl<'a> CodeGen<'a> {
             | "math.log" => {
                 let v = self.ir_arg(&get(0, "x"), name, pos)?;
                 let op = match name {
-                    "exp" => "math.exp",
-                    "math.exp2" => "math.exp2",
-                    "tanh" | "math.tanh" => "math.tanh",
-                    "log" | "math.log" => "math.log",
-                    _ => "math.rsqrt",
+                    "exp" => TtOp::Exp,
+                    "math.exp2" => TtOp::Exp2,
+                    "tanh" | "math.tanh" => TtOp::Tanh,
+                    "log" | "math.log" => TtOp::Log,
+                    _ => TtOp::Rsqrt,
                 };
                 self.sem
                     .math_unary(op, v)

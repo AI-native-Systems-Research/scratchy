@@ -163,8 +163,8 @@ pub enum Refused {
     /// An op of a row program's region no row of `ROW_ABI` lowers (`None`: one TTIR's vocabulary
     /// has no spelling for).
     NoRowWord(Option<TtOp>),
-    /// An op reading a row word's f32 result, which the word already rounded to T: only
-    /// `arith.truncf` may read one.
+    /// An op reading a row word's f32 result, which the word already rounded to T, where no row of
+    /// `ROW_ABI` reads one.
     RoundedRead(TtOp),
 }
 
@@ -2760,6 +2760,7 @@ impl RowBinder<'_, '_> {
 }
 
 impl RowSource for RowBinder<'_, '_> {
+    type Member = SlotId;
     type Key = Slot;
     type Weight = LayerId;
     type Error = StepRefusal;

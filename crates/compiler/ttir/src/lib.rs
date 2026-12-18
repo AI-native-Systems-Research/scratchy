@@ -503,10 +503,9 @@ pub struct ValueInfo {
 /// sets its results' too, via [`crate::semantic::Semantic::name_op_results`]. Read either;
 /// they agree.
 ///
-/// A single string rather than an enum is a decision: the set of ops the front end emits
-/// is fixed by `semantic.rs`, and every one is written in exactly one place there, so an
-/// enum would add a layer without adding a check. What DOES check the set is
-/// `src/py/census.rs` on the input side and the golden diff on the output side.
+/// `name` stays a string so a module read back from text ([`Op::named`]) keeps an op the
+/// vocabulary lacks; an op the builder makes is named by its [`op::TtOp`] ([`Op::new`]), whose
+/// table holds the one spelling of each.
 #[derive(Clone, Debug)]
 pub struct Op {
     pub name: String,
@@ -519,9 +518,15 @@ pub struct Op {
 }
 
 impl Op {
-    pub fn new(name: impl Into<String>, loc: Loc) -> Op {
+    /// A `name` op, with no operands, results, attributes or regions yet.
+    pub fn new(name: op::TtOp, loc: Loc) -> Op {
+        Op::named(name.spelling().to_string(), loc)
+    }
+
+    /// An op spelled by text this crate did not build: a module read back from its printed form.
+    pub fn named(name: String, loc: Loc) -> Op {
         Op {
-            name: name.into(),
+            name,
             operands: Vec::new(),
             results: Vec::new(),
             attrs: BTreeMap::new(),

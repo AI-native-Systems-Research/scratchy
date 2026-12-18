@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 pub use triton_frontend::ttir::Shape;
+use triton_frontend::ttir::op::TtOp;
 
 //===----------------------------------------------------------------------===//
 // Ssa
@@ -138,7 +139,7 @@ pub enum OpKind {
     TtSplat,
     TtMakeRange,
     TtAddptr,
-    /// `tt.reshape` -- the flat row-major reinterpretation. See the `from_spelling` arm for
+    /// `tt.reshape` -- the flat row-major reinterpretation. See its pairing in `op_kinds!` for
     /// why this one is a named variant.
     TtReshape,
 
@@ -176,6 +177,85 @@ pub enum OpKind {
     Other(String),
 }
 
+/// Each variant with what spells it: a TTIR op's its [`TtOp`], which holds the one spelling of
+/// each, and every other its own. [`OpKind::spelling`], the reader of the other spellings and
+/// `From<TtOp>` are all read off this one pairing.
+macro_rules! op_kinds {
+    (tt { $($tk:ident = $tt:ident,)* } own { $($ok:ident = $sp:literal,)* }) => {
+        impl OpKind {
+            /// The MLIR spelling. The printer and the parser share it, so a round trip cannot
+            /// drift.
+            pub fn spelling(&self) -> &str {
+                match self {
+                    $(OpKind::$tk => TtOp::$tt.spelling(),)*
+                    $(OpKind::$ok => $sp,)*
+                    OpKind::Other(s) => s,
+                }
+            }
+
+            /// The variant spelled `s` outside TTIR's vocabulary.
+            fn own(s: &str) -> Option<OpKind> {
+                Some(match s {
+                    $($sp => OpKind::$ok,)*
+                    _ => return None,
+                })
+            }
+        }
+
+        /// A TTIR op as this IR holds it: its variant, else [`OpKind::Other`] with its spelling.
+        impl From<TtOp> for OpKind {
+            fn from(t: TtOp) -> OpKind {
+                match t {
+                    $(TtOp::$tt => OpKind::$tk,)*
+                    other => OpKind::Other(other.spelling().to_string()),
+                }
+            }
+        }
+    };
+}
+
+op_kinds! {
+    tt {
+        TtFunc = Func, TtReturn = Return, ScfFor = For, ScfYield = Yield,
+        ArithConstant = Constant, ArithAddf = Addf, ArithAddi = Addi, ArithSubf = Subf,
+        ArithMulf = Mulf, ArithMuli = Muli, ArithDivf = Divf, ArithDivsi = Divsi,
+        ArithDivui = Divui, ArithRemsi = Remsi, ArithRemui = Remui, ArithMaxnumf = Maxnumf,
+        ArithMinnumf = Minnumf, ArithCmpi = Cmpi, ArithCmpf = Cmpf, ArithAndi = Andi,
+        ArithExtf = Extf, ArithTruncf = Truncf, ArithIndexCast = IndexCast, ArithSelect = Select,
+        ArithNegf = Negf, ArithSitofp = Sitofp,
+        MathExp2 = Exp2, MathExp = Exp, MathLog = Log, MathLog2 = Log2, MathSqrt = Sqrt,
+        MathAbsf = Absf, MathTanh = Tanh, MathRsqrt = Rsqrt,
+        TtGetProgramId = GetProgramId, TtMakeTensorDescriptor = MakeTensorDescriptor,
+        TtDescriptorLoad = DescriptorLoad, TtDescriptorStore = DescriptorStore,
+        TtDescriptorGather = DescriptorGather, TtDescriptorScatter = DescriptorScatter,
+        TtLoad = Load, TtStore = Store, TtDot = Dot, TtTrans = Trans, TtReduce = Reduce,
+        TtReduceReturn = ReduceReturn, TtExpandDims = ExpandDims, TtBroadcast = Broadcast,
+        TtSplat = Splat, TtMakeRange = MakeRange, TtAddptr = Addptr,
+        // The flat row-major reinterpretation (`semantic.py`'s `reshape`, `can_reorder` false,
+        // no attributes -- the destination extents ride the result type). A NAMED variant rather
+        // than `Other` because [`crate::from_ttir::OP_SET`] admits it: a censused op carried as
+        // `Other` is the exact anti-pattern that module's doc refuses ("we do not model this"
+        // and "we model this as Other on purpose" must not look the same).
+        TtReshape = Reshape,
+    }
+    own {
+        Module = "builtin.module", FuncFunc = "func.func", FuncReturn = "func.return",
+        UnrealizedConversionCast = "builtin.unrealized_conversion_cast",
+        TensorSplat = "tensor.splat", TensorEmpty = "tensor.empty",
+        TensorCollapseShape = "tensor.collapse_shape", TensorExpandShape = "tensor.expand_shape",
+        TensorGenerate = "tensor.generate", TensorYield = "tensor.yield",
+        LinalgMatmul = "linalg.matmul", LinalgGeneric = "linalg.generic",
+        LinalgReduce = "linalg.reduce", LinalgYield = "linalg.yield",
+        KtdpGetComputeTileId = "ktdp.get_compute_tile_id",
+        KtdpConstructMemoryView = "ktdp.construct_memory_view",
+        KtdpConstructAccessTile = "ktdp.construct_access_tile",
+        KtdpConstructIndirectAccessTile = "ktdp.construct_indirect_access_tile",
+        KtdpLoad = "ktdp.load", KtdpStore = "ktdp.store", KtdpTopkValues = "ktdp.topk_values",
+        KtdpTopkIndices = "ktdp.topk_indices", KtdpKeepByIndex = "ktdp.keep_by_index",
+        KtdfCoreletPlan = "ktdf.corelet_plan", KtdfCorelet = "ktdf.corelet",
+    }
+}
+
 impl OpKind {
     /// ⭐ ELEMENTWISE — MLIR's `ElementwiseMappable`: over shaped operands, an `arith` or `math` op
     /// computes each result element from the operands' elements at its own position, whatever the
@@ -185,183 +265,15 @@ impl OpKind {
         s.starts_with("arith.") || s.starts_with("math.")
     }
 
-    /// The MLIR spelling. The printer and the parser share this table, so a
-    /// round trip cannot drift.
-    pub fn spelling(&self) -> &str {
-        use OpKind::*;
-        match self {
-            Module => "builtin.module",
-            TtFunc => "tt.func",
-            TtReturn => "tt.return",
-            FuncFunc => "func.func",
-            FuncReturn => "func.return",
-            ScfFor => "scf.for",
-            ScfYield => "scf.yield",
-            UnrealizedConversionCast => "builtin.unrealized_conversion_cast",
-            ArithConstant => "arith.constant",
-            ArithAddf => "arith.addf",
-            ArithAddi => "arith.addi",
-            ArithSubf => "arith.subf",
-            ArithMulf => "arith.mulf",
-            ArithMuli => "arith.muli",
-            ArithDivf => "arith.divf",
-            ArithDivsi => "arith.divsi",
-            ArithDivui => "arith.divui",
-            ArithRemsi => "arith.remsi",
-            ArithRemui => "arith.remui",
-            ArithMaxnumf => "arith.maxnumf",
-            ArithMinnumf => "arith.minnumf",
-            ArithCmpi => "arith.cmpi",
-            ArithCmpf => "arith.cmpf",
-            ArithAndi => "arith.andi",
-            ArithExtf => "arith.extf",
-            ArithTruncf => "arith.truncf",
-            ArithIndexCast => "arith.index_cast",
-            ArithSelect => "arith.select",
-            ArithNegf => "arith.negf",
-            ArithSitofp => "arith.sitofp",
-            MathExp2 => "math.exp2",
-            MathExp => "math.exp",
-            MathLog => "math.log",
-            MathLog2 => "math.log2",
-            MathSqrt => "math.sqrt",
-            MathAbsf => "math.absf",
-            MathTanh => "math.tanh",
-            MathRsqrt => "math.rsqrt",
-            TensorSplat => "tensor.splat",
-            TensorEmpty => "tensor.empty",
-            TensorCollapseShape => "tensor.collapse_shape",
-            TensorExpandShape => "tensor.expand_shape",
-            TensorGenerate => "tensor.generate",
-            TensorYield => "tensor.yield",
-            TtGetProgramId => "tt.get_program_id",
-            TtMakeTensorDescriptor => "tt.make_tensor_descriptor",
-            TtDescriptorLoad => "tt.descriptor_load",
-            TtDescriptorStore => "tt.descriptor_store",
-            TtDescriptorGather => "tt.descriptor_gather",
-            TtDescriptorScatter => "tt.descriptor_scatter",
-            TtLoad => "tt.load",
-            TtStore => "tt.store",
-            TtDot => "tt.dot",
-            TtTrans => "tt.trans",
-            TtReduce => "tt.reduce",
-            TtReduceReturn => "tt.reduce.return",
-            TtExpandDims => "tt.expand_dims",
-            TtBroadcast => "tt.broadcast",
-            TtSplat => "tt.splat",
-            TtMakeRange => "tt.make_range",
-            TtAddptr => "tt.addptr",
-            TtReshape => "tt.reshape",
-            LinalgMatmul => "linalg.matmul",
-            LinalgGeneric => "linalg.generic",
-            LinalgReduce => "linalg.reduce",
-            LinalgYield => "linalg.yield",
-            KtdpGetComputeTileId => "ktdp.get_compute_tile_id",
-            KtdpConstructMemoryView => "ktdp.construct_memory_view",
-            KtdpConstructAccessTile => "ktdp.construct_access_tile",
-            KtdpConstructIndirectAccessTile => "ktdp.construct_indirect_access_tile",
-            KtdpLoad => "ktdp.load",
-            KtdpStore => "ktdp.store",
-            KtdpTopkValues => "ktdp.topk_values",
-            KtdpTopkIndices => "ktdp.topk_indices",
-            KtdpKeepByIndex => "ktdp.keep_by_index",
-            KtdfCoreletPlan => "ktdf.corelet_plan",
-            KtdfCorelet => "ktdf.corelet",
-            Other(s) => s,
-        }
-    }
-
-    /// Parse a spelling. Unknown spellings become [`OpKind::Other`] so the
-    /// refusal that follows can quote the real name.
+    /// Parse a spelling: a TTIR op's through its [`TtOp`]. Unknown spellings become
+    /// [`OpKind::Other`] so the refusal that follows can quote the real name.
     pub fn from_spelling(s: &str) -> OpKind {
-        use OpKind::*;
         match s {
-            "builtin.module" | "module" => Module,
-            "tt.func" => TtFunc,
-            "func.func" => FuncFunc,
-            "tt.return" => TtReturn,
-            "func.return" | "return" => FuncReturn,
-            "scf.for" => ScfFor,
-            "scf.yield" => ScfYield,
-            "builtin.unrealized_conversion_cast" | "unrealized_conversion_cast" => {
-                UnrealizedConversionCast
-            }
-            "arith.constant" => ArithConstant,
-            "arith.addf" => ArithAddf,
-            "arith.addi" => ArithAddi,
-            "arith.subf" => ArithSubf,
-            "arith.mulf" => ArithMulf,
-            "arith.muli" => ArithMuli,
-            "arith.divf" => ArithDivf,
-            "arith.divsi" => ArithDivsi,
-            "arith.divui" => ArithDivui,
-            "arith.remsi" => ArithRemsi,
-            "arith.remui" => ArithRemui,
-            "arith.maxnumf" => ArithMaxnumf,
-            "arith.minnumf" => ArithMinnumf,
-            "arith.cmpi" => ArithCmpi,
-            "arith.cmpf" => ArithCmpf,
-            "arith.andi" => ArithAndi,
-            "arith.extf" => ArithExtf,
-            "arith.truncf" => ArithTruncf,
-            "arith.index_cast" => ArithIndexCast,
-            "arith.select" => ArithSelect,
-            "arith.negf" => ArithNegf,
-            "arith.sitofp" => ArithSitofp,
-            "math.exp2" => MathExp2,
-            "math.exp" => MathExp,
-            "math.log" => MathLog,
-            "math.log2" => MathLog2,
-            "math.sqrt" => MathSqrt,
-            "math.absf" => MathAbsf,
-            "math.tanh" => MathTanh,
-            "math.rsqrt" => MathRsqrt,
-            "tensor.splat" => TensorSplat,
-            "tensor.empty" => TensorEmpty,
-            "tensor.collapse_shape" => TensorCollapseShape,
-            "tensor.expand_shape" => TensorExpandShape,
-            "tensor.generate" => TensorGenerate,
-            "tensor.yield" => TensorYield,
-            "tt.get_program_id" => TtGetProgramId,
-            "tt.make_tensor_descriptor" => TtMakeTensorDescriptor,
-            "tt.descriptor_load" => TtDescriptorLoad,
-            "tt.descriptor_store" => TtDescriptorStore,
-            "tt.descriptor_gather" => TtDescriptorGather,
-            "tt.descriptor_scatter" => TtDescriptorScatter,
-            "tt.load" => TtLoad,
-            "tt.store" => TtStore,
-            "tt.dot" => TtDot,
-            "tt.trans" => TtTrans,
-            "tt.reduce" => TtReduce,
-            "tt.reduce.return" => TtReduceReturn,
-            "tt.expand_dims" => TtExpandDims,
-            "tt.broadcast" => TtBroadcast,
-            "tt.splat" => TtSplat,
-            "tt.make_range" => TtMakeRange,
-            "tt.addptr" => TtAddptr,
-            // The flat row-major reinterpretation (`semantic.py`'s `reshape`, `can_reorder`
-            // false, no attributes -- the destination extents ride the result type). A
-            // NAMED variant rather than `Other` because [`crate::from_ttir::OP_SET`] admits
-            // it: a censused op carried as `Other` is the exact anti-pattern that module's
-            // doc refuses ("we do not model this" and "we model this as Other on purpose"
-            // must not look the same).
-            "tt.reshape" => TtReshape,
-            "linalg.matmul" => LinalgMatmul,
-            "linalg.generic" => LinalgGeneric,
-            "linalg.reduce" => LinalgReduce,
-            "linalg.yield" => LinalgYield,
-            "ktdp.get_compute_tile_id" => KtdpGetComputeTileId,
-            "ktdp.construct_memory_view" => KtdpConstructMemoryView,
-            "ktdp.construct_access_tile" => KtdpConstructAccessTile,
-            "ktdp.construct_indirect_access_tile" => KtdpConstructIndirectAccessTile,
-            "ktdp.load" => KtdpLoad,
-            "ktdp.store" => KtdpStore,
-            "ktdp.topk_values" => KtdpTopkValues,
-            "ktdp.topk_indices" => KtdpTopkIndices,
-            "ktdp.keep_by_index" => KtdpKeepByIndex,
-            "ktdf.corelet_plan" => KtdfCoreletPlan,
-            "ktdf.corelet" => KtdfCorelet,
-            other => Other(other.to_string()),
+            "module" => OpKind::Module,
+            "return" => OpKind::FuncReturn,
+            "unrealized_conversion_cast" => OpKind::UnrealizedConversionCast,
+            s => (Self::own(s).or_else(|| TtOp::parse(s).map(OpKind::from)))
+                .unwrap_or_else(|| OpKind::Other(s.to_string())),
         }
     }
 

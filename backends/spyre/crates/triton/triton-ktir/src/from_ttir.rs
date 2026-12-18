@@ -334,8 +334,8 @@ fn func(m: &ttir::Module, f: &ttir::Func) -> Result<Op> {
 /// e4m3 narrowing under round-to-nearest-even and a widening back. ⛔ ONLY those: a
 /// narrowing whose `rounding` is anything but `rtne`, or an fp8 format other than
 /// `f8E4M3FN`, is refused by name — no consumer rounds to it.
-fn fp_to_fp_as_arith(m: &ttir::Module, o: &ttir::Op) -> Result<Option<OpKind>> {
-    if o.name != "tt.fp_to_fp" {
+fn fp_to_fp_as_arith(m: &ttir::Module, o: &ttir::Op, t: TtOp) -> Result<Option<OpKind>> {
+    if t != TtOp::FpToFp {
         return Ok(None);
     }
     let elem = |v: ttir::ValueId| m.ty(v).scalar().clone();
@@ -380,7 +380,7 @@ fn fp_to_fp_as_arith(m: &ttir::Module, o: &ttir::Op) -> Result<Option<OpKind>> {
 }
 
 fn operation(m: &ttir::Module, o: &ttir::Op) -> Result<Op> {
-    if !TtOp::of(o).is_some_and(|t| OP_SET.contains(&t)) {
+    let Some(t) = TtOp::of(o).filter(|t| OP_SET.contains(t)) else {
         return Err(Refusal::new(
             PASS,
             format!(
@@ -393,8 +393,8 @@ fn operation(m: &ttir::Module, o: &ttir::Op) -> Result<Op> {
                 o.name
             ),
         ));
-    }
-    let kind = fp_to_fp_as_arith(m, o)?.unwrap_or_else(|| OpKind::from_spelling(&o.name));
+    };
+    let kind = fp_to_fp_as_arith(m, o, t)?.unwrap_or_else(|| OpKind::from(t));
     let mut out = Op::new(kind);
     out.operands = o.operands.iter().map(|v| Ssa(v.0)).collect();
     for r in &o.results {
@@ -417,7 +417,7 @@ fn operation(m: &ttir::Module, o: &ttir::Op) -> Result<Op> {
         // `tt.fp_to_fp`'s `rounding` is CONSUMED by `fp_to_fp_as_arith`, which admitted only
         // `rtne` — `arith.truncf`'s own semantics — so it carries nothing the cast's kind
         // does not already state, and no later reader has a key for it.
-        if o.name == "tt.fp_to_fp" && k == "rounding" {
+        if t == TtOp::FpToFp && k == "rounding" {
             continue;
         }
         if !ATTR_KEYS.contains(&k.as_str()) {

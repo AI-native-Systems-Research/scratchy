@@ -845,87 +845,64 @@ const fn row(
 
 /// Every op a row program lowers.
 pub const ROW_ABI: &[RowAbi] = {
+    use ParamRole::{Gain as G, Input as I, Output as O, Scalar as S};
+    use RowAct::{Carry, End, Imm as Const, Word};
     use RowMode::{Desc, Gain, Imm, Ptr, Reg, Rounded, Scalar, Widened};
+    use RowOpcode as Op;
+    use TtOp as T;
+    let norm = row(T::Call, &[Reg, Gain, Imm, Imm], Word(Op::Norm), Some(Reg));
     &[
-        row(TtOp::GetProgramId, &[], RowAct::Imm, Some(Imm)),
-        row(TtOp::Constant, &[], RowAct::Imm, Some(Imm)),
+        row(T::GetProgramId, &[], Const, Some(Imm)),
+        row(T::Constant, &[], Const, Some(Imm)),
         row(
-            TtOp::MakeTensorDescriptor,
-            &[Ptr(ParamRole::Input), Imm, Imm, Imm, Imm],
-            RowAct::Carry,
-            Some(Desc(ParamRole::Input)),
+            T::MakeTensorDescriptor,
+            &[Ptr(I), Imm, Imm, Imm, Imm],
+            Carry,
+            Some(Desc(I)),
         ),
         row(
-            TtOp::MakeTensorDescriptor,
-            &[Ptr(ParamRole::Output), Imm, Imm, Imm, Imm],
-            RowAct::Carry,
-            Some(Desc(ParamRole::Output)),
+            T::MakeTensorDescriptor,
+            &[Ptr(O), Imm, Imm, Imm, Imm],
+            Carry,
+            Some(Desc(O)),
         ),
         row(
-            TtOp::MakeTensorDescriptor,
-            &[Ptr(ParamRole::Gain), Imm, Imm],
-            RowAct::Carry,
-            Some(Desc(ParamRole::Gain)),
+            T::MakeTensorDescriptor,
+            &[Ptr(G), Imm, Imm],
+            Carry,
+            Some(Desc(G)),
         ),
         // op 0
         row(
-            TtOp::DescriptorLoad,
-            &[Desc(ParamRole::Input), Imm, Imm],
-            RowAct::Word(RowOpcode::Load),
+            T::DescriptorLoad,
+            &[Desc(I), Imm, Imm],
+            Word(Op::Load),
             Some(Reg),
         ),
-        row(
-            TtOp::DescriptorLoad,
-            &[Desc(ParamRole::Gain), Imm],
-            RowAct::Carry,
-            Some(Gain),
-        ),
-        row(
-            TtOp::Load,
-            &[Ptr(ParamRole::Scalar)],
-            RowAct::Carry,
-            Some(Scalar),
-        ),
-        row(TtOp::Splat, &[Scalar], RowAct::Carry, Some(Scalar)),
-        row(TtOp::Extf, &[Reg], RowAct::Carry, Some(Widened)),
-        row(TtOp::Truncf, &[Rounded], RowAct::Carry, Some(Reg)),
+        row(T::DescriptorLoad, &[Desc(G), Imm], Carry, Some(Gain)),
+        row(T::Load, &[Ptr(S)], Carry, Some(Scalar)),
+        row(T::Splat, &[Scalar], Carry, Some(Scalar)),
+        row(T::Extf, &[Reg], Carry, Some(Widened)),
+        row(T::Truncf, &[Rounded], Carry, Some(Reg)),
         // op 1
-        row(
-            TtOp::Addf,
-            &[Reg, Reg],
-            RowAct::Word(RowOpcode::Add),
-            Some(Reg),
-        ),
+        row(T::Addf, &[Reg, Reg], Word(Op::Add), Some(Reg)),
         // op 2
         RowAbi {
-            op: TtOp::Call,
             callee: Some(LibFn::RmsNorm),
-            operands: &[Reg, Gain, Imm, Imm],
-            act: RowAct::Word(RowOpcode::Norm),
-            result: Some(Reg),
+            ..norm
         },
         // op 3
-        row(
-            TtOp::Mulf,
-            &[Reg, Scalar],
-            RowAct::Word(RowOpcode::ScaleWeight),
-            Some(Reg),
-        ),
+        row(T::Mulf, &[Reg, Scalar], Word(Op::ScaleWeight), Some(Reg)),
         // op 4
-        row(
-            TtOp::Mulf,
-            &[Widened, Imm],
-            RowAct::Word(RowOpcode::Scale),
-            Some(Rounded),
-        ),
+        row(T::Mulf, &[Widened, Imm], Word(Op::Scale), Some(Rounded)),
         // op 5
         row(
-            TtOp::DescriptorStore,
-            &[Desc(ParamRole::Output), Imm, Imm, Reg],
-            RowAct::Word(RowOpcode::Store),
+            T::DescriptorStore,
+            &[Desc(O), Imm, Imm, Reg],
+            Word(Op::Store),
             None,
         ),
-        row(TtOp::Return, &[], RowAct::End, None),
+        row(T::Return, &[], End, None),
     ]
 };
 

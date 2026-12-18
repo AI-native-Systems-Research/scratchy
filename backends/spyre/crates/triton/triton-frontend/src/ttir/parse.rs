@@ -668,7 +668,7 @@ fn parse_op_line(p: &mut Parser, no: usize, t: &str) -> Result<Option<Op>, Parse
         }
     };
 
-    let mut op = Op::new(name.clone(), loc.clone());
+    let mut op = Op::named(name.clone(), loc.clone());
 
     // ---- attributes ------------------------------------------------------------
     // `{axis = 1 : i32}`, `<{axis = 1 : i32}>`, `{end = 64 : i32, start = 0 : i32}`,

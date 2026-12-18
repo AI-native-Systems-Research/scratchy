@@ -26,12 +26,10 @@
 
 use scratchy_ttir::op::TtOp;
 use scratchy_ttir::semantic::{Semantic, Val};
-use scratchy_ttir::{
-    self as tt, Ext, FloatKind, Func, Loc, Module, Op, ParamIx, Rules, Shape, Type, ValueId,
-    Visibility,
-};
+use scratchy_ttir::{self as tt, Ext, FloatKind, Func, Loc, Module, Op, ParamIx, Rules, Shape};
+use scratchy_ttir::{Type, ValueId, Visibility};
 
-use crate::subtile_ir::{EwKind, GainConvention, SubOp, TensorShape};
+use crate::subtile_ir::{EwKind, SubOp, TensorShape};
 use crate::subtile_tape::SlotId;
 use crate::tape_folding::{ROW_PROGRAM_STEPS, RowFold, StepRole, TapeFolds};
 use crate::tape_steps::OperandIx;
@@ -67,46 +65,7 @@ impl LibFn {
     }
 }
 
-/// What a region member computes: one per row-wise [`SubOp`] a region holds ([`RegionOp::of`]).
-#[derive(Clone, Copy, Debug)]
-pub enum RegionOp {
-    Add,
-    RmsNorm { eps: f32, gain: GainConvention },
-    ScalarWeightMul,
-    ScalarMul { scale: f32 },
-}
-
-impl RegionOp {
-    /// The region op `op` is, when it is one.
-    pub fn of(op: &SubOp) -> Option<RegionOp> {
-        Some(match *op {
-            SubOp::Elementwise(EwKind::Add) => RegionOp::Add,
-            SubOp::RmsNorm { eps, gain } => RegionOp::RmsNorm { eps, gain },
-            SubOp::ScalarWeightMul => RegionOp::ScalarWeightMul,
-            SubOp::ScalarMul { scale } => RegionOp::ScalarMul { scale },
-            _ => return None,
-        })
-    }
-
-    /// The activation operands it reads: an add's two, every other op's first.
-    fn arity(self) -> usize {
-        match self {
-            RegionOp::Add => 2,
-            _ => 1,
-        }
-    }
-
-    /// The weight it reads beside its activations: a norm's gain row, a scalar weight.
-    fn weight(self) -> Option<ParamRole> {
-        match self {
-            RegionOp::RmsNorm { .. } => Some(ParamRole::Gain),
-            RegionOp::ScalarWeightMul => Some(ParamRole::Scalar),
-            RegionOp::Add | RegionOp::ScalarMul { .. } => None,
-        }
-    }
-}
-
-/// What a region's pointer parameter points at.
+/// What a region's pointer parameter points at, in signature order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ParamRole {
     /// A row the region loads.
@@ -119,8 +78,13 @@ pub enum ParamRole {
     Output,
 }
 
+impl ParamRole {
+    pub const ALL: [ParamRole; 4] = [Self::Input, Self::Gain, Self::Scalar, Self::Output];
+}
+
 /// A pointer parameter: its role, and its index among that role's, in the order the region
-/// first reads (or writes) each.
+/// first reads (or writes) each. Minted only by formation and [`RegionSig::ptrs`], so it always
+/// names a parameter of its region.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RegionParam {
     role: ParamRole,
@@ -140,80 +104,68 @@ impl From<RegionParam> for u8 {
     }
 }
 
-/// One parameter of a region's kernel.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SigParam {
-    /// A `tt.func` argument.
-    Ptr(RegionParam),
-    /// The rows, a constexpr.
-    Rows,
-    /// The columns, a constexpr.
-    Cols,
-}
-
 /// A region kernel's parameters, in signature order: its inputs, gains, scalar weights and
 /// outputs, each a `tt.func` argument in that order, then its rows and columns as constexprs.
 /// A descriptor's `described` shape resolves each extent to the [`ParamIx`] it holds here.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct RegionSig {
-    params: Vec<SigParam>,
+    /// How many pointer parameters each role has, in [`ParamRole::ALL`] order.
+    ptrs: [u8; 4],
 }
 
 impl RegionSig {
-    fn of<K, W>(r: &Region<K, W>) -> RegionSig {
-        let role =
-            |role, n: usize| (0..n).map(move |i| SigParam::Ptr(RegionParam { role, ix: i as u8 }));
-        let params = role(ParamRole::Input, r.inputs.len())
-            .chain(role(ParamRole::Gain, r.gains.len()))
-            .chain(role(ParamRole::Scalar, r.scalars.len()))
-            .chain(role(ParamRole::Output, r.outputs.len()))
-            .chain([SigParam::Rows, SigParam::Cols])
-            .collect();
-        RegionSig { params }
-    }
-
     /// The pointer parameters, in `tt.func` argument order.
-    pub fn ptrs(&self) -> impl Iterator<Item = RegionParam> + '_ {
-        self.params.iter().filter_map(|p| match *p {
-            SigParam::Ptr(p) => Some(p),
-            SigParam::Rows | SigParam::Cols => None,
-        })
+    pub fn ptrs(self) -> impl Iterator<Item = RegionParam> {
+        (ParamRole::ALL.into_iter().zip(self.ptrs))
+            .flat_map(|(role, n)| (0..n).map(move |ix| RegionParam { role, ix }))
     }
 
-    /// The position `p` holds in the signature.
-    pub fn ix(&self, p: SigParam) -> Option<ParamIx> {
-        let at = self.params.iter().position(|q| *q == p)?;
-        Some(ParamIx(at as u32))
+    /// The `tt.func` argument `p` is.
+    fn arg(self, p: RegionParam) -> usize {
+        let before = self.ptrs[..p.role as usize].iter().map(|&n| usize::from(n));
+        before.sum::<usize>() + usize::from(p.ix)
+    }
+
+    /// The rows' constexpr, after every pointer.
+    pub fn rows(self) -> ParamIx {
+        ParamIx(self.ptrs.iter().map(|&n| u32::from(n)).sum())
+    }
+
+    /// The columns' constexpr, after the rows'.
+    pub fn cols(self) -> ParamIx {
+        ParamIx(self.rows().0 + 1)
     }
 }
 
 /// Why a region cannot be formed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RegionGap {
-    /// A member whose op no [`RegionOp`] computes.
+    /// A member whose op a region does not hold: not an add, a norm or a scale.
     NotARegionOp,
     /// More distinct parameters of a role than the target's [`RowFold`] holds.
     TooMany(ParamRole),
 }
 
-/// What a target reads a region off: its steps' ops and operands, and its own record of each
-/// read, weight and write. [`of_row_program`] calls each once per occurrence, in program order.
+/// What a target reads a region off: its members' ops and operands, and its own record of each
+/// read, weight and write. [`of_members`] calls each once per occurrence, in program order.
 pub trait RowSource {
+    /// What the target names a member by.
+    type Member: Copy + PartialEq;
     /// Where a row lives: two reads of one key are one load.
     type Key: Copy + PartialEq;
     /// What a weight parameter binds.
     type Weight: Copy;
     type Error;
-    /// The op step `s` computes.
-    fn op(&self, s: SlotId) -> Result<&SubOp, Self::Error>;
-    /// The step whose output operand `k` of `s` is, when a step's.
-    fn producer(&self, s: SlotId, k: OperandIx) -> Result<Option<SlotId>, Self::Error>;
-    /// Where operand `k` of `s` is read from.
-    fn read(&mut self, s: SlotId, k: OperandIx) -> Result<Self::Key, Self::Error>;
-    /// The weight `s` reads in `role`.
-    fn weight(&mut self, s: SlotId, role: ParamRole) -> Result<Self::Weight, Self::Error>;
-    /// Where `s`'s output is stored.
-    fn write(&mut self, s: SlotId) -> Result<Self::Key, Self::Error>;
+    /// The op member `m` computes.
+    fn op(&self, m: Self::Member) -> Result<&SubOp, Self::Error>;
+    /// The member whose output operand `k` of `m` is, when a member's.
+    fn producer(&self, m: Self::Member, k: OperandIx) -> Result<Option<Self::Member>, Self::Error>;
+    /// Where operand `k` of `m` is read from.
+    fn read(&mut self, m: Self::Member, k: OperandIx) -> Result<Self::Key, Self::Error>;
+    /// The weight `m` reads in `role`.
+    fn weight(&mut self, m: Self::Member, role: ParamRole) -> Result<Self::Weight, Self::Error>;
+    /// Where `m`'s output is stored.
+    fn write(&mut self, m: Self::Member) -> Result<Self::Key, Self::Error>;
     /// The target's refusal of a region it cannot hold.
     fn refuse(&self, gap: RegionGap) -> Self::Error;
 }
@@ -225,12 +177,14 @@ enum Arg {
     Input(usize),
 }
 
+/// A region member: its op over its operands and the weight parameter it reads.
 #[derive(Clone, Copy, Debug)]
-struct Step {
-    op: RegionOp,
-    args: [Option<Arg>; 2],
-    /// Its weight's index among its role's.
-    weight: Option<u8>,
+enum Step {
+    Add(Arg, Arg),
+    /// Over its operand, its gain row, epsilon and gain offset.
+    RmsNorm(Arg, RegionParam, f32, f32),
+    ScalarWeightMul(Arg, RegionParam),
+    ScalarMul(Arg, f32),
 }
 
 /// A formed region: its members, and the keys and weights its parameters bind, each in the order
@@ -259,8 +213,9 @@ impl<K: Copy, W: Copy> Region<K, W> {
 }
 
 /// The region of row program `steps` (tape order, `driver` last), whose rows are `shape`, read
-/// off `src` under the limits of `rows`.
-pub fn of_row_program<S: RowSource, F>(
+/// off `src` under the limits of `rows`: a member is written when it drives the program or the
+/// folds made it an epilogue.
+pub fn of_row_program<S: RowSource<Member = SlotId>, F>(
     src: &mut S,
     rows: &RowFold<F>,
     folds: &TapeFolds<F>,
@@ -268,9 +223,22 @@ pub fn of_row_program<S: RowSource, F>(
     driver: SlotId,
     shape: TensorShape,
 ) -> Result<Region<S::Key, S::Weight>, S::Error> {
-    let members = (steps.iter().flatten())
-        .map(|&s| Ok((s, RegionOp::of(src.op(s)?))))
-        .collect::<Result<Vec<_>, _>>()?;
+    let written = |s| s == driver || matches!(folds.role(s), StepRole::Epilogue { .. });
+    let members: Vec<_> = steps.iter().flatten().map(|&s| (s, written(s))).collect();
+    of_members(src, rows, &members, shape)
+}
+
+/// The region of `members` (each with whether it is written; tape order), whose rows are `shape`,
+/// read off `src` under the limits of `rows`.
+pub fn of_members<S: RowSource, F>(
+    src: &mut S,
+    rows: &RowFold<F>,
+    members: &[(S::Member, bool)],
+    shape: TensorShape,
+) -> Result<Region<S::Key, S::Weight>, S::Error> {
+    let ops = (members.iter())
+        .map(|&(m, _)| Ok(*src.op(m)?))
+        .collect::<Result<Vec<SubOp>, _>>()?;
     let mut r = Region {
         steps: Vec::new(),
         inputs: Vec::new(),
@@ -279,38 +247,28 @@ pub fn of_row_program<S: RowSource, F>(
         outputs: Vec::new(),
         shape,
     };
-    for (j, &(s, op)) in members.iter().enumerate() {
-        let arity = op.map_or(1, RegionOp::arity);
-        let mut args = [None; 2];
-        for (k, arg) in args.iter_mut().enumerate().take(arity) {
-            let k = OperandIx(k as u8);
-            let earlier = match src.producer(s, k)? {
-                Some(p) => members[..j].iter().position(|&(m, _)| m == p),
-                None => None,
-            };
-            *arg = Some(match earlier {
-                Some(at) => Arg::Step(at),
-                None => Arg::Input(r.input(src, s, k, rows.inputs)?),
-            });
-        }
-        let op = op.ok_or_else(|| src.refuse(RegionGap::NotARegionOp))?;
-        let weight = match op.weight() {
-            Some(role) => {
-                let w = src.weight(s, role)?;
-                let held = match role {
-                    ParamRole::Gain => &mut r.gains,
-                    _ => &mut r.scalars,
-                };
-                held.push(w);
-                Some((held.len() - 1) as u8)
+    for (j, (&(m, _), op)) in members.iter().zip(ops).enumerate() {
+        let earlier = &members[..j];
+        let x = r.arg(src, earlier, m, OperandIx(0), rows.inputs)?;
+        let step = match op {
+            SubOp::Elementwise(EwKind::Add) => {
+                Step::Add(x, r.arg(src, earlier, m, OperandIx(1), rows.inputs)?)
             }
-            None => None,
+            SubOp::ScalarMul { scale } => Step::ScalarMul(x, scale),
+            SubOp::RmsNorm { eps, gain } => {
+                let g = r.weight(src, m, ParamRole::Gain)?;
+                Step::RmsNorm(x, g, eps, gain.offset())
+            }
+            SubOp::ScalarWeightMul => {
+                Step::ScalarWeightMul(x, r.weight(src, m, ParamRole::Scalar)?)
+            }
+            _ => return Err(src.refuse(RegionGap::NotARegionOp)),
         };
-        r.steps.push(Step { op, args, weight });
+        r.steps.push(step);
     }
-    for (j, &(s, _)) in members.iter().enumerate() {
-        if s == driver || matches!(folds.role(s), StepRole::Epilogue { .. }) {
-            let key = src.write(s)?;
+    for (j, &(m, written)) in members.iter().enumerate() {
+        if written {
+            let key = src.write(m)?;
             if r.outputs.len() == rows.outputs {
                 return Err(src.refuse(RegionGap::TooMany(ParamRole::Output)));
             }
@@ -321,23 +279,57 @@ pub fn of_row_program<S: RowSource, F>(
 }
 
 impl<K: Copy + PartialEq, W> Region<K, W> {
-    /// The input operand `k` of `s` reads: its key's load, or a new one.
-    fn input<S: RowSource<Key = K>>(
+    /// Operand `k` of `m`: an `earlier` member's output, else its key's load (a new one when no
+    /// earlier read loaded that key).
+    fn arg<S: RowSource<Key = K, Weight = W>>(
         &mut self,
         src: &mut S,
-        s: SlotId,
+        earlier: &[(S::Member, bool)],
+        m: S::Member,
         k: OperandIx,
         most: usize,
-    ) -> Result<usize, S::Error> {
-        let key = src.read(s, k)?;
+    ) -> Result<Arg, S::Error> {
+        if let Some(p) = src.producer(m, k)?
+            && let Some(at) = earlier.iter().position(|&(e, _)| e == p)
+        {
+            return Ok(Arg::Step(at));
+        }
+        let key = src.read(m, k)?;
         if let Some(at) = self.inputs.iter().position(|x| *x == key) {
-            return Ok(at);
+            return Ok(Arg::Input(at));
         }
         if self.inputs.len() == most {
             return Err(src.refuse(RegionGap::TooMany(ParamRole::Input)));
         }
         self.inputs.push(key);
-        Ok(self.inputs.len() - 1)
+        Ok(Arg::Input(self.inputs.len() - 1))
+    }
+
+    /// The weight `m` reads in `role`, as the next parameter of that role.
+    fn weight<S: RowSource<Key = K, Weight = W>>(
+        &mut self,
+        src: &mut S,
+        m: S::Member,
+        role: ParamRole,
+    ) -> Result<RegionParam, S::Error> {
+        let held = match role {
+            ParamRole::Gain => &mut self.gains,
+            _ => &mut self.scalars,
+        };
+        held.push(src.weight(m, role)?);
+        let ix = (held.len() - 1) as u8;
+        Ok(RegionParam { role, ix })
+    }
+}
+
+impl<K, W> Region<K, W> {
+    /// Its kernel's signature: a pointer per input, gain, scalar weight and output.
+    fn sig(&self) -> RegionSig {
+        let held = [self.inputs.len(), self.gains.len(), self.scalars.len()];
+        let [i, g, s] = held.map(|n| n as u8);
+        RegionSig {
+            ptrs: [i, g, s, self.outputs.len() as u8],
+        }
     }
 }
 
@@ -352,8 +344,8 @@ pub struct RegionTypes {
     pub scalar: FloatKind,
 }
 
-/// A region as one TTIR module: its kernel ([`REGION_FUNC`]) and a declaration of each
-/// [`LibFn`] it calls, with the kernel's signature.
+/// A region as one TTIR module: its kernel ([`REGION_FUNC`], the module's first function) and a
+/// declaration of each [`LibFn`] it calls, with the kernel's signature.
 pub struct RegionKernel {
     pub module: Module,
     pub sig: RegionSig,
@@ -361,8 +353,8 @@ pub struct RegionKernel {
 
 impl RegionKernel {
     /// The region's kernel.
-    pub fn kernel(&self) -> Option<&Func> {
-        self.module.func(REGION_FUNC)
+    pub fn kernel(&self) -> &Func {
+        &self.module.funcs[0]
     }
 }
 
@@ -372,22 +364,11 @@ pub fn region_kernel<R: Rules, K, W>(
     rules: R,
     types: RegionTypes,
 ) -> tt::Result<RegionKernel> {
-    let sig = RegionSig::of(r);
-    let mut b = Builder::new(r, sig, rules, types)?;
+    let mut b = Builder::new(r, rules, types)?;
     let mut values: Vec<ValueId> = Vec::with_capacity(r.steps.len());
-    for step in &r.steps {
-        let mut operands = [None; 2];
-        for (v, arg) in operands.iter_mut().zip(step.args) {
-            *v = match arg {
-                Some(Arg::Step(j)) => Some(values[j]),
-                Some(Arg::Input(i)) => Some(b.input(i)?),
-                None => None,
-            };
-        }
-        let [Some(a), b_operand] = operands else {
-            return Err(tt::Error::new("a region step reads no operand", 0, 0));
-        };
-        values.push(b.step(step, a, b_operand)?);
+    for &step in &r.steps {
+        let v = b.step(step, &values)?;
+        values.push(v);
     }
     for &(j, _) in &r.outputs {
         b.store(values[j])?;
@@ -412,12 +393,8 @@ struct Builder<R: Rules> {
 }
 
 impl<R: Rules> Builder<R> {
-    fn new<K, W>(
-        r: &Region<K, W>,
-        sig: RegionSig,
-        rules: R,
-        types: RegionTypes,
-    ) -> tt::Result<Self> {
+    fn new<K, W>(r: &Region<K, W>, rules: R, types: RegionTypes) -> tt::Result<Self> {
+        let sig = r.sig();
         let mut sem = Semantic::new(REGION_FUNC, rules);
         let (mut args, mut arg_types) = (Vec::new(), Vec::new());
         for p in sig.ptrs() {
@@ -430,14 +407,6 @@ impl<R: Rules> Builder<R> {
             args.push(sem.new_block_arg(ty.clone(), Loc::Unknown));
             arg_types.push(ty);
         }
-        let extent = |p, n: u32| {
-            let ix = sig
-                .ix(p)
-                .ok_or_else(|| tt::Error::new("an extent outside the signature", 0, 0));
-            ix.map(|ix| Ext::param(i64::from(n), ix))
-        };
-        let rows = extent(SigParam::Rows, r.shape.rows.len())?;
-        let cols = extent(SigParam::Cols, r.shape.cols.len())?;
         let row = sem.program_id(0)?;
         let col = sem.scalar_constant(&Val::Int(0), Type::i32())?;
         Ok(Builder {
@@ -447,19 +416,12 @@ impl<R: Rules> Builder<R> {
             args,
             arg_types,
             at: [row, col],
-            rows,
-            cols,
+            rows: Ext::param(i64::from(r.shape.rows.len()), sig.rows()),
+            cols: Ext::param(i64::from(r.shape.cols.len()), sig.cols()),
             loaded: vec![None; r.inputs.len()],
             outputs: 0,
             norms: false,
         })
-    }
-
-    /// The `tt.func` argument of pointer parameter `p`.
-    fn ptr(&self, p: RegionParam) -> tt::Result<ValueId> {
-        let at = self.sig.ptrs().position(|q| q == p);
-        at.map(|at| self.args[at])
-            .ok_or_else(|| tt::Error::new("a parameter outside the signature", 0, 0))
     }
 
     /// An i32 shape (`ty` i32) or i64 stride (`ty` i64) operand.
@@ -467,21 +429,30 @@ impl<R: Rules> Builder<R> {
         self.sem.scalar_constant(&Val::Int(i128::from(n)), ty)
     }
 
-    /// A descriptor over `p`'s rows, `[rows, cols]` in row blocks `[1, cols]`.
-    fn rows_desc(&mut self, p: RegionParam) -> tt::Result<ValueId> {
-        let base = self.ptr(p)?;
-        let (m, n) = (self.rows.get(), self.cols.get());
-        let shape = [self.int(m, Type::i32())?, self.int(n, Type::i32())?];
-        let strides = [self.int(n, Type::i64())?, self.int(1, Type::i64())?];
-        let block = Shape::from(vec![1, n]);
-        let described = Shape::of([self.rows.clone(), self.cols.clone()]);
-        let desc =
-            (self.sem).make_tensor_descriptor(base, &shape, &strides, &block, Some(described))?;
-        handle(desc)
+    /// A descriptor over `p`, a row-major tensor of `dims`, read in blocks of its last dim.
+    fn desc(&mut self, p: RegionParam, dims: &[Ext]) -> tt::Result<ValueId> {
+        let base = self.args[self.sig.arg(p)];
+        let (mut shape, mut strides) = (Vec::new(), Vec::new());
+        for d in dims {
+            shape.push(self.int(d.get(), Type::i32())?);
+        }
+        for k in 1..=dims.len() {
+            let stride = dims[k..].iter().map(Ext::get).product();
+            strides.push(self.int(stride, Type::i64())?);
+        }
+        let block: Vec<i64> = (dims.iter().enumerate())
+            .map(|(k, d)| if k + 1 == dims.len() { d.get() } else { 1 })
+            .collect();
+        let described = Some(Shape::of(dims.to_vec()));
+        (self.sem).tensor_descriptor(base, &shape, &strides, &Shape::from(block), described)
     }
 
-    /// Input row `i`, loaded at its first use.
-    fn input(&mut self, i: usize) -> tt::Result<ValueId> {
+    /// Operand `a`: a member's value, or input row `i` loaded at its first use.
+    fn operand(&mut self, a: Arg, values: &[ValueId]) -> tt::Result<ValueId> {
+        let i = match a {
+            Arg::Step(j) => return Ok(values[j]),
+            Arg::Input(i) => i,
+        };
         if let Some(v) = self.loaded[i] {
             return Ok(v);
         }
@@ -489,15 +460,11 @@ impl<R: Rules> Builder<R> {
             role: ParamRole::Input,
             ix: i as u8,
         };
-        let desc = self.rows_desc(p)?;
+        let dims = [self.rows.clone(), self.cols.clone()];
+        let desc = self.desc(p, &dims)?;
         let v = self.sem.descriptor_load(desc, &self.at)?;
         self.loaded[i] = Some(v);
         Ok(v)
-    }
-
-    /// The row block's type at `elem`.
-    fn block(&self, elem: Type) -> Type {
-        Type::tensor(&[1, self.cols.get()], elem)
     }
 
     fn float(&mut self, v: f32) -> tt::Result<ValueId> {
@@ -505,58 +472,38 @@ impl<R: Rules> Builder<R> {
             .scalar_constant(&Val::Float(f64::from(v)), Type::f32())
     }
 
-    /// One member over its operands `a` and `b`.
-    fn step(&mut self, step: &Step, a: ValueId, b: Option<ValueId>) -> tt::Result<ValueId> {
-        let weight = |role| {
-            let ix = step
-                .weight
-                .ok_or_else(|| tt::Error::new("a weight step with no weight", 0, 0));
-            ix.map(|ix| RegionParam { role, ix })
-        };
+    /// One member, over the values of the members before it.
+    fn step(&mut self, step: Step, values: &[ValueId]) -> tt::Result<ValueId> {
         let row = Shape::from(vec![1, self.cols.get()]);
-        match step.op {
-            RegionOp::Add => {
-                let b = b.ok_or_else(|| tt::Error::new("an add with one operand", 0, 0))?;
+        match step {
+            Step::Add(a, b) => {
+                let (a, b) = (self.operand(a, values)?, self.operand(b, values)?);
                 self.sem.add(&Val::Ir(a), &Val::Ir(b), false)
             }
             // The f32 island: `T(float(x) · scale)`.
-            RegionOp::ScalarMul { scale } => {
-                let wide = self.sem.cast(a, &Type::f32())?;
+            Step::ScalarMul(x, scale) => {
+                let x = self.operand(x, values)?;
+                let wide = self.sem.cast(x, &Type::f32())?;
                 let scale = self.float(scale)?;
                 let scale = self.sem.splat(scale, &row)?;
                 let y = self.sem.mul(&Val::Ir(wide), &Val::Ir(scale), false)?;
                 self.sem.cast(y, &Type::Float(self.types.act))
             }
-            RegionOp::ScalarWeightMul => {
-                let w = self.ptr(weight(ParamRole::Scalar)?)?;
-                let w = self.sem.load(w)?;
+            Step::ScalarWeightMul(x, scalar) => {
+                let x = self.operand(x, values)?;
+                let w = self.sem.load(self.args[self.sig.arg(scalar)])?;
                 let w = self.sem.splat(w, &row)?;
-                self.sem.mul(&Val::Ir(a), &Val::Ir(w), false)
+                self.sem.mul(&Val::Ir(x), &Val::Ir(w), false)
             }
-            RegionOp::RmsNorm { eps, gain } => {
-                let base = self.ptr(weight(ParamRole::Gain)?)?;
-                let n = self.cols.get();
-                let (shape, stride) = (self.int(n, Type::i32())?, self.int(1, Type::i64())?);
-                let block = Shape::from(vec![n]);
-                let described = Shape::of([self.cols.clone()]);
-                let desc = (self.sem).make_tensor_descriptor(
-                    base,
-                    &[shape],
-                    &[stride],
-                    &block,
-                    Some(described),
-                )?;
-                let g = self.sem.descriptor_load(handle(desc)?, &self.at[1..])?;
-                let eps = self.float(eps)?;
-                let offset = self.float(gain.offset())?;
+            Step::RmsNorm(x, gain, eps, offset) => {
+                let x = self.operand(x, values)?;
+                let cols = [self.cols.clone()];
+                let desc = self.desc(gain, &cols)?;
+                let g = self.sem.descriptor_load(desc, &self.at[1..])?;
+                let (eps, offset) = (self.float(eps)?, self.float(offset)?);
                 self.norms = true;
-                let ty = self.sem.ty(a);
-                let y = self
-                    .sem
-                    .call(LibFn::RmsNorm.name(), &[a, g, eps, offset], &[ty]);
-                y.first()
-                    .copied()
-                    .ok_or_else(|| tt::Error::new("a call with no result", 0, 0))
+                let (callee, ty) = (LibFn::RmsNorm.name(), self.sem.ty(x));
+                Ok(self.sem.call1(callee, &[x, g, eps, offset], ty))
             }
         }
     }
@@ -568,13 +515,13 @@ impl<R: Rules> Builder<R> {
             ix: self.outputs,
         };
         self.outputs += 1;
-        let desc = self.rows_desc(p)?;
+        let dims = [self.rows.clone(), self.cols.clone()];
+        let desc = self.desc(p, &dims)?;
         self.sem.descriptor_store(desc, &self.at, v)
     }
 
     fn finish(mut self) -> RegionKernel {
-        self.sem
-            .emit_raw(Op::new(TtOp::Return.spelling(), Loc::Unknown));
+        self.sem.emit_raw(Op::new(TtOp::Return, Loc::Unknown));
         let mut blocks = self.sem.pop_frame();
         if let Some(b) = blocks.first_mut() {
             b.args = std::mem::take(&mut self.args);
@@ -590,7 +537,7 @@ impl<R: Rules> Builder<R> {
             loc: Loc::Unknown,
         });
         if self.norms {
-            let row = self.block(Type::Float(self.types.act));
+            let row = Type::tensor(&[1, self.cols.get()], Type::Float(self.types.act));
             let gain = Type::tensor(&[self.cols.get()], Type::Float(self.types.gain));
             module.funcs.push(Func {
                 name: LibFn::RmsNorm.name().to_string(),
@@ -606,14 +553,6 @@ impl<R: Rules> Builder<R> {
             module,
             sig: self.sig,
         }
-    }
-}
-
-/// A descriptor's handle.
-fn handle(desc: Val) -> tt::Result<ValueId> {
-    match desc {
-        Val::Desc { handle, .. } => Ok(handle),
-        _ => Err(tt::Error::new("a descriptor with no handle", 0, 0)),
     }
 }
 
@@ -639,16 +578,8 @@ mod tests {
     fn a_scaled_residual_add_is_spelled_op_for_op() {
         let r: Region<char, ()> = Region {
             steps: vec![
-                Step {
-                    op: RegionOp::ScalarMul { scale: 0.22 },
-                    args: [Some(Arg::Input(0)), None],
-                    weight: None,
-                },
-                Step {
-                    op: RegionOp::Add,
-                    args: [Some(Arg::Step(0)), Some(Arg::Input(1))],
-                    weight: None,
-                },
+                Step::ScalarMul(Arg::Input(0), 0.22),
+                Step::Add(Arg::Step(0), Arg::Input(1)),
             ],
             inputs: vec!['x', 'h'],
             gains: Vec::new(),
@@ -662,7 +593,7 @@ mod tests {
             scalar: FloatKind::F16,
         };
         let k = region_kernel(&r, Untargeted, types).expect("spells");
-        let f = k.kernel().expect("a kernel");
+        let f = k.kernel();
         let ops: Vec<TtOp> = (f.body.blocks[0].ops.iter())
             .map(|o| TtOp::of(o).expect("in the vocabulary"))
             .filter(|t| *t != TtOp::Constant)
@@ -681,8 +612,8 @@ mod tests {
         .concat();
         assert_eq!(ops, want);
         assert_eq!(f.arg_types.len(), 3, "x, h, and the stored h");
-        let (rows, cols) = (k.sig.ix(SigParam::Rows), k.sig.ix(SigParam::Cols));
-        assert_eq!((rows, cols), (Some(ParamIx(3)), Some(ParamIx(4))));
+        let (rows, cols) = (k.sig.rows(), k.sig.cols());
+        assert_eq!((rows, cols), (ParamIx(3), ParamIx(4)));
         let described = (k.module.values.iter()).find_map(|v| v.described.as_ref());
         let derives: Vec<_> = (described.expect("a described descriptor").exts())
             .map(|e| match e.derive() {
@@ -690,7 +621,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(derives, [rows, cols]);
+        assert_eq!(derives, [Some(rows), Some(cols)]);
         assert!(
             k.module.func(LibFn::RmsNorm.name()).is_none(),
             "no norm, no declaration"

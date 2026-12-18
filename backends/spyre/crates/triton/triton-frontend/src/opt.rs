@@ -65,6 +65,7 @@
 
 use std::collections::HashMap;
 
+use crate::ttir::op::TtOp;
 use crate::ttir::{Attr, Block, Func, Module, Op, Region, Type, ValueId, ValueInfo, Visibility};
 use crate::{Error, Result};
 
@@ -380,7 +381,7 @@ fn combine_add_ptrs_in(
                 loc: op.loc.clone(),
                 described: None,
             });
-            let mut add = Op::new("arith.addi", op.loc.clone());
+            let mut add = Op::new(TtOp::Addi, op.loc.clone());
             add.operands = vec![a, b];
             add.results = vec![sum];
             ops[i].operands = vec![p, sum];
@@ -1482,7 +1483,7 @@ pub fn move_broadcast_after_elementwise(m: &mut Module) -> bool {
                 let mut cast = op.clone();
                 cast.operands = vec![src];
                 cast.results = vec![v];
-                let mut bcast = Op::new("tt.broadcast", op.loc.clone());
+                let mut bcast = Op::new(TtOp::Broadcast, op.loc.clone());
                 bcast.operands = vec![v];
                 bcast.results = op.results.clone();
                 b.ops[i] = bcast;
@@ -2154,7 +2155,7 @@ fn clone_op(
     map: &mut HashMap<ValueId, ValueId>,
     subst: &HashMap<ValueId, ValueId>,
 ) -> Op {
-    let mut out = Op::new(op.name.clone(), op.loc.clone());
+    let mut out = Op::named(op.name.clone(), op.loc.clone());
     out.attrs = op.attrs.clone();
     out.operands = op
         .operands

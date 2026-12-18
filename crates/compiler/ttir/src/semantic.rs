@@ -12,6 +12,7 @@
 //!     six ops BEFORE the multiply it is checking, because
 //!     `binary_op_sanitize_overflow_impl` runs before `create_mul`.
 
+use crate::op::TtOp;
 use crate::{
     Attr, Block, F64Bits, FloatKind, Loc, Module, Op, Region, Shape, Signedness, Type, ValueId,
     ValueInfo,
@@ -341,7 +342,7 @@ impl<R: Rules> Semantic<R> {
     /// Emit an op with one result.
     fn emit1(
         &mut self,
-        name: &str,
+        name: TtOp,
         operands: &[ValueId],
         res_ty: Type,
         attrs: &[(&str, Attr)],
@@ -359,7 +360,7 @@ impl<R: Rules> Semantic<R> {
     }
 
     /// Emit an op with no results.
-    fn emit0(&mut self, name: &str, operands: &[ValueId], attrs: &[(&str, Attr)]) {
+    fn emit0(&mut self, name: TtOp, operands: &[ValueId], attrs: &[(&str, Attr)]) {
         let loc = self.cur_loc();
         let mut op = Op::new(name, loc);
         op.operands = operands.to_vec();
@@ -372,7 +373,7 @@ impl<R: Rules> Semantic<R> {
     /// Emit an op carrying a region, whose blocks come from a popped frame.
     pub fn emit_with_region(
         &mut self,
-        name: &str,
+        name: TtOp,
         operands: &[ValueId],
         res_tys: &[Type],
         attrs: &[(&str, Attr)],
@@ -397,7 +398,7 @@ impl<R: Rules> Semantic<R> {
     /// `ub.poison`: `visit_For`'s induction-variable placeholder, and `handle_returns`'
     /// terminator for the unreachable block.
     pub fn poison(&mut self, ty: Type) -> ValueId {
-        self.emit1("ub.poison", &[], ty, &[])
+        self.emit1(TtOp::Poison, &[], ty, &[])
     }
 
     /// `tt.call` to an already-generated function.
@@ -407,13 +408,19 @@ impl<R: Rules> Semantic<R> {
             .iter()
             .map(|t| self.new_value(t.clone(), loc.clone()))
             .collect();
-        let mut op = Op::new("tt.call", loc);
+        let mut op = Op::new(TtOp::Call, loc);
         op.operands = args.to_vec();
         op.results = results.clone();
         op.attrs
             .insert("callee".to_string(), Attr::Str(callee.to_string()));
         self.emit(op);
         results
+    }
+
+    /// `tt.call` to a function of one result, of type `ty`: [`Semantic::call`]'s op.
+    pub fn call1(&mut self, callee: &str, args: &[ValueId], ty: Type) -> ValueId {
+        let callee = Attr::Str(callee.to_string());
+        self.emit1(TtOp::Call, args, ty, &[("callee", callee)])
     }
 
     /// A splat: `tt.splat`, except that MLIR's builder FOLDS a constant operand into a
@@ -439,13 +446,13 @@ impl<R: Rules> Semantic<R> {
         let out = Type::Tensor(shape.clone(), std::rc::Rc::new(ty.clone()));
         if let Some(attr) = self.constant_value_of(v) {
             return Ok(self.emit1(
-                "arith.constant",
+                TtOp::Constant,
                 &[],
                 out.clone(),
                 &[("value", Attr::DenseSplat(Box::new(attr), out))],
             ));
         }
-        Ok(self.emit1("tt.splat", &[v], out, &[]))
+        Ok(self.emit1(TtOp::Splat, &[v], out, &[]))
     }
 
     /// The `value` attribute of `v` if it is defined by an `arith.constant` in the block
@@ -455,7 +462,7 @@ impl<R: Rules> Semantic<R> {
         for b in f.blocks.iter().rev() {
             for op in b.ops.iter().rev() {
                 if op.results.first() == Some(&v) {
-                    if op.name != "arith.constant" {
+                    if TtOp::of(op) != Some(TtOp::Constant) {
                         return None;
                     }
                     return op.attrs.get("value").cloned();
@@ -531,7 +538,7 @@ impl<R: Rules> Semantic<R> {
             })?;
             Attr::Int(i, ty.clone())
         };
-        Ok(self.emit1("arith.constant", &[], ty, &[("value", attr)]))
+        Ok(self.emit1(TtOp::Constant, &[], ty, &[("value", attr)]))
     }
 
     /// A splat constant: `arith.constant dense<V> : tensor<...>`.
@@ -546,7 +553,7 @@ impl<R: Rules> Semantic<R> {
             Attr::Int(v.as_int().unwrap_or(0), elem.clone())
         };
         Ok(self.emit1(
-            "arith.constant",
+            TtOp::Constant,
             &[],
             ty.clone(),
             &[("value", Attr::DenseSplat(Box::new(inner), ty))],
@@ -722,7 +729,7 @@ impl<R: Rules> Semantic<R> {
             } else {
                 &[]
             };
-            return Ok(self.emit1("tt.fp_to_fp", &[v], dst_ty, attrs));
+            return Ok(self.emit1(TtOp::FpToFp, &[v], dst_ty, attrs));
         }
 
         // bf16 <=> (not fp32) routes through fp32 (`semantic.py:847`).
@@ -742,10 +749,10 @@ impl<R: Rules> Semantic<R> {
 
         if src.is_floating() && dst_sca.is_floating() {
             if sw > dw {
-                return Ok(self.emit1("arith.truncf", &[v], dst_ty, &[]));
+                return Ok(self.emit1(TtOp::Truncf, &[v], dst_ty, &[]));
             }
             if sw < dw {
-                return Ok(self.emit1("arith.extf", &[v], dst_ty, &[]));
+                return Ok(self.emit1(TtOp::Extf, &[v], dst_ty, &[]));
             }
         }
         if src.is_int() && dst_sca.is_int() {
@@ -754,30 +761,30 @@ impl<R: Rules> Semantic<R> {
             let sign_extend = src.signedness() == Signedness::Signed && sw != 1;
             let name = if dw > sw {
                 if sign_extend {
-                    "arith.extsi"
+                    TtOp::Extsi
                 } else {
-                    "arith.extui"
+                    TtOp::Extui
                 }
             } else if dw < sw {
-                "arith.trunci"
+                TtOp::Trunci
             } else {
-                "arith.bitcast"
+                TtOp::Bitcast
             };
             return Ok(self.emit1(name, &[v], dst_ty, &[]));
         }
         if src.is_floating() && dst_sca.is_int() {
             let name = if dst_sca.signedness() == Signedness::Unsigned {
-                "arith.fptoui"
+                TtOp::Fptoui
             } else {
-                "arith.fptosi"
+                TtOp::Fptosi
             };
             return Ok(self.emit1(name, &[v], dst_ty, &[]));
         }
         if src.is_int() && dst_sca.is_floating() {
             let name = if src.signedness() == Signedness::Unsigned || sw == 1 {
-                "arith.uitofp"
+                TtOp::Uitofp
             } else {
-                "arith.sitofp"
+                TtOp::Sitofp
             };
             return Ok(self.emit1(name, &[v], dst_ty, &[]));
         }
@@ -793,14 +800,14 @@ impl<R: Rules> Semantic<R> {
         let dw = dst.int_bitwidth().unwrap_or(0);
         let name = if dw > sw {
             if sign_extend {
-                "arith.extsi"
+                TtOp::Extsi
             } else {
-                "arith.extui"
+                TtOp::Extui
             }
         } else if dw < sw {
-            "arith.trunci"
+            TtOp::Trunci
         } else {
-            "arith.bitcast"
+            TtOp::Bitcast
         };
         let dst_ty = src_ty.with_element_ty(dst.scalar().clone());
         self.emit1(name, &[v], dst_ty, &[])
@@ -916,7 +923,7 @@ impl<R: Rules> Semantic<R> {
             std::rc::Rc::new(ty.scalar().clone()),
         );
         Ok(self.emit1(
-            "tt.expand_dims",
+            TtOp::ExpandDims,
             &[v],
             out,
             &[("axis", Attr::Int(ax as i128, Type::i32()))],
@@ -943,13 +950,13 @@ impl<R: Rules> Semantic<R> {
     fn broadcast_value(&mut self, v: ValueId, out: Type) -> ValueId {
         if let Some(Attr::DenseSplat(scalar, _)) = self.constant_value_of(v) {
             return self.emit1(
-                "arith.constant",
+                TtOp::Constant,
                 &[],
                 out.clone(),
                 &[("value", Attr::DenseSplat(scalar, out))],
             );
         }
-        self.emit1("tt.broadcast", &[v], out, &[])
+        self.emit1(TtOp::Broadcast, &[v], out, &[])
     }
 
     // ===------------------------------------------------------------------===//
@@ -1052,9 +1059,9 @@ impl<R: Rules> Semantic<R> {
         let wr = self.cast(r, &i64t)?;
         let wide_ty = self.ty(wl);
         let name = match kind {
-            OverflowOp::Add => "arith.addi",
-            OverflowOp::Sub => "arith.subi",
-            OverflowOp::Mul => "arith.muli",
+            OverflowOp::Add => TtOp::Addi,
+            OverflowOp::Sub => TtOp::Subi,
+            OverflowOp::Mul => TtOp::Muli,
         };
         let ret = self.emit1(name, &[wl, wr], wide_ty, &[]);
         let signed = lt.signedness() != Signedness::Unsigned;
@@ -1068,7 +1075,7 @@ impl<R: Rules> Semantic<R> {
         let le = self.compare_ir(ret, max_c, CmpOp::Le)?;
         let ge = self.compare_ir(ret, min_c, CmpOp::Ge)?;
         let i1 = self.ty(le);
-        let _ = self.emit1("arith.andi", &[le, ge], i1, &[]);
+        let _ = self.emit1(TtOp::Andi, &[le, ge], i1, &[]);
         // device_assert emits nothing: options.debug is off.
         Ok(())
     }
@@ -1088,16 +1095,16 @@ impl<R: Rules> Semantic<R> {
             (l, r, lt)
         };
         if lt.is_ptr() {
-            return Ok(self.emit1("tt.addptr", &[l, r], lt, &[]));
+            return Ok(self.emit1(TtOp::Addptr, &[l, r], lt, &[]));
         }
         if lt.is_floating() {
-            return Ok(self.emit1("arith.addf", &[l, r], lt, &[]));
+            return Ok(self.emit1(TtOp::Addf, &[l, r], lt, &[]));
         }
         if lt.is_int() {
             if sanitize {
                 self.sanitize_overflow(l, r, OverflowOp::Add)?;
             }
-            return Ok(self.emit1("arith.addi", &[l, r], lt, &[]));
+            return Ok(self.emit1(TtOp::Addi, &[l, r], lt, &[]));
         }
         Err(Error::new(format!("unexpected type {lt} for +"), 0, 0))
     }
@@ -1111,13 +1118,13 @@ impl<R: Rules> Semantic<R> {
             return self.add(&Val::Ir(l), &Val::Ir(neg), false);
         }
         if lt.is_floating() {
-            return Ok(self.emit1("arith.subf", &[l, r], lt, &[]));
+            return Ok(self.emit1(TtOp::Subf, &[l, r], lt, &[]));
         }
         if lt.is_int() {
             if sanitize {
                 self.sanitize_overflow(l, r, OverflowOp::Sub)?;
             }
-            return Ok(self.emit1("arith.subi", &[l, r], lt, &[]));
+            return Ok(self.emit1(TtOp::Subi, &[l, r], lt, &[]));
         }
         Err(Error::new(format!("unexpected type {lt} for -"), 0, 0))
     }
@@ -1127,13 +1134,13 @@ impl<R: Rules> Semantic<R> {
         let (l, r) = self.binary_op_type_checking(lhs, rhs, false, false, true, false)?;
         let lt = self.ty(l);
         if lt.is_floating() {
-            return Ok(self.emit1("arith.mulf", &[l, r], lt, &[]));
+            return Ok(self.emit1(TtOp::Mulf, &[l, r], lt, &[]));
         }
         if lt.is_int() {
             if sanitize {
                 self.sanitize_overflow(l, r, OverflowOp::Mul)?;
             }
-            return Ok(self.emit1("arith.muli", &[l, r], lt, &[]));
+            return Ok(self.emit1(TtOp::Muli, &[l, r], lt, &[]));
         }
         Err(Error::new(format!("unexpected type {lt} for *"), 0, 0))
     }
@@ -1147,13 +1154,13 @@ impl<R: Rules> Semantic<R> {
         // After type checking both sides already share the computation type, so the only
         // remaining cases are float/float and int/int.
         if lt.is_floating() && rt.is_floating() {
-            return Ok(self.emit1("arith.divf", &[l, r], lt, &[]));
+            return Ok(self.emit1(TtOp::Divf, &[l, r], lt, &[]));
         }
         if lt.is_int() && rt.is_int() {
             let name = if lt.signedness() == Signedness::Unsigned {
-                "arith.divui"
+                TtOp::Divui
             } else {
-                "arith.divsi"
+                TtOp::Divsi
             };
             return Ok(self.emit1(name, &[l, r], lt, &[]));
         }
@@ -1176,7 +1183,7 @@ impl<R: Rules> Semantic<R> {
                 0,
             ));
         }
-        Ok(self.emit1("arith.divf", &[l, r], lt, &[]))
+        Ok(self.emit1(TtOp::Divf, &[l, r], lt, &[]))
     }
 
     /// `floordiv` (`semantic.py`): integer only.
@@ -1185,9 +1192,9 @@ impl<R: Rules> Semantic<R> {
         let lt = self.ty(l);
         if lt.is_int() {
             let name = if lt.signedness() == Signedness::Unsigned {
-                "arith.divui"
+                TtOp::Divui
             } else {
-                "arith.divsi"
+                TtOp::Divsi
             };
             return Ok(self.emit1(name, &[l, r], lt, &[]));
         }
@@ -1203,13 +1210,13 @@ impl<R: Rules> Semantic<R> {
         let (l, r) = self.binary_op_type_checking(lhs, rhs, false, false, true, true)?;
         let lt = self.ty(l);
         if lt.is_floating() {
-            return Ok(self.emit1("arith.remf", &[l, r], lt, &[]));
+            return Ok(self.emit1(TtOp::Remf, &[l, r], lt, &[]));
         }
         if lt.is_int() {
             let name = if lt.signedness() == Signedness::Unsigned {
-                "arith.remui"
+                TtOp::Remui
             } else {
-                "arith.remsi"
+                TtOp::Remsi
             };
             return Ok(self.emit1(name, &[l, r], lt, &[]));
         }
@@ -1221,15 +1228,15 @@ impl<R: Rules> Semantic<R> {
         let (l, r) = self.binary_op_type_checking(lhs, rhs, false, false, true, false)?;
         let lt = self.ty(l);
         let name = match which {
-            Bitwise::And => "arith.andi",
-            Bitwise::Or => "arith.ori",
-            Bitwise::Xor => "arith.xori",
-            Bitwise::Shl => "arith.shli",
+            Bitwise::And => TtOp::Andi,
+            Bitwise::Or => TtOp::Ori,
+            Bitwise::Xor => TtOp::Xori,
+            Bitwise::Shl => TtOp::Shli,
             Bitwise::Shr => {
                 if lt.signedness() == Signedness::Unsigned {
-                    "arith.shrui"
+                    TtOp::Shrui
                 } else {
-                    "arith.shrsi"
+                    TtOp::Shrsi
                 }
             }
         };
@@ -1240,12 +1247,12 @@ impl<R: Rules> Semantic<R> {
     pub fn minus_ir(&mut self, v: ValueId) -> Result<ValueId> {
         let ty = self.ty(v);
         if ty.is_floating() {
-            return Ok(self.emit1("arith.negf", &[v], ty, &[]));
+            return Ok(self.emit1(TtOp::Negf, &[v], ty, &[]));
         }
         if ty.is_int() {
             let zero = self.scalar_constant(&Val::Int(0), ty.scalar().clone())?;
             let (z, v2) = self.broadcast_pair(zero, v)?;
-            return Ok(self.emit1("arith.subi", &[z, v2], ty, &[]));
+            return Ok(self.emit1(TtOp::Subi, &[z, v2], ty, &[]));
         }
         Err(Error::new(
             format!("unary minus is not defined on {ty}"),
@@ -1274,7 +1281,7 @@ impl<R: Rules> Semantic<R> {
                 CmpOp::Ge => "oge",
             };
             return Ok(self.emit1(
-                "arith.cmpf",
+                TtOp::Cmpf,
                 &[l, r],
                 res_ty,
                 &[("predicate", Attr::Pred(pred))],
@@ -1295,7 +1302,7 @@ impl<R: Rules> Semantic<R> {
                 (CmpOp::Ge, true) => "uge",
             };
             return Ok(self.emit1(
-                "arith.cmpi",
+                TtOp::Cmpi,
                 &[l, r],
                 res_ty,
                 &[("predicate", Attr::Pred(pred))],
@@ -1342,7 +1349,7 @@ impl<R: Rules> Semantic<R> {
             (c, l, r)
         };
         let ty = self.ty(l);
-        Ok(self.emit1("arith.select", &[c, l, r], ty, &[]))
+        Ok(self.emit1(TtOp::Select, &[c, l, r], ty, &[]))
     }
 
     // ===------------------------------------------------------------------===//
@@ -1364,7 +1371,7 @@ impl<R: Rules> Semantic<R> {
             }
         };
         Ok(self.emit1(
-            "tt.get_program_id",
+            TtOp::GetProgramId,
             &[],
             Type::i32(),
             &[("axis", Attr::Axis(ax))],
@@ -1386,7 +1393,7 @@ impl<R: Rules> Semantic<R> {
             }
         };
         Ok(self.emit1(
-            "tt.get_num_programs",
+            TtOp::GetNumPrograms,
             &[],
             Type::i32(),
             &[("axis", Attr::Axis(ax))],
@@ -1414,7 +1421,7 @@ impl<R: Rules> Semantic<R> {
         }
         let ty = Type::tensor(&[n as i64], Type::i32());
         Ok(self.emit1(
-            "tt.make_range",
+            TtOp::MakeRange,
             &[],
             ty,
             &[
@@ -1436,6 +1443,23 @@ impl<R: Rules> Semantic<R> {
         block_shape: &Shape,
         described: Option<Shape>,
     ) -> Result<Val> {
+        let handle = self.tensor_descriptor(base, shape, strides, block_shape, described)?;
+        Ok(Val::Desc {
+            handle,
+            shape: shape.to_vec(),
+            strides: strides.to_vec(),
+        })
+    }
+
+    /// [`Semantic::make_tensor_descriptor`]'s op, its handle alone.
+    pub fn tensor_descriptor(
+        &mut self,
+        base: ValueId,
+        shape: &[ValueId],
+        strides: &[ValueId],
+        block_shape: &Shape,
+        described: Option<Shape>,
+    ) -> Result<ValueId> {
         let base_ty = self.ty(base);
         let elem = match &base_ty {
             Type::Ptr(e, _) => (**e).clone(),
@@ -1454,13 +1478,9 @@ impl<R: Rules> Semantic<R> {
         operands.extend_from_slice(shape);
         operands.extend_from_slice(strides);
         let ty = Type::TensorDesc(block_shape.clone(), std::rc::Rc::new(elem));
-        let handle = self.emit1("tt.make_tensor_descriptor", &operands, ty, &[]);
+        let handle = self.emit1(TtOp::MakeTensorDescriptor, &operands, ty, &[]);
         self.module.values[handle.0 as usize].described = described;
-        Ok(Val::Desc {
-            handle,
-            shape: shape.to_vec(),
-            strides: strides.to_vec(),
-        })
+        Ok(handle)
     }
 
     /// `desc.load(offsets)` -> `tt.descriptor_load`.
@@ -1491,7 +1511,7 @@ impl<R: Rules> Semantic<R> {
         let mut operands = vec![desc];
         operands.extend_from_slice(offsets);
         let ty = Type::Tensor(shape, std::rc::Rc::new(elem));
-        Ok(self.emit1("tt.descriptor_load", &operands, ty, &[]))
+        Ok(self.emit1(TtOp::DescriptorLoad, &operands, ty, &[]))
     }
 
     /// `desc.gather(x_offsets, y_offset)` -> `tt.descriptor_gather` (`semantic.py:1143`).
@@ -1525,7 +1545,7 @@ impl<R: Rules> Semantic<R> {
             std::rc::Rc::new(rows.elem),
         );
         Ok(self.emit1(
-            "tt.descriptor_gather",
+            TtOp::DescriptorGather,
             &[desc, x_offsets, y_offset],
             ty,
             &[],
@@ -1567,7 +1587,7 @@ impl<R: Rules> Semantic<R> {
             ));
         }
         self.emit0(
-            "tt.descriptor_scatter",
+            TtOp::DescriptorScatter,
             &[desc, x_offsets, y_offset, value],
             &[],
         );
@@ -1739,7 +1759,7 @@ impl<R: Rules> Semantic<R> {
         let mut operands = vec![desc];
         operands.extend_from_slice(offsets);
         operands.push(value);
-        self.emit0("tt.descriptor_store", &operands, &[]);
+        self.emit0(TtOp::DescriptorStore, &operands, &[]);
         Ok(())
     }
 
@@ -1907,7 +1927,7 @@ impl<R: Rules> Semantic<R> {
             // than a `tt.splat`.
             None => self.splat(zero, &want)?,
         };
-        Ok(self.emit1("tt.dot", &[a, b, acc_id], ret_ty, &[]))
+        Ok(self.emit1(TtOp::Dot, &[a, b, acc_id], ret_ty, &[]))
     }
 
     /// `tt.trans` with an explicit permutation.
@@ -1931,7 +1951,7 @@ impl<R: Rules> Semantic<R> {
             .iter()
             .map(|i| Attr::Int(*i as i128, Type::i32()))
             .collect();
-        Ok(self.emit1("tt.trans", &[v], out, &[("order", Attr::Array(items))]))
+        Ok(self.emit1(TtOp::Trans, &[v], out, &[("order", Attr::Array(items))]))
     }
 
     /// `tl.load(ptr)` of a SCALAR pointer -> `tt.load` (`semantic.py`'s `load`, the
@@ -1964,7 +1984,7 @@ impl<R: Rules> Semantic<R> {
                 ));
             }
         };
-        Ok(self.emit1("tt.load", &[ptr], elem, &[]))
+        Ok(self.emit1(TtOp::Load, &[ptr], elem, &[]))
     }
 
     /// `tl.reshape(x, shape)` -> `tt.reshape` (`semantic.py`'s `reshape`, `can_reorder`
@@ -1982,7 +2002,7 @@ impl<R: Rules> Semantic<R> {
             ));
         }
         let out = Type::Tensor(dst_shape.clone(), std::rc::Rc::new(ty.scalar().clone()));
-        Ok(self.emit1("tt.reshape", &[v], out, &[]))
+        Ok(self.emit1(TtOp::Reshape, &[v], out, &[]))
     }
 
     /// A unary math op on a float tensor: `math.exp`, `math.exp2`, `math.rsqrt`.
@@ -2005,7 +2025,8 @@ impl<R: Rules> Semantic<R> {
     ///
     /// The message deliberately echoes Triton's wording so a kernel author who hits it here
     /// and there recognises the same refusal.
-    pub fn math_unary(&mut self, name: &str, v: ValueId) -> Result<ValueId> {
+    pub fn math_unary(&mut self, op: TtOp, v: ValueId) -> Result<ValueId> {
+        let name = op.spelling();
         let ty = self.ty(v);
         if !ty.is_floating() {
             return Err(Error::new(
@@ -2034,7 +2055,7 @@ impl<R: Rules> Semantic<R> {
                 ));
             }
         }
-        Ok(self.emit1(name, &[v], ty, &[]))
+        Ok(self.emit1(op, &[v], ty, &[]))
     }
 
     /// `maximum` / `minimum` -> `arith.maxnumf` / `arith.minnumf` (or the integer forms).
@@ -2049,7 +2070,7 @@ impl<R: Rules> Semantic<R> {
                 0,
             ));
         }
-        Ok(self.emit1("math.absf", &[v], ty, &[]))
+        Ok(self.emit1(TtOp::Absf, &[v], ty, &[]))
     }
 
     pub fn max_min(&mut self, lhs: &Val, rhs: &Val, want_max: bool) -> Result<ValueId> {
@@ -2057,20 +2078,16 @@ impl<R: Rules> Semantic<R> {
         let lt = self.ty(l);
         let name = if lt.is_floating() {
             if want_max {
-                "arith.maxnumf"
+                TtOp::Maxnumf
             } else {
-                "arith.minnumf"
+                TtOp::Minnumf
             }
         } else if lt.signedness() == Signedness::Unsigned {
-            if want_max {
-                "arith.maxui"
-            } else {
-                "arith.minui"
-            }
+            if want_max { TtOp::Maxui } else { TtOp::Minui }
         } else if want_max {
-            "arith.maxsi"
+            TtOp::Maxsi
         } else {
-            "arith.minsi"
+            TtOp::Minsi
         };
         Ok(self.emit1(name, &[l, r], lt, &[]))
     }
@@ -2100,7 +2117,7 @@ impl<R: Rules> Semantic<R> {
     ) -> Result<ValueId> {
         let ret_ty = self.reduce_result_type(input, axis)?;
         let results = self.emit_with_region(
-            "tt.reduce",
+            TtOp::Reduce,
             &[input],
             std::slice::from_ref(&ret_ty),
             &[("axis", Attr::Int(axis as i128, Type::i32()))],
@@ -2176,7 +2193,7 @@ impl<R: Rules> Semantic<R> {
 
     /// `tt.reduce.return`, the combiner region's terminator.
     pub fn reduce_return(&mut self, v: ValueId, loc: Loc) {
-        let mut op = Op::new("tt.reduce.return", loc);
+        let mut op = Op::new(TtOp::ReduceReturn, loc);
         op.operands = vec![v];
         self.emit_raw(op);
     }

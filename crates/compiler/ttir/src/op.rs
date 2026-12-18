@@ -1,9 +1,9 @@
-//! The TTIR op vocabulary: every op spelling a consumer of [`crate::Op`] keys on, written once.
+//! The TTIR op vocabulary: every op spelling the builder emits or a consumer keys on, written once.
 //!
-//! [`crate::Op::name`] stays the MLIR spelling (the builder writes each op in one place, see its
-//! docs); this table is where a consumer turns that spelling into a type it can match on. A
-//! consumer's own op set (the ops it admits) is a list of [`TtOp`]s, never a second list of
-//! spellings.
+//! The builder names every op it emits by its [`TtOp`] ([`crate::Op::new`] takes one), and a
+//! consumer turns an op back into one ([`TtOp::of`]) to match on. A consumer's own op set (the
+//! ops it admits) is a list of [`TtOp`]s, and its own op type is reached from a [`TtOp`], never by
+//! a second list of these spellings.
 
 /// The ops, each with its MLIR spelling, in one table.
 macro_rules! tt_ops {
@@ -57,6 +57,27 @@ tt_ops! {
     Fptosi => "arith.fptosi",
     Uitofp => "arith.uitofp",
     Minsi => "arith.minsi",
+    Andi => "arith.andi",
+    Ori => "arith.ori",
+    Xori => "arith.xori",
+    Shli => "arith.shli",
+    Shrsi => "arith.shrsi",
+    Shrui => "arith.shrui",
+    Subi => "arith.subi",
+    Divui => "arith.divui",
+    Remui => "arith.remui",
+    Remf => "arith.remf",
+    Maxsi => "arith.maxsi",
+    Maxui => "arith.maxui",
+    Minui => "arith.minui",
+    Extsi => "arith.extsi",
+    Extui => "arith.extui",
+    Trunci => "arith.trunci",
+    Bitcast => "arith.bitcast",
+    Fptoui => "arith.fptoui",
+    IndexCast => "arith.index_cast",
+    // ub
+    Poison => "ub.poison",
     // math
     Exp => "math.exp",
     Exp2 => "math.exp2",
@@ -64,9 +85,12 @@ tt_ops! {
     Rsqrt => "math.rsqrt",
     Tanh => "math.tanh",
     Absf => "math.absf",
+    Log2 => "math.log2",
+    Sqrt => "math.sqrt",
     // triton
     FpToFp => "tt.fp_to_fp",
     GetProgramId => "tt.get_program_id",
+    GetNumPrograms => "tt.get_num_programs",
     MakeRange => "tt.make_range",
     MakeTensorDescriptor => "tt.make_tensor_descriptor",
     DescriptorLoad => "tt.descriptor_load",
@@ -75,6 +99,7 @@ tt_ops! {
     DescriptorScatter => "tt.descriptor_scatter",
     Addptr => "tt.addptr",
     Load => "tt.load",
+    Store => "tt.store",
     Dot => "tt.dot",
     Trans => "tt.trans",
     Reshape => "tt.reshape",
@@ -88,7 +113,12 @@ tt_ops! {
 impl TtOp {
     /// The op `op` is, when the vocabulary has its spelling.
     pub fn of(op: &crate::Op) -> Option<TtOp> {
-        Self::ALL.iter().copied().find(|t| t.spelling() == op.name)
+        Self::parse(&op.name)
+    }
+
+    /// The op spelled `s`, when the vocabulary has it.
+    pub fn parse(s: &str) -> Option<TtOp> {
+        Self::ALL.iter().copied().find(|t| t.spelling() == s)
     }
 }
 
