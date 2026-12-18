@@ -826,11 +826,18 @@ impl Proposer for MtpProposer {
         Some(self.config.max_seqs)
     }
 
-    fn propose_for_step(&mut self, ctx: &mut ProposerStepCtx<'_>, out: &mut DraftRows) {
-        // The worker drafted for the requests this step planned.
+    fn propose_for_step<'w>(
+        &mut self,
+        ctx: &mut ProposerStepCtx<'_, 'w>,
+        out: &'w mut DraftRows,
+    ) -> &'w DraftRows {
+        // The worker drafted for the requests this step planned: its drafts, lent.
         match ctx.worker_drafts {
-            Some(drafts) => out.copy_from(drafts),
-            None => out.clear(),
+            Some(drafts) => drafts,
+            None => {
+                out.clear();
+                out
+            }
         }
     }
 }
@@ -1511,12 +1518,12 @@ pub(crate) mod tests {
             sampled_token_ids: None,
             takes_drafts: &takes,
         };
-        let mut proposed = DraftRows::with_room(bound);
-        proposer.propose_for_step(&mut ctx, &mut proposed);
+        let mut room = DraftRows::with_room(bound);
+        let proposed = proposer.propose_for_step(&mut ctx, &mut room);
         let as_map = |d: &DraftRows| -> HashMap<RequestId, Vec<u32>> {
             d.iter().map(|(id, t)| (id, t.to_vec())).collect()
         };
-        assert_eq!(as_map(&proposed), as_map(&drafts));
+        assert_eq!(as_map(proposed), as_map(&drafts));
         assert!(proposed.drafted());
     }
 }

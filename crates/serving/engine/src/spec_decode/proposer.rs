@@ -155,7 +155,7 @@ impl Sampled {
 /// the shape both impls need without coupling the trait to either
 /// `Scheduler` or `ModelRunnerOutput` directly — `EngineCore` packs the
 /// few projections each impl needs into refs/closures here.
-pub struct ProposerStepCtx<'a> {
+pub struct ProposerStepCtx<'a, 'w> {
     /// Request IDs scheduled this step (the keys of
     /// `SchedulerOutput::num_scheduled_tokens`).
     pub scheduled_req_ids: &'a [RequestId],
@@ -167,8 +167,8 @@ pub struct ProposerStepCtx<'a> {
     pub get_all_tokens: &'a dyn Fn(RequestId) -> Option<&'a [u32]>,
     /// Worker-side drafts (from `ModelRunnerOutput.draft_token_ids`).
     /// `None` when the worker didn't run a draft chain this step.
-    /// [`DraftModelProposer`] reads this; [`NgramProposer`] ignores it.
-    pub worker_drafts: Option<&'a DraftRows>,
+    /// [`MtpProposer`](super::MtpProposer) lends these; [`NgramProposer`] ignores them.
+    pub worker_drafts: Option<&'w DraftRows>,
     /// Mutable handle to the GPU backend, for proposers that need to
     /// issue forward+argmax calls (e.g. [`DraftModelProposer`] runs
     /// the lockstep prefill + K-step chain through it). `None` when
@@ -222,13 +222,22 @@ pub trait Proposer {
         None
     }
 
-    /// The drafts for the step `ctx` finalizes, written over `out` (the engine's, in its room): a
-    /// row a request that drafts.
-    fn propose_for_step(&mut self, ctx: &mut ProposerStepCtx<'_>, out: &mut DraftRows);
+    /// The drafts for the step `ctx` finalizes, a row a request that drafts: written over `out`
+    /// (the engine's, in its room) by a proposer that drafts on the host, or the worker's own
+    /// ([`ProposerStepCtx::worker_drafts`]), lent as they are.
+    fn propose_for_step<'w>(
+        &mut self,
+        ctx: &mut ProposerStepCtx<'_, 'w>,
+        out: &'w mut DraftRows,
+    ) -> &'w DraftRows;
 }
 
 impl Proposer for NgramProposer {
-    fn propose_for_step(&mut self, ctx: &mut ProposerStepCtx<'_>, out: &mut DraftRows) {
+    fn propose_for_step<'w>(
+        &mut self,
+        ctx: &mut ProposerStepCtx<'_, 'w>,
+        out: &'w mut DraftRows,
+    ) -> &'w DraftRows {
         out.clear();
         for &req_id in ctx.scheduled_req_ids {
             let Some(history) = (ctx.get_all_tokens)(req_id) else {
@@ -242,6 +251,7 @@ impl Proposer for NgramProposer {
                 out.put(req_id, drafts);
             }
         }
+        out
     }
 }
 
@@ -581,24 +591,23 @@ impl DraftModelProposer {
 }
 
 impl Proposer for DraftModelProposer {
-    fn propose_for_step(&mut self, ctx: &mut ProposerStepCtx<'_>, out: &mut DraftRows) {
+    fn propose_for_step<'w>(
+        &mut self,
+        ctx: &mut ProposerStepCtx<'_, 'w>,
+        out: &'w mut DraftRows,
+    ) -> &'w DraftRows {
         out.clear();
-        let Some(seed) = ctx.draft_seed else {
-            return;
-        };
-        let Some(sampled) = ctx.sampled_token_ids else {
-            return;
-        };
-        let Some(backend) = ctx.backend.as_deref_mut() else {
-            return;
+        let (Some(seed), Some(sampled), Some(backend)) = (
+            ctx.draft_seed,
+            ctx.sampled_token_ids,
+            ctx.backend.as_deref_mut(),
+        ) else {
+            return out;
         };
         let k = self.config.num_speculative_tokens;
-        if k == 0 {
-            return;
-        }
         let num_reqs = seed.req_ids.len();
-        if num_reqs == 0 || sampled.len() != num_reqs {
-            return;
+        if k == 0 || num_reqs == 0 || sampled.len() != num_reqs {
+            return out;
         }
 
         // Lockstep+K (Phase 8 friendly — lockstep can overlap with
@@ -606,6 +615,7 @@ impl Proposer for DraftModelProposer {
         for (req_id, drafts) in self.propose_lockstep_k(seed, sampled, backend, k, num_reqs) {
             out.put(req_id, &drafts);
         }
+        out
     }
 }
 

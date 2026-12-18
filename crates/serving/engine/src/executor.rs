@@ -485,15 +485,6 @@ impl DraftRows {
         (self.ids.iter().copied()).zip(self.rows.iter().map(|r| r.as_slice()))
     }
 
-    /// Written over with `other`'s rows, in this one's room.
-    pub fn copy_from(&mut self, other: &DraftRows) {
-        self.clear();
-        self.drafted = other.drafted;
-        for (id, drafts) in other.iter() {
-            self.put(id, drafts);
-        }
-    }
-
     /// How many sequences have a row.
     pub fn len(&self) -> usize {
         self.ids.len()

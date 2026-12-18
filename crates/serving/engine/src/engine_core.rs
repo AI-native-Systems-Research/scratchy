@@ -109,8 +109,9 @@ pub struct EngineCore {
     /// The requests a finalized step scheduled, refilled a step at a time in the room of the
     /// scheduler's running width.
     scheduled_req_ids: Bounded<RequestId>,
-    /// The drafts the proposer makes for a finalized step's requests' next ([`Proposer::propose_for_step`]),
-    /// refilled in place.
+    /// The room of the drafts a proposer that drafts on the host makes for a finalized step's
+    /// requests' next ([`Proposer::propose_for_step`]), refilled in place; a worker's drafts are
+    /// lent instead.
     proposed: DraftRows,
     /// The synchronous [`Self::step`]'s carrier, its schedule and output refilled each step.
     step_carrier: Option<Box<StepCarrier>>,
@@ -869,8 +870,8 @@ impl EngineCore {
                 sampled_token_ids: Some(model_output.sampled()),
                 takes_drafts: &takes_drafts,
             };
-            proposer.propose_for_step(&mut ctx, &mut self.proposed);
-            for (req_id, drafts) in self.proposed.iter() {
+            let proposed = proposer.propose_for_step(&mut ctx, &mut self.proposed);
+            for (req_id, drafts) in proposed.iter() {
                 if drafts.is_empty() {
                     continue;
                 }
