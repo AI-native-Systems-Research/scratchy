@@ -283,7 +283,6 @@
 4	backends/metal/crates/metal/src/tape/lowered.rs	scaled_groups
 3	backends/metal/crates/metal/src/tape/lowering.rs	BakePoint
 2	backends/metal/crates/metal/src/tape/lowering.rs	kv_stage_threads_per_threadgroup
-3	backends/metal/crates/metal/src/tape/lowering.rs	mla_attend_tiling
 1	backends/metal/crates/metal/src/tape/quantized.rs	DequantDtype::elem_size
 3	backends/metal/crates/metal/src/tape/quantized.rs	NaxDequant::for_pairs
 2	backends/metal/crates/metal/src/tape/quantized.rs	NaxDequant::for_shape
@@ -1678,15 +1677,11 @@
 1	crates/compiler/ir/src/model_facts.rs	HeadDim::new
 1	crates/compiler/ir/src/model_facts.rs	HeadGeometry::kv_width
 1	crates/compiler/ir/src/model_facts.rs	HeadGeometry::q_width
-1	crates/compiler/ir/src/model_facts.rs	Mla::q_head
-1	crates/compiler/ir/src/model_facts.rs	Mla::row
-1	crates/compiler/ir/src/model_facts.rs	Mla::unabsorbing_pays
 1	crates/compiler/ir/src/model_facts.rs	MropeSection::pairs
 1	crates/compiler/ir/src/model_facts.rs	RotStart::get
 1	crates/compiler/ir/src/model_facts.rs	RotStart::new
 1	crates/compiler/ir/src/model_facts.rs	TokenId::get
 1	crates/compiler/ir/src/model_facts.rs	TokenId::new
-1	crates/compiler/ir/src/model_facts.rs	Values::store_lanes
 1	crates/compiler/ir/src/model_facts.rs	Vision::q_width
 1	crates/compiler/ir/src/model_facts.rs	raw::attn_scale
 1	crates/compiler/ir/src/model_facts.rs	raw::block_size
@@ -1700,7 +1695,7 @@
 1	crates/compiler/ir/src/model_facts.rs	raw::rot_dim
 1	crates/compiler/ir/src/model_facts.rs	raw::sliding_window
 1	crates/compiler/ir/src/model_facts.rs	raw::target_hidden_width
-3	crates/compiler/macros/src/codegen.rs	ClassOperands
+2	crates/compiler/macros/src/codegen.rs	ClassOperands
 1	crates/compiler/macros/src/codegen.rs	KvCacheLayers::count
 1	crates/compiler/macros/src/codegen.rs	KvCacheLayers::proper_subset
 6	crates/compiler/macros/src/codegen.rs	RecurrentDims
@@ -1740,7 +1735,6 @@
 1	crates/compiler/src/dispatcher.rs	KvRow::elems
 1	crates/compiler/src/dispatcher.rs	KvRow::k_elems
 1	crates/compiler/src/dispatcher.rs	KvRow::kv_heads
-1	crates/compiler/src/dispatcher.rs	KvRow::v_elems
 1	crates/compiler/src/dispatcher.rs	ScratchyWeights::head_dim
 1	crates/compiler/src/dispatcher.rs	ScratchyWeights::hidden_size
 1	crates/compiler/src/dispatcher.rs	ScratchyWeights::intermediate_size
@@ -1853,7 +1847,6 @@
 1	crates/compiler/subtile/src/tape_colouring.rs	ColourRule::peel_through
 1	crates/compiler/subtile/src/tape_colouring.rs	ColourRule::pinned_on
 2	crates/compiler/subtile/src/tape_folding.rs	ColsBand
-2	crates/compiler/subtile/src/tape_folding.rs	MlaForm
 5	crates/compiler/subtile/src/tape_folding.rs	RoutedBands
 1	crates/compiler/subtile/src/tape_folding.rs	RoutedBands::groups_pairs
 4	crates/compiler/subtile/src/tape_folding.rs	RowFold
@@ -1945,7 +1938,6 @@
 1	crates/core/config/src/cache.rs	KVCacheTensor
 2	crates/core/config/src/cache.rs	LayerKvGeometry
 1	crates/core/config/src/cache.rs	LayerKvGeometry::k_elems
-1	crates/core/config/src/cache.rs	LayerKvGeometry::v_elems
 3	crates/core/config/src/cache.rs	blocks_within
 1	crates/core/config/src/cache.rs	compact_kv_layer_to_tensor
 2	crates/core/config/src/cache.rs	compute_hybrid_kv_layout
@@ -1979,7 +1971,7 @@
 1	crates/core/tp-world/src/lib.rs	Rank::baked
 1	crates/core/tp-world/src/lib.rs	Rank::get
 3	crates/core/tp-world/src/lib.rs	pairwise_partner
-2	crates/layers/src/kv_cache.rs	BlockElems
+1	crates/layers/src/kv_cache.rs	BlockElems
 5	crates/layers/src/kv_cache.rs	KvCachePool
 1	crates/layers/src/kv_cache.rs	KvCachePool::allocated_blocks
 1	crates/layers/src/kv_cache.rs	KvCachePool::blocks_per_chunk

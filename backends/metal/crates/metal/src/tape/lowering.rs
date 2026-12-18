@@ -1158,7 +1158,9 @@ fn own_rows(
     (lse_at, moe_scratch_bytes): (u32, &mut u32),
 ) -> Result<Vec<LoweredCommand>, LoweringError> {
     use super::ids::{KDimI32, MDimI32, NDimI32, NumQHeads};
-    use super::kernel_constants::{CodesLayout, PackedHeadQmmTConstants, PackedQmmTConstants};
+    use super::kernel_constants::{
+        CodesLayout, HeadInput, PackedHeadQmmTConstants, PackedQmmTConstants,
+    };
     let widths = f.widths;
     let (heads, key_values) = (widths.heads().get(), widths.key_values().get());
     let (unrotated, head) = (widths.unrotated().get(), widths.head().get());
@@ -1234,7 +1236,7 @@ fn own_rows(
             source(rope_table, WeightTensor::Weight, LayerId(0), 6),
         ]),
     };
-    // A head's decompression: every head reads the whole value-lanes row (stride 0).
+    // A head's decompression: every head reads the leading value lanes of the whole key row.
     let decompress = |ix: SourceIx,
                       layer: LayerId,
                       (library, function): (&'static str, &'static str),
@@ -1246,7 +1248,7 @@ fn own_rows(
             affine_weight_bindings(ix, super::ids::LayerId(layer.0 + layer_offset)).to_vec();
         bindings.extend([
             Binding::ArenaSlot {
-                slot: f.value_rows.0,
+                slot: f.key_rows.0,
                 binding_index: 3,
             },
             scratch(out_at, 4),
@@ -1263,7 +1265,9 @@ fn own_rows(
                     codes: CodesLayout::AsWritten,
                 },
                 heads: NumQHeads(heads),
-                in_stride: RowStride(0),
+                input: HeadInput::Shared(super::lowered::ActivationWidth::of_cols(
+                    key_values + widths.rot().get(),
+                )),
                 out,
             }
             .into_baked(),
@@ -1296,7 +1300,7 @@ fn own_rows(
         k_shape,
         unrotated,
         k_at,
-        Some(crate::tape::step::OutWindow::leading(
+        Some(crate::tape::step::RowWindow::leading(
             super::lowered::ActivationWidth::of_cols(unrotated),
             super::lowered::ActivationWidth::of_cols(widths.rot().get()),
         )),
@@ -3120,6 +3124,64 @@ fn pair_lanes(
 /// picked `SplitK`. The worker uses it to size the shared scratch
 /// buffer that `Binding::Scratch` resolves against.
 /// `commands`, each a [`TapeCommand::Dispatch`].
+/// An RMSNorm of each row's `read` window of `input` into its `window` of `out`'s rows, `rows`
+/// rows a token.
+fn windowed_norm_command(
+    p: &ModelFacts,
+    (input, out): (Slot, Slot),
+    (read, window): (crate::tape::step::RowWindow, crate::tape::step::RowWindow),
+    (layer, gain, ix): (LayerId, crate::tape::step::NormGain, SourceIx),
+    (bucket_m, rows): (u32, u32),
+    layer_offset: u32,
+) -> LoweredCommand {
+    let width = super::ids::QSize(window.cols().get());
+    let weight_offset = match gain {
+        crate::tape::step::NormGain::Scale => p.norm_offset().get(),
+        crate::tape::step::NormGain::Offset(GainOffset(offset)) => offset,
+    };
+    LoweredCommand {
+        kernel: KernelId::RmsNorm,
+        library: "rmsnorm",
+        function: rmsnorm_kernel_static_name(p, scale_dtype_for(p)),
+        constants: super::kernel_constants::WindowedRmsNormConstants {
+            norm: super::kernel_constants::RmsNormConstants {
+                bucket_m: super::ids::BucketM(bucket_m * rows),
+                q_size: width,
+                rms_norm_eps: super::ids::RmsNormEps(p.eps().get()),
+                weight_offset,
+            },
+            read,
+            write: window,
+        }
+        .into_baked(),
+        dispatch: DispatchShape {
+            threadgroups: (bucket_m * rows, 1, 1),
+            threads_per_threadgroup: (norm_threads(width), 1, 1),
+            m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                set_axis: None,
+                axis: crate::tape::lowered::MScaleAxis::X,
+                bucket_m: super::ids::BucketM(bucket_m),
+            }),
+        },
+        bindings: baked(vec![
+            Binding::ArenaSlot {
+                slot: out.0,
+                binding_index: 0,
+            },
+            Binding::ArenaSlot {
+                slot: input.0,
+                binding_index: 1,
+            },
+            source(
+                ix,
+                WeightTensor::Weight,
+                super::ids::LayerId(layer.0 + layer_offset),
+                2,
+            ),
+        ]),
+    }
+}
+
 fn dispatched(
     commands: impl IntoIterator<Item = LoweredCommand>,
 ) -> Result<Vec<TapeCommand>, LoweringError> {
@@ -5114,8 +5176,13 @@ fn lower_one(
             class,
             _kv_offsets,
             write,
+            sources,
         ) => {
             let codec = kv_writer_codec(*write, LayerId(*layer), layer_offset);
+            let slot = |s: Option<crate::tape::step::RotSource>| {
+                s.map(|s| super::ids::ArenaSlotIdx(s.input.0))
+            };
+            let window = |s: Option<crate::tape::step::RotSource>| s.map(|s| s.window);
             // 2D dispatch: (M, num_heads) — one threadgroup per
             // (token, head) pair rotates the head's `head_dim` slice
             // and writes K/V to the layer's paged cache page.
@@ -5145,7 +5212,7 @@ fn lower_one(
             // The query alone binds its slot, the rotary table and the positions; a key window's
             // writer binds no V (its values are its key rows' leading lanes).
             let bound = |b: &Binding| match (query_only, key_window) {
-                (true, _) => matches!(b.index(), 0 | 3 | 4),
+                (true, _) => matches!(b.index(), 0 | 3 | 4 | 8),
                 (false, true) => !matches!(b.index(), 2 | 7),
                 (false, false) => true,
             };
@@ -5175,6 +5242,8 @@ fn lower_one(
                     int8: codec.as_ref().map(|(c, _)| *c),
                     query_only,
                     values,
+                    q_from: window(sources.q),
+                    k_from: window(sources.k),
                 }
                 .into_baked(),
                 dispatch: DispatchShape {
@@ -5193,6 +5262,8 @@ fn lower_one(
                         v_out: super::ids::ArenaSlotIdx(*v_out_slot),
                         cos_sin: w.cos_sin(p)?,
                         layer: super::ids::LayerId(*layer + layer_offset),
+                        q_from: slot(sources.q),
+                        k_from: slot(sources.k),
                     })
                     .into_iter()
                     .filter(bound)
@@ -6279,10 +6350,30 @@ fn lower_one(
         // Each part into its window of the concat's rows: a per-head matmul's own command, the
         // rest copied; the per-head matmuls' weights are the step's sources in part order.
         I::ConcatParts(c) => {
-            let mut matmuls = 0;
+            let (mut matmuls, mut norms) = (0, 0);
             let mut commands = Vec::with_capacity(c.parts.len());
             for part in &c.parts {
                 commands.push(match *part {
+                    // The rope reading the concat copies it in.
+                    crate::tape::step::ConcatPartStep::Rotated => continue,
+                    crate::tape::step::ConcatPartStep::Normed {
+                        input,
+                        layer,
+                        gain,
+                        read,
+                        window,
+                    } => {
+                        let ix = w.of(WeightKind::RmsNorm, norms)?;
+                        norms += 1;
+                        windowed_norm_command(
+                            p,
+                            (input, Slot(c.out.0)),
+                            (read, window),
+                            (layer, gain, ix),
+                            (bucket_m, c.rows.0),
+                            layer_offset,
+                        )
+                    }
                     crate::tape::step::ConcatPartStep::Copied {
                         input,
                         from,
@@ -7523,7 +7614,7 @@ fn lower_head_matmul(
     profile: Option<&crate::targets::MetalTargetProfile>,
     (hm, out): (
         &crate::tape::step::HeadMatmul,
-        Option<crate::tape::step::OutWindow>,
+        Option<crate::tape::step::RowWindow>,
     ),
     ix: SourceIx,
     eff_m: u32,
@@ -7568,7 +7659,7 @@ fn lower_head_matmul(
                     codes: super::kernel_constants::CodesLayout::AsWritten,
                 },
                 heads: super::ids::NumQHeads(heads),
-                in_stride: hm.lanes.stride(),
+                input: super::kernel_constants::HeadInput::Parts(hm.lanes.stride()),
                 out,
             }
             .into_baked(),
@@ -10306,6 +10397,7 @@ mod tests {
             class,
             offsets,
             KvWrite::Pool,
+            crate::tape::step::RotSources::default(),
         )
     }
 
@@ -10418,7 +10510,8 @@ mod tests {
     ) -> Vec<StepRow> {
         use crate::op_abi::METAL_KV_CODEC;
         use scratchy_subtile::kv_codec::{After, Before};
-        let MetalStep::RopeAppend(q0, k0, v0, q1, k1, v1, wl, wc, offsets, _) = writer else {
+        let MetalStep::RopeAppend(q0, k0, v0, q1, k1, v1, wl, wc, offsets, _, sources) = writer
+        else {
             panic!("a coded writer: {writer:?}");
         };
         use MetalStep as S;
@@ -10437,7 +10530,7 @@ mod tests {
         assert_eq!(codec.after_writer.len(), 2, "the writer's K and V encodes");
         let packed = KvWrite::PoolAndPacked;
         let mut rows = plain(&[S::RopeAppend(
-            q0, k0, v0, q1, k1, v1, wl, wc, offsets, packed,
+            q0, k0, v0, q1, k1, v1, wl, wc, offsets, packed, sources,
         )]);
         let around = if decode { codec.decode } else { codec.prefill };
         for g in around.before {
@@ -10564,12 +10657,12 @@ mod tests {
             ..MetalStepTape::default()
         };
         let rewrite = |write| {
-            let MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, c, o, _) =
+            let MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, c, o, _, r) =
                 kv_writer(0, Causal, LLAMA_KV)
             else {
                 unreachable!()
             };
-            MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, c, o, write)
+            MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, c, o, write, r)
         };
         let constant = |c: &LoweredCommand, slot: u16| {
             c.constants.iter().find(|k| k.index == slot).map(|k| k.bits)
@@ -11711,11 +11804,12 @@ mod tests {
 
         // Running its KV writer (Gemma 4's global layers), it is the tape's only encoder.
         use crate::tape::step::RopedAttention;
-        let MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, c, o, _) = kv_writer(0, Causal, LLAMA_KV)
+        let MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, c, o, _, r) =
+            kv_writer(0, Causal, LLAMA_KV)
         else {
             unreachable!()
         };
-        let writer = MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, c, o, KvWrite::PoolAndPacked);
+        let writer = MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, c, o, KvWrite::PoolAndPacked, r);
         let fused = MetalStep::RopedAttention(Box::new(RopedAttention {
             writer,
             attention: MetalStep::AttnPackedKv(Slot(3), Slot(6), LayerId(0), Causal),

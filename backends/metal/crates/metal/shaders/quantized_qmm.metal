@@ -134,9 +134,9 @@ SCRATCHY_CONSTANT_OPTIONAL(bool, AFFINE_CODES_OFFSET8, 5);
 // lanes of its QMM_IN_STRIDE-wide part of each input row by its block of the weight (rows
 // `[h N, (h + 1) N)`, MLX's `MultiLinear` `[heads, out, in]`) into its N lanes of the output
 // row: an input row is QMM_HEADS * QMM_IN_STRIDE wide, an output row QMM_HEADS * QMM_N.
-// A QMM_IN_STRIDE of 0 gives every head the whole input row (QMM_K lanes): a key-window
-// attention's decompressed own rows decompress one row of value lanes per token into each head's
-// keys and values.
+// A QMM_IN_STRIDE of 0 gives every head the leading QMM_K lanes of the whole input row (slot
+// 11): a key-window attention's decompressed own rows decompress each token's key row's value
+// lanes into each head's keys and values.
 // 7 / 10: a per-head matmul's output window: head `h` writes its N lanes from column QMM_OUT_AT of
 // the `h`th QMM_OUT_STRIDE-wide part of each output row. Unset: its N lanes at `h * N`.
 SCRATCHY_CONSTANT_OPTIONAL(int, QMM_HEADS, 6);
@@ -151,8 +151,14 @@ constant constexpr int QMM_OUT_FROM = QMM_OUT_AT_SET ? QMM_OUT_AT : 0;
 static_assert(!QMM_OUT_STRIDE_SET || QMM_OUT_FROM + QMM_N <= QMM_OUT_STRIDE,
               "a head's window stays inside its part");
 constant constexpr int QMM_HEAD_OUT = QMM_OUT_STRIDE_SET ? QMM_OUT_STRIDE : QMM_N;
-constant constexpr int QMM_LDX =
-    QMM_HEADS_SET && QMM_IN_STRIDE != 0 ? QMM_HEADS * QMM_IN_STRIDE : QMM_K;
+// 11: every head's shared input row (QMM_IN_STRIDE 0) is QMM_IN_ROW lanes, its first QMM_K
+// dotted. Unset: QMM_K lanes.
+SCRATCHY_CONSTANT_OPTIONAL(int, QMM_IN_ROW, 11);
+static_assert(!QMM_IN_ROW_SET || (QMM_HEADS_SET && QMM_IN_STRIDE == 0 && QMM_K <= QMM_IN_ROW),
+              "a shared input row holds the lanes every head dots");
+constant constexpr int QMM_LDX = QMM_HEADS_SET && QMM_IN_STRIDE != 0
+    ? QMM_HEADS * QMM_IN_STRIDE
+    : (QMM_IN_ROW_SET ? QMM_IN_ROW : QMM_K);
 constant constexpr int QMM_LDY = QMM_HEADS_SET ? QMM_HEADS * QMM_HEAD_OUT : QMM_N;
 
 // ─────────────────────────────────────────────────────────────────

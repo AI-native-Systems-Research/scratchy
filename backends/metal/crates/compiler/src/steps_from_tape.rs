@@ -466,6 +466,26 @@ fn em(step: MetalStep, reads: &[Slot], writes: &[Slot], sites: Vec<WeightSlot>) 
     }
 }
 
+/// One concat part's command: its step, what it reads and writes besides the concat's rows, and its
+/// weight's site.
+struct PartEmission {
+    step: st::ConcatPartStep,
+    reads: Option<Slot>,
+    writes: Vec<Slot>,
+    sites: Vec<WeightSlot>,
+}
+
+impl PartEmission {
+    fn reading(step: st::ConcatPartStep, input: Slot, sites: Vec<WeightSlot>) -> Self {
+        Self {
+            step,
+            reads: Some(input),
+            writes: Vec::new(),
+            sites,
+        }
+    }
+}
+
 /// Every source op's record, plus the head rows the embedded hidden needs.
 pub struct StepRecords {
     head: Vec<Emission>,
@@ -978,7 +998,7 @@ impl Recording<'_> {
             .ok_or_else(no)?;
         let e = self.fused(w, f)?;
         let (layer, class) = match e.step {
-            MetalStep::RopeAppend(.., l, c, _, _)
+            MetalStep::RopeAppend(.., l, c, _, _, _)
             | MetalStep::RopeAppendNormed(.., l, c, _)
             | MetalStep::KvAppend(_, _, l, c, _, _) => (l, c),
             _ => return Err(no()),
@@ -1566,7 +1586,6 @@ impl Recording<'_> {
                     window,
                     query,
                     key_rows: self.read(i, 3)?,
-                    value_rows: self.read(i, 4)?,
                     widths,
                     output: st::OwnRowsOutput {
                         input: om.input,
@@ -1648,8 +1667,8 @@ impl Recording<'_> {
                 };
                 let packed = st::KvWrite::PoolAndPacked;
                 e.step = match e.step {
-                    MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, c, o, _) => {
-                        MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, c, o, packed)
+                    MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, c, o, _, r) => {
+                        MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, c, o, packed, r)
                     }
                     MetalStep::RopeAppendNormed(q, k, v, qo, ko, vo, l, c, _) => {
                         MetalStep::RopeAppendNormed(q, k, v, qo, ko, vo, l, c, packed)
@@ -1919,19 +1938,30 @@ impl Recording<'_> {
         }
     }
 
-    /// The rope + paged KV write: q from the folded query rotation, k and v its own operands.
+    /// The rope + paged KV write: q from the folded query rotation, k and v its own operands; each
+    /// rot window a concat's part leaves it copied in from where it is.
     fn rope(&self, i: usize, rotate: usize) -> Result<Emission, StepRefusal> {
         let (layer, class) = self.rope_fields(i)?;
-        let q = self.colour(self.step_arg(rotate, 0)?)?;
+        let q_op = self.step_arg(rotate, 0)?;
+        let q = self.colour(q_op)?;
         let (k_op, v_op) = (self.step_arg(i, 0)?, self.step_arg(i, 3)?);
         let (k, v) = (self.colour(k_op)?, self.colour(v_op)?);
         let (k_off, k_linear) = self.kv_offset(i, k_op, layer)?;
         let (v_off, v_linear) = self.kv_offset(i, v_op, layer)?;
         let offsets = st::KvOffsets { k: k_off, v: v_off };
         let pool = st::KvWrite::Pool;
-        let step = MetalStep::RopeAppend(q, k, v, q, k, v, layer, class, offsets, pool);
+        let sources = st::RotSources {
+            q: self.rot_source(rotate, q_op)?,
+            k: self.rot_source(i, k_op)?,
+        };
+        let from = [sources.q, sources.k]
+            .into_iter()
+            .flatten()
+            .map(|s| s.input);
+        let reads: Vec<Slot> = [q, k, v].into_iter().chain(from).collect();
+        let step = MetalStep::RopeAppend(q, k, v, q, k, v, layer, class, offsets, pool, sources);
         let sites = rope_append_weight_site(self.rotary(i), k_linear, v_linear);
-        let mut e = em(step, &[q, k, v], &[q, k, v], sites);
+        let mut e = em(step, &reads, &[q, k, v], sites);
         e.sig.kv_w = Some(layer);
         e.sig.kv_w_reads = Some(vec![k, v]);
         Ok(e)
@@ -2197,26 +2227,31 @@ impl Recording<'_> {
         let out = self.colour(i)?;
         let [first, second] = parts;
         let width = st::ActivationWidth::of_cols;
-        let [left, right] = st::OutWindow::concat(width(left), width(right));
-        let (first, a, a_sites) = self.concat_part(i, out, (0, first), left)?;
-        let (second, b, b_sites) = self.concat_part(i, out, (1, second), right)?;
+        let [left, right] = st::RowWindow::concat(width(left), width(right));
+        let a = self.concat_part(i, out, (0, first), left)?;
+        let b = self.concat_part(i, out, (1, second), right)?;
         let step = MetalStep::ConcatParts(Box::new(st::ConcatParts {
             out,
             rows: self.rows_per_token(i),
-            parts: [first, second],
+            parts: [a.step, b.step],
         }));
-        Ok(em(step, &[a, b], &[out], [a_sites, b_sites].concat()))
+        let reads: Vec<Slot> = [a.reads, b.reads].into_iter().flatten().collect();
+        let writes: Vec<Slot> = [a.writes, b.writes]
+            .concat()
+            .into_iter()
+            .chain([out])
+            .collect();
+        Ok(em(step, &reads, &writes, [a.sites, b.sites].concat()))
     }
 
-    /// Concat `i`'s operand `k` as it lands in its `window` of `out`'s rows: its step, what it
-    /// reads, and its weight's site.
+    /// Concat `i`'s operand `k` as it lands in its `window` of `out`'s rows.
     fn concat_part(
         &self,
         i: usize,
         out: Slot,
         (k, part): (u8, ConcatPart),
-        window: st::OutWindow,
-    ) -> Result<(st::ConcatPartStep, Slot, Vec<WeightSlot>), StepRefusal> {
+        window: st::RowWindow,
+    ) -> Result<PartEmission, StepRefusal> {
         let copied = |input: Slot, from: u32, in_cols: st::ActivationWidth| {
             let step = st::ConcatPartStep::Copied {
                 input,
@@ -2224,7 +2259,7 @@ impl Recording<'_> {
                 in_cols,
                 window,
             };
-            (step, input, Vec::new())
+            PartEmission::reading(step, input, Vec::new())
         };
         Ok(match part {
             ConcatPart::Copied => copied(self.read(i, k)?, 0, window.cols()),
@@ -2237,9 +2272,86 @@ impl Recording<'_> {
             }
             ConcatPart::Written { by } => {
                 let (hm, site) = self.head_matmul(self.op_at(i, by)?, out)?;
-                (st::ConcatPartStep::Written(hm, window), hm.input, site)
+                PartEmission::reading(st::ConcatPartStep::Written(hm, window), hm.input, site)
             }
+            ConcatPart::Normed { norm, read } => {
+                let n = self.op_at(i, norm)?;
+                let SubOp::RmsNorm { gain, .. } = *self.op(n) else {
+                    return Err(self.no(i, Refused::FusionShape));
+                };
+                let (input, read) = match read {
+                    Some(slice) => self.window_read(i, slice)?,
+                    None => (self.read(n, 0)?, st::RowWindow::whole(self.width(n))),
+                };
+                let gain = match gain {
+                    GainConvention::Scale => st::NormGain::Scale,
+                    GainConvention::OnePlusScale => st::NormGain::Offset(offset(gain)),
+                };
+                let step = st::ConcatPartStep::Normed {
+                    input,
+                    layer: self.weight_layer(n),
+                    gain,
+                    read,
+                    window,
+                };
+                let site = self.site(n, WeightKind::RmsNorm, self.weight_of(n)?)?;
+                let mut e = PartEmission::reading(step, input, site);
+                // The (w + offset) gain add rides the norm's writes, ahead of its output.
+                e.writes.extend(self.gain_add(n)?);
+                e
+            }
+            ConcatPart::Rotated { .. } => PartEmission {
+                step: st::ConcatPartStep::Rotated,
+                reads: None,
+                writes: Vec::new(),
+                sites: Vec::new(),
+            },
         })
+    }
+
+    /// The input a column slice `slice` (a step of `i`'s fold) takes its window of, and that
+    /// window.
+    fn window_read(&self, i: usize, slice: SlotId) -> Result<(Slot, st::RowWindow), StepRefusal> {
+        let s = self.op_at(i, slice)?;
+        let SubOp::SliceCols { offset, cols } = *self.op(s) else {
+            return Err(self.no(i, Refused::FusionShape));
+        };
+        let row = self.width(self.step_arg(s, 0)?);
+        let window = st::RowWindow::taken(
+            st::ColOffset(offset),
+            st::ActivationWidth::of_cols(cols),
+            row,
+        )
+        .ok_or_else(|| self.no(i, Refused::FusionShape))?;
+        Ok((self.read(s, 0)?, window))
+    }
+
+    /// The rot window rope `rope` copies into its operand `operand` from another row, where a
+    /// concat's part is one ([`ConcatPart::Rotated`]).
+    fn rot_source(
+        &self,
+        rope: usize,
+        operand: usize,
+    ) -> Result<Option<st::RotSource>, StepRefusal> {
+        let mut at = operand;
+        while let SubOp::Reshape { .. } = self.op(at) {
+            at = self.step_arg(at, 0)?;
+        }
+        let rotated = (self.folds.driven(self.steps.slot[at]).iter()).find_map(|f| match f.shape {
+            FusedShape::ConcatParts { parts } => parts.into_iter().find_map(|p| match p {
+                ConcatPart::Rotated { slice, by } => Some((slice, by)),
+                _ => None,
+            }),
+            _ => None,
+        });
+        let Some((slice, by)) = rotated else {
+            return Ok(None);
+        };
+        if self.op_at(rope, by)? != rope {
+            return Err(self.no(rope, Refused::FusionShape));
+        }
+        let (input, window) = self.window_read(rope, slice)?;
+        Ok(Some(st::RotSource { input, window }))
     }
 
     /// A step no fold touches, lowered on its own.
@@ -2366,6 +2478,7 @@ impl Recording<'_> {
                     class,
                     st::KvOffsets::CENTERED,
                     st::KvWrite::None,
+                    st::RotSources::default(),
                 );
                 em(step, &[q], &[q], vec![self.rotary(i)])
             }

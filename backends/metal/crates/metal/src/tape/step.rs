@@ -266,7 +266,8 @@ pub enum MetalStep {
     SampledLogits(Slot, Slot, LogitOp, ActivationWidth),
     /// `(delta, residual, width)`: `residual += delta`.
     Add(Slot, Slot, ActivationWidth),
-    /// `(q, k, v, q_out, k_out, v_out, layer, class, kv_offsets, write)`: rope + paged KV write.
+    /// `(q, k, v, q_out, k_out, v_out, layer, class, kv_offsets, write, sources)`: rope + paged KV
+    /// write, copying in the rot windows `sources` names.
     RopeAppend(
         Slot,
         Slot,
@@ -278,6 +279,7 @@ pub enum MetalStep {
         AttnMask,
         KvOffsets,
         KvWrite,
+        RotSources,
     ),
     /// `(q, k, v, q_out, k_out, v_out, layer, class, write)`: [`MetalStep::RopeAppend`] with the
     /// per-head q/k norms and the v unit norm folded in; in-slots are the raw projections.
@@ -403,16 +405,16 @@ pub enum MetalStep {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColOffset(pub u32);
 
-/// A window of an output row: `cols` lanes from column `at` of each `row`-lane row. Minted only
-/// inside its row: a concat row's two parts, or the lanes leading a row.
+/// A window of a row: `cols` lanes from column `at` of each `row`-lane row. Minted only inside its
+/// row: a concat row's two parts, the lanes leading a row, or the window a column slice takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OutWindow {
+pub struct RowWindow {
     at: ColOffset,
     cols: ActivationWidth,
     row: ActivationWidth,
 }
 
-impl OutWindow {
+impl RowWindow {
     /// The two windows of a row of `left + right` lanes: its first `left`, then its last `right`.
     pub const fn concat(left: ActivationWidth, right: ActivationWidth) -> [Self; 2] {
         let row = ActivationWidth::of_cols(left.get() + right.get());
@@ -433,6 +435,23 @@ impl OutWindow {
     /// `cols` lanes leading a row of `cols + rest`.
     pub const fn leading(cols: ActivationWidth, rest: ActivationWidth) -> Self {
         Self::concat(cols, rest)[0]
+    }
+
+    /// A whole `row`-lane row.
+    pub const fn whole(row: ActivationWidth) -> Self {
+        Self {
+            at: ColOffset(0),
+            cols: row,
+            row,
+        }
+    }
+
+    /// The `cols` lanes from column `at` of a `row`-lane row; `None` unless they lie in the row.
+    pub const fn taken(at: ColOffset, cols: ActivationWidth, row: ActivationWidth) -> Option<Self> {
+        match at.0.checked_add(cols.get()) {
+            Some(end) if end <= row.get() => Some(Self { at, cols, row }),
+            _ => None,
+        }
     }
 
     pub const fn at(self) -> ColOffset {
@@ -465,10 +484,45 @@ pub enum ConcatPartStep {
         input: Slot,
         from: ColOffset,
         in_cols: ActivationWidth,
-        window: OutWindow,
+        window: RowWindow,
     },
     /// A per-head matmul writing each head into its row's window (its `output` the concat's).
-    Written(HeadMatmul, OutWindow),
+    Written(HeadMatmul, RowWindow),
+    /// An RMSNorm of the `read` window of `input`'s rows, each row into its `window`, its gain
+    /// layer `layer`'s.
+    Normed {
+        input: Slot,
+        layer: LayerId,
+        gain: NormGain,
+        read: RowWindow,
+        window: RowWindow,
+    },
+    /// The rot window of the rope writer reading the concat, which copies it in rotated
+    /// ([`RotSource`]): the concat's command leaves it.
+    Rotated,
+}
+
+/// An RMSNorm's gain: the model's convention, or an offset of its own (`(w + offset)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NormGain {
+    Scale,
+    Offset(GainOffset),
+}
+
+/// A rot window a rope writer copies in from another row, rotated: each head row's rot window from
+/// the `window` of `input`'s rows, one head a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RotSource {
+    pub input: Slot,
+    pub window: RowWindow,
+}
+
+/// The rot windows a rope writer copies in ([`RotSource`]): the query's and the key's. Each `None`
+/// rotates its rows in place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RotSources {
+    pub q: Option<RotSource>,
+    pub k: Option<RotSource>,
 }
 
 /// How a per-head matmul's weight blocks are stored.
@@ -560,9 +614,9 @@ pub struct RopedAttention {
 /// alone, and
 /// the output matmul it ends in, of the prefix's attention into the matmul's buffer. Then the
 /// step's own rows: each head's query, its un-rotated lanes off `query` and its rot window off
-/// `q`; their value lanes (`value_rows`) decompressed per head into keys, through the query
-/// embedding's weight (`keys`, at `embed`), whose rot windows are the key rows' (`key_rows`, the
-/// cache writer's), and into values, through the output matmul's weight (`values`); and a dense
+/// `q`; the key rows' (`key_rows`, the cache writer's) leading value lanes decompressed per head
+/// into keys, through the query embedding's weight (`keys`, at `embed`), whose rot windows are the
+/// key rows', and into values, through the output matmul's weight (`values`); and a dense
 /// attention over them at `head`, its softmax continuing the prefix's (from its log-sum-exp), into
 /// the output matmul's buffer. The step's weight sources are the output matmul's weight, then the
 /// query embedding's.
@@ -574,7 +628,6 @@ pub struct DecompressedOwnRows {
     pub window: super::kernel_constants::KeyWindow,
     pub query: Slot,
     pub key_rows: Slot,
-    pub value_rows: Slot,
     pub widths: scratchy_subtile::tape_folding::OwnRowsWidths,
     pub output: OwnRowsOutput,
     pub values: super::quantized::QmmN,
@@ -938,11 +991,13 @@ impl MetalStep {
             f.output.layer.0 += by;
             f.embed.0 += by;
         }
-        // And a concat's per-head matmuls' weights.
+        // And a concat's per-head matmuls' weights and its parts' norm gains.
         if let MetalStep::ConcatParts(c) = &mut self {
             for part in &mut c.parts {
-                if let ConcatPartStep::Written(hm, _) = part {
-                    hm.layer.0 += by;
+                match part {
+                    ConcatPartStep::Written(hm, _) => hm.layer.0 += by,
+                    ConcatPartStep::Normed { layer, .. } => layer.0 += by,
+                    ConcatPartStep::Copied { .. } | ConcatPartStep::Rotated => {}
                 }
             }
         }

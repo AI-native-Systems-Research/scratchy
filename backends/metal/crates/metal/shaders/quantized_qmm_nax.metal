@@ -102,8 +102,14 @@ static_assert(!QMM_HEADS_SET || QMM_IN_STRIDE == 0 || QMM_K <= QMM_IN_STRIDE,
 static_assert(!QMM_OUT_AT_SET || QMM_OUT_STRIDE_SET, "an output window's column names its part");
 constant constexpr int QMM_HEAD_OUT = QMM_OUT_STRIDE_SET ? QMM_OUT_STRIDE : QMM_N;
 constant constexpr int QMM_OUT_FROM = QMM_OUT_AT_SET ? QMM_OUT_AT : 0;
-constant constexpr int QMM_LDX =
-    QMM_HEADS_SET && QMM_IN_STRIDE != 0 ? QMM_HEADS * QMM_IN_STRIDE : QMM_K;
+// 11: every head's shared input row (QMM_IN_STRIDE 0) is QMM_IN_ROW lanes, its first QMM_K
+// dotted. Unset: QMM_K lanes.
+SCRATCHY_CONSTANT_OPTIONAL(int, QMM_IN_ROW, 11);
+static_assert(!QMM_IN_ROW_SET || (QMM_HEADS_SET && QMM_IN_STRIDE == 0 && QMM_K <= QMM_IN_ROW),
+              "a shared input row holds the lanes every head dots");
+constant constexpr int QMM_LDX = QMM_HEADS_SET && QMM_IN_STRIDE != 0
+    ? QMM_HEADS * QMM_IN_STRIDE
+    : (QMM_IN_ROW_SET ? QMM_IN_ROW : QMM_K);
 constant constexpr int QMM_LDY = QMM_HEADS_SET ? QMM_HEADS * QMM_HEAD_OUT : QMM_N;
 // The fused act+quant (`affine_gather_w4a8_quant_<act>_*`) only: gpt-oss's grouped
 // bake — the pair's expert adds its gate and up LINEAR biases before the activation

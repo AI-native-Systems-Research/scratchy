@@ -91,7 +91,6 @@
 1	backends/metal/crates/metal/shaders/metal_kittens.h	MK_PACKS_PER_THREAD
 1	backends/metal/crates/metal/shaders/metal_kittens.h	MK_ROWS_PER_SIMDGROUP
 1	backends/metal/crates/metal/shaders/metal_kittens.h	MK_SIMD_SIZE
-1	backends/metal/crates/metal/shaders/mla_nax.metal	neg_inf
 1	backends/metal/crates/metal/shaders/mlx_quantized/quantized_loader.h	QUAD_SIZE
 1	backends/metal/crates/metal/shaders/mlx_steel_attn/steel_attention_nax_paged_kernel.h	NAX_M_LOG2E
 1	backends/metal/crates/metal/shaders/mlx_steel_attn/steel_attention_nax_paged_kernel.h	finite_max

@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use crate::extent::Extent;
 use crate::handoff::{EmbedState, Expansion, ExpansionId, LoweredDecode};
 use crate::lower::{ArchOp, ColsDim, InputRef, LoweringInput, OpDesc, kv_operand_bias};
-use crate::subtile_ir::{KvOperand, RopeFormTag, SubOp};
+use crate::subtile_ir::{KvOperand, OpStage, RopeForm, RopeFormTag, SubOp};
 
 /// An attention's STEP SEGMENT, by role — the new tokens' `(K, V)` it reads beside its resident
 /// prefix: `[q, prefix_k, prefix_v, new_k, new_v, ..]`, the op's own law (`SubOp::AttnDecode`: after
@@ -255,14 +255,14 @@ pub fn expand_kv_codec(
 
 /// Where a KV writer's operands sit: each operand's value and the cache half it fills, and a
 /// rotating writer's rotary row.
-struct WriterOperands {
+pub(crate) struct WriterOperands {
     k: (u8, u8),
     v: (u8, u8),
     rotary: Option<u8>,
 }
 
 impl WriterOperands {
-    fn of(op: &ArchOp) -> Self {
+    pub(crate) fn of<F: RopeForm, S: OpStage>(op: &SubOp<F, S>) -> Self {
         match op {
             // `[K, V, K_cache, V_cache]`: written as projected.
             SubOp::KvAppend { .. } => Self {
@@ -277,6 +277,11 @@ impl WriterOperands {
                 rotary: Some(1),
             },
         }
+    }
+
+    /// The values operand's index.
+    pub(crate) const fn values(&self) -> u8 {
+        self.v.0
     }
 
     /// `operand`'s `(value, cache)` operand indices.

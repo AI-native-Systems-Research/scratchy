@@ -345,7 +345,7 @@ macro_rules! __out_cols_body {
         *$a + *$b
     };
     ($w:ident, $s:expr, [attended_width_masked $a:ident $m:ident]) => {
-        $a.class($m.class()).attended_width()
+        $a.class($m.class()).attended_width().get()
     };
     ($w:ident, $s:expr, [q_width_base $a:ident]) => {
         $a.base().q_width()

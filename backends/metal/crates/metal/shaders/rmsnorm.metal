@@ -21,6 +21,17 @@ constant constexpr uint RMSNORM_PER_THREAD = (RMSNORM_HIDDEN_SIZE + RMSNORM_THRE
 // The quantizing kernels (`rmsnorm_w4a8q_*`) only: the rows of the W4A8 scratch the norm's GEMMs
 // read (`QMM_M` of the pre-pass it replaces), its chunk scales past them.
 SCRATCHY_CONSTANT_OPTIONAL(uint, RMSNORM_W4A8_ROWS, 6);
+// `rmsnorm_specialized_impl` only: the windows of wider rows it reads and writes (`RowWindow`) —
+// each input row RMSNORM_IN_ROW lanes, its HIDDEN_SIZE lanes from lane RMSNORM_IN_AT (slots 7 / 8),
+// and each output row alike (slots 9 / 10). Unset: whole HIDDEN_SIZE-lane rows.
+SCRATCHY_CONSTANT_OPTIONAL(uint, RMSNORM_IN_ROW_FC, 7);
+SCRATCHY_CONSTANT_OPTIONAL(uint, RMSNORM_IN_AT_FC, 8);
+SCRATCHY_CONSTANT_OPTIONAL(uint, RMSNORM_OUT_ROW_FC, 9);
+SCRATCHY_CONSTANT_OPTIONAL(uint, RMSNORM_OUT_AT_FC, 10);
+constant constexpr uint RMSNORM_IN_ROW = RMSNORM_IN_ROW_FC_SET ? RMSNORM_IN_ROW_FC : RMSNORM_HIDDEN_SIZE;
+constant constexpr uint RMSNORM_IN_AT = RMSNORM_IN_AT_FC_SET ? RMSNORM_IN_AT_FC : 0u;
+constant constexpr uint RMSNORM_OUT_ROW = RMSNORM_OUT_ROW_FC_SET ? RMSNORM_OUT_ROW_FC : RMSNORM_HIDDEN_SIZE;
+constant constexpr uint RMSNORM_OUT_AT = RMSNORM_OUT_AT_FC_SET ? RMSNORM_OUT_AT_FC : 0u;
 
 // Template form (`<T_act, T_scale>`): same in-register cast pattern as
 // the affine quant kernels (`shaders/quantized_*.metal`). The kernel
@@ -53,7 +64,7 @@ template <typename T_act, typename T_scale>
     for (uint k = 0; k < RMSNORM_PER_THREAD; ++k) {
         const uint i = tid + k * RMSNORM_THREADS;
         if (i < RMSNORM_HIDDEN_SIZE) {
-            vals[k] = float(input[gid * RMSNORM_HIDDEN_SIZE + i]);
+            vals[k] = float(input[gid * RMSNORM_IN_ROW + RMSNORM_IN_AT + i]);
             local_sum += vals[k] * vals[k];
         }
     }
@@ -65,7 +76,7 @@ template <typename T_act, typename T_scale>
         const uint i = tid + k * RMSNORM_THREADS;
         if (i < RMSNORM_HIDDEN_SIZE) {
             float w = float(weight[i]) + RMSNORM_WEIGHT_OFFSET;
-            output[gid * RMSNORM_HIDDEN_SIZE + i] = T_act((vals[k] / rms) * w);
+            output[gid * RMSNORM_OUT_ROW + RMSNORM_OUT_AT + i] = T_act((vals[k] / rms) * w);
         }
     }
 }

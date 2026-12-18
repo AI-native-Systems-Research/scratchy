@@ -18,7 +18,6 @@
 1	backends/metal/crates/metal/src/tape/lowering.rs	gather_qmm_t_symbol
 1	backends/metal/crates/metal/src/tape/lowering.rs	int8_decode_commands
 1	backends/metal/crates/metal/src/tape/lowering.rs	lower_one
-1	backends/metal/crates/metal/src/tape/lowering.rs	mla_attend
 1	backends/metal/crates/metal/src/tape/lowering.rs	rope_lanes
 1	backends/metal/crates/metal/src/tape/lowering.rs	rope_on_read_params
 1	backends/metal/crates/metal/src/tape/lowering.rs	vision_rope_2d_static_name
@@ -159,7 +158,6 @@
 1	crates/compiler/macros/src/codegen.rs	emit_model
 1	crates/compiler/macros/src/codegen.rs	emit_shim_model
 1	crates/compiler/macros/src/codegen.rs	emit_weights_struct
-1	crates/compiler/macros/src/codegen.rs	kv_codec_for
 2	crates/compiler/macros/src/config.rs	Scope::from_feature_flags
 1	crates/compiler/macros/src/config.rs	compiled_head_targets
 1	crates/compiler/macros/src/stored.rs	ident

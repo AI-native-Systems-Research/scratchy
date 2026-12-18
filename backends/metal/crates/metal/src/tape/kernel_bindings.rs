@@ -401,6 +401,10 @@ pub struct RopeAppendBindingSet {
     pub v_out: ArenaSlotIdx,
     pub cos_sin: CosSinTable,
     pub layer: LayerId,
+    /// The rows the query's and the key's rot windows are copied in from (8 and 9), where they
+    /// are.
+    pub q_from: Option<ArenaSlotIdx>,
+    pub k_from: Option<ArenaSlotIdx>,
     // Spans rope-on-read: the "store K unrotated" flag rides in
     // slot_mapping bit 31 (set by the worker), so this kernel needs no
     // extra binding — only the ROPE_ROR function constant (slot 9).
@@ -408,7 +412,14 @@ pub struct RopeAppendBindingSet {
 
 impl From<RopeAppendBindingSet> for Vec<Binding> {
     fn from(s: RopeAppendBindingSet) -> Vec<Binding> {
-        vec![
+        let from = |slot: Option<ArenaSlotIdx>, binding_index| {
+            slot.map(|slot| Binding::ArenaSlot {
+                slot: slot.get(),
+                binding_index,
+            })
+        };
+        let sources = [from(s.q_from, 8), from(s.k_from, 9)];
+        [
             Binding::ArenaSlot {
                 slot: s.q_out.get(),
                 binding_index: 0,
@@ -440,6 +451,9 @@ impl From<RopeAppendBindingSet> for Vec<Binding> {
                 binding_index: 7,
             },
         ]
+        .into_iter()
+        .chain(sources.into_iter().flatten())
+        .collect()
     }
 }
 

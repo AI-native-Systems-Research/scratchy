@@ -55,6 +55,8 @@ positive! {
     InFeatures(usize),
     /// The lanes of a head's value.
     ValueDim(u32),
+    /// The lanes of an attention's output row: each query head's attended values.
+    AttendedWidth(u32),
 }
 
 /// One head's width. Deliberately outside `positive!`: its storage IS the non-zero its
@@ -255,7 +257,7 @@ pub struct HeadGeometry {
     gqa: Gqa,
     q_width: u32,
     kv_width: u32,
-    attended_width: u32,
+    attended_width: AttendedWidth,
 }
 
 impl HeadGeometry {
@@ -359,7 +361,7 @@ impl HeadGeometry {
             gqa: Gqa::new(q_heads.get() / kv_heads.get()),
             q_width,
             kv_width,
-            attended_width: q_width,
+            attended_width: AttendedWidth::new(q_width),
         }
     }
     /// This geometry, its values `values`, refused when they are a key row's leading lanes the row
@@ -372,11 +374,12 @@ impl HeadGeometry {
                 "HeadGeometry: a key row's leading value lanes fit its head"
             );
         }
-        let attended_width = self
-            .q_heads
-            .get()
-            .checked_mul(values.dim().get())
-            .expect("HeadGeometry: the attended width fits u32");
+        let attended_width = AttendedWidth::new(
+            self.q_heads
+                .get()
+                .checked_mul(values.dim().get())
+                .expect("HeadGeometry: the attended width fits u32"),
+        );
         Self {
             values,
             attended_width,
@@ -443,7 +446,7 @@ impl HeadGeometry {
     }
     /// `q_heads · ` a head's value lanes, proven to fit where the values are set: an attention's
     /// output row, each query head's attended values.
-    pub const fn attended_width(self) -> u32 {
+    pub const fn attended_width(self) -> AttendedWidth {
         self.attended_width
     }
     /// ONE TENSOR-PARALLEL RANK'S SHARE of this geometry for world `T`: the query heads split

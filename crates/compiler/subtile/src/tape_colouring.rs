@@ -13,6 +13,8 @@
 //!   position `L` is reusable only from `L + 1` on;
 //! - an output that shares storage with an upstream step takes that owner's colour (chains
 //!   resolve), and every read of it extends the OWNER's live range;
+//! - a fold's column window of another step's buffer is that buffer: it takes its colour, though
+//!   the buffer comes later on the tape, where the command writing the window runs no earlier;
 //! - a step reading the colour-zero source at its pinned operand writes that buffer: colour 0;
 //! - free colours return to a pool keyed by the output's `(rows, cols)` and are handed out
 //!   smallest first;
@@ -204,6 +206,9 @@ pub struct FoldFacts {
     pub absorbed: BTreeMap<SlotId, SlotId>,
     /// `epilogue[e] = w`: step `e`'s buffer is written by step `w`'s fused command.
     pub epilogue: BTreeMap<SlotId, SlotId>,
+    /// `windows[a] = o`: step `a`'s output is a column window of step `o`'s buffer, so it has no
+    /// buffer of its own: it takes `o`'s colour, and a read of it is a read of `o`'s buffer.
+    pub windows: BTreeMap<SlotId, SlotId>,
     /// Steps leading a normed-rope fold; with every step absorbed into them, one group each.
     pub normed_rope: BTreeSet<SlotId>,
     /// `reads[w]`: the steps whose buffers step `w`'s fused command reads beside its own operands.
@@ -378,9 +383,15 @@ pub fn colour_tape(
         normed_rope.extend((0..n).filter(|a| absorbed_into[*a] == Some(w)));
     }
 
-    // Storage alias per step: `Some(q)` = step p's output IS step q's buffer.
+    let mut window_of: Vec<Option<usize>> = vec![None; n];
+    for (a, o) in &folds.windows {
+        window_of[at(a)?] = Some(at(o)?);
+    }
+
+    // Storage alias per step: `Some(q)` = step p's output IS step q's buffer (or a window of it).
     let alias_of = (0..n)
         .map(|p| match steps[p].rule.output {
+            _ if window_of[p].is_some() => Ok(window_of[p]),
             OutputAlias::Fresh => Ok(None),
             OutputAlias::Operand(k) => Ok(in_step(p, k)),
             // The FIRST step (tape order) a fold absorbed into this one.
@@ -549,6 +560,28 @@ pub fn colour_tape(
         defined_at[def_at[p]].push(p);
     }
 
+    // Whether `q`'s alias chain passes through a window ([`FoldFacts::windows`]).
+    let windowed = |q: usize| {
+        let mut p = Some(q);
+        while let Some(x) = p {
+            if window_of[x].is_some() {
+                return true;
+            }
+            p = alias_of[x];
+        }
+        false
+    };
+    // A window of a later buffer is written where its command runs: never before that buffer is.
+    for p in (0..n).filter(|&p| window_of[p].is_some()) {
+        if runs_at[p].max(p) < def_at[owner[p]] {
+            return Err(ColourError::AliasUncoloured {
+                step: pos(p),
+                op: name(p),
+            });
+        }
+    }
+    let mut later: Vec<usize> = Vec::new();
+
     // Linear scan.
     let mut active: Vec<(usize, Colour, usize)> = Vec::new(); // (last use, colour, owner)
     let mut free_by_shape: HashMap<(u32, u32), BTreeSet<Colour>> = HashMap::new();
@@ -582,10 +615,17 @@ pub fn colour_tape(
                 continue;
             }
             if alias_of[q].is_some() {
-                colour[q] = Some(colour[owner[q]].ok_or(ColourError::AliasUncoloured {
-                    step: pos(q),
-                    op: name(q),
-                })?);
+                match colour[owner[q]] {
+                    Some(c) => colour[q] = Some(c),
+                    // A window of a buffer defined later: its command writes it there.
+                    None if windowed(q) => later.push(q),
+                    None => {
+                        return Err(ColourError::AliasUncoloured {
+                            step: pos(q),
+                            op: name(q),
+                        });
+                    }
+                }
                 continue;
             }
             let shape = steps[q].shape;
@@ -601,6 +641,13 @@ pub fn colour_tape(
             colour[q] = Some(c);
             active.push((last_use[q], c, q));
         }
+    }
+
+    for q in later {
+        colour[q] = Some(colour[owner[q]].ok_or(ColourError::AliasUncoloured {
+            step: pos(q),
+            op: name(q),
+        })?);
     }
 
     // The invariant the arena rests on, checked on the FINISHED colouring: two values may share a
@@ -963,6 +1010,51 @@ mod tests {
         };
         let (c, _) = colour(&src, weights(3), ops(), epilogue).unwrap();
         assert_ne!(c[2], c[0]);
+    }
+
+    /// A window of a later step's buffer is that buffer: it takes the later step's colour, and
+    /// no colour of its own; a window of a step written before it a reader of that step's buffer.
+    #[test]
+    fn a_window_takes_its_owners_colour() {
+        let ops = || {
+            vec![
+                gemm(64, vec![Ext(0), Ext(1)]),
+                op(
+                    SubOp::SliceCols {
+                        offset: 0,
+                        cols: 32,
+                    },
+                    1,
+                    vec![Op(0)],
+                ),
+                op(SubOp::Elementwise(EwKind::Silu), 1, vec![Op(1)]),
+                gemm(32, vec![Ext(0), Ext(2)]),
+                op(
+                    SubOp::Concat {
+                        left: 32,
+                        right: 32,
+                    },
+                    1,
+                    vec![Op(2), Op(3)],
+                ),
+            ]
+        };
+        let src = [(1, 64), (64, 64), (64, 32)];
+        let (plain, _) = colour(&src, weights(3), ops(), no_folds).unwrap();
+        // The slice and the activation each a buffer of their own.
+        assert_ne!(plain[1], plain[0]);
+        assert_ne!(plain[2], plain[4]);
+        // The slice reads its row in place; the activation lands in the concat's window, computed
+        // where the concat's command runs.
+        let windows = |s: &[SlotId]| FoldFacts {
+            absorbed: [(s[1], s[4]), (s[2], s[4])].into(),
+            windows: [(s[1], s[0]), (s[2], s[4])].into(),
+            ..FoldFacts::default()
+        };
+        let (c, _) = colour(&src, weights(3), ops(), windows).unwrap();
+        assert_eq!((c[1], c[2]), (c[0], c[4]));
+        // The concat's command reads the slice's row: the row stays live through it.
+        assert_ne!(c[4], c[0]);
     }
 
     /// A step absorbed into a driver that a later fold absorbed in turn reads its operands where

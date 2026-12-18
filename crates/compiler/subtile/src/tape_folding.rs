@@ -34,7 +34,7 @@ use crate::subtile_ir::{
 use crate::subtile_tape::{SlotId, SubtileTape};
 use crate::tape_colouring::FoldFacts;
 use crate::tape_steps::{Operand, OperandIx, StepPos, TapeReadError, read_steps};
-use scratchy_ir::model_facts::QueryHeads;
+use scratchy_ir::model_facts::{QueryHeads, RotWindow};
 use scratchy_tensors::stored::Row;
 
 /// Operand `operand` of the step writing `step`.
@@ -232,9 +232,12 @@ pub enum FoldPattern<K: 'static> {
     /// A `concat` whose parts land in place in its rows ([`ConcatPart`]): a part that a per-head
     /// view makes of a per-head matmul, one head a row (each head's lanes the part's width), is
     /// written by the matmul's command straight into its column window of the concat's rows; a
-    /// part that is a column window of a wider row is copied from that row. Each producer folded
-    /// is read by the concat alone; the concat copies only the parts left. Fires where at least
-    /// one part lands in place.
+    /// norm writes its rows into its window, reading a column window of a wider row in place; a
+    /// part that is a column window of a wider row is copied from that row, or, where the part is
+    /// the rot window of the rope that alone reads the concat (one head a row), copied in rotated
+    /// by that rope. Each producer folded is read by the concat alone; the concat copies only the
+    /// parts left. A part landing in place is a column window of the concat's buffer, with no
+    /// buffer of its own. Fires where at least one part lands in place.
     ConcatParts { kernel: K },
     /// Up to `max` free `matmul`s reading the same operand 0 — the q, k and v projections off one
     /// norm — all at one scheme a row of `weights` accepts, whose output widths fall in the same
@@ -825,6 +828,13 @@ pub enum ConcatPart {
     /// Written by per-head matmul `by` (folded with the per-head view between them), each head
     /// into its row's window.
     Written { by: SlotId },
+    /// Written by norm `norm`, each row into its window; it reads its rows through the column
+    /// window `read` (folded) when its input is one.
+    Normed { norm: SlotId, read: Option<SlotId> },
+    /// The rot window of rope `by`, the concat's sole reader: the rope copies it from the row the
+    /// column window `slice` (folded into the rope) takes, rotated. The concat's command leaves
+    /// it.
+    Rotated { slice: SlotId, by: SlotId },
 }
 
 /// The sibling matmuls one [`FusedShape::SiblingMatmuls`] fold takes beside its driver, at most.
@@ -855,6 +865,8 @@ pub enum StepRole<'a, K> {
 pub struct TapeFolds<K> {
     absorbed: BTreeMap<SlotId, SlotId>,
     epilogue: BTreeMap<SlotId, SlotId>,
+    /// `windows[a] = o`: step `a`'s output is a column window of step `o`'s buffer.
+    windows: BTreeMap<SlotId, SlotId>,
     /// Per driver, the folds it drives in the order they were applied; the last is its command.
     fusions: BTreeMap<SlotId, Vec<Fusion<K>>>,
     /// `absorbed`, by source op.
@@ -914,6 +926,7 @@ impl<K> TapeFolds<K> {
         FoldFacts {
             absorbed: self.absorbed.clone(),
             epilogue: self.epilogue.clone(),
+            windows: self.windows.clone(),
             normed_rope: self
                 .fusions()
                 .filter(|(_, f)| matches!(f.shape, FusedShape::NormedRope { .. }))
@@ -975,6 +988,24 @@ impl std::fmt::Display for FoldError {
     }
 }
 
+/// How many of op `op`'s leading operands it reads: a KV writer whose class keeps its values in
+/// its key rows (no value store) reads no values operand, nor any after it.
+fn read_operands(op: &SubOp) -> usize {
+    let (SubOp::RopeAppend {
+        attention, attn, ..
+    }
+    | SubOp::KvAppend {
+        attention, attn, ..
+    }) = op
+    else {
+        return usize::MAX;
+    };
+    match attention.class(attn.class()).values().store_lanes() {
+        Some(_) => usize::MAX,
+        None => usize::from(crate::kv_codec::WriterOperands::of(op).values()),
+    }
+}
+
 /// Fold the unrolled `tape` of `graph` under a target's `table` and one model's `model` facts.
 ///
 /// `lowered` carries the op list `graph` was lowered from (the table is keyed on its ops), the
@@ -996,7 +1027,8 @@ pub fn fold_tape<K: Copy + PartialEq>(
             .counted
             .iter()
             .find(|c| c.kind == kind)
-            .map_or(args.len(), |c| c.before.index().min(args.len()));
+            .map_or(args.len(), |c| c.before.index().min(args.len()))
+            .min(read_operands(ops.op(j)));
         for a in &args[..counted] {
             if let Arg::Op(q) = a {
                 consumers[*q] += 1;
@@ -1019,6 +1051,7 @@ pub fn fold_tape<K: Copy + PartialEq>(
         model,
         absorbed: vec![None; n],
         epilogue: vec![None; n],
+        window_of: vec![None; n],
         fusions: (0..n).map(|_| Vec::new()).collect(),
     };
     for (k, sweep) in table.sweeps.iter().enumerate() {
@@ -1191,6 +1224,13 @@ struct Peeled {
     folded: Vec<usize>,
 }
 
+/// The rope reading a concat alone ([`Folder::rope_reading`]): its op, and the rot window of the
+/// class it ropes.
+struct RopeReading {
+    rope: usize,
+    rot: RotWindow,
+}
+
 /// The decisions so far, by source op.
 struct Folder<'a, K> {
     ops: Ops<'a>,
@@ -1200,6 +1240,8 @@ struct Folder<'a, K> {
     model: ModelFoldFacts,
     absorbed: Vec<Option<usize>>,
     epilogue: Vec<Option<usize>>,
+    /// `window_of[a] = o`: `a`'s output is a column window of `o`'s buffer.
+    window_of: Vec<Option<usize>>,
     fusions: Vec<Vec<Fusion<K>>>,
 }
 
@@ -1373,18 +1415,50 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
             return Ok(());
         };
         let single = |j: usize| self.absorbed[j].is_none() && self.consumers[j] == 1;
+        let slice = |j: usize| matches!(self.ops.op(j), SubOp::SliceCols { .. });
+        let rope = self.rope_reading(i)?;
         let mut parts = [ConcatPart::Copied; 2];
-        let mut folded = Vec::new();
-        for (k, cols) in [(0u8, left), (1, right)] {
+        // What the concat's command computes; what lands in the concat's windows; the column
+        // windows read in place, each a window of the row it takes; the windows a rope copies in.
+        let (mut folded, mut windows, mut reads, mut rotated) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (k, (at, cols)) in [(0u8, (0, left)), (1, (left, right))] {
             let Some(p) = self.ops.in_op(i, k)?.filter(|p| single(*p)) else {
                 continue;
             };
             match *self.ops.op(p) {
-                SubOp::SliceCols { .. } => {
-                    parts[usize::from(k)] = ConcatPart::Sliced {
-                        slice: self.ops.slot[p],
+                SubOp::SliceCols { .. } => match rope {
+                    Some(RopeReading { rope: r, rot })
+                        if (rot.start().get(), rot.width().get()) == (at, cols) =>
+                    {
+                        parts[usize::from(k)] = ConcatPart::Rotated {
+                            slice: self.ops.slot[p],
+                            by: self.ops.slot[r],
+                        };
+                        rotated.push((p, r));
+                        windows.push(p);
+                    }
+                    _ => {
+                        parts[usize::from(k)] = ConcatPart::Sliced {
+                            slice: self.ops.slot[p],
+                        };
+                        folded.push(p);
+                        windows.push(p);
+                    }
+                },
+                SubOp::RmsNorm { .. } => {
+                    let read = self.ops.in_op(p, 0)?.filter(|s| single(*s) && slice(*s));
+                    parts[usize::from(k)] = ConcatPart::Normed {
+                        norm: self.ops.slot[p],
+                        read: read.map(|s| self.ops.slot[s]),
                     };
                     folded.push(p);
+                    windows.push(p);
+                    if let Some(s) = read {
+                        let taken = self.ops.in_op(s, 0)?;
+                        folded.push(s);
+                        reads.extend(taken.map(|t| (s, t)));
+                    }
                 }
                 SubOp::Reshape {
                     rows: RowScale::Times(per),
@@ -1401,15 +1475,75 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
                             by: self.ops.slot[m],
                         };
                         folded.extend([p, m]);
+                        windows.push(m);
                     }
                 }
                 _ => {}
             }
         }
-        if !folded.is_empty() {
-            self.absorb(i, &folded, kernel, FusedShape::ConcatParts { parts });
+        if folded.is_empty() && rotated.is_empty() {
+            return Ok(());
         }
+        for (p, r) in rotated {
+            self.absorbed[p] = Some(r);
+        }
+        for w in windows {
+            self.window_of[w] = Some(i);
+        }
+        for (s, taken) in reads {
+            self.window_of[s] = Some(taken);
+        }
+        self.absorb(i, &folded, kernel, FusedShape::ConcatParts { parts });
         Ok(())
+    }
+
+    /// The rope that alone reads concat `i` through views — a rotation (operand 0) whose class is
+    /// the attention reading it alone, or a KV writer (operand 0) of its own class — and its
+    /// class's rot window, when a row of the concat is one head.
+    fn rope_reading(&self, i: usize) -> Result<Option<RopeReading>, FoldError> {
+        let mut at = i;
+        let reader = loop {
+            let Some(r) = self.sole_reader(at) else {
+                return Ok(None);
+            };
+            if self.ops.in_op(r, 0)? != Some(at) {
+                return Ok(None);
+            }
+            match self.ops.op(r) {
+                SubOp::Reshape { .. } => at = r,
+                _ => break r,
+            }
+        };
+        let (attention, class) = match *self.ops.op(reader) {
+            SubOp::RopeAppend {
+                attention, attn, ..
+            } => (attention, attn.class()),
+            SubOp::RopeRotate { .. } => {
+                let attended = self.sole_reader(reader).map(|a| self.ops.op(a));
+                let Some(&SubOp::AttnDecode {
+                    attention, mask, ..
+                }) = attended
+                else {
+                    return Ok(None);
+                };
+                (attention, mask.class())
+            }
+            _ => return Ok(None),
+        };
+        let SubOp::Concat { left, right } = *self.ops.op(i) else {
+            return Ok(None);
+        };
+        // Only a pairing whose every pair lies in the rot window: the window is all it copies.
+        use scratchy_ir::model_facts::RopePairing;
+        let inside = (attention.rope()).is_some_and(|r| {
+            matches!(
+                r.pairing(),
+                RopePairing::Interleaved | RopePairing::Standard
+            )
+        });
+        let (class, rot) = (attention.class(class), attention.class(class).rot());
+        Ok((inside && left + right == class.head_dim().get())
+            .then_some(RopeReading { rope: reader, rot }))
     }
 
     /// One-row attention `i` absorbing the `rope` writer its query comes out of
@@ -1458,6 +1592,14 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
         }
         // The writer's group: the writer and what its folds took.
         let group = |x: usize| x == w || self.absorbed[x] == Some(w);
+        // A writer copying a rot window in from another row ([`ConcatPart::Rotated`]) is one the
+        // fused attention does not run.
+        let copies_in = (0..self.ops.slot.len()).any(|x| {
+            self.ops.kind(x) == SubOpKind::SliceCols && self.absorbed[x].is_some_and(group)
+        });
+        if copies_in {
+            return Ok(());
+        }
         for j in (0..self.ops.slot.len()).filter(|&j| j != i && !group(j)) {
             let reads_group = self.ops.args[j]
                 .iter()
@@ -2327,6 +2469,7 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
                 .collect(),
             absorbed: by_slot(&self.absorbed),
             epilogue: by_slot(&self.epilogue),
+            windows: by_slot(&self.window_of),
             fusions: self
                 .fusions
                 .into_iter()
@@ -4182,6 +4325,148 @@ mod tests {
             ])]
         );
         assert_eq!(f.role(s[4]), StepRole::Kept);
+    }
+
+    /// An absorbed key-window layer: the query rows' leading lanes through a per-head matmul then
+    /// their rot window (op 5, read through a per-token view by the rotation, op 7); the key row a
+    /// norm of a projection's leading lanes then the projection's rot window (op 12), its values
+    /// the norm's rows, the KV writer's (op 13).
+    fn absorbed_layer_ops() -> Vec<OpDesc> {
+        let attention = key_window_attention(KEY_LEADING);
+        let heads = scratchy_ir::model_facts::QueryHeads::new(2);
+        let two = std::num::NonZeroU32::new(2).unwrap();
+        let view = |rows, cols, m, x| op(SubOp::Reshape { rows, cols }, m, vec![Op(x)]);
+        let slice = |offset, cols, x| op(SubOp::SliceCols { offset, cols }, 1, vec![Op(x)]);
+        let concat = |a, b| {
+            op(
+                SubOp::Concat {
+                    left: 64,
+                    right: 16,
+                },
+                1,
+                vec![Op(a), Op(b)],
+            )
+        };
+        let head_matmul = |k, n, inputs| {
+            let weight = GemmWeight::DENSE;
+            op(
+                SubOp::HeadMatmul {
+                    heads,
+                    k,
+                    n,
+                    weight,
+                },
+                1,
+                inputs,
+            )
+        };
+        vec![
+            gemm(64, vec![Ext(0), Ext(1)]),
+            view(RowScale::Times(two), 32, 1, 0),
+            head_matmul(16, 128, vec![Op(1), Ext(2)]),
+            view(RowScale::Times(two), 64, 1, 2),
+            slice(16, 16, 1),
+            concat(3, 4),
+            view(RowScale::Over(two), 160, 2, 5),
+            op(
+                SubOp::rope_rotate(HeadDim::new(80)),
+                1,
+                vec![Op(6), Ext(3), Ext(4)],
+            ),
+            gemm(80, vec![Ext(0), Ext(5)]),
+            slice(0, 64, 8),
+            norm(vec![Op(9), Ext(6)]),
+            slice(64, 16, 8),
+            concat(10, 11),
+            op(
+                SubOp::rope_append(
+                    attention,
+                    crate::subtile_ir::RopeClass::Base,
+                    0,
+                    AttnMask::Causal,
+                    RopeFormTag::NeoX,
+                ),
+                1,
+                vec![Op(12), Ext(3), Ext(4), Op(10), Ext(7), Ext(8)],
+            ),
+            op(
+                SubOp::attn_decode(attention, 1, AttnMask::Causal),
+                1,
+                vec![Op(7), Ext(7), Ext(8), Op(13), Op(10)],
+            ),
+            head_matmul(64, 64, vec![Op(14), Ext(9)]),
+        ]
+    }
+
+    /// Every part of an absorbed layer's query and key rows lands in place: the per-head matmul
+    /// and the norm write their windows (the norm reading its projection's window in place), and
+    /// each rot window is the rope's to copy in. None takes a buffer of its own; the norm's
+    /// values operand, which the writer does not read, is no reader.
+    #[test]
+    fn an_absorbed_layers_rows_land_in_place() {
+        let table = FusionTable {
+            counted: &[CountedOperands {
+                kind: SubOpKind::AttnDecode,
+                before: OperandIx(1),
+            }],
+            ..CONCAT_PARTS
+        };
+        let src = [
+            (1, 32),
+            (32, 64),
+            (2, 128),
+            (1, 8),
+            (1, 8),
+            (32, 80),
+            (1, 64),
+            (16, 80),
+            (16, 80),
+            (2, 32),
+        ];
+        let (s, f) = fold(&src, weights(10), absorbed_layer_ops(), &[], &table, SPLIT);
+        let parts = |parts| Fusion {
+            kernel: Kern::Concat,
+            shape: FusedShape::ConcatParts { parts },
+        };
+        assert_eq!(
+            f.driven(s[5]),
+            [parts([
+                ConcatPart::Written { by: s[2] },
+                ConcatPart::Rotated {
+                    slice: s[4],
+                    by: s[7]
+                },
+            ])]
+        );
+        assert_eq!(
+            f.driven(s[12]),
+            [parts([
+                ConcatPart::Normed {
+                    norm: s[10],
+                    read: Some(s[9])
+                },
+                ConcatPart::Rotated {
+                    slice: s[11],
+                    by: s[13]
+                },
+            ])]
+        );
+        assert_eq!(f.role(s[4]), StepRole::Absorbed { into: s[7] });
+        assert_eq!(f.role(s[11]), StepRole::Absorbed { into: s[13] });
+        for absorbed in [2, 3, 9, 10] {
+            assert_eq!(
+                f.role(s[absorbed]),
+                StepRole::Absorbed {
+                    into: s[if absorbed < 5 { 5 } else { 12 }]
+                }
+            );
+        }
+        let windows = f.fold_facts().windows;
+        let expected = [(2, 5), (4, 5), (9, 8), (10, 12), (11, 12)];
+        assert_eq!(
+            windows,
+            expected.iter().map(|&(a, o)| (s[a], s[o])).collect()
+        );
     }
 
     #[test]

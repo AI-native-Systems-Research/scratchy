@@ -41,6 +41,23 @@ inline void rope_pair_rotate(Row row, uint i, uint at, uint step, uint off, Cs c
     row[a + off] = T(r.y);
 }
 
+// Pair `i` copied into `row` from `src`, a rot window's lanes from its first, rotated by its
+// frequency's cosine and sine when `rotate` (each lane rounded to `T`), else as stored: what
+// `rope_pair_rotate` leaves in `row` had `row`'s window held `src`.
+template <typename T, typename Row, typename Src, typename Cs>
+inline void rope_pair_rotate_from(Row row, Src src, uint i, uint at, uint step, uint off, Cs cos,
+                                  Cs sin, bool rotate) {
+    const uint a = i * step;
+    if (!rotate) {
+        row[at + a] = src[a];
+        row[at + a + off] = src[a + off];
+        return;
+    }
+    const float2 r = rope_rotate(float(src[a]), float(src[a + off]), float(cos[i]), float(sin[i]));
+    row[at + a] = T(r.x);
+    row[at + a + off] = T(r.y);
+}
+
 // Lane `e` of `row` as `rope_pair_rotate` leaves it, read alone: its pair rotated by the pair's
 // cosine and sine (`cs`: `half_rot` cosines, then the sines), its own side rounded to `T`. A
 // lane in no pair as stored.

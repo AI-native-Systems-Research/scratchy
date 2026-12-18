@@ -111,6 +111,28 @@ impl From<RmsNormConstants> for Vec<ConstantValue> {
     }
 }
 
+/// [`RmsNormConstants`] over windows of wider rows (`rmsnorm_specialized_impl` only): each row's
+/// `read` window normalized into its `write` window (slots 7 / 8 and 9 / 10: a window's row lanes,
+/// then its first).
+pub struct WindowedRmsNormConstants {
+    pub norm: RmsNormConstants,
+    pub read: crate::tape::step::RowWindow,
+    pub write: crate::tape::step::RowWindow,
+}
+
+impl From<WindowedRmsNormConstants> for Vec<ConstantValue> {
+    fn from(c: WindowedRmsNormConstants) -> Self {
+        let mut v = Vec::from(c.norm);
+        for (w, row) in [(c.read, 7), (c.write, 9)] {
+            v.extend([
+                ConstantValue::uint(ConstSlot(row), w.row().get()),
+                ConstantValue::uint(ConstSlot(row + 1), w.at().0),
+            ]);
+        }
+        v
+    }
+}
+
 // ── ScalarMul ──────────────────────────────────────────────────────
 
 /// `KernelId::ScalarMul` (`scalar_mul_<T>_specialized`, `elementwise.metal`): the scale (slot 2;
@@ -320,6 +342,10 @@ pub struct RopeAppendConstants {
     /// Where the class's values sit: a key row's leading lanes set slot 13 (`ROPE_KEY_VALUES`),
     /// and the writer stores no V.
     pub values: scratchy_ir::model_facts::Values,
+    /// The windows of the rows the query's and the key's rot windows are copied in from, rotated
+    /// (slots 16 / 17 and 18 / 19: each row's lanes and the window's first), where they are.
+    pub q_from: Option<crate::tape::step::RowWindow>,
+    pub k_from: Option<crate::tape::step::RowWindow>,
 }
 
 impl From<RopeAppendConstants> for Vec<ConstantValue> {
@@ -344,6 +370,14 @@ impl From<RopeAppendConstants> for Vec<ConstantValue> {
         }
         if let scratchy_ir::model_facts::Values::KeyLeading(d) = c.values {
             v.push(ConstantValue::uint(ConstSlot(13), d.get()));
+        }
+        for (from, row) in [(c.q_from, 16), (c.k_from, 18)] {
+            v.extend(from.into_iter().flat_map(|w| {
+                [
+                    ConstantValue::uint(ConstSlot(row), w.row().get()),
+                    ConstantValue::uint(ConstSlot(row + 1), w.at().0),
+                ]
+            }));
         }
         v
     }
@@ -1353,10 +1387,10 @@ impl From<PackedQmmTConstants> for Vec<ConstantValue> {
 pub struct PackedHeadQmmTConstants {
     pub qmm: PackedQmmTConstants,
     pub heads: NumQHeads,
-    pub in_stride: crate::tape::ids::RowStride,
+    pub input: HeadInput,
     /// Slots 7 / 10: each head's window of its part of an output row, a part a head (unset: its
     /// `n` lanes at `h * n`).
-    pub out: Option<crate::tape::step::OutWindow>,
+    pub out: Option<crate::tape::step::RowWindow>,
 }
 
 impl From<PackedHeadQmmTConstants> for Vec<ConstantValue> {
@@ -1367,9 +1401,27 @@ impl From<PackedHeadQmmTConstants> for Vec<ConstantValue> {
             v.push(ConstantValue::int(ConstSlot(7), out.row().get() as i32));
             v.push(ConstantValue::int(ConstSlot(10), out.at().0 as i32));
         }
-        v.push(ConstantValue::int(ConstSlot(8), c.in_stride.get() as i32));
+        match c.input {
+            HeadInput::Parts(stride) => {
+                v.push(ConstantValue::int(ConstSlot(8), stride.get() as i32));
+            }
+            HeadInput::Shared(row) => v.extend([
+                ConstantValue::int(ConstSlot(8), 0),
+                ConstantValue::int(ConstSlot(11), row.get() as i32),
+            ]),
+        }
         v
     }
+}
+
+/// How a per-head matmul's heads read an input row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadInput {
+    /// Head `h` reads the `h`th `stride`-lane part of each row (slot 8).
+    Parts(crate::tape::ids::RowStride),
+    /// Every head reads the leading lanes of the whole row, each row this many lanes (slot 8 at
+    /// 0, slot 11).
+    Shared(crate::tape::lowered::ActivationWidth),
 }
 
 // ── MLX-affine QMM_T SplitK ───────────────────────────────────────
@@ -1439,7 +1491,7 @@ impl From<SiluMulConstants> for Vec<ConstantValue> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyTo {
     Rows(ActivationWidth),
-    Window(crate::tape::step::OutWindow),
+    Window(crate::tape::step::RowWindow),
 }
 
 impl CopyTo {
@@ -1494,7 +1546,7 @@ pub struct HeadMatmulConstants {
     )>,
     /// Slots 8 / 9: each head's window of its part of an output row, a part a head (unset: its
     /// `n_head` lanes at `h * n_head`).
-    pub out: Option<crate::tape::step::OutWindow>,
+    pub out: Option<crate::tape::step::RowWindow>,
 }
 
 impl From<HeadMatmulConstants> for Vec<ConstantValue> {

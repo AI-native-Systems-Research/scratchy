@@ -271,6 +271,8 @@ fn run(c: &Case, how: Run) -> Option<Left> {
         values: scratchy_ir::model_facts::Values::Own(scratchy_ir::model_facts::ValueDim::new(
             hd as u32,
         )),
+        q_from: None,
+        k_from: None,
     }
     .into();
     // The writer's rotation, where a decode attention running it takes it: rotary dim, pair offset

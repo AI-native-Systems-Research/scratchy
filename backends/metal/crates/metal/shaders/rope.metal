@@ -44,6 +44,9 @@ using namespace metal;
 //   buffer(5) = slot_mapping  [bucket_m] — global cache slot per token
 //   buffer(6) = kv_cache_k    [num_blocks, NUM_KV_HEADS, BLOCK_SIZE, HEAD_DIM]
 //   buffer(7) = kv_cache_v    same shape as kv_cache_k (unbound under KEY_VALUES)
+//   buffer(8) = q_from        the rows the query's rot window is copied in from (Q_FROM_*, slots
+//                             16 / 17; unbound where it rotates in place)
+//   buffer(9) = k_from        the key's alike (K_FROM_*, slots 18 / 19)
 //
 // Dispatch (set by `interpreter::metal::lowering::lower_one`):
 //   threadgroups: (bucket_m, NUM_Q_HEADS, 1)
@@ -126,6 +129,17 @@ static_assert(!ROPE_KEY_WINDOW || ROPE_KEY_VALUES <= ROPE_HEAD_DIM,
 static_assert(!(ROPE_KEY_WINDOW && ROPE_KV_INT8_SET),
               "the int8 KV encode reads a V row; a key window's values take no store");
 constant constexpr uint ROPE_KV_FLOATS = ROPE_KV_INT8_SET ? kv_encode_floats(2, ROPE_HEAD_DIM) : 1u;
+// The rows a rot window is copied in from, rotated (`RotSource`): the query's from buffer 8, each
+// head's from row `t · NUM_Q_HEADS + head`, a row of Q_FROM_ROW lanes, its window from lane
+// Q_FROM_AT; the key's from buffer 9 alike (K_FROM_*). Unset: the window rotates in place.
+SCRATCHY_CONSTANT_OPTIONAL(uint, ROPE_Q_FROM_ROW, 16);
+SCRATCHY_CONSTANT_OPTIONAL(uint, ROPE_Q_FROM_AT, 17);
+SCRATCHY_CONSTANT_OPTIONAL(uint, ROPE_K_FROM_ROW, 18);
+SCRATCHY_CONSTANT_OPTIONAL(uint, ROPE_K_FROM_AT, 19);
+constant constexpr bool ROPE_Q_FROM = ROPE_Q_FROM_ROW_SET;
+constant constexpr bool ROPE_K_FROM = ROPE_K_FROM_ROW_SET;
+static_assert(ROPE_Q_FROM_ROW_SET == ROPE_Q_FROM_AT_SET, "a query source names its row and window");
+static_assert(ROPE_K_FROM_ROW_SET == ROPE_K_FROM_AT_SET, "a key source names its row and window");
 
 #if SCRATCHY_COMPILES(rope_append_f16_specialized)
 kernel void rope_append_f16_specialized(
@@ -137,6 +151,8 @@ kernel void rope_append_f16_specialized(
     device const uint* slot_mapping [[buffer(5)]],
     device const uint64_t* kv_cache_k [[buffer(6)]],
     device const uint64_t* kv_cache_v [[buffer(7)]],
+    device const half*     q_from     [[buffer(8)]],
+    device const half*     k_from     [[buffer(9)]],
     KV_WRITER_INT8_BUFFERS
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint3 tid    [[thread_position_in_threadgroup]])
@@ -172,7 +188,11 @@ kernel void rope_append_f16_specialized(
     const uint q_dim = num_q * head_dim;
     const uint pair_off = ROPE_PAIR_OFF;
     device half* q_row = q_inout + t * q_dim + q_head * head_dim;
-    if (d < half_dim) {
+    if (d < half_dim && ROPE_Q_FROM) {
+        device const half* from = q_from + (t * num_q + q_head) * ROPE_Q_FROM_ROW + ROPE_Q_FROM_AT;
+        rope_pair_rotate_from<half>(q_row, from, d, ROPE_ROT_AT, ROPE_PAIR_STEP, pair_off, cos_row,
+                                   sin_row, true);
+    } else if (d < half_dim) {
         rope_pair_rotate<half>(q_row, d, ROPE_ROT_AT, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
     }
 
@@ -184,7 +204,11 @@ kernel void rope_append_f16_specialized(
     device half* v_row = v_inout + t * kv_dim + kv_head * head_dim;
 
     // K rotation (in-place), unless this block is stored unrotated (spans).
-    if (d < half_dim && !skip_k_rot) {
+    if (d < half_dim && ROPE_K_FROM) {
+        device const half* from = k_from + (t * num_kv + kv_head) * ROPE_K_FROM_ROW + ROPE_K_FROM_AT;
+        rope_pair_rotate_from<half>(k_row, from, d, ROPE_ROT_AT, ROPE_PAIR_STEP, pair_off, cos_row,
+                                   sin_row, !skip_k_rot);
+    } else if (d < half_dim && !skip_k_rot) {
         rope_pair_rotate<half>(k_row, d, ROPE_ROT_AT, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
     }
     // Fence the K writes — the paged write below has thread `d` read
@@ -248,6 +272,8 @@ kernel void rope_append_bf16_specialized(
     device const uint*   slot_mapping [[buffer(5)]],
     device const uint64_t* kv_cache_k [[buffer(6)]],
     device const uint64_t* kv_cache_v [[buffer(7)]],
+    device const bfloat*   q_from     [[buffer(8)]],
+    device const bfloat*   k_from     [[buffer(9)]],
     KV_WRITER_INT8_BUFFERS
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint3 tid    [[thread_position_in_threadgroup]])
@@ -280,7 +306,11 @@ kernel void rope_append_bf16_specialized(
     const uint q_dim = num_q * head_dim;
     const uint pair_off = ROPE_PAIR_OFF;
     device bfloat* q_row = q_inout + t * q_dim + q_head * head_dim;
-    if (d < half_dim) {
+    if (d < half_dim && ROPE_Q_FROM) {
+        device const bfloat* from = q_from + (t * num_q + q_head) * ROPE_Q_FROM_ROW + ROPE_Q_FROM_AT;
+        rope_pair_rotate_from<bfloat>(q_row, from, d, ROPE_ROT_AT, ROPE_PAIR_STEP, pair_off, cos_row,
+                                   sin_row, true);
+    } else if (d < half_dim) {
         rope_pair_rotate<bfloat>(q_row, d, ROPE_ROT_AT, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
     }
 
@@ -291,7 +321,11 @@ kernel void rope_append_bf16_specialized(
     device bfloat* v_row = v_inout + t * kv_dim + kv_head * head_dim;
 
     // K rotation (in-place), unless this block is stored unrotated (spans).
-    if (d < half_dim && !skip_k_rot) {
+    if (d < half_dim && ROPE_K_FROM) {
+        device const bfloat* from = k_from + (t * num_kv + kv_head) * ROPE_K_FROM_ROW + ROPE_K_FROM_AT;
+        rope_pair_rotate_from<bfloat>(k_row, from, d, ROPE_ROT_AT, ROPE_PAIR_STEP, pair_off, cos_row,
+                                   sin_row, !skip_k_rot);
+    } else if (d < half_dim && !skip_k_rot) {
         rope_pair_rotate<bfloat>(k_row, d, ROPE_ROT_AT, ROPE_PAIR_STEP, pair_off, cos_row, sin_row);
     }
     threadgroup_barrier(mem_flags::mem_device);

@@ -31,7 +31,7 @@
 10	crates/compiler/macros/src/config.rs	ConfigError
 4	crates/compiler/macros/src/fuf.rs	UnrollError
 6	crates/compiler/macros/src/quantization.rs	ParseError
-16	crates/compiler/macros/src/to_wavefront.rs	BridgeError
+15	crates/compiler/macros/src/to_wavefront.rs	BridgeError
 7	crates/compiler/subtile/src/kv_codec.rs	KvCodecError
 4	crates/compiler/subtile/src/sample_rows.rs	SampleRowsError
 5	crates/compiler/subtile/src/subtile_tape.rs	ValidationError
