@@ -62,6 +62,21 @@ impl<T: Copy> Bounded<T> {
         self.slots.retain(keep);
     }
 
+    /// Holds `values`, written from the first element where it differs from them: a list that
+    /// already starts with them writes only what follows, and one that holds them writes nothing.
+    pub fn write_over(&mut self, values: &[T])
+    where
+        T: PartialEq,
+    {
+        let same = (self.slots.iter().zip(values))
+            .take_while(|(held, value)| held == value)
+            .count();
+        self.slots.truncate(same);
+        if same < values.len() {
+            self.extend_from_slice(&values[same..]);
+        }
+    }
+
     /// Holds `len` elements: the first `len` it holds, then `value` up to `len`.
     pub fn resize(&mut self, len: usize, value: T) {
         // As `extend_from_slice`: the slots it grows into come from the room not yet written.
@@ -280,6 +295,17 @@ mod tests {
         assert!(list.is_empty());
         assert_eq!(list.bound(), Bound::new(4));
         assert_eq!(list.clone().bound(), Bound::new(4));
+    }
+
+    /// A list written over holds exactly what it is given, grown, shrunk, replaced or the same.
+    #[test]
+    fn a_list_written_over_holds_what_it_is_given() {
+        let mut list = Bounded::<u32>::new(Bound::new(4));
+        for values in [&[1, 2][..], &[1, 2], &[1, 2, 3], &[1, 5], &[7, 8, 9, 10], &[]] {
+            list.write_over(values);
+            assert_eq!(list, values.to_vec());
+        }
+        assert_eq!(list.bound(), Bound::new(4));
     }
 
     /// A list of a type with no default holds only what it was given, even after it shrinks past

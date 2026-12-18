@@ -374,7 +374,8 @@ impl InputBatch {
     /// Update block table for a cached request that got new blocks. The
     /// scheduler ships the FULL table each step, so this REPLACES (not
     /// appends) — into the slot's own tables, slices of its [`TokenBound`], so a
-    /// request's decode replaces its table without allocating.
+    /// request's decode replaces its table without allocating, and writes only the blocks past
+    /// those it already holds ([`Bounded::write_over`]): none on a step that took no block.
     /// `sliding_new[s]` is sliding group `s`'s full table (empty on non-SWA
     /// models, leaving the slot's sliding tables untouched).
     pub fn update_blocks_hybrid(
@@ -384,19 +385,14 @@ impl InputBatch {
         sliding_new: &[Vec<usize>],
     ) {
         if let Some(&slot) = self.req_id_to_slot.get(&req_id) {
-            let full = &mut self.block_tables[slot];
-            full.clear();
-            full.extend_from_slice(new_block_ids);
+            self.block_tables[slot].write_over(new_block_ids);
             if !sliding_new.is_empty() {
                 let bound = self.bound[slot];
                 let groups = &mut self.sliding_groups[slot];
                 groups.truncate(sliding_new.len());
                 for (g, new) in sliding_new.iter().enumerate() {
                     match groups.get_mut(g) {
-                        Some(group) => {
-                            group.clear();
-                            group.extend_from_slice(new);
-                        }
+                        Some(group) => group.write_over(new),
                         None => groups.push(table(bound, self.sliding_blocks[g], new)),
                     }
                 }
