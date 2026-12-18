@@ -3851,7 +3851,10 @@ mod tests {
     /// row or a row past this step's, is zeroed, and a buffer no forward wrote is padded whole.
     #[test]
     fn a_block_table_lands_whole_though_only_its_live_blocks_are_written() {
-        let device = crate::detect_device().expect("a Metal device");
+        let Some(device) = crate::detect_device().filter(|_| crate::metal4_available()) else {
+            eprintln!("skipping: no Metal device");
+            return;
+        };
         let (rows, stride) = (3, 6);
         let bytes = rows * stride * size_of::<u32>();
         let mut table =
