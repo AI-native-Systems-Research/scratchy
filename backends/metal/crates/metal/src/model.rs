@@ -9,6 +9,7 @@
 //! Object-safe (no associated types), so `Box<dyn MetalWeights>` is a plain trait object.
 
 use crate::interpreter::metal::{MetalDtype, Onto};
+use crate::tape::ids::NumTokens;
 use scratchy_forward_compiler::{
     ArchLoad, ArchRegistration, HfFingerprint, KvCodec, ScratchyWeights, TargetRegistration,
 };
@@ -209,7 +210,7 @@ pub trait RingForwards: Sync {
         &self,
         ctx: ForwardCtxHandle<'_>,
         device: ForwardDeviceHandle<'_>,
-        num_tokens: u64,
+        num_tokens: NumTokens,
     ) -> OwnedTensor;
 
     /// Metal forward + caller-supplied follow-on hook, run on the forward's encoder after its
@@ -226,7 +227,7 @@ pub trait RingForwards: Sync {
         &self,
         ctx: ForwardCtxHandle<'_>,
         device: ForwardDeviceHandle<'_>,
-        num_tokens: u64,
+        num_tokens: NumTokens,
         followup: Option<MetalForwardFollowup<'_>>,
     ) -> Result<TerminalSlot, GpuExecutionFailed>;
 
@@ -246,9 +247,9 @@ pub trait RingForwards: Sync {
         &self,
         ctx: ForwardCtxHandle<'_>,
         device: ForwardDeviceHandle<'_>,
-        num_tokens: u64,
+        num_tokens: NumTokens,
         body: MetalChainBody<'_>,
-    ) -> Result<(), String>;
+    ) -> Result<(), crate::interpreter::metal::ForwardError>;
 }
 
 /// The entry point of a model whose forwards are only played onto another's command buffer
@@ -268,10 +269,10 @@ pub trait OntoForwards: Sync {
         &'w self,
         ctx: &crate::OntoCtx<'_>,
         device: ForwardDeviceHandle<'_>,
-        num_tokens: u64,
+        num_tokens: NumTokens,
         encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
         slot: RingSlot,
-    ) -> Result<Onto<'w>, String>;
+    ) -> Result<Onto<'w>, crate::interpreter::metal::ForwardError>;
 }
 
 /// The ring slot a command buffer is committed through
@@ -416,8 +417,35 @@ impl std::error::Error for GpuExecutionFailed {}
 
 /// What a [`MetalForwardFollowup`] runs: appends dispatches onto the MTL4 compute encoder the
 /// forward was encoded on, reading what the forward left ([`FollowupOutputs`]).
-pub type FollowupHook<'a> = dyn FnMut(&ProtocolObject<dyn MTL4ComputeCommandEncoder>, FollowupOutputs<'_>) -> Result<(), String>
+pub type FollowupHook<'a> = dyn FnMut(&ProtocolObject<dyn MTL4ComputeCommandEncoder>, FollowupOutputs<'_>) -> Result<(), FollowupError>
     + 'a;
+
+/// What a forward's followup ([`MetalForwardFollowup`]) or chain body ([`MetalChainBody`]) failed
+/// at, as its caller says it: the forward fails with it ([`ForwardError::Followup`]).
+///
+/// [`ForwardError::Followup`]: crate::interpreter::metal::ForwardError::Followup
+#[derive(Debug)]
+pub struct FollowupError(String);
+
+impl From<String> for FollowupError {
+    fn from(what: String) -> Self {
+        Self(what)
+    }
+}
+
+impl From<&str> for FollowupError {
+    fn from(what: &str) -> Self {
+        Self(what.to_owned())
+    }
+}
+
+impl std::fmt::Display for FollowupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FollowupError {}
 
 /// A Metal forward-encoder tail hook, borrowed from the caller (nothing boxes it), run at most
 /// once: [`Self::call`] takes it by value, and nothing else reaches the hook it holds. Run on the
@@ -439,7 +467,7 @@ impl<'a> MetalForwardFollowup<'a> {
         self,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
         outputs: FollowupOutputs<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<(), FollowupError> {
         (self.0)(enc, outputs)
     }
 }
@@ -575,6 +603,6 @@ pub type MetalChainBody<'a> = Box<
             &dyn ChainStepHandle,
             MetalRuntimeHandle<'_>,
             &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-        ) -> Result<(), String>
+        ) -> Result<(), FollowupError>
         + 'a,
 >;

@@ -512,7 +512,7 @@ fn run_step(l: &mut Loaded, path: ExecPath, s: &StepInputs) -> (Vec<u8>, usize) 
     };
     let ctx = ForwardCtx {
         step: scratchy_target_metal::StepInputs::Tokens(StepTokens {
-            num_tokens: n,
+            num_tokens: scratchy_target_metal::tape::ids::NumTokens(n as u32),
             input_ids: &s.ids,
             positions: Positions::Flat(&s.positions),
             cu_seqlens_q: &s.cu_seqlens_q,

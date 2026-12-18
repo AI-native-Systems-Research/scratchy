@@ -20,7 +20,7 @@ use crate::interpreter::metal::__re::MTLCommandBufferStatus;
 use crate::select_rows::{DeviceSpan, Words};
 
 use super::worker::WorkerError;
-use crate::tape::ids::MaxBlocksPerSeq;
+use crate::tape::ids::{MaxBlocksPerSeq, NumTokens, QTokenIdx, RotDim};
 
 /// A forward's token positions, cut to its tokens by [`TokenInputs::new`].
 #[derive(Clone, Copy, Debug)]
@@ -36,7 +36,8 @@ impl<'a> Positions<'a> {
     /// The positions a step's request holds for `num_tokens` tokens: MRoPE's `[3, num_tokens]`
     /// rows when it holds three a token (the worker builds those for an image-bearing step of an
     /// MRoPE arch), else one a token.
-    pub fn of_step(all: &'a [u32], num_tokens: usize) -> Self {
+    pub fn of_step(all: &'a [u32], num_tokens: NumTokens) -> Self {
+        let num_tokens = num_tokens.get() as usize;
         if num_tokens > 0 && all.len() == 3 * num_tokens {
             Self::Mrope(all)
         } else {
@@ -53,7 +54,12 @@ impl<'a> Positions<'a> {
     }
 
     /// The tokens they position.
-    pub fn num_tokens(self) -> usize {
+    pub fn num_tokens(self) -> NumTokens {
+        NumTokens(self.len() as u32)
+    }
+
+    /// How many tokens they position.
+    fn len(self) -> usize {
         match self {
             Self::Flat(p) => p.len(),
             Self::Mrope(p) => p.len() / 3,
@@ -69,7 +75,8 @@ impl<'a> Positions<'a> {
     }
 
     /// Token `t`'s (T, H, W) coordinates: its one position in every band when flat.
-    pub fn coordinates(self, t: usize) -> (u32, u32, u32) {
+    pub fn coordinates(self, t: QTokenIdx) -> (u32, u32, u32) {
+        let t = t.0 as usize;
         match self {
             Self::Flat(p) => (p[t], p[t], p[t]),
             Self::Mrope(p) => {
@@ -103,7 +110,7 @@ pub struct KvSlots<'a> {
 #[derive(Clone, Copy)]
 pub struct StepTokens<'a> {
     /// The step's tokens.
-    pub num_tokens: usize,
+    pub num_tokens: NumTokens,
     /// The tokens' ids, at least `num_tokens`.
     pub input_ids: &'a [u32],
     /// The tokens' positions, at least `num_tokens` of them.
@@ -133,9 +140,14 @@ pub struct TokenInputs<'a> {
 /// are cut to. Only a pool mints one ([`super::MetalWorkerPool::stride`]), so a step's token inputs
 /// are cut at the stride of the pool whose forward reads them.
 #[derive(Clone, Copy)]
-pub struct TokenStride(pub(super) MaxBlocksPerSeq);
+pub struct TokenStride(MaxBlocksPerSeq);
 
 impl TokenStride {
+    /// The stride of a pool whose tapes read its steps' block tables at `stride`.
+    pub(super) fn of_pool(stride: MaxBlocksPerSeq) -> Self {
+        Self(stride)
+    }
+
     /// `step` cut to its shape at this stride ([`TokenInputs::new`]): the one way a forward's
     /// token inputs are made.
     pub fn tokens(self, step: StepTokens<'_>) -> TokenInputs<'_> {
@@ -148,7 +160,7 @@ impl<'a> TokenInputs<'a> {
     /// sequences `cu_seqlens_q` bounds, each block table to `[num_seqs, stride]`, `stride` the KV
     /// cap rung the pool's tapes read the tables at.
     fn new(step: StepTokens<'a>, stride: MaxBlocksPerSeq) -> Self {
-        let (n, kv) = (step.num_tokens, step.kv);
+        let (n, kv) = (step.num_tokens.get() as usize, step.kv);
         let num_seqs = step.cu_seqlens_q.len().saturating_sub(1);
         // A step addressing no paged block names no table, at any stride.
         let rows = if kv.block_table.is_empty() {
@@ -181,8 +193,8 @@ impl<'a> TokenInputs<'a> {
     }
 
     /// The step's tokens.
-    pub fn num_tokens(&self) -> usize {
-        self.input_ids.len()
+    pub fn num_tokens(&self) -> NumTokens {
+        NumTokens(self.input_ids.len() as u32)
     }
 
     /// `[num_tokens]` token ids.
@@ -213,7 +225,7 @@ impl<'a> TokenInputs<'a> {
     /// Each KV-cache group's `[num_tokens]` slot mapping, in group order (group 0, then the
     /// sliding groups).
     pub fn slot_mappings(&self) -> impl Iterator<Item = &'a [u32]> + use<'a> {
-        let n = self.num_tokens();
+        let n = self.input_ids.len();
         let sliding = self.kv.sliding_slot_mappings.iter().map(move |s| &s[..n]);
         std::iter::once(self.kv.slot_mapping).chain(sliding)
     }
@@ -252,10 +264,10 @@ pub enum ForwardRows<'a> {
 
 impl<'a> ForwardRows<'a> {
     /// The forward's rows: a decoder's tokens, a tower's patches.
-    pub fn num_tokens(&self) -> u32 {
+    pub fn num_tokens(&self) -> NumTokens {
         match self {
-            Self::Tokens(t) => t.num_tokens() as u32,
-            Self::Patches { rows, .. } => *rows,
+            Self::Tokens(t) => t.num_tokens(),
+            Self::Patches { rows, .. } => NumTokens(*rows),
         }
     }
 
@@ -381,7 +393,7 @@ pub struct ForwardInputs<'a> {
 
 impl<'a> ForwardInputs<'a> {
     /// The forward's real rows ([`ForwardRows::num_tokens`]).
-    pub fn num_tokens(&self) -> u32 {
+    pub fn num_tokens(&self) -> NumTokens {
         self.rows.num_tokens()
     }
 
@@ -401,7 +413,7 @@ impl<'a> ForwardInputs<'a> {
     }
 
     /// The sequences the forward's rows belong to, from [`Self::cu_seqlens_q`]: at least one.
-    pub fn num_seqs(&self) -> usize {
+    pub(crate) fn num_seqs(&self) -> usize {
         self.cu_seqlens_q().len().saturating_sub(1).max(1)
     }
 }
@@ -782,7 +794,7 @@ impl InFlight {
 /// kernel's element type. [`RopeRows`] fills a forward's per-token cos/sin rows from it.
 #[derive(Debug)]
 pub struct MropeTable {
-    pub rot_dim: usize,
+    pub rot_dim: RotDim,
     /// The `[T, H, W]` rotary-pair split (sums to `rot_dim / 2`): pair `i` rotates under T if
     /// `i < T`, H if `i < T + H`, else W.
     pub section: [u32; 3],
@@ -812,13 +824,8 @@ pub struct RopeRows<'a> {
 
 impl RopeRows<'_> {
     /// The rows' bytes: `[n_tokens, rot_dim]` 2-byte elements.
-    pub fn len(&self) -> usize {
-        self.positions.num_tokens() * self.table.rot_dim * 2
-    }
-
-    /// No tokens, no rows.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+    pub(crate) fn len(&self) -> usize {
+        self.positions.len() * self.table.rot_dim.get() as usize * 2
     }
 
     /// Write the rows over `out`, exactly [`Self::len`] bytes.
@@ -830,6 +837,7 @@ impl RopeRows<'_> {
             inv_freq,
             dtype,
         } = *self.table;
+        let rot_dim = rot_dim.get() as usize;
         let half = rot_dim / 2;
         let sec0 = section[0] as usize;
         let sec01 = (section[0] + section[1]) as usize;
@@ -841,8 +849,8 @@ impl RopeRows<'_> {
             };
             out[idx * 2..idx * 2 + 2].copy_from_slice(&bytes);
         };
-        for t in 0..self.positions.num_tokens() {
-            let (pos_t, pos_h, pos_w) = self.positions.coordinates(t);
+        for t in 0..self.positions.len() {
+            let (pos_t, pos_h, pos_w) = self.positions.coordinates(QTokenIdx(t as u32));
             let row = t * rot_dim;
             for (i, &inv_f) in inv_freq.iter().enumerate() {
                 let pos = if i < sec0 {
@@ -867,19 +875,14 @@ impl RopeRows<'_> {
 #[derive(Clone, Copy, Debug)]
 pub struct MmDstRows<'a> {
     /// The forward's rows.
-    pub rows: usize,
+    pub rows: NumTokens,
     pub patches: &'a [crate::forward_ctx::EmbedPatch],
 }
 
 impl MmDstRows<'_> {
     /// The destinations' bytes.
-    pub fn len(&self) -> usize {
-        self.rows * 4
-    }
-
-    /// No rows, no destinations.
-    pub fn is_empty(&self) -> bool {
-        self.rows == 0
+    pub(crate) fn len(&self) -> usize {
+        self.rows.get() as usize * 4
     }
 
     /// Write the destinations over `out`, exactly [`Self::len`] bytes.
@@ -925,7 +928,7 @@ pub enum ForwardError {
     ExecutionFailed(MTLCommandBufferStatus),
     /// A caller-supplied followup hook (e.g. argmax encode + wait
     /// chained on the forward CB's shared event) failed.
-    Followup(String),
+    Followup(crate::model::FollowupError),
     /// A step names group-0 block `block`, past the `mapped` its int8 stores are mapped
     /// through: its caller grows them first (`SparseRegistry::reach`), or the forward would read
     /// un-wired memory.
@@ -1021,7 +1024,10 @@ mod tests {
 
     /// `rows` destinations as `fill` writes them over bytes that were not zero.
     fn mm_dst_rows(rows: usize, patches: &[EmbedPatch]) -> Vec<u32> {
-        let recipe = MmDstRows { rows, patches };
+        let recipe = MmDstRows {
+            rows: crate::tape::ids::NumTokens(rows as u32),
+            patches,
+        };
         let mut out = vec![0xa5; recipe.len()];
         recipe.fill(&mut out);
         (out.as_chunks::<4>().0.iter())

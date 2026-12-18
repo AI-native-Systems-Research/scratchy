@@ -332,13 +332,32 @@ pub fn dispatch_threadgroups(
 /// bind and dispatch. Hence no `Clone`.
 pub struct StepTable<const N: usize>(Retained<ProtocolObject<dyn MTL4ArgumentTable>>);
 
+/// The device made no argument table of a kernel's bindings ([`StepTable::new`]): the count it was
+/// asked for, and the device's error.
+#[derive(Debug, Clone)]
+pub struct ArgumentTableError {
+    bindings: usize,
+    cause: String,
+}
+
+impl std::fmt::Display for ArgumentTableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "argument table of {}: {}", self.bindings, self.cause)
+    }
+}
+
+impl std::error::Error for ArgumentTableError {}
+
 impl<const N: usize> StepTable<N> {
-    pub fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self, String> {
+    pub fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self, ArgumentTableError> {
         let desc = MTL4ArgumentTableDescriptor::new();
         desc.setMaxBufferBindCount(N);
         (device.newArgumentTableWithDescriptor_error(&desc))
             .map(Self)
-            .map_err(|e| format!("argument table of {N}: {e:?}"))
+            .map_err(|e| ArgumentTableError {
+                bindings: N,
+                cause: format!("{e:?}"),
+            })
     }
 
     /// Encode `pipeline` over `groups` threadgroups of `threads` onto `encoder`, reading `addresses`

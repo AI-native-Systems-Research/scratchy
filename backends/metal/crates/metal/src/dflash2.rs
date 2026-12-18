@@ -285,12 +285,12 @@ pub struct Lanes {
 
 impl Lanes {
     /// How many.
-    pub fn get(self) -> usize {
+    pub(crate) fn get(self) -> usize {
         self.lanes as usize
     }
 
     /// Their verify rows: `rows` a lane.
-    pub fn verify_rows(self) -> u32 {
+    pub(crate) fn verify_rows(self) -> u32 {
         self.lanes * self.rows
     }
 }
@@ -323,12 +323,12 @@ pub struct CycleLayout {
     pub drafted: u64,
     pub draft_ids: u64,
     pub draft_probs: u64,
-    pub kept_ids: u64,
-    pub kept_probs: u64,
+    pub(crate) kept_ids: u64,
+    pub(crate) kept_probs: u64,
     /// The `select_rows` ops copying lanes' blocks into their ring slots' cycles
     /// ([`Self::keep`]), and back out to the lanes verifying them ([`Self::verified`]).
-    pub kept_ops: u64,
-    pub verified_ops: u64,
+    pub(crate) kept_ops: u64,
+    pub(crate) verified_ops: u64,
     pub retained: u64,
     pub accepted: u64,
     pub block_ids: u64,
@@ -344,6 +344,65 @@ pub struct CycleLayout {
 }
 
 impl CycleLayout {
+    /// The rows each of `lanes` retained, in `buffer` (the cycle's, laid out by this), as the device
+    /// input a cycle's context commit reads ([`DeviceInputInto::DraftRetained`]).
+    ///
+    /// [`DeviceInputInto::DraftRetained`]: crate::interpreter::metal::DeviceInputInto::DraftRetained
+    pub fn retained_input(
+        &self,
+        buffer: &crate::mtl4_dispatch::Buffer,
+        lanes: Lanes,
+    ) -> crate::interpreter::metal::DeviceInput {
+        crate::interpreter::metal::DeviceInput::head(
+            buffer,
+            self.retained as usize,
+            lanes.get() * size_of::<u32>(),
+            crate::interpreter::metal::DeviceInputInto::DraftRetained,
+        )
+    }
+
+    /// The next blocks' input ids and positions of `lanes`, in `buffer` (the cycle's, laid out by
+    /// this), as the device inputs of their block draft: `[input ids, positions]`.
+    pub fn block_inputs(
+        &self,
+        buffer: &crate::mtl4_dispatch::Buffer,
+        lanes: Lanes,
+    ) -> [crate::interpreter::metal::DeviceInput; 2] {
+        use crate::interpreter::metal::{DeviceInput, DeviceInputInto as Into};
+        let bytes = lanes.verify_rows() as usize * size_of::<u32>();
+        let at = |section: u64| section as usize;
+        [
+            DeviceInput::head(buffer, at(self.block_ids), bytes, Into::InputIds),
+            DeviceInput::head(buffer, at(self.block_positions), bytes, Into::Positions),
+        ]
+    }
+
+    /// Each of `lanes`' retained rows and accepted drafts, as the device left them in `buffer` (the
+    /// cycle's, laid out by this), into `out`.
+    ///
+    /// # Safety
+    /// The command buffer that wrote them is done.
+    pub unsafe fn verified_into(
+        &self,
+        buffer: &crate::mtl4_dispatch::Buffer,
+        lanes: Lanes,
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        use objc2_metal::MTLBuffer as _;
+        let lanes = lanes.get();
+        // SAFETY: the buffer holds the retained and accepted counts of `lanes` lanes, written by
+        // the command buffer that is done (the caller's).
+        let read = |section: u64| unsafe {
+            let at = buffer
+                .contents()
+                .as_ptr()
+                .cast::<u8>()
+                .add(section as usize);
+            std::slice::from_raw_parts(at.cast::<u32>(), lanes)
+        };
+        out.extend((read(self.retained).iter().copied()).zip(read(self.accepted).iter().copied()));
+    }
+
     pub fn of(max_lanes: MaxLanes, rows: u64) -> Self {
         let MaxLanes(lanes) = max_lanes;
         let proposals = rows - 1;

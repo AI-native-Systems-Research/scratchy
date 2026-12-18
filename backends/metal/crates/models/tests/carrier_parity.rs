@@ -525,7 +525,7 @@ mod imp {
             };
             let ctx = ForwardCtx {
                 step: StepInputs::Tokens(StepTokens {
-                    num_tokens: len,
+                    num_tokens: scratchy_target_metal::tape::ids::NumTokens(len as u32),
                     input_ids: &ids[start..end],
                     positions: Positions::Flat(&pos[start..end]),
                     cu_seqlens_q: &cu,

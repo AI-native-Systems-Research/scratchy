@@ -208,7 +208,7 @@ fn qwen3_py_carrier_parity() {
     };
     let ctx = ForwardCtx {
         step: StepInputs::Tokens(StepTokens {
-            num_tokens: n,
+            num_tokens: scratchy_target_metal::tape::ids::NumTokens(n as u32),
             input_ids: &ids,
             positions: Positions::Flat(&pos),
             cu_seqlens_q: &cu_seqlens,

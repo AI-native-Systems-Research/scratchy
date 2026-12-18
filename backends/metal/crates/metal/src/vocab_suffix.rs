@@ -123,8 +123,8 @@ impl SuffixDraft {
             logits,
             qmv,
             argmax,
-            qmv_table: StepTable::new(device)?,
-            argmax_table: StepTable::new(device)?,
+            qmv_table: StepTable::new(device).map_err(|e| e.to_string())?,
+            argmax_table: StepTable::new(device).map_err(|e| e.to_string())?,
         })
     }
 

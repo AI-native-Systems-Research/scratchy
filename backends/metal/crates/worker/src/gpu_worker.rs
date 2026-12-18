@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 use scratchy_core_common::{RequestId, SamplingParams};
 use scratchy_target_metal::interpreter::metal::Onto;
+use scratchy_target_metal::model::FollowupError;
+use scratchy_target_metal::tape::ids::NumTokens;
 use scratchy_target_metal::interpreter::metal::{GuestArena, TerminalReads};
 // Read only by the metal embeddings path below (it walks a
 // StorageModeShared arena slot via `buf.contents()`), so the import follows
@@ -3623,7 +3625,7 @@ fn metal_chain_dispatch(
     (sampled.refill_last_rows(req.cu_seqlens_q)).map_err(|e| e.to_string())?;
     let ctx = scratchy_target_metal::ForwardCtx {
         step: scratchy_target_metal::StepInputs::Tokens(scratchy_target_metal::StepTokens {
-            num_tokens: req.num_tokens,
+            num_tokens: NumTokens(req.num_tokens as u32),
             input_ids: req.input_ids,
             positions: scratchy_target_metal::Positions::Flat(req.positions),
             cu_seqlens_q: req.cu_seqlens_q,
@@ -3675,7 +3677,7 @@ fn metal_chain_dispatch(
     let k_usize = k;
 
     let body: scratchy_target_metal::model::MetalChainBody<'_> =
-        Box::new(move |handle, runtime, enc| -> Result<(), String> {
+        Box::new(move |handle, runtime, enc| -> Result<(), FollowupError> {
             // `MetalChainBody` hands the step input set iter 0's inputs were written into through
             // the neutral `MetalRuntimeHandle` (the compiler's chain-body type names no
             // metal-target struct); recover the concrete metal `InputSet` the closure reads buffer
@@ -3728,10 +3730,11 @@ fn metal_chain_dispatch(
         model_ref.metal_chain_with_encoder(
             scratchy_target_metal::ForwardCtxHandle::new(&ctx),
             scratchy_target_metal::ForwardDeviceHandle::new(device_mut),
-            req.num_tokens as u64,
+            NumTokens::from(req.num_tokens as u32),
             body,
-        )?
-    };
+        )
+    }
+    .map_err(|e| e.to_string())?;
 
     // SAFETY: the chain's command buffer, which wrote the K steps' rows, is done.
     let all: &[u32] =
@@ -4084,9 +4087,12 @@ impl MetalWorker {
         // on an image-bearing step) and every KV-cache group's tables.
         let ctx = scratchy_target_metal::ForwardCtx {
             step: scratchy_target_metal::StepInputs::Tokens(scratchy_target_metal::StepTokens {
-                num_tokens: req.num_tokens,
+                num_tokens: NumTokens(req.num_tokens as u32),
                 input_ids: req.input_ids,
-                positions: scratchy_target_metal::Positions::of_step(req.positions, req.num_tokens),
+                positions: scratchy_target_metal::Positions::of_step(
+                    req.positions,
+                    NumTokens(req.num_tokens as u32),
+                ),
                 cu_seqlens_q: req.cu_seqlens_q,
                 kv: scratchy_target_metal::KvSlots {
                     slot_mapping: req.slot_mapping,
@@ -4333,7 +4339,7 @@ impl MetalWorker {
             pass => pass,
         };
         let hook: &mut scratchy_target_metal::model::FollowupHook<'_> =
-            &mut move |enc, outputs| -> Result<(), String> {
+            &mut move |enc, outputs| -> Result<(), FollowupError> {
                 let scratchy_target_metal::model::FollowupOutputs {
                     logits: logits_buf,
                     rows: total_n_actual,
@@ -4414,7 +4420,7 @@ impl MetalWorker {
             model_ref.forwards().forward_with_metal_followup(
                 scratchy_target_metal::ForwardCtxHandle::new(&ctx),
                 scratchy_target_metal::ForwardDeviceHandle::new(device_mut),
-                req.num_tokens as u64,
+                NumTokens::from(req.num_tokens as u32),
                 Some(scratchy_target_metal::model::MetalForwardFollowup::new(
                     hook,
                 )),
@@ -4589,7 +4595,8 @@ impl RopeRead {
     fn row_bytes(self) -> usize {
         match self {
             Self::AtPositions => 0,
-            Self::Rows(table) => rope_rows(table, &[0]).len(),
+            // `[rot_dim]` 2-byte elements ([`scratchy_target_metal::interpreter::metal::RopeRows`]).
+            Self::Rows(table) => table.rot_dim.get() as usize * 2,
         }
     }
 
@@ -5251,7 +5258,7 @@ impl<'a> HeadPassesEncoder<'a> {
                 let rows = (creq.sampled_into(self.sampled)).map_err(|e| e.to_string())?;
                 let ctx = head_ctx(self.kv_cache, &creq, &inputs, Reads::Outputs, rows);
                 // SAFETY: as pass 1's.
-                unsafe { onto.then(&ctx, n as u64, enc) }
+                unsafe { onto.then(&ctx, NumTokens::from(n as u32), enc) }
                     .map_err(|e| format!("Onto::then: {e}"))?;
             }
             let left = OntoLeft::of(onto);
@@ -5380,7 +5387,7 @@ impl<'a> HeadPassesEncoder<'a> {
         let n = req.num_tokens;
         if let Some(onto) = self.onto.as_mut() {
             // SAFETY: as the first's.
-            return unsafe { onto.then(&ctx, n as u64, enc) }
+            return unsafe { onto.then(&ctx, NumTokens::from(n as u32), enc) }
                 .map_err(|e| format!("Onto::then: {e}"));
         }
         // The head's pool is built at its first forward, in the arena of the target's pool, whose
@@ -5392,11 +5399,12 @@ impl<'a> HeadPassesEncoder<'a> {
             self.model.forwards().metal_forward_onto(
                 &ctx,
                 scratchy_target_metal::ForwardDeviceHandle::new(device),
-                n as u64,
+                NumTokens::from(n as u32),
                 enc,
                 slot,
             )
-        }?);
+        }
+        .map_err(|e| e.to_string())?);
         Ok(())
     }
 
@@ -5665,7 +5673,7 @@ impl<'a> BlockPassesEncoder<'a> {
         outputs: scratchy_target_metal::model::FollowupOutputs<'_>,
     ) -> Result<(), String> {
         use ::objc2_metal::MTLBuffer as _;
-        use scratchy_target_metal::interpreter::metal::{DeviceInputInto as Into, DraftInputs};
+        use scratchy_target_metal::interpreter::metal::DraftInputs;
         let step = self.step;
         let captured = (outputs.captured).ok_or("a DFlash2 drafter's target captured no rows")?;
         let captured = retained(captured);
@@ -5750,7 +5758,7 @@ impl<'a> BlockPassesEncoder<'a> {
                     (self.model, &mut *self.device),
                     &mut self.onto,
                     &ctx,
-                    req.num_tokens as u64,
+                    NumTokens::from(req.num_tokens as u32),
                     enc,
                     &outputs,
                 )
@@ -5776,14 +5784,8 @@ impl<'a> BlockPassesEncoder<'a> {
                 }));
                 if commit.cycle {
                     let lanes = self.lanes.ok_or("a cycle's commit without its block")?;
-                    let retained_bytes = lanes.get() * size_of::<u32>();
-                    let at = layout.retained as usize;
-                    let retained: [DeviceInput; Dflash2::COMMIT_INPUTS] = [DeviceInput::head(
-                        &buffer,
-                        at,
-                        retained_bytes,
-                        Into::DraftRetained,
-                    )];
+                    let retained: [DeviceInput; Dflash2::COMMIT_INPUTS] =
+                        [layout.retained_input(&buffer, lanes)];
                     inputs.extend(retained);
                 }
                 let req = commit.request();
@@ -5801,7 +5803,7 @@ impl<'a> BlockPassesEncoder<'a> {
                         (self.model, &mut *self.device),
                         &mut self.onto,
                         &ctx,
-                        req.num_tokens as u64,
+                        NumTokens::from(req.num_tokens as u32),
                         enc,
                         &outputs,
                     )
@@ -5837,12 +5839,7 @@ impl<'a> BlockPassesEncoder<'a> {
         // 5. The block draft over each lane's next block, its tokens and positions the device's;
         // then each lane's selection kept in its ring slot's cycle for the step that verifies it.
         if let (Some(block), Some(lanes)) = (block.filter(|b| b.drafts), self.lanes) {
-            let bytes = lanes.verify_rows() as usize * size_of::<u32>();
-            let at = |section: u64| section as usize;
-            let inputs: [DeviceInput; Dflash2::BLOCK_INPUTS] = [
-                DeviceInput::head(&buffer, at(layout.block_ids), bytes, Into::InputIds),
-                DeviceInput::head(&buffer, at(layout.block_positions), bytes, Into::Positions),
-            ];
+            let inputs: [DeviceInput; Dflash2::BLOCK_INPUTS] = layout.block_inputs(&buffer, lanes);
             let req = block.request();
             let draft = DraftInputs {
                 ring_slots: &step.block_slots,
@@ -5858,7 +5855,7 @@ impl<'a> BlockPassesEncoder<'a> {
                     (self.model, &mut *self.device),
                     &mut self.onto,
                     &ctx,
-                    req.num_tokens as u64,
+                    NumTokens::from(req.num_tokens as u32),
                     enc,
                     &outputs,
                 )
@@ -5887,7 +5884,7 @@ impl<'a> BlockPassesEncoder<'a> {
         (model, device): (&'a scratchy_target_metal::OntoModel, &mut HeadDevice),
         onto: &mut Option<Onto<'a>>,
         ctx: &scratchy_target_metal::OntoCtx<'_>,
-        num_tokens: u64,
+        num_tokens: NumTokens,
         enc: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
         target: &scratchy_target_metal::model::FollowupOutputs<'_>,
     ) -> Result<(), String> {
@@ -5908,31 +5905,18 @@ impl<'a> BlockPassesEncoder<'a> {
                 enc,
                 target.slot,
             )
-        }?);
+        }
+        .map_err(|e| e.to_string())?);
         Ok(())
     }
 
     /// Each lane's retained rows and accepted drafts, into `out`, once the command buffer is done.
     fn verified_into(&self, out: &mut Vec<(u32, u32)>) {
-        use ::objc2_metal::MTLBuffer as _;
         let (Some(lanes), buffer) = (self.lanes, self.buffer()) else {
             return;
         };
-        let layout = self.layout();
-        let lanes = lanes.get();
-        // SAFETY: the buffer holds the retained and accepted counts of `lanes` lanes, written by
-        // the command buffer that is done.
-        let read = |section: u64| unsafe {
-            let at = buffer
-                .contents()
-                .as_ptr()
-                .cast::<u8>()
-                .add(section as usize);
-            std::slice::from_raw_parts(at.cast::<u32>(), lanes)
-        };
-        out.extend(
-            (read(layout.retained).iter().copied()).zip(read(layout.accepted).iter().copied()),
-        );
+        // SAFETY: the command buffer that wrote them is done (the caller's).
+        unsafe { self.layout().verified_into(buffer, lanes, out) }
     }
 
     /// The block draft's selection the host reads ([`BlockSelection`]), once the command buffer it
@@ -6187,7 +6171,7 @@ fn head_ctx<'c>(
     // The request's host slices, one position a token.
     scratchy_target_metal::OntoCtx::new(
         scratchy_target_metal::StepTokens {
-            num_tokens: req.num_tokens,
+            num_tokens: NumTokens(req.num_tokens as u32),
             input_ids: req.input_ids,
             positions: scratchy_target_metal::Positions::Flat(req.positions),
             cu_seqlens_q: req.cu_seqlens_q,
@@ -9308,7 +9292,7 @@ impl Worker for MetalWorker {
                             // The host slices it reads, one position a token.
                             let ctx = scratchy_target_metal::ForwardCtx {
                                 step: scratchy_target_metal::StepInputs::Tokens(scratchy_target_metal::StepTokens {
-                                    num_tokens: lock_num_tokens,
+                                    num_tokens: NumTokens(lock_num_tokens as u32),
                                     input_ids: lock_input_ids,
                                     positions: scratchy_target_metal::Positions::Flat(lock_positions),
                                     cu_seqlens_q: lock_cu_seqlens,
@@ -9358,7 +9342,7 @@ impl Worker for MetalWorker {
                                 dm.forward_with_metal_followup(
                                     scratchy_target_metal::ForwardCtxHandle::new(&ctx),
                                     scratchy_target_metal::ForwardDeviceHandle::new(&mut *lockstep_device),
-                                    lock_num_tokens as u64,
+                                    NumTokens::from(lock_num_tokens as u32),
                                     None,
                                 )
                             }

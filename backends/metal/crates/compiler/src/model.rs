@@ -1494,7 +1494,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     // rows its step samples, at the front; an encoder's hidden state at every row.
     let terminal_rows = match layout {
         BackboneLayout::Decoder => quote! { inputs.sampled_rows.len() },
-        BackboneLayout::Encoder => quote! { inputs.num_tokens() as usize },
+        BackboneLayout::Encoder => quote! { inputs.num_tokens().get() as usize },
     };
 
     // Per-forward MRoPE cos/sin override builder, spliced into the metal
@@ -1534,14 +1534,14 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             let t_lit = proc_macro2::Literal::u32_unsuffixed(t);
             let h_lit = proc_macro2::Literal::u32_unsuffixed(h);
             let w_lit = proc_macro2::Literal::u32_unsuffixed(w);
-            let rot_dim_lit = proc_macro2::Literal::usize_unsuffixed(rot_dim_val as usize);
+            let rot_dim_lit = proc_macro2::Literal::u32_unsuffixed(rot_dim_val);
             let rope_rows_fn = quote! {
                 /// The model's MRoPE rotary table: what a forward's per-token cos/sin rows are
                 /// filled from.
                 #[cfg(scratchy_target = "metal")]
                 static METAL_MROPE_TABLE: ::scratchy_target_metal::interpreter::metal::MropeTable =
                     ::scratchy_target_metal::interpreter::metal::MropeTable {
-                        rot_dim: #rot_dim_lit,
+                        rot_dim: ::scratchy_target_metal::tape::ids::RotDim(#rot_dim_lit),
                         section: [#t_lit, #h_lit, #w_lit],
                         inv_freq: &[#(#inv_freq),*],
                         dtype: <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS.act_dtype(),
@@ -1581,7 +1581,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                         ::scratchy_target_metal::interpreter::metal::ForwardRows::Tokens(__t),
                     ) => ::scratchy_target_metal::interpreter::metal::ForwardRows::Tokens(__t.at_positions(
                         ::scratchy_target_metal::interpreter::metal::Positions::Flat(
-                            &METAL_IDENTITY_POSITIONS[..__t.num_tokens() as usize],
+                            &METAL_IDENTITY_POSITIONS[..__t.num_tokens().get() as usize],
                         ),
                     )),
                     (_, __rows) => __rows,
@@ -1691,17 +1691,16 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             wm: &'w Weights,
             ctx: &::scratchy_target_metal::OntoCtx<'_>,
             device: &mut crate::__gpu::GpuDevice,
-            num_tokens: u64,
+            num_tokens: ::scratchy_target_metal::tape::ids::NumTokens,
             encoder: &::scratchy_target_metal::model::ProtocolObject<
                 dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
             >,
             slot: ::scratchy_target_metal::model::RingSlot,
-        ) -> ::core::result::Result<::scratchy_target_metal::interpreter::metal::Onto<'w>, ::std::string::String> {
+        ) -> ::core::result::Result<::scratchy_target_metal::interpreter::metal::Onto<'w>, ::scratchy_target_metal::interpreter::metal::ForwardError> {
             unsafe {
                 resident_metal_pool(wm, ctx.ctx(), device)
                     .forward_onto(ctx, num_tokens, encoder, slot)
             }
-                .map_err(|e| format!("MetalWorkerPool::forward_onto: {e}"))
         }
 
         /// What this model's forwards onto another's command buffer read of it, through its pool
@@ -1713,10 +1712,10 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             unsafe fn with_forward_inputs<R>(
                 stride: ::scratchy_target_metal::interpreter::metal::TokenStride,
                 ctx: &crate::__gpu::ForwardCtx<'_>,
-                num_tokens: u64,
+                num_tokens: ::scratchy_target_metal::tape::ids::NumTokens,
                 run: impl FnOnce(&::scratchy_target_metal::interpreter::metal::ForwardInputs<'_>) -> R,
             ) -> R {
-                unsafe { with_forward_inputs(stride, ctx, num_tokens, run) }
+                unsafe { with_forward_inputs(stride, ctx, u64::from(num_tokens.get()), run) }
             }
         }
 
@@ -1729,12 +1728,12 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 &'w self,
                 ctx: &::scratchy_target_metal::OntoCtx<'_>,
                 device: crate::__gpu::ForwardDeviceHandle<'_>,
-                num_tokens: u64,
+                num_tokens: ::scratchy_target_metal::tape::ids::NumTokens,
                 encoder: &::scratchy_target_metal::model::ProtocolObject<
                     dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
                 >,
                 slot: ::scratchy_target_metal::model::RingSlot,
-            ) -> ::core::result::Result<::scratchy_target_metal::interpreter::metal::Onto<'w>, ::std::string::String> {
+            ) -> ::core::result::Result<::scratchy_target_metal::interpreter::metal::Onto<'w>, ::scratchy_target_metal::interpreter::metal::ForwardError> {
                 let device: &mut crate::__gpu::GpuDevice = unsafe { device.as_mut() };
                 unsafe { forward_onto(self, ctx, device, num_tokens, encoder, slot) }
             }
@@ -1799,7 +1798,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             // `[sampled rows, vocab_size]` logits without taking
             // ownership of the worker's arena.
             with_forward_inputs(pool.stride(), ctx, num_tokens, |inputs| {
-                let n = inputs.num_tokens() as usize;
+                let n = inputs.num_tokens().get() as usize;
                 let rows = #terminal_rows;
                 // Adapter: pool's tail receives `(encoder, worker, runtime, bucket, slot)`
                 // and returns `Result<(), ForwardError>`. The public hook, the caller's borrowed
@@ -1916,14 +1915,12 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             device: &mut crate::__gpu::GpuDevice,
             num_tokens: u64,
             body: ::scratchy_target_metal::model::MetalChainBody<'_>,
-        ) -> ::core::result::Result<(), ::std::string::String> {
+        ) -> ::core::result::Result<(), ::scratchy_target_metal::interpreter::metal::ForwardError> {
             let pool = resident_metal_pool(wm, ctx, device);
             with_forward_inputs(pool.stride(), ctx, num_tokens, |inputs| {
                 // The bucket of iter 0's tokens, at the door. The chain's shape is constant across
                 // iters, so every iter plays it, at its tokens.
-                let bucket = pool
-                    .bucket_for(inputs)
-                    .map_err(|e| format!("MetalWorkerPool::bucket_for: {e}"))?;
+                let bucket = pool.bucket_for(inputs)?;
                 let terminal_slot =
                     ::scratchy_target_metal::interpreter::metal::Buckets::row(&bucket).terminal_slot
                         as usize;
@@ -2003,7 +2000,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                         )
                     },
                 )
-                .map_err(|e| format!("MetalWorkerPool::with_chain_encoder: {e}"))
             })
         }
 
@@ -2015,22 +2011,23 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 &self,
                 ctx: crate::__gpu::ForwardCtxHandle<'_>,
                 device: crate::__gpu::ForwardDeviceHandle<'_>,
-                num_tokens: u64,
+                num_tokens: ::scratchy_target_metal::tape::ids::NumTokens,
             ) -> crate::__gpu::OwnedTensor {
                 let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
                 let device: &mut crate::__gpu::GpuDevice = unsafe { device.as_mut() };
-                unsafe { forward(self, ctx, device, num_tokens) }
+                unsafe { forward(self, ctx, device, u64::from(num_tokens.get())) }
             }
 
             unsafe fn forward_with_metal_followup(
                 &self,
                 ctx: crate::__gpu::ForwardCtxHandle<'_>,
                 device: crate::__gpu::ForwardDeviceHandle<'_>,
-                num_tokens: u64,
+                num_tokens: ::scratchy_target_metal::tape::ids::NumTokens,
                 followup: ::core::option::Option<::scratchy_target_metal::model::MetalForwardFollowup<'_>>,
             ) -> ::core::result::Result<::scratchy_target_metal::model::TerminalSlot, ::scratchy_target_metal::model::GpuExecutionFailed> {
                 let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
                 let device: &mut crate::__gpu::GpuDevice = unsafe { device.as_mut() };
+                let num_tokens = u64::from(num_tokens.get());
                 unsafe { forward_with_metal_followup(self, ctx, device, num_tokens, followup) }
             }
 
@@ -2038,11 +2035,12 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 &self,
                 ctx: crate::__gpu::ForwardCtxHandle<'_>,
                 device: crate::__gpu::ForwardDeviceHandle<'_>,
-                num_tokens: u64,
+                num_tokens: ::scratchy_target_metal::tape::ids::NumTokens,
                 body: ::scratchy_target_metal::model::MetalChainBody<'_>,
-            ) -> ::core::result::Result<(), ::std::string::String> {
+            ) -> ::core::result::Result<(), ::scratchy_target_metal::interpreter::metal::ForwardError> {
                 let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
                 let device: &mut crate::__gpu::GpuDevice = unsafe { device.as_mut() };
+                let num_tokens = u64::from(num_tokens.get());
                 unsafe { forward_chain_with_encoder(self, ctx, device, num_tokens, body) }
             }
         }
@@ -2513,7 +2511,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     }
                 }
             };
-            let n = rows.num_tokens() as usize;
             let cu_seqlens_q = rows.cu_seqlens_q();
 
             // The rows the forward samples, as its caller names them: the lm_head leaves their
@@ -2595,7 +2592,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             // A recipe the pool writes in place.
             let mm_dst_rows = ::core::option::Option::Some(
                 ::scratchy_target_metal::interpreter::metal::MmDstRows {
-                    rows: n,
+                    rows: rows.num_tokens(),
                     patches: ctx.embed_patches,
                 },
             );

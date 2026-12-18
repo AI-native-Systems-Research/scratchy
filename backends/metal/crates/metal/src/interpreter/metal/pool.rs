@@ -48,7 +48,7 @@ use crate::forward_ctx::{ForwardCtx, OntoCtx};
 use crate::model::{DraftSelection, OntoOutputs};
 use crate::select_rows::{DeviceSpan, SelectOp, Words};
 use crate::tape::constants::TapeVariant;
-use crate::tape::ids::{DecodeRows, MaxBlocksPerSeq};
+use crate::tape::ids::{DecodeRows, MaxBlocksPerSeq, NumTokens};
 use crate::tape::lowered::PerScratch;
 use crate::tape::lowered::{ClassedTape, KvAddressing};
 use objc2::runtime::ProtocolObject;
@@ -1417,7 +1417,7 @@ impl<W: CanonicalParams + BakedBuckets> MetalWorkerPool<W> {
     /// inputs to their shape ([`TokenStride::tokens`]): their tables' stride is always the one the
     /// forward that writes them reads.
     pub fn stride(&self) -> TokenStride {
-        TokenStride(self.block_table_stride)
+        TokenStride::of_pool(self.block_table_stride)
     }
 
     /// The bucket a request of `inputs` runs ([`bucket`]: the door), whose logits its bucket's
@@ -1427,7 +1427,7 @@ impl<W: CanonicalParams + BakedBuckets> MetalWorkerPool<W> {
     where
         W: BakedBuckets,
     {
-        let bucket: W::Bucket = bucket(&self.bucket_specs, inputs.num_tokens())?;
+        let bucket: W::Bucket = bucket(&self.bucket_specs, inputs.num_tokens().get())?;
         let spec = bucket.row();
         // A rebuild plays the window's load and the ring writers after it: every tile of it is one
         // the context commit's arena holds.
@@ -1437,7 +1437,7 @@ impl<W: CanonicalParams + BakedBuckets> MetalWorkerPool<W> {
         );
         if !spec.plays_result && !commit_only {
             return Err(ForwardError::CacheWritesOnly {
-                num_tokens: inputs.num_tokens(),
+                num_tokens: inputs.num_tokens().get(),
                 bucket_m: spec.bucket_m,
                 reads: inputs.reads,
             });
@@ -1963,7 +1963,7 @@ impl<W: CanonicalParams + BakedBuckets<Sets = OntoSets>> MetalWorkerPool<W> {
     pub unsafe fn forward_onto(
         &self,
         ctx: &OntoCtx<'_>,
-        num_tokens: u64,
+        num_tokens: NumTokens,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
         slot: SetIx<RingSets>,
     ) -> Result<Onto<'_>, ForwardError>
@@ -2206,7 +2206,7 @@ pub trait ForwardsOnto {
     unsafe fn with_forward_inputs<R>(
         stride: TokenStride,
         ctx: &ForwardCtx<'_>,
-        num_tokens: u64,
+        num_tokens: NumTokens,
         run: impl FnOnce(&ForwardInputs<'_>) -> R,
     ) -> R;
 }
@@ -2245,7 +2245,7 @@ impl Onto<'_> {
     pub unsafe fn then(
         &mut self,
         ctx: &OntoCtx<'_>,
-        num_tokens: u64,
+        num_tokens: NumTokens,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
     ) -> Result<(), ForwardError> {
         let pool = self.pool;
@@ -2296,7 +2296,7 @@ trait OntoPool {
         &self,
         onto: &mut Onto<'_>,
         ctx: &OntoCtx<'_>,
-        num_tokens: u64,
+        num_tokens: NumTokens,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
     ) -> Result<(), ForwardError>;
 
@@ -2327,7 +2327,7 @@ impl<W: CanonicalParams + BakedBuckets<Sets = OntoSets> + ForwardsOnto> OntoPool
         &self,
         onto: &mut Onto<'_>,
         ctx: &OntoCtx<'_>,
-        num_tokens: u64,
+        num_tokens: NumTokens,
         enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
     ) -> Result<(), ForwardError> {
         // SAFETY: the caller's.
@@ -2793,7 +2793,7 @@ fn write_runtime_inputs(
         }
         eprintln!(
             "[runtime] num_tokens = {} input_ids[0..min(8,len)] = {:?} positions[0..min(8,len)] = {:?}",
-            inputs.num_tokens(),
+            inputs.num_tokens().get(),
             &input_ids[..input_ids.len().min(8)],
             &positions[..positions.len().min(8)],
         );
@@ -2834,7 +2834,7 @@ fn write_runtime_inputs(
     write_input(
         "num_tokens",
         &mut set.num_tokens_u32,
-        bytes_of(&[inputs.num_tokens()]),
+        bytes_of(&[inputs.num_tokens().get()]),
         sink,
     )?;
     // The rows the forward samples: the lm_head slice gathers them and puts them back, a
@@ -2972,7 +2972,7 @@ mod tests {
 
     /// A test step's rows: `step` cut to its shape at a test pool's stride.
     fn step_rows(step: StepTokens<'_>) -> ForwardRows<'_> {
-        ForwardRows::Tokens(TokenStride(MaxBlocksPerSeq(128)).tokens(step))
+        ForwardRows::Tokens(TokenStride::of_pool(MaxBlocksPerSeq(128)).tokens(step))
     }
 
     /// `ids`' tokens at `positions` as one sequence, its keys its own: writing no KV, reading no
@@ -2986,7 +2986,7 @@ mod tests {
             sliding_block_tables: &[],
         };
         step_rows(StepTokens {
-            num_tokens: ids.len(),
+            num_tokens: NumTokens(ids.len() as u32),
             input_ids: ids,
             positions: Positions::Flat(positions),
             cu_seqlens_q: bounds_of(ids),
@@ -3722,7 +3722,7 @@ mod tests {
             sliding_block_tables: &[],
         };
         let step = StepTokens {
-            num_tokens: 2,
+            num_tokens: NumTokens(2),
             input_ids: &[0, 0],
             positions: Positions::Flat(&[31, 16]),
             cu_seqlens_q: cu,
@@ -3731,7 +3731,7 @@ mod tests {
         let stride = MaxBlocksPerSeq((table.len() / used.len()) as u32);
         ForwardInputs {
             span_ids: None,
-            rows: ForwardRows::Tokens(TokenStride(stride).tokens(step)),
+            rows: ForwardRows::Tokens(TokenStride::of_pool(stride).tokens(step)),
             sampled_rows: &EVERY_ROW[..2],
             gdn_state_indices: None,
             gdn_is_fresh: None,
@@ -3942,15 +3942,17 @@ mod tests {
     /// [`CommitSlot`]'s floor, measured out of tree.
     ///
     /// Not a CI lock: CI's macOS runner has no Metal 4 GPU (#636) and runs the test profile, so
-    /// there it is ignored or returns on "no device". It gates when run by hand, with `--release`,
-    /// on a Mac that has one.
+    /// there it returns on its debug assertions or on "no device". It gates when run by hand,
+    /// with `--release`, on a Mac that has one.
     #[test]
-    #[cfg_attr(
-        debug_assertions,
-        ignore = "objc2 verifies each message's signature under debug assertions, allocating: \
-                  run with --release"
-    )]
     fn a_warm_commit_allocates_nothing() {
+        if cfg!(debug_assertions) {
+            eprintln!(
+                "skipping: objc2 verifies each message's signature under debug assertions, \
+                 allocating: run with --release"
+            );
+            return;
+        }
         let Some(pool) = build_multi_bucket_pool(&[1], 1) else {
             eprintln!("skipping: no Metal device");
             return;
@@ -3980,15 +3982,17 @@ mod tests {
     /// each has run a step.
     ///
     /// Not a CI lock: CI's macOS runner has no Metal 4 GPU (#636) and runs the test profile, so
-    /// there it is ignored or returns on "no device". It gates when run by hand, with `--release`,
-    /// on a Mac that has one.
+    /// there it returns on its debug assertions or on "no device". It gates when run by hand,
+    /// with `--release`, on a Mac that has one.
     #[test]
-    #[cfg_attr(
-        debug_assertions,
-        ignore = "objc2 verifies each message's signature under debug assertions, allocating: \
-                  run with --release"
-    )]
     fn a_steady_step_allocates_nothing() {
+        if cfg!(debug_assertions) {
+            eprintln!(
+                "skipping: objc2 verifies each message's signature under debug assertions, \
+                 allocating: run with --release"
+            );
+            return;
+        }
         use crate::interpreter::metal::{Deferral, DeviceInput, DeviceInputInto};
         let Some(device) = crate::detect_device().filter(|_| crate::metal4_available()) else {
             eprintln!("skipping: no Metal device");
@@ -4259,7 +4263,7 @@ mod tests {
             let inputs = ForwardInputs {
                 span_ids: None,
                 rows: step_rows(StepTokens {
-                    num_tokens: 1,
+                    num_tokens: NumTokens(1),
                     input_ids: &[5],
                     positions: Positions::Flat(&[0]),
                     cu_seqlens_q: &[0; 4][..=per_seq.len()],
@@ -4328,7 +4332,7 @@ mod tests {
         let inputs = ForwardInputs {
             span_ids: Some(&[0]),
             rows: step_rows(StepTokens {
-                num_tokens: 1,
+                num_tokens: NumTokens(1),
                 input_ids: &[5],
                 positions: Positions::Flat(&[3]),
                 cu_seqlens_q: &[0, 1],
@@ -4752,7 +4756,7 @@ mod tests {
                             let inputs = ForwardInputs {
                                 span_ids: None,
                                 rows: step_rows(StepTokens {
-                                    num_tokens: n,
+                                    num_tokens: NumTokens(n as u32),
                                     input_ids: &ids,
                                     positions: Positions::Flat(&ids),
                                     cu_seqlens_q: &cu,

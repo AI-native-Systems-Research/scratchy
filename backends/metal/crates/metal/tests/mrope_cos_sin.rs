@@ -7,6 +7,7 @@
 use scratchy_target_metal::interpreter::metal::{
     MetalDtype, MropeTable, Positions, Positions::Flat, Positions::Mrope, RopeRows,
 };
+use scratchy_target_metal::tape::ids::{QTokenIdx, RotDim};
 
 // Qwen3.5-VL text-decoder rope params (partial rotary 0.25 * head_dim 256).
 const ROT_DIM: usize = 64;
@@ -20,7 +21,7 @@ fn table() -> &'static MropeTable {
         .map(|i| 1.0 / THETA.powf(2.0 * i as f64 / ROT_DIM as f64))
         .collect();
     Box::leak(Box::new(MropeTable {
-        rot_dim: ROT_DIM,
+        rot_dim: RotDim(ROT_DIM as u32),
         section: SECTION,
         inv_freq: Box::leak(inv_freq.into_boxed_slice()),
         dtype: MetalDtype::Bf16,
@@ -32,7 +33,7 @@ fn build(positions: Positions<'_>) -> Vec<u8> {
         positions,
         table: table(),
     };
-    let mut out = vec![0u8; rows.len()];
+    let mut out = vec![0u8; positions.num_tokens().get() as usize * ROT_DIM * 2];
     rows.fill(&mut out);
     out
 }
@@ -44,13 +45,13 @@ fn host_built(positions: Positions<'_>) -> Vec<u8> {
         .map(|i| 1.0 / THETA.powf(2.0 * i as f64 / ROT_DIM as f64))
         .collect();
     let (sec0, sec01) = (SECTION[0] as usize, (SECTION[0] + SECTION[1]) as usize);
-    let n_tokens = positions.num_tokens();
+    let n_tokens = positions.num_tokens().get() as usize;
     let mut out = vec![0u8; n_tokens * ROT_DIM * 2];
     let write = |out: &mut [u8], idx: usize, v: f32| {
         out[idx * 2..idx * 2 + 2].copy_from_slice(&half::bf16::from_f32(v).to_bits().to_ne_bytes());
     };
     for t in 0..n_tokens {
-        let (pos_t, pos_h, pos_w) = positions.coordinates(t);
+        let (pos_t, pos_h, pos_w) = positions.coordinates(QTokenIdx(t as u32));
         let row = t * ROT_DIM;
         for (i, &inv_f) in inv_freqs.iter().enumerate() {
             let pos = if i < sec0 {
