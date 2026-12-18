@@ -2,25 +2,24 @@
 //! ⛔⛔⛔⛔⛔ WHY A REQUEST AXIS ON A **POOL** OPERAND IS NOT EXPRESSIBLE — the pool law has no request
 //! coordinate, so there is no stride for `y` to step, and the constant three attempts baked is not one.
 //!
-//! ## What this file used to assert, greenly, for five tests
+//! ## The premise this file refutes
 //! *"Collapsing the prefix fold from `pages × requests` launches to `pages` needs the score and value
 //! KERNELS to step one request per unit of the batch axis, i.e. a per-`y` step of exactly
 //! `PagedKvPool::request_stride` = `hd * POOL_PAGE_SLOTS`."*
 //!
-//! It measured that step off the emitted per-core addresses and found it exact — and it was exact,
-//! because the test **defined `req = HD * POOL_PAGE_SLOTS` itself** and then checked the emitter reproduced
-//! the number the `device_extent` override had just told it to use. A spot-check against its own
-//! parameters (`a-spot-check-against-its-own-parameters-verifies-nothing`). It never compared that
-//! number against the pool's own address law, which is the only oracle here.
+//! Measuring that step off the emitted per-core addresses finds it exact — trivially, when the test
+//! **defines `req = HD * POOL_PAGE_SLOTS` itself** and then checks the emitter reproduces the number the
+//! `device_extent` override just told it to use. That is a spot-check against its own parameters
+//! (`a-spot-check-against-its-own-parameters-verifies-nothing`): it never compares the number against
+//! the pool's own address law, which is the only oracle here.
 //!
 //! ## The pool law, quoted from `PagedKvPool::addr`'s own doc (`sdsc_abstract.rs:5333`)
 //! ```text
 //! 2. WHICH KV HEAD — and nothing else. There is no request term: a request is a set of SLOTS
 //!    (reached through the host's page map), never a coordinate the device computes with.
 //! ```
-//! `PagedKvPool::request_stride` **no longer exists**: `sdsc_abstract.rs:5361` records that the
-//! per-kv-head block distance *"replaced `block_index(kvh) = kvh * ROWS` and `request_stride`"*. So the
-//! baked step is not a request stride, and a `y` of 1 does not advance to request 1.
+//! `PagedKvPool` has **no `request_stride`**: the per-kv-head block distance is the only block stride
+//! it names. So the baked step is not a request stride, and a `y` of 1 does not advance to request 1.
 //!
 //! ⛔ IT IS **EXACTLY** THE KV-HEAD STRIDE, AND A NEAR-MISS READING OF THAT IS REFUTED BELOW. The
 //! distance to the next kv head is `plane_block_elems() = hd * PLANE_SLOTS` — PHYSICAL slots — while

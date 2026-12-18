@@ -604,7 +604,6 @@ mod tests {
             | KernelId::VisionRope
             | KernelId::VisionVarlenAttn
             | KernelId::EmbeddingGather
-            | KernelId::AvgPool2d
             | KernelId::VisionGelu
             | KernelId::KvAppend
             | KernelId::LoadRows
@@ -815,7 +814,6 @@ mod tests {
             | KernelId::VisionRope
             | KernelId::VisionVarlenAttn
             | KernelId::EmbeddingGather
-            | KernelId::AvgPool2d
             | KernelId::VisionGelu
             | KernelId::KvAppend
             | KernelId::LoadRows
