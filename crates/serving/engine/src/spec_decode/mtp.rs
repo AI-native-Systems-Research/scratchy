@@ -179,7 +179,8 @@
 
 use std::collections::HashSet;
 
-use scratchy_core_common::RequestId;
+use scratchy_core_common::sampled_rows::SampledIx;
+use scratchy_core_common::{RequestId, StepRun};
 
 use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 
@@ -435,10 +436,10 @@ pub struct PassOne {
     /// `(row, sampled row)` of each row whose input is the target's token at one of the step's
     /// sampled rows (an index into its [`SampledRows::rows`]) — one the host does not have yet.
     /// One of a sequence's is its newest; their argmax runs on the device.
-    pub token_rows: Vec<(u32, u32)>,
-    /// `(row, step row, rows)`: each sequence's rows, reading the target's final hidden states at
-    /// its rows of the step.
-    pub hidden_rows: Vec<(u32, u32, u32)>,
+    pub token_rows: Vec<(u32, SampledIx)>,
+    /// `(row, step rows)`: each sequence's rows from `row`, reading the target's final hidden
+    /// states at its rows of the step.
+    pub hidden_rows: Vec<(u32, StepRun)>,
     /// Each sequence's index in the step: whose rows of the step's block tables it reads.
     pub steps: Vec<usize>,
 }
@@ -522,7 +523,7 @@ impl PassOne {
                 // sequence verifying drafts, any other's last (the only one it can be).
                 let sampled = (step.sampled.index(i, r as u32))
                     .expect("the target samples every row whose next token is its own");
-                self.token_rows.push((row, sampled as u32));
+                self.token_rows.push((row, sampled));
                 0
             });
             self.input_ids.push(token);
@@ -537,8 +538,8 @@ impl PassOne {
                 }
             }
         }
-        let (row, step_row) = (start as u32, rows.start as u32);
-        self.hidden_rows.push((row, step_row, rows.len() as u32));
+        let run = StepRun::within(step.positions, rows);
+        self.hidden_rows.push((start as u32, run));
         self.cu_seqlens_q.push(self.input_ids.len() as u32);
         self.seqused_k.push(used);
         self.sampled_rows.push(self.input_ids.len() as u32 - 1);
@@ -701,7 +702,7 @@ impl MtpDrafter {
         let seqs: Vec<[u32; 3]> = (drafting.iter())
             .map(|(_, tokens)| {
                 let (row, sampled) = one.token_rows[tokens.start];
-                [sampled, tokens.len() as u32, row]
+                [usize::from(sampled) as u32, tokens.len() as u32, row]
             })
             .collect();
         // A sampled row's step row: where its position is.
@@ -847,6 +848,25 @@ pub(crate) mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    /// Sampled row `j` of a step that samples each of its rows.
+    fn sampled(j: u32) -> SampledIx {
+        let rows = crate::spec_decode::SampledRows::of(&[0, 64], |_| true).expect("rows");
+        rows.index(0, j).expect("a sampled row")
+    }
+
+    /// `(row, sampled row)` each.
+    fn token_rows(rows: &[(u32, u32)]) -> Vec<(u32, SampledIx)> {
+        rows.iter().map(|&(row, j)| (row, sampled(j))).collect()
+    }
+
+    /// `(row, step row, rows)` each.
+    fn hidden_rows(rows: &[(u32, usize, usize)]) -> Vec<(u32, StepRun)> {
+        let step = [(); 64];
+        (rows.iter())
+            .map(|&(row, from, n)| (row, StepRun::within(&step, from..from + n)))
+            .collect()
+    }
 
     /// A history whose every token is its prompt's.
     fn whole(tokens: &[u32]) -> History<'_> {
@@ -1233,7 +1253,7 @@ pub(crate) mod tests {
             block_table_stride: 2,
             sampled_rows: vec![2],
             token_rows: Vec::new(),
-            hidden_rows: vec![(0, 4, 3)],
+            hidden_rows: hidden_rows(&[(0, 4, 3)]),
             steps: vec![1],
         };
         assert_eq!(both.prime, Some(prime));
@@ -1246,8 +1266,8 @@ pub(crate) mod tests {
             block_table: vec![3, 0],
             block_table_stride: 2,
             sampled_rows: vec![0, 1, 2, 3],
-            token_rows: vec![(0, 0), (1, 1), (2, 2), (3, 3)],
-            hidden_rows: vec![(0, 0, 4)],
+            token_rows: token_rows(&[(0, 0), (1, 1), (2, 2), (3, 3)]),
+            hidden_rows: hidden_rows(&[(0, 0, 4)]),
             steps: vec![0],
         };
         let drafting = both.drafting.expect("a drafts");
@@ -1282,7 +1302,10 @@ pub(crate) mod tests {
             (prime.input_ids, prime.positions, prime.seqused_k),
             (vec![701, 702], vec![0, 1], vec![2])
         );
-        assert_eq!((prime.hidden_rows, prime.steps), (vec![(0, 4, 2)], vec![1]));
+        assert_eq!(
+            (prime.hidden_rows, prime.steps),
+            (hidden_rows(&[(0, 4, 2)]), vec![1])
+        );
         let Drafting { one, chain, .. } = passes.drafting.expect("both draft");
         assert_eq!(one.positions, [10, 11, 12, 13, 2]);
         assert_eq!(one.slot_mapping, [58, 59, 60, 61, 82]);
@@ -1290,8 +1313,9 @@ pub(crate) mod tests {
             (one.cu_seqlens_q, one.seqused_k),
             (vec![0, 4, 5], vec![14, 3])
         );
-        assert_eq!(one.token_rows, [(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)]);
-        assert_eq!(one.hidden_rows, [(0, 0, 4), (4, 6, 1)]);
+        let tokens = [(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)];
+        assert_eq!(one.token_rows, token_rows(&tokens));
+        assert_eq!(one.hidden_rows, hidden_rows(&[(0, 0, 4), (4, 6, 1)]));
         assert_eq!(
             (one.block_table, one.sampled_rows),
             (vec![3, 0, 5, 0], vec![0, 1, 2, 3, 4])
@@ -1421,8 +1445,8 @@ pub(crate) mod tests {
                 block_table: vec![3, 0, 5, 0, 7, 0],
                 block_table_stride: 2,
                 sampled_rows: vec![3, 6, 7],
-                token_rows: vec![(0, 0), (1, 1), (2, 2), (3, 3), (7, 5)],
-                hidden_rows: vec![(0, 0, 4), (4, 4, 3), (7, 7, 1)],
+                token_rows: token_rows(&[(0, 0), (1, 1), (2, 2), (3, 3), (7, 5)]),
+                hidden_rows: hidden_rows(&[(0, 0, 4), (4, 4, 3), (7, 7, 1)]),
                 steps: vec![0, 1, 2],
             })
         );

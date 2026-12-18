@@ -170,3 +170,56 @@ pub fn upload_shared_buffer<T: Copy>(device: &Device, data: &[T]) -> Buffer {
     }
     buffer
 }
+
+/// One step's greedy argmax: its output, a token per sampled row, and the row count it reads.
+/// Made with room for a step's rows ([`Self::free`]), which hold its sampled rows: a token span of
+/// one ([`crate::select_rows::DeviceSpan::token`]) is minted from nothing else.
+pub struct ArgmaxSlot {
+    out: crate::residency::Pinned,
+    consts: crate::residency::Pinned,
+}
+
+// SAFETY: the markers objc2's buffers lack. The host reads `out` only once the step that writes it
+// is done (`InFlight::wait`), and writes `consts` only while no step reads it.
+unsafe impl Send for ArgmaxSlot {}
+unsafe impl Sync for ArgmaxSlot {}
+
+impl ArgmaxSlot {
+    /// One of `slots` nothing else holds, with room for a token a row of a step of `rows` — grown,
+    /// or added, if none has.
+    pub fn free(
+        slots: &mut Vec<std::sync::Arc<Self>>,
+        device: &crate::mtl4_dispatch::Device,
+        residency: &crate::residency::MetalResidencySet,
+        rows: crate::tape::ids::NumTokens,
+    ) -> std::sync::Arc<Self> {
+        let bytes = (rows.0 as usize).max(1) * size_of::<u32>();
+        let free = slots
+            .iter()
+            .position(|s| std::sync::Arc::strong_count(s) == 1);
+        if let Some(i) = free.filter(|&i| slots[i].out.length() >= bytes) {
+            return std::sync::Arc::clone(&slots[i]);
+        }
+        let pin = |bytes| residency.pin(crate::mtl4_dispatch::shared_zeroed(device, bytes));
+        let slot = std::sync::Arc::new(Self {
+            out: pin(bytes),
+            consts: pin(size_of::<u32>()),
+        });
+        match free {
+            Some(i) => slots[i] = std::sync::Arc::clone(&slot),
+            None => slots.push(std::sync::Arc::clone(&slot)),
+        }
+        residency.commit();
+        slot
+    }
+
+    /// Its output: a token a sampled row.
+    pub fn out(&self) -> &Buffer {
+        &self.out
+    }
+
+    /// The row count its argmax reads.
+    pub fn consts(&self) -> &Buffer {
+        &self.consts
+    }
+}

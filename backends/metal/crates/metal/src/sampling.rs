@@ -738,10 +738,14 @@ impl SamplerArena {
         })
     }
 
-    /// Where job `job`'s uniform lives: the row-state buffer and the word's byte offset.
-    pub fn uniform_slot(&self, job: usize) -> (Buffer, usize) {
-        let word = job * ROW_STATE_LEN + UNIFORM_WORD;
-        (self.row_state_buf.clone(), word * size_of::<u32>())
+    /// Where job `job`'s uniform lives: its word of the row-state buffer, which holds a row each
+    /// of the arena's jobs.
+    pub fn uniform_slot(&self, job: usize) -> crate::select_rows::DeviceSpan {
+        let word = UniformWord {
+            buffer: &self.row_state_buf,
+            at: (job * ROW_STATE_LEN + UNIFORM_WORD) * size_of::<u32>(),
+        };
+        crate::select_rows::DeviceSpan::uniform(&word)
     }
 
     /// The rows and slices of a step of `njobs` rows, held to the arena's room (a worker-config
@@ -882,7 +886,7 @@ impl SamplerArena {
             pad: [u8; 4],
         ) {
             let (its, max) = (its.max(1) as usize, max as usize);
-            sink.put(to, 0, rows * max * 4, 0, |out| {
+            sink.put(head(to, rows * max * 4), 0, |out| {
                 let out = out.as_chunks_mut::<4>().0.chunks_mut(max);
                 for (r, row) in out.enumerate() {
                     let src = ids.chunks_exact(its).nth(r).unwrap_or(&[]);
@@ -916,7 +920,7 @@ impl SamplerArena {
         // thresholds and survivors) every step before any reads them, so
         // stale words never leak into a step.
         let vocab = self.vocab;
-        sink.put(&self.row_state_buf, 0, n * ROW_STATE_LEN * 4, 0, |out| {
+        sink.put(head(&self.row_state_buf, n * ROW_STATE_LEN * 4), 0, |out| {
             out.fill(0);
             for (r, s) in out
                 .as_chunks_mut::<{ ROW_STATE_LEN * 4 }>()
@@ -962,6 +966,41 @@ impl SamplerArena {
     }
 }
 
+/// The head `len` bytes of `to`, one of the arena's buffers, a step writes: of a step its shape
+/// held to the arena's room ([`SamplerArena::shape`], [`SamplerArena::prepare_step`]).
+fn head(to: &Buffer, len: usize) -> crate::interpreter::metal::Covered<'_> {
+    crate::interpreter::metal::Covered::Arena(ArenaHead { buffer: to, len })
+}
+
+/// The head of one of a sampler arena's buffers a step writes ([`head`]): minted only by the
+/// arena's writes, each of a step its shape held to the arena's room, so it lies inside its
+/// buffer.
+pub(crate) struct ArenaHead<'a> {
+    buffer: &'a Buffer,
+    len: usize,
+}
+
+impl<'a> ArenaHead<'a> {
+    /// Its buffer, and its length in bytes.
+    pub(crate) fn parts(&self) -> (&'a Buffer, usize) {
+        (self.buffer, self.len)
+    }
+}
+
+/// A job's uniform in its arena's row state ([`SamplerArena::uniform_slot`]): minted only by the
+/// arena, of a job of its rows.
+pub(crate) struct UniformWord<'a> {
+    buffer: &'a Buffer,
+    at: usize,
+}
+
+impl<'a> UniformWord<'a> {
+    /// Its buffer, and its byte there.
+    pub(crate) fn parts(&self) -> (&'a Buffer, usize) {
+        (self.buffer, self.at)
+    }
+}
+
 /// `src`'s words, little-endian, at the head of `to`.
 fn words<T: Copy>(
     sink: &mut impl crate::interpreter::metal::Put,
@@ -969,7 +1008,7 @@ fn words<T: Copy>(
     src: &[T],
     word: impl Fn(T) -> [u8; 4],
 ) {
-    sink.put(to, 0, 4 * src.len(), 0, |out| {
+    sink.put(head(to, 4 * src.len()), 0, |out| {
         for (out, &x) in out.as_chunks_mut::<4>().0.iter_mut().zip(src) {
             *out = word(x);
         }
@@ -1025,7 +1064,13 @@ impl DeferredParams {
 struct InPlace;
 
 impl crate::interpreter::metal::Put for InPlace {
-    fn put(&mut self, to: &Buffer, at: usize, len: usize, _byte: u8, fill: impl FnOnce(&mut [u8])) {
+    fn put(
+        &mut self,
+        to: crate::interpreter::metal::Covered<'_>,
+        _byte: u8,
+        fill: impl FnOnce(&mut [u8]),
+    ) {
+        let (to, at, len) = to.parts();
         // SAFETY: a shared buffer of the arena's, at least `at + len` bytes (sized for its max rows
         // and histories, checked by `prepare_step`), which no command buffer reads.
         fill(unsafe {

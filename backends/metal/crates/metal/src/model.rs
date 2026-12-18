@@ -542,10 +542,10 @@ pub struct FollowupOutputs<'a> {
     /// in order.
     pub logits: &'a ProtocolObject<dyn MTLBuffer>,
     /// The final (post-norm) hidden states, `[num_tokens, hidden]` (the bucket's backbone slot).
-    pub hidden: &'a ProtocolObject<dyn MTLBuffer>,
+    pub hidden: crate::interpreter::metal::RowsOut<'a>,
     /// The rows a DFlash2 head's target captured, `[num_tokens, slots, hidden]`; `None` for a
     /// model that captures none.
-    pub captured: Option<&'a ProtocolObject<dyn MTLBuffer>>,
+    pub captured: Option<crate::interpreter::metal::RowsOut<'a>>,
     /// What the forward's pool shares with its guest ([`crate::interpreter::metal::HostArena`]):
     /// the arena an MTP head's or block drafter's pool is built in, its forwards following this
     /// one's on its command buffer. The pool that ran the forward built it.

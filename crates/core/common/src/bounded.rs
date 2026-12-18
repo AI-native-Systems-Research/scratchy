@@ -174,6 +174,34 @@ impl<'a, T> IntoIterator for &'a Bounded<T> {
     }
 }
 
+/// A run of a step's rows — of its tokens, positions and the hidden rows its forward leaves, one a
+/// row — minted only inside the step's rows ([`Self::within`]): every buffer of a step's rows is
+/// sized for its bucket, which holds them all, so the run lies in each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepRun {
+    start: u32,
+    len: u32,
+}
+
+impl StepRun {
+    /// Rows `rows` of `step`, one of the step's row arrays (its positions, its tokens): past its
+    /// end a slice-index panic, the same as any read of them past it.
+    pub fn within<T>(step: &[T], rows: std::ops::Range<usize>) -> Self {
+        let run = &step[rows.clone()];
+        Self {
+            start: rows.start as u32,
+            len: run.len() as u32,
+        }
+    }
+}
+
+/// Its rows.
+impl From<StepRun> for std::ops::Range<usize> {
+    fn from(run: StepRun) -> Self {
+        run.start as usize..(run.start + run.len) as usize
+    }
+}
+
 /// ⭐ THE ONE RAGGED TABLE: every row's elements end to end in one store, and where each row ends
 /// in another, their room grown by the rows that need it and kept after. A row is appended whole
 /// and read as a slice, and a table refilled every step keeps its room, so it grows only past the

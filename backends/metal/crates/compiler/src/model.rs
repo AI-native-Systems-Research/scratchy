@@ -1328,6 +1328,18 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         true => quote! { ::scratchy_target_metal::interpreter::metal::OntoSets },
         false => quote! { ::scratchy_target_metal::interpreter::metal::RingSets },
     };
+    // A row of the rows a target captures for its DFlash2 drafter (model dtype, `slots · hidden`;
+    // 0 on a model no drafter reads).
+    let captured_row_bytes = {
+        let hidden_size = model.bounds.get("hidden_size").copied().unwrap_or(0);
+        let slots = (model
+            .layer_sets
+            .get(scratchy_forward_compiler_frontend::draft_capture::DRAFT_CAPTURE_LAYERS))
+        .map_or(0, |s| s.members().len() as u64);
+        slots * hidden_size * 2
+    };
+    let captured_row_bytes_lit =
+        proc_macro2::Literal::usize_unsuffixed(captured_row_bytes as usize);
     metal_arena_bytes_statics.push(quote! {
         /// The model's arena: the colours and arenas its buckets' colourings make, and its slots
         /// ranked by their bytes.
@@ -1358,6 +1370,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             // states — only onto its target's command buffer; every other model's through command
             // buffers of its own.
             type Sets = #set_role;
+            const CAPTURED_ROW_BYTES: usize = #captured_row_bytes_lit;
         }
     });
 
@@ -1450,28 +1463,15 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     };
     // The rows a target captures for its DFlash2 drafter (model dtype, `[max_m, slots · hidden]`;
     // 0 on a model no drafter reads), and a drafter's block (its drafts and their anchor).
-    let (draft_capture_bytes_lit, draft_rows_lit, captured_rows) = {
+    let (draft_capture_bytes_lit, draft_rows_lit) = {
         let max_m = num_tokens_points.iter().copied().max().unwrap_or(0);
-        let hidden_size = model.bounds.get("hidden_size").copied().unwrap_or(0);
-        let slots = (model
-            .layer_sets
-            .get(scratchy_forward_compiler_frontend::draft_capture::DRAFT_CAPTURE_LAYERS))
-        .map_or(0, |s| s.members().len() as u64);
         let rows = *model.bounds.get("spec_drafts").unwrap_or(&0) + 1;
-        let bytes = max_m * slots * hidden_size * 2;
-        // What a step's followup gets of them, from the worker's runtime bindings: they, or none
-        // on a model no drafter reads.
-        let captured_rows = match bytes > 0 {
-            true => (quote! { runtime }, quote! { Some(&*runtime.draft_capture) }),
-            false => (quote! { _ }, quote! { None }),
-        };
+        let bytes = max_m * captured_row_bytes;
         (
             proc_macro2::Literal::u64_unsuffixed(bytes),
             proc_macro2::Literal::u64_unsuffixed(rows),
-            captured_rows,
         )
     };
-    let (captured_runtime, captured_rows) = captured_rows;
 
     // Width of ONE row of the terminal arena slot, baked at
     // macro-expansion time: the metal forward shapes its returned
@@ -1831,7 +1831,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                               dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
                           >,
                           worker: &::scratchy_target_metal::interpreter::metal::MetalWorker<Weights>,
-                          #captured_runtime: &::scratchy_target_metal::interpreter::metal::RuntimeBindings<
+                          runtime: &::scratchy_target_metal::interpreter::metal::RuntimeBindings<
                               ::scratchy_target_metal::interpreter::metal::RingSets,
                           >,
                           bucket: &__buckets::Bucket,
@@ -1841,11 +1841,15 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                         ::scratchy_target_metal::interpreter::metal::ForwardError,
                     > {
                         let spec = ::scratchy_target_metal::interpreter::metal::Buckets::row(bucket);
+                        // Its final hidden states, and a DFlash2 head's target's captured rows: a
+                        // row each of the bucket's rows.
+                        let target = ::scratchy_target_metal::interpreter::metal::target_rows(
+                            worker, runtime, bucket,
+                        );
                         let outputs = ::scratchy_target_metal::model::FollowupOutputs {
                             logits: &worker.arena[spec.terminal_slot as usize],
-                            hidden: &worker.arena[spec.backbone_slot as usize],
-                            // A DFlash2 head's target's captured rows.
-                            captured: #captured_rows,
+                            hidden: target.hidden,
+                            captured: target.captured,
                             // The arena its guest (an MTP head) is built in: this pool's.
                             hosted: pool.hosted(),
                             rows: rows as u32,

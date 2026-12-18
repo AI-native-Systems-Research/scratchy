@@ -2249,6 +2249,7 @@ mod tests {
     impl BakedBuckets for TestWeights {
         type Bucket = TestBucket;
         type Sets = super::super::RingSets;
+        const CAPTURED_ROW_BYTES: usize = 0;
     }
 
     // The synthetic tapes below bind two model sources: the RmsNorm (0) and the linear's

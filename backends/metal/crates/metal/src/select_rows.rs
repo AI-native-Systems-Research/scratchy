@@ -54,8 +54,8 @@ impl From<usize> for Words {
     }
 }
 
-/// A byte offset into a buffer: where a [`DeviceSpan`] starts, or a [`Pick`] lands. Bytes, where
-/// a pick's stride and length are [`Words`].
+/// A byte offset into a destination: where a [`Pick`] lands in it. Bytes, where a pick's stride
+/// and length are [`Words`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ByteAt(usize);
 
@@ -80,10 +80,12 @@ impl From<usize> for Variants {
 /// would use.
 pub const CHUNK_WORDS: usize = 4096;
 
-/// A run of whole words inside a device buffer, which it holds: what a device copy reads or lands
-/// on, and what a selection picks from or by. Minted only inside its buffer ([`Self::new`]): every
-/// address the device copies through lies in the buffer it names, which lives while the span
-/// does; its address leaves only into an op of this module.
+/// A run of whole words inside a device buffer, which it holds: what a device copy reads, and what
+/// a selection picks from, by or onto. Minted only by the owner of the buffer, from the extent
+/// that owner laid out in it — one constructor an owner, each taking the owner's bounded type, and
+/// none taking a bare offset: every address the device copies through lies in the buffer it
+/// names, stated once where its offset is born, which lives while the span does. Its address
+/// leaves only into an op of this module.
 #[derive(Clone, Debug)]
 pub struct DeviceSpan {
     buffer: crate::mtl4_dispatch::Buffer,
@@ -92,13 +94,8 @@ pub struct DeviceSpan {
 }
 
 impl DeviceSpan {
-    /// `words` words `at` bytes into `buffer`, which holds them.
-    pub fn new(buffer: &ProtocolObject<dyn MTLBuffer>, at: ByteAt, words: Words) -> Self {
-        let ByteAt(at) = at;
-        assert!(
-            at + words.bytes() <= buffer.length(),
-            "a span lies inside its buffer"
-        );
+    /// `words` words `at` bytes into `buffer`: each owner's constructor below, from its extent.
+    fn laid(buffer: &ProtocolObject<dyn MTLBuffer>, at: usize, words: Words) -> Self {
         Self {
             buffer: buffer.retain(),
             at,
@@ -106,9 +103,65 @@ impl DeviceSpan {
         }
     }
 
-    /// The one word `at` bytes into `buffer`.
-    pub fn word(buffer: &ProtocolObject<dyn MTLBuffer>, at: ByteAt) -> Self {
-        Self::new(buffer, at, Words::new(1))
+    /// What a step's host write covers of a step input or a sampler arena buffer, whole words
+    /// ([`Covered`]: bounded where the write is laid out, [`Input::cover`], [`BlockTable::write`],
+    /// a sampler step's rows).
+    ///
+    /// [`Covered`]: crate::interpreter::metal::Covered
+    /// [`Input::cover`]: crate::interpreter::metal::Input
+    /// [`BlockTable::write`]: crate::interpreter::metal::BlockTable
+    pub(crate) fn covered(covered: &crate::interpreter::metal::Covered<'_>) -> Self {
+        let (buffer, at, len) = covered.parts();
+        Self::laid(buffer, at, Words::new(len.div_ceil(size_of::<u32>())))
+    }
+
+    /// Section `I` of `sections`, whole: laid out inside its buffer by [`Sectioned::lay`].
+    pub fn section<const I: usize, const N: usize>(sections: &Sectioned<N>) -> Self {
+        const { assert!(I < N, "a section of the layout") };
+        let buffer = &sections.buffer.0;
+        Self::laid(buffer, sections.at(I), Words::of_bytes(sections.size(I)))
+    }
+
+    /// The token of sampled row `row` in `argmax`, a token a sampled row of its step: a sampled row
+    /// of a step is one its argmax has room for ([`crate::argmax::ArgmaxSlot::free`]).
+    pub fn token(
+        argmax: &crate::argmax::ArgmaxSlot,
+        row: scratchy_core_common::sampled_rows::SampledIx,
+    ) -> Self {
+        Self::laid(
+            argmax.out(),
+            usize::from(row) * size_of::<u32>(),
+            Words::new(1),
+        )
+    }
+
+    /// Rows `run` of a forward's output rows ([`crate::interpreter::metal::RowsOut`], a row each of
+    /// its bucket's): a run of the step's rows, which its bucket holds.
+    pub(crate) fn rows(
+        of: &crate::interpreter::metal::RowsOut<'_>,
+        run: scratchy_core_common::StepRun,
+    ) -> Self {
+        let rows = std::ops::Range::<usize>::from(run);
+        let row = of.row_bytes();
+        Self::laid(
+            of.buffer(),
+            rows.start * row,
+            Words::of_bytes(rows.len() * row),
+        )
+    }
+
+    /// A DFlash2 cycle's extent ([`crate::dflash2::CycleSpan`]: laid out by its
+    /// [`crate::dflash2::CycleLayout`], for the lanes it was laid out for).
+    pub(crate) fn cycle(span: &crate::dflash2::CycleSpan<'_>) -> Self {
+        let (buffer, at, words) = span.parts();
+        Self::laid(buffer, at, words)
+    }
+
+    /// A sampler job's uniform ([`crate::sampling::UniformWord`]: a word of its arena's row
+    /// state, the arena's room for its jobs).
+    pub(crate) fn uniform(word: &crate::sampling::UniformWord<'_>) -> Self {
+        let (buffer, at) = word.parts();
+        Self::laid(buffer, at, Words::new(1))
     }
 
     /// Its words.
@@ -124,6 +177,130 @@ impl DeviceSpan {
     /// Its first word's GPU address.
     fn address(&self) -> u64 {
         self.buffer.gpuAddress() + self.at as u64
+    }
+}
+
+/// A buffer of the step's room a [`Sectioned`] lays out: made or taken only by laying one out
+/// ([`Sectioned::lay`]), which holds it while a step reads it.
+pub struct SectionBuffer(crate::residency::Pinned);
+
+// SAFETY: the markers objc2's buffers lack. The host writes a laid-out buffer only while no step
+// holds it, and reads it only once the step that wrote it is done.
+unsafe impl Send for SectionBuffer {}
+unsafe impl Sync for SectionBuffer {}
+
+/// A buffer laid out in `N` sections, each 256-aligned, and the sections' extents: what an MTP
+/// head's chain keeps in one pinned buffer. Minted only by laying the sections out
+/// ([`Self::lay`]), which takes a buffer of at least their bytes, so each section lies inside its
+/// buffer; a span of one ([`DeviceSpan::section`]) is minted from nothing else.
+#[derive(Clone)]
+pub struct Sectioned<const N: usize> {
+    buffer: std::sync::Arc<SectionBuffer>,
+    /// Each section's bytes, its offset the sum of those before it, each 256-aligned: a step
+    /// holds a chain's in its read, small beside it.
+    sizes: [u32; N],
+}
+
+impl<const N: usize> Sectioned<N> {
+    /// Sections of `sizes` bytes, each 256-aligned, in a buffer of `slots` no step holds that has
+    /// room for them all — or a new one replacing a free smaller one (or added), pinned in
+    /// `residency`.
+    pub fn lay(
+        slots: &mut Vec<std::sync::Arc<SectionBuffer>>,
+        sizes: [usize; N],
+        device: &crate::mtl4_dispatch::Device,
+        residency: &crate::residency::MetalResidencySet,
+    ) -> Self {
+        let sizes = sizes.map(|size| u32::try_from(size).expect("a section of under 4 GiB"));
+        let bytes = Self::offset(&sizes, N);
+        let free = slots
+            .iter()
+            .position(|s| std::sync::Arc::strong_count(s) == 1);
+        let buffer = match free.filter(|&i| slots[i].0.length() >= bytes) {
+            Some(i) => std::sync::Arc::clone(&slots[i]),
+            None => {
+                let zeroed = crate::mtl4_dispatch::shared_zeroed(device, bytes.max(1));
+                let buffer = std::sync::Arc::new(SectionBuffer(residency.pin(zeroed)));
+                match free {
+                    Some(i) => slots[i] = std::sync::Arc::clone(&buffer),
+                    None => slots.push(std::sync::Arc::clone(&buffer)),
+                }
+                residency.commit();
+                buffer
+            }
+        };
+        Self { buffer, sizes }
+    }
+
+    /// Where section `i` of `sizes` starts — or, `i` past the last, where the sections end: each
+    /// 256-aligned after the one before.
+    fn offset(sizes: &[u32; N], i: usize) -> usize {
+        (sizes[..i].iter()).fold(0, |at, &size| (at + size as usize).next_multiple_of(256))
+    }
+
+    /// Section `i`'s offset.
+    fn at(&self, i: usize) -> usize {
+        Self::offset(&self.sizes, i)
+    }
+
+    /// Section `i`'s bytes.
+    fn size(&self, i: usize) -> usize {
+        self.sizes[i] as usize
+    }
+
+    /// The buffer the sections lie in.
+    pub fn buffer(&self) -> &ProtocolObject<dyn MTLBuffer> {
+        &self.buffer.0
+    }
+
+    /// Each section's GPU address, in order: what a kernel binds.
+    pub fn addresses(&self) -> [u64; N] {
+        let base = self.buffer.0.gpuAddress();
+        std::array::from_fn(|i| base + self.at(i) as u64)
+    }
+
+    /// Write section `I`'s bytes in place by the host, with `fill`.
+    ///
+    /// # Safety
+    /// No command buffer reads the buffer.
+    pub unsafe fn write<const I: usize>(&self, fill: impl FnOnce(&mut [u8])) {
+        const { assert!(I < N, "a section of the layout") };
+        // SAFETY: the section lies inside the buffer (`Self::lay`), shared storage, borrowed for
+        // the call alone; the caller's.
+        fill(unsafe {
+            std::slice::from_raw_parts_mut(
+                self.buffer
+                    .0
+                    .contents()
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(self.at(I)),
+                self.size(I),
+            )
+        })
+    }
+
+    /// Section `I`'s words, as the device left them.
+    ///
+    /// # Safety
+    /// The command buffer that wrote them is done, and none writes them while they are borrowed.
+    pub unsafe fn words<const I: usize>(&self) -> &[u32] {
+        const { assert!(I < N, "a section of the layout") };
+        // SAFETY: the section lies inside the buffer (`Self::lay`), a 256-aligned offset of a
+        // page-aligned buffer; the caller's.
+        unsafe {
+            std::slice::from_raw_parts(
+                (self
+                    .buffer
+                    .0
+                    .contents()
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(self.at(I)))
+                .cast::<u32>(),
+                self.size(I) / size_of::<u32>(),
+            )
+        }
     }
 }
 
@@ -147,7 +324,8 @@ impl Words {
 
 /// How the device picks a [`Selection`]'s variant, and where it lands: `len` words from word
 /// `*selector · stride` of its source — variants `stride` words apart, overlapping where
-/// `stride < len`; stride 0, a plain copy — to `at` bytes into `to`.
+/// `stride < len`; stride 0, a plain copy — to `at` bytes into `to`, a destination offset (as a
+/// device input's row) its layout places.
 #[derive(Clone, Debug)]
 pub struct Pick {
     pub stride: Words,
@@ -176,10 +354,30 @@ pub struct Selection {
 }
 
 impl Selection {
-    /// Where it lands in `to`, the buffer its [`Pick::to`] names: its `len` words `at` bytes in.
-    pub fn lands(&self, to: &ProtocolObject<dyn MTLBuffer>) -> DeviceSpan {
-        DeviceSpan::new(to, self.pick.at, self.pick.len)
+    /// Where it lands, its [`Pick::to`]: a runtime input's buffer, which `input` names, or a span
+    /// its owner minted — its `len` words `at` bytes in.
+    pub fn lands<'b>(
+        &self,
+        input: &dyn Fn(
+            crate::interpreter::metal::DeviceInputInto,
+        ) -> &'b ProtocolObject<dyn MTLBuffer>,
+    ) -> Lands {
+        let base = match &self.pick.to {
+            SelectInto::Input(into) => input(*into).gpuAddress(),
+            SelectInto::Span(span) => span.address(),
+        };
+        Lands {
+            address: base + self.pick.at.0 as u64,
+            words: self.pick.len,
+        }
     }
+}
+
+/// Where a [`Selection`] lands ([`Selection::lands`]): an op's destination.
+#[derive(Clone, Copy, Debug)]
+pub struct Lands {
+    address: u64,
+    words: Words,
 }
 
 /// What a [`Selection`] copies from.
@@ -197,8 +395,9 @@ pub enum SelectFrom {
 pub enum SelectInto {
     /// A runtime input of the forward.
     Input(crate::interpreter::metal::DeviceInputInto),
-    /// A buffer outside the runtime inputs that the forward's command buffer reads.
-    Buffer(crate::mtl4_dispatch::Buffer),
+    /// A span outside the runtime inputs that the forward's command buffer reads, minted by its
+    /// owner.
+    Span(DeviceSpan),
 }
 
 /// A step's selections, built in room kept from step to step: each table written in place, once,
@@ -230,11 +429,11 @@ impl Selections {
         });
     }
 
-    /// A selection from an earlier command buffer's output, `at` bytes into `src`: its variants'
-    /// words there ([`DeviceSpan`]).
-    pub fn device(&mut self, src: &ProtocolObject<dyn MTLBuffer>, at: ByteAt, pick: Pick) {
+    /// A selection from an earlier command buffer's output, its variants' words from `src`'s
+    /// first ([`DeviceSpan`]).
+    pub fn device(&mut self, src: DeviceSpan, pick: Pick) {
         self.list.push(Selection {
-            source: SelectFrom::Device(DeviceSpan::new(src, at, pick.extent())),
+            source: SelectFrom::Device(src),
             pick,
         });
     }
@@ -272,7 +471,7 @@ pub struct SelectOp {
 impl SelectOp {
     /// `s`'s op, landing on `dst` ([`Selection::lands`]): its table's words staged `src_at` bytes
     /// into the region (a device source has none).
-    pub fn new(src_at: usize, s: &Selection, dst: &DeviceSpan) -> Self {
+    pub fn new(src_at: usize, s: &Selection, dst: Lands) -> Self {
         let words = |n: usize| u32::try_from(n).expect("a selection fits u32 words");
         let src = match &s.source {
             SelectFrom::Table(_) => 0,
@@ -285,19 +484,20 @@ impl SelectOp {
             len: words(dst.words.get()),
             variants: words(pick.variants.0.max(1)),
             src,
-            dst: dst.address(),
+            dst: dst.address,
             sel: pick.selector.address(),
         }
     }
 
-    /// The ops copying all of `src`, an earlier forward's output, `at` bytes into `to`: one a
-    /// [`Chunk`], so a long run spreads over as many threadgroups.
+    /// The ops copying all of `src`, an earlier forward's output, `at` bytes into `to` (a
+    /// destination offset its layout places): one a [`Chunk`], so a long run spreads over as many
+    /// threadgroups.
     pub(crate) fn copies(
         src: &DeviceSpan,
         to: &ProtocolObject<dyn MTLBuffer>,
         at: usize,
     ) -> impl Iterator<Item = Self> + use<> {
-        let dst = DeviceSpan::new(to, ByteAt(at), src.words).address();
+        let dst = to.gpuAddress() + at as u64;
         let src_at = src.address();
         src.words
             .chunks()
@@ -394,13 +594,16 @@ mod tests {
             return;
         };
         let words = 2 * CHUNK_WORDS + 3;
-        let src = crate::mtl4_dispatch::shared_zeroed(&di.device, 4 * (words + 1));
+        let residency = crate::residency::MetalResidencySet::new(&di.device);
+        // The source: a word, then the run.
+        let sizes = [4, 4 * words];
+        let src = Sectioned::lay(&mut Vec::new(), sizes, &di.device, &residency);
         let dst = crate::mtl4_dispatch::shared_zeroed(&di.device, 4 * (words + 2));
-        let span = DeviceSpan::new(&src, ByteAt(4), Words::new(words));
+        let span = DeviceSpan::section::<1, 2>(&src);
         let ops: Vec<(u64, u32, u64)> = (SelectOp::copies(&span, &dst, 8))
             .map(|o| (o.src, o.len, o.dst))
             .collect();
-        let (from, to) = (src.gpuAddress() + 4, dst.gpuAddress() + 8);
+        let (from, to) = (src.addresses()[1], dst.gpuAddress() + 8);
         let chunk = (CHUNK_WORDS * 4) as u64;
         assert_eq!(
             ops,

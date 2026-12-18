@@ -305,6 +305,28 @@ pub struct CycleInputs<'a> {
     pub drafted: &'a [u32],
 }
 
+/// A run of words a [`CycleLayout`] lays out — in its cycle's buffer, or a lane's candidates in its
+/// drafter's selection, of the lanes and rows it was laid out for: minted only by the layout, so
+/// it lies inside its buffer ([`crate::select_rows::DeviceSpan::cycle`]).
+pub(crate) struct CycleSpan<'b> {
+    buffer: &'b objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>,
+    at: usize,
+    words: crate::select_rows::Words,
+}
+
+impl<'b> CycleSpan<'b> {
+    /// Its buffer, its first byte there, and its words.
+    pub(crate) fn parts(
+        &self,
+    ) -> (
+        &'b objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>,
+        usize,
+        crate::select_rows::Words,
+    ) {
+        (self.buffer, self.at, self.words)
+    }
+}
+
 /// Where every step's cycle reads and writes, in one buffer for [`MaxLanes`] lanes of `rows`-row
 /// blocks, each section 256-aligned: a lane's bytes in a section are at its index whatever lanes
 /// a step runs. The host writes each lane's [`VerifyLane`] and the drafts its verify carried
@@ -353,10 +375,13 @@ impl CycleLayout {
         buffer: &crate::mtl4_dispatch::Buffer,
         lanes: Lanes,
     ) -> crate::interpreter::metal::DeviceInput {
-        crate::interpreter::metal::DeviceInput::head(
+        let retained = CycleSpan {
             buffer,
-            self.retained as usize,
-            lanes.get() * size_of::<u32>(),
+            at: self.retained as usize,
+            words: crate::select_rows::Words::new(lanes.get()),
+        };
+        crate::interpreter::metal::DeviceInput::head(
+            crate::select_rows::DeviceSpan::cycle(&retained),
             crate::interpreter::metal::DeviceInputInto::DraftRetained,
         )
     }
@@ -369,11 +394,18 @@ impl CycleLayout {
         lanes: Lanes,
     ) -> [crate::interpreter::metal::DeviceInput; 2] {
         use crate::interpreter::metal::{DeviceInput, DeviceInputInto as Into};
-        let bytes = lanes.verify_rows() as usize * size_of::<u32>();
-        let at = |section: u64| section as usize;
+        let words = crate::select_rows::Words::new(lanes.verify_rows() as usize);
+        let at = |section: u64| {
+            let span = CycleSpan {
+                buffer,
+                at: section as usize,
+                words,
+            };
+            crate::select_rows::DeviceSpan::cycle(&span)
+        };
         [
-            DeviceInput::head(buffer, at(self.block_ids), bytes, Into::InputIds),
-            DeviceInput::head(buffer, at(self.block_positions), bytes, Into::Positions),
+            DeviceInput::head(at(self.block_ids), Into::InputIds),
+            DeviceInput::head(at(self.block_positions), Into::Positions),
         ]
     }
 
@@ -588,8 +620,14 @@ impl CycleLayout {
         let words = Self::candidates_of(self.rows);
         let mut count = 0;
         for (from, from_at, to_at) in copies {
-            for op in SelectOp::copies(&DeviceSpan::new(from, from_at.into(), words), buffer, to_at)
-            {
+            // A lane's candidates in a `[lanes][rows - 1][CANDIDATES]` table of the lanes and rows
+            // this layout was laid out for: the drafter's selection, or a cycle of `buffer`.
+            let from = CycleSpan {
+                buffer: from,
+                at: from_at,
+                words,
+            };
+            for op in SelectOp::copies(&DeviceSpan::cycle(&from), buffer, to_at) {
                 ops[count] = op;
                 count += 1;
             }

@@ -33,7 +33,7 @@
 
 use std::collections::HashSet;
 
-use scratchy_core_common::RequestId;
+use scratchy_core_common::{RequestId, StepRun};
 
 use crate::executor::{DraftRows, StepTokens};
 
@@ -189,9 +189,9 @@ pub struct Commit {
     pub slot_mapping: Vec<u32>,
     pub cu_seqlens_q: Vec<u32>,
     pub seqused_k: Vec<u32>,
-    /// `(row, step row, rows)`: each sequence's rows, reading the target's captured rows at its
-    /// rows of the step.
-    pub hidden_rows: Vec<(u32, u32, u32)>,
+    /// `(row, step rows)`: each sequence's rows from `row`, reading the target's captured rows at
+    /// its rows of the step.
+    pub hidden_rows: Vec<(u32, StepRun)>,
     /// Each sequence's index in the step: whose ring it commits to.
     pub steps: Vec<usize>,
     /// Every sequence verifies a block, a lane of [`BlockPasses`]'s acceptance each in order: each
@@ -255,7 +255,10 @@ impl Commit {
         self.slot_mapping.extend(rows.map(|_| u32::MAX));
         self.cu_seqlens_q.push(self.input_ids.len() as u32);
         self.seqused_k.push(positions.1);
-        self.hidden_rows.push((start, step_row as u32, n as u32));
+        self.hidden_rows.push((
+            start,
+            StepRun::within(step.input_ids, step_row..step_row + n),
+        ));
         self.steps.push(i);
     }
 }
@@ -453,7 +456,7 @@ impl BlockDrafter {
             if let Some(at) = sampled(first_row).filter(|_| reaches_end) {
                 out.block.lanes.push(BlockLane {
                     step: i,
-                    sampled: at as u32,
+                    sampled: usize::from(at) as u32,
                     drafts: (rows.end - 1 - first_row) as u32,
                     position: step.positions[first_row],
                 });
@@ -566,6 +569,11 @@ fn within(points: &[u32], after: u32, through: u32) -> &[u32] {
 mod tests {
     use super::*;
     use crate::spec_decode::SampledRows;
+
+    /// `(row, step rows)` each.
+    fn runs(rows: &[(u32, StepRun)]) -> Vec<(u32, std::ops::Range<usize>)> {
+        rows.iter().map(|&(row, run)| (row, run.into())).collect()
+    }
 
     /// A step's passes, read whole out of the planner's arena.
     #[derive(Debug, PartialEq)]
@@ -686,7 +694,7 @@ mod tests {
             .expect("a valid plan")
             .expect("planned");
         assert!(passes.commits[0].cycle);
-        assert_eq!(passes.commits[0].hidden_rows, [(0, 0, 8)]);
+        assert_eq!(runs(&passes.commits[0].hidden_rows), [(0, 0..8)]);
         let block = passes.block.expect("drafts");
         assert!(block.drafts);
         let lane = BlockLane {
@@ -767,7 +775,7 @@ mod tests {
         .expect("commits");
         assert_eq!(middle.commits[0].positions, (24..32).collect::<Vec<_>>());
         assert_eq!(middle.commits[0].input_ids, (124..132).collect::<Vec<_>>());
-        assert_eq!(middle.commits[0].hidden_rows, [(0, 8, 8)]);
+        assert_eq!(runs(&middle.commits[0].hidden_rows), [(0, 8..16)]);
         assert_eq!(
             middle.block, None,
             "a chunk short of its end drafts nothing"
@@ -798,7 +806,7 @@ mod tests {
             .expect("a valid plan")
             .expect("planned");
         assert!(passes.commits[0].cycle);
-        assert_eq!(passes.commits[0].hidden_rows, [(0, 0, 3)]);
+        assert_eq!(runs(&passes.commits[0].hidden_rows), [(0, 0..3)]);
         let block = passes.block.expect("drafts");
         assert_eq!(block.drafted[..2], [501, 502]);
         assert_eq!(block.positions, (43..51).collect::<Vec<_>>());
@@ -997,10 +1005,10 @@ mod tests {
             .expect("planned");
         assert_eq!(passes.commits.len(), 2);
         assert_eq!(passes.commits[0].positions, (16..32).collect::<Vec<_>>());
-        assert_eq!(passes.commits[0].hidden_rows, [(0, 16, 16)]);
+        assert_eq!(runs(&passes.commits[0].hidden_rows), [(0, 16..32)]);
         assert_eq!(passes.commits[0].saves, [(0, 32)]);
         assert_eq!(passes.commits[1].positions, (32..40).collect::<Vec<_>>());
-        assert_eq!(passes.commits[1].hidden_rows, [(0, 32, 8)]);
+        assert_eq!(runs(&passes.commits[1].hidden_rows), [(0, 32..40)]);
         assert!(passes.commits[1].saves.is_empty());
         assert!(passes.block.expect("drafts at its end").drafts);
     }

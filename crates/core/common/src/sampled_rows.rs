@@ -24,6 +24,25 @@ pub struct SampledRows {
     cu: Bounded<u32>,
 }
 
+/// One of a step's sampled rows, as an index into its [`SampledRows::rows`]: a row of the logits,
+/// and of the argmax a step's sampled rows leave on the device, a token each. Minted only by the
+/// [`SampledRows`] it indexes, below its count: every buffer of a step's sampled rows holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SampledIx(u32);
+
+impl SampledIx {
+    /// The first sampled row: every step that samples holds one (a sequence of no rows is
+    /// refused, [`EmptySequence`]).
+    pub const FIRST: Self = Self(0);
+}
+
+/// Its index into the sampled rows.
+impl From<SampledIx> for usize {
+    fn from(ix: SampledIx) -> Self {
+        ix.0 as usize
+    }
+}
+
 /// A step's sequence of no rows: it has no last row to sample, so no step holds one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EmptySequence {
@@ -126,14 +145,14 @@ impl SampledRows {
     }
 
     /// Sequence `i`'s last sampled row, as an index into [`Self::rows`]: its last row's logits.
-    pub fn last_of(&self, i: usize) -> usize {
-        self.cu[i + 1] as usize - 1
+    pub fn last_of(&self, i: usize) -> SampledIx {
+        SampledIx(self.cu[i + 1] - 1)
     }
 
     /// The index into [`Self::rows`] of step row `row` of sequence `i`, one of its sampled rows
     /// (`None` past them).
-    pub fn index(&self, i: usize, row: u32) -> Option<usize> {
-        self.of_seq(i).find(|&j| self.rows[j] == row)
+    pub fn index(&self, i: usize, row: u32) -> Option<SampledIx> {
+        (self.of_seq(i).find(|&j| self.rows[j] == row)).map(|j| SampledIx(j as u32))
     }
 }
 
@@ -151,11 +170,11 @@ mod tests {
         assert_eq!(sampled.len(), 5);
         let seqs: Vec<_> = (0..3).map(|i| sampled.of_seq(i)).collect();
         assert_eq!(seqs, [0..1, 1..4, 4..5]);
-        let last: Vec<usize> = (0..3).map(|i| sampled.last_of(i)).collect();
+        let last: Vec<usize> = (0..3).map(|i| sampled.last_of(i).into()).collect();
         assert_eq!(last, [0, 3, 4]);
         // A row's index among the sampled rows; a row its sequence does not sample has none.
-        assert_eq!(sampled.index(1, 2), Some(2));
-        assert_eq!(sampled.index(2, 9), Some(4));
+        assert_eq!(sampled.index(1, 2).map(usize::from), Some(2));
+        assert_eq!(sampled.index(2, 9).map(usize::from), Some(4));
         assert_eq!(sampled.index(2, 8), None);
         assert_eq!(sampled.index(0, 1), None);
     }

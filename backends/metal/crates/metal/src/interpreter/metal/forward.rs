@@ -17,7 +17,7 @@
 //! the worker's per-buffer capacity and copies the bytes through.
 
 use crate::interpreter::metal::__re::MTLCommandBufferStatus;
-use crate::select_rows::{DeviceSpan, Words};
+use crate::select_rows::DeviceSpan;
 
 use super::worker::WorkerError;
 use crate::tape::ids::{MaxBlocksPerSeq, NumTokens, QTokenIdx, RotDim};
@@ -506,9 +506,9 @@ pub struct DeviceInput {
 }
 
 impl DeviceInput {
-    /// `input_ids[flat_index]`: the `u32` token `offset` bytes into `src`.
-    pub fn token(src: &super::__re::Buffer, offset: usize, flat_index: usize) -> Self {
-        let src = DeviceSpan::word(src, offset.into());
+    /// `input_ids[flat_index]` (a destination row the step's layout places): the token `src`
+    /// holds, a word.
+    pub fn token(src: DeviceSpan, flat_index: usize) -> Self {
         let at = flat_index * src.words().bytes();
         Self {
             src,
@@ -517,36 +517,22 @@ impl DeviceInput {
         }
     }
 
-    /// `len` bytes `offset` into `src`, to the head of `into`.
-    pub fn head(
-        src: &super::__re::Buffer,
-        offset: usize,
-        len: usize,
-        into: DeviceInputInto,
-    ) -> Self {
-        Self {
-            src: DeviceSpan::new(src, offset.into(), Words::of_bytes(len)),
-            into,
-            at: 0,
-        }
+    /// `src`'s words, to the head of `into`.
+    pub fn head(src: DeviceSpan, into: DeviceInputInto) -> Self {
+        Self { src, into, at: 0 }
     }
 
-    /// `rows` rows of `target_hidden` from row `row`: `src`'s from row `src_row`, `row_bytes` each.
+    /// `target_hidden` from row `row` (a destination row the step's layout places): rows `run` of
+    /// `of`, the hidden rows a forward left.
     pub fn hidden_rows(
-        src: &super::__re::Buffer,
-        src_row: usize,
-        row: usize,
-        rows: usize,
-        row_bytes: usize,
+        of: &super::RowsOut<'_>,
+        run: scratchy_core_common::StepRun,
+        row: u32,
     ) -> Self {
         Self {
-            src: DeviceSpan::new(
-                src,
-                (src_row * row_bytes).into(),
-                Words::of_bytes(rows * row_bytes),
-            ),
+            src: DeviceSpan::rows(of, run),
             into: DeviceInputInto::TargetHidden,
-            at: row * row_bytes,
+            at: row as usize * of.row_bytes(),
         }
     }
 }

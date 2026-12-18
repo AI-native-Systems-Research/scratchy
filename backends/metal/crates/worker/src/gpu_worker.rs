@@ -35,10 +35,13 @@ use scratchy_state_decoder_gdn::slots::{GdnRow, GdnSlotAllocator, GdnStepRecords
 use scratchy_target_metal::dtype::DType as GpuDType;
 use scratchy_target_metal::kv_cache::KvCachePool;
 
+use scratchy_core_common::sampled_rows::SampledIx;
 use scratchy_target_metal::OwnedTensor;
+use scratchy_target_metal::argmax::ArgmaxSlot;
 use scratchy_target_metal::interpreter::metal::{
     Deferral, DeviceInput, ForwardError, ForwardReads as Reads, InFlight,
 };
+use scratchy_target_metal::select_rows::{DeviceSpan, SectionBuffer, Sectioned};
 use std::sync::Arc;
 
 // Types used by metal lifecycle bodies. `GpuDevice` carries `device + queue +
@@ -327,13 +330,13 @@ pub struct MetalWorker {
     committed: Option<(InFlight, Arc<ArgmaxSlot>)>,
     /// The chain buffer and layout `execute_model` laid this step's head passes out in, and whether
     /// the step is behind a speculative one in flight, for `forward_argmax_then`.
-    pending_chain: Option<(ChainLayout, Arc<ChainBuffer>, bool)>,
+    pending_chain: Option<(ChainLayout, ChainBuffer, bool)>,
     /// When the last blocking forward returned: the host's time from there to the next forward's
     /// start is time the GPU waits on it (logged at debug with each forward's own).
     last_forward_end: Option<std::time::Instant>,
     /// The chain of the deferred step `forward_argmax_then` committed, back for `execute_model`, and
     /// whether that step is behind a speculative one in flight (as `pending_chain` had it).
-    committed_chain: Option<(ChainLayout, Arc<ChainBuffer>, bool)>,
+    committed_chain: Option<(ChainLayout, ChainBuffer, bool)>,
     /// The last speculative step committed without waiting: what a step behind it reads.
     spec_tail: Option<SpecTail>,
     /// Steps committed without waiting for them, oldest first.
@@ -382,8 +385,8 @@ pub struct MetalWorker {
     /// An MTP head's chain between its passes, and the buffer its inputs and outputs live in
     /// ([`HeadPasses`](::scratchy_serving_engine::spec_decode::HeadPasses)).
     mtp_chain_kernel: Option<scratchy_target_metal::mtp_chain::MtpChainKernel>,
-    /// One a step, free when no step in flight holds it ([`free_chain_buffer`]).
-    mtp_chain_buffers: Vec<Arc<ChainBuffer>>,
+    /// One a step, free when no step in flight holds it ([`Sectioned::lay`]).
+    mtp_chain_buffers: Vec<Arc<SectionBuffer>>,
     /// Whether the target drafts: a step's inputs may be picked on the device by the step before
     /// it, which may still be in flight ([`scratchy_target_metal::select_rows`]).
     drafts: bool,
@@ -1841,17 +1844,12 @@ impl MetalWorker {
         let copies =
             scratchy_target_metal::dflash2::CycleCopyKernel::new(&gpu_device.device, kernels)
                 .map_err(|e| init(&format!("select_rows compile: {e:?}")))?;
-        let dflash = config.extra.get("dflash_config");
         // The ONE read of the window (see `dflash2_window`): its tokens size the rings'
         // slots, its bytes the window a snapshot keeps beside the state.
         let window = dflash2_window(config).ok_or_else(|| {
             init("its config names no dflash_config.swa_window_size or hidden_size")
         })?;
         let window_bytes = window.bytes();
-        let taps = (dflash.and_then(|d| d.get("target_layer_ids")))
-            .and_then(|v| v.as_array())
-            .map(|ids| ids.len())
-            .ok_or_else(|| init("its config names no dflash_config.target_layer_ids"))?;
         let geometry = (config.num_hidden_layers())
             .zip(config.num_kv_heads())
             .zip(config.head_dim());
@@ -1912,7 +1910,6 @@ impl MetalWorker {
             rings,
             slots: RingSlots::new(slots as u32),
             cycles: vec![None; slots],
-            captured_row_bytes: taps * target.hidden_size() as usize * elem_bytes,
             cycle_buffer,
             cycle_layout,
             cost,
@@ -2577,7 +2574,7 @@ impl MetalWorker {
             ReadKind::Plain { lead } => {
                 let words = (armed.sampled(lead.as_deref())).map_err(|e| failed(&e))?;
                 for &(req_id, row) in step.room().rows.iter() {
-                    self.input_batch.resolve(req_id, words[row]);
+                    self.input_batch.resolve(req_id, words[usize::from(row)]);
                 }
             }
         }
@@ -2590,7 +2587,7 @@ impl MetalWorker {
         &mut self,
         passes: &::scratchy_serving_engine::spec_decode::HeadPasses,
         behind: bool,
-    ) -> ExecutorResult<Option<(ChainLayout, Arc<ChainBuffer>, bool)>> {
+    ) -> ExecutorResult<Option<(ChainLayout, ChainBuffer, bool)>> {
         let Some(drafting) = &passes.drafting else {
             return Ok(None);
         };
@@ -2600,13 +2597,13 @@ impl MetalWorker {
         let target = (self.model.as_deref()).ok_or_else(|| fail("no target"))?;
         let width = target.hidden_size() as usize;
         let layout = ChainLayout::of(Some(drafting), width, self.behind_shape.head_rope);
-        let buffer = free_chain_buffer(
+        let buffer = Sectioned::lay(
             &mut self.mtp_chain_buffers,
+            layout.sizes,
             &device.device,
             device.allocator.residency(),
-            layout.bytes,
         );
-        layout.write(&drafting.chain, &buffer.0);
+        layout.write(&drafting.chain, &buffer);
         Ok(Some((layout, buffer, behind)))
     }
 
@@ -2634,7 +2631,7 @@ impl MetalWorker {
             sliding_block_size,
         } = blocks;
         use scratchy_target_metal::interpreter::metal::DeviceInputInto as Into;
-        use scratchy_target_metal::select_rows::{DeviceSpan, Pick, SelectInto};
+        use scratchy_target_metal::select_rows::{Pick, SelectInto};
         let fail = |what: &str| {
             ExecutorError::WorkerExecution(format!("a step behind a speculative one: {what}"))
         };
@@ -2660,7 +2657,7 @@ impl MetalWorker {
         let behind = self.behind_layout(k, chain.map(|(_, _, c)| entries(c)));
         let rows = behind.rows();
         // The selector is how many of its `k` drafts the step before kept: `0..=k`.
-        let selector = DeviceSpan::word(&tail.chain.0, tail.accepted_at.into());
+        let selector = chain_span::<{ ChainLayout::ACCEPTED }>(&tail.chain);
         let kept_counts = behind.variants();
         let pick = |stride: usize, len: usize, to: SelectInto, at: usize| Pick {
             stride: stride.into(),
@@ -2692,17 +2689,13 @@ impl MetalWorker {
         // `lift` past: kept count `a` reads `k + 1` rows from row `a`.
         let window_from = |lift: u32| positions[first] - k as u32 + lift;
         let input = SelectInto::Input;
+        // Its target's token at its first row, the first it sampled.
         out.device(
-            &tail.argmax.out,
-            (tail.first * 4).into(),
+            DeviceSpan::token(&tail.argmax, SampledIx::FIRST),
             pick(1, 1, input(Into::InputIds), first * 4),
         );
-        let drafts = (&*tail.chain.0, tail.drafts_at);
-        out.device(
-            drafts.0,
-            drafts.1.into(),
-            pick(0, k, input(Into::InputIds), (first + 1) * 4),
-        );
+        let drafts = || chain_span::<{ ChainLayout::DRAFTS }>(&tail.chain);
+        out.device(drafts(), pick(0, k, input(Into::InputIds), (first + 1) * 4));
         out.table(
             kept_variants(k, rows, &slots),
             pick(rows, rows, input(Into::SlotMapping), first * 4),
@@ -2744,13 +2737,17 @@ impl MetalWorker {
                 pick(1, 1, input(Into::GdnSteps), 0),
             );
         }
-        let Some((layout, buffer, chain)) = chain else {
+        let Some((_, buffer, chain)) = chain else {
             return Ok(());
         };
-        let to = || SelectInto::Buffer(buffer.0.clone());
-        let at = |section: usize| layout.at[section];
-        let drafted = pick(0, k, to(), at(ChainLayout::DRAFTED) + first * 4);
-        out.device(drafts.0, drafts.1.into(), drafted);
+        let to = SelectInto::Span;
+        let drafted = pick(
+            0,
+            k,
+            to(chain_span::<{ ChainLayout::DRAFTED }>(buffer)),
+            first * 4,
+        );
+        out.device(drafts(), drafted);
         // A head reading its target's KV writes none, its query one past the row it reads.
         let target_kv = self.head_reads_target_kv();
         let lift = u32::from(target_kv);
@@ -2760,21 +2757,36 @@ impl MetalWorker {
         };
         out.table(
             kept_variants(k, rows, &head_slots),
-            pick(rows, rows, to(), at(ChainLayout::ONE_SLOTS)),
+            pick(
+                rows,
+                rows,
+                to(chain_span::<{ ChainLayout::ONE_SLOTS }>(buffer)),
+                0,
+            ),
         );
         out.table(
             kept_variants(k, 1, &useds),
-            pick(1, 1, to(), at(ChainLayout::ONE_USED)),
+            pick(1, 1, to(chain_span::<{ ChainLayout::ONE_USED }>(buffer)), 0),
         );
         let (stride, len) = behind.rope(behind.head_rope);
         match behind.head_rope {
             RopeRead::AtPositions => out.table(
                 kept_variants(k, rows, &shifted(lift)),
-                pick(stride, len, to(), at(ChainLayout::ONE_POSITIONS)),
+                pick(
+                    stride,
+                    len,
+                    to(chain_span::<{ ChainLayout::ONE_POSITIONS }>(buffer)),
+                    0,
+                ),
             ),
             RopeRead::Rows(table) => out.table(
                 rope_window(table, window_from(lift), stride),
-                pick(stride, len, to(), at(ChainLayout::ONE_ROPE)),
+                pick(
+                    stride,
+                    len,
+                    to(chain_span::<{ ChainLayout::ONE_ROPE }>(buffer)),
+                    0,
+                ),
             ),
         }
         let next_slot = |p: u32| if target_kv { u32::MAX } else { slot(p) };
@@ -2794,7 +2806,7 @@ impl MetalWorker {
         let len = behind.next_words();
         out.table(
             kept_variants(k, len, &next),
-            pick(len, len, to(), at(ChainLayout::NEXT)),
+            pick(len, len, to(chain_span::<{ ChainLayout::NEXT }>(buffer)), 0),
         );
         if let RopeRead::Rows(table) = behind.head_rope {
             let row = behind.head_rope.row_words();
@@ -2806,7 +2818,7 @@ impl MetalWorker {
             let len = behind.next_rope_words();
             out.table(
                 kept_variants(k, len, &rope),
-                pick(len, len, to(), at(ChainLayout::ROPE)),
+                pick(len, len, to(chain_span::<{ ChainLayout::ROPE }>(buffer)), 0),
             );
         }
         Ok(())
@@ -2823,7 +2835,7 @@ impl MetalWorker {
         req_ids: &[RequestId],
         out: &mut scratchy_target_metal::select_rows::Selections,
     ) -> ExecutorResult<()> {
-        use scratchy_target_metal::select_rows::{DeviceSpan, Pick, SelectInto};
+        use scratchy_target_metal::select_rows::{Pick, SelectInto};
         let fail = |what: &str| {
             ExecutorError::WorkerExecution(format!(
                 "a sampled step behind a speculative one: {what}"
@@ -2831,7 +2843,7 @@ impl MetalWorker {
         };
         let tail = (self.spec_tail.as_ref()).ok_or_else(|| fail("no step before it"))?;
         let arena = (self.sampler_arena.as_ref()).ok_or_else(|| fail("no sampler"))?;
-        let selector = DeviceSpan::word(&tail.chain.0, tail.accepted_at.into());
+        let selector = chain_span::<{ ChainLayout::ACCEPTED }>(&tail.chain);
         for (n, &(i, _)) in jobs.iter().enumerate() {
             let req_id = req_ids[i];
             if self.seeded_rngs.contains_key(&req_id) {
@@ -2841,7 +2853,7 @@ impl MetalWorker {
             let k = (self.input_batch.num_in_flight(req_id).checked_sub(1))
                 .ok_or_else(|| fail("nothing of it in flight"))?;
             let laid = self.input_batch.num_generated(req_id) + ahead;
-            let (buffer, at) = arena.uniform_slot(n);
+            let uniform = arena.uniform_slot(n);
             let uniforms = |words: &mut [u32]| {
                 for (a, w) in words.iter_mut().enumerate() {
                     let position = (laid - (k - a)) as u32;
@@ -2855,8 +2867,8 @@ impl MetalWorker {
                 selector: selector.clone(),
                 // One uniform per kept count `0..=k`.
                 variants: (k + 1).into(),
-                to: SelectInto::Buffer(buffer.clone()),
-                at: at.into(),
+                to: SelectInto::Span(uniform),
+                at: 0.into(),
             };
             out.table(uniforms, pick);
         }
@@ -2890,7 +2902,7 @@ impl MetalWorker {
         // The step's command buffer and the argmax it writes, as `committed` holds them.
         (done, argmax): (InFlight, Arc<ArgmaxSlot>),
         // Its chain, and whether the step is behind the speculative one before it (`spec_tail`).
-        (layout, chain, behind): (ChainLayout, Arc<ChainBuffer>, bool),
+        (layout, chain, behind): (ChainLayout, ChainBuffer, bool),
         req_ids: &[RequestId],
         q_lens: &[usize],
         readbacks: &mut ::scratchy_serving_engine::executor::Readbacks<StepRead>,
@@ -2910,18 +2922,13 @@ impl MetalWorker {
             rows: *rows,
             k: layout.k,
             chain,
-            accepted_at: layout.at[ChainLayout::ACCEPTED],
-            drafts_at: layout.at[ChainLayout::DRAFTS],
             lead,
         };
         self.input_batch.commit_in_flight_rows(req_id, *rows, *rows);
         self.spec_tail = Some(SpecTail {
             req_id,
-            first: spec.first,
             argmax: Arc::clone(&argmax),
-            chain: Arc::clone(&spec.chain),
-            accepted_at: spec.accepted_at,
-            drafts_at: spec.drafts_at,
+            chain: spec.chain.clone(),
             done: Arc::clone(&done),
         });
         let read = readbacks.open(|read| {
@@ -4159,14 +4166,14 @@ impl MetalWorker {
         // one host wait. Pre-6a took the unfused path (separate dispatch
         // + commit + wait + readback) for 5.2a simplicity; this re-folds
         // it. Per call: 2 commit+waits → 1.
-        let argmax = free_argmax_slot(
+        let argmax = ArgmaxSlot::free(
             &mut self.argmax_slots,
             &mtl_device,
             &residency,
-            req.num_tokens,
+            NumTokens::from(req.num_tokens as u32),
         );
-        let argmax_out = (*argmax.out).clone();
-        let consts_buf = (*argmax.consts).clone();
+        let argmax_out = argmax.out().clone();
+        let consts_buf = argmax.consts().clone();
         // This step's logprobs: the target's, scored in its command buffer — not a prompt-scoring
         // tile's, whose step's tokens were scored by the step itself.
         // A prompt-scoring tile's prompt logprobs: its rows at the prompt tokens after them.
@@ -4256,6 +4263,7 @@ impl MetalWorker {
         };
         let head = std::cell::RefCell::new(head);
         let argmax_out_for_closure = &argmax_out;
+        let argmax_for_closure = &*argmax;
         let consts_for_closure = &consts_buf;
         // Stage this step's grammar mask (constrained / guided decoding) into
         // its pinned buffers. The closure binds these by gpuAddress and runs
@@ -4414,7 +4422,7 @@ impl MetalWorker {
                 }
                 // The head's passes, reading the tokens just picked and what the target left.
                 if let Some(h) = head_cell.borrow_mut().as_mut() {
-                    h.encode(enc, argmax_out_for_closure, outputs)?;
+                    h.encode(enc, argmax_for_closure, outputs)?;
                 }
                 Ok(())
             };
@@ -4531,7 +4539,7 @@ impl MetalWorker {
 #[derive(Default)]
 struct Forwarded {
     /// The argmax slot the forward wrote its tokens into, done: held, no step takes it until this
-    /// drops ([`free_argmax_slot`]). `None` for a deferred forward, whose tokens are still on the
+    /// drops ([`ArgmaxSlot::free`]). `None` for a deferred forward, whose tokens are still on the
     /// device.
     argmax: Option<Arc<ArgmaxSlot>>,
     /// Its tokens: a sampled row each.
@@ -4547,7 +4555,7 @@ impl Forwarded {
             // SAFETY: the forward that wrote them is done, and the slot is this one's until it
             // drops; it holds a token a row.
             Some(slot) => unsafe {
-                std::slice::from_raw_parts(slot.out.contents().as_ptr().cast::<u32>(), self.rows)
+                std::slice::from_raw_parts(slot.out().contents().as_ptr().cast::<u32>(), self.rows)
             },
             None => &[],
         }
@@ -4705,7 +4713,8 @@ impl BehindLayout {
 }
 
 /// Where an MTP head's chain ([`Chain`](::scratchy_serving_engine::spec_decode::Chain)) keeps
-/// what it reads and writes, in one pinned buffer: the host's tables, then the device's.
+/// what it reads and writes, in one pinned buffer: the host's tables, then the device's — each a
+/// section the buffer's [`Sectioned`] lays out, sized here.
 #[derive(Clone)]
 struct ChainLayout {
     /// Drafting sequences.
@@ -4719,13 +4728,22 @@ struct ChainLayout {
     rope: RopeRead,
     /// Pass 1's rows its argmax runs: its first token row through its last.
     window: std::ops::Range<u32>,
-    /// Byte offsets: `[seqs, drafted, next, consts, picked, accepted, ids, positions, slots,
-    /// used, hidden, drafts, rope, next_rope, one_positions, one_slots, one_used, one_rope]`.
-    at: [usize; 18],
-    bytes: usize,
+    /// Each section's bytes: `[seqs, drafted, next, consts, picked, accepted, ids, positions,
+    /// slots, used, hidden, drafts, rope, next_rope, one_positions, one_slots, one_used,
+    /// one_rope]`.
+    sizes: [usize; ChainLayout::SECTIONS],
+}
+
+/// A step's chain buffer, laid out in its [`ChainLayout`]'s sections.
+type ChainBuffer = Sectioned<{ ChainLayout::SECTIONS }>;
+
+/// Section `S` of a step's chain buffer, whole.
+fn chain_span<const S: usize>(buffer: &ChainBuffer) -> DeviceSpan {
+    DeviceSpan::section::<S, { ChainLayout::SECTIONS }>(buffer)
 }
 
 impl ChainLayout {
+    const SECTIONS: usize = 18;
     const SEQS: usize = 0;
     const DRAFTED: usize = 1;
     const NEXT: usize = 2;
@@ -4796,12 +4814,6 @@ impl ChainLayout {
             u32s(seqs),
             rows * rope_bytes,
         ];
-        let mut at = [0; 18];
-        let mut bytes = 0;
-        for (at, size) in at.iter_mut().zip(sizes) {
-            *at = bytes;
-            bytes = (bytes + size).next_multiple_of(256);
-        }
         Self {
             n,
             k,
@@ -4809,77 +4821,54 @@ impl ChainLayout {
             hidden_bytes,
             rope,
             window,
-            at,
-            bytes,
+            sizes,
         }
     }
 
-    /// The host's tables: the chain's sequences, drafted tokens and next-pass tables — with an
-    /// MRoPE head's rope rows at each next pass's positions — and the constants each dispatch
-    /// reads.
-    fn write(
-        &self,
-        chain: &::scratchy_serving_engine::spec_decode::Chain,
-        buffer: &scratchy_target_metal::mtl4_dispatch::Buffer,
-    ) {
-        let put_bytes = |at: usize, bytes: &[u8]| {
-            // SAFETY: the buffer holds `self.bytes`, every section sized for what it holds; no
-            // command buffer reads it: the last that did was waited for.
-            unsafe {
-                let dst = buffer.contents().as_ptr().cast::<u8>().add(at);
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+    /// The host's tables, into `buffer` (laid out by this): the chain's sequences, drafted tokens
+    /// and next-pass tables — with an MRoPE head's rope rows at each next pass's positions — and
+    /// the constants each dispatch reads.
+    fn write(&self, chain: &::scratchy_serving_engine::spec_decode::Chain, buffer: &ChainBuffer) {
+        let put = |out: &mut [u8], words: &[u32]| {
+            for (out, w) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                *out = w.to_ne_bytes();
             }
         };
-        let put = |section: usize, words: &[u32]| {
-            let bytes = words
-                .iter()
-                .flat_map(|w| w.to_ne_bytes())
-                .collect::<Vec<u8>>();
-            put_bytes(self.at[section], &bytes);
-        };
-        put(Self::SEQS, chain.seqs.as_flattened());
-        put(Self::DRAFTED, &chain.drafted);
-        put(Self::NEXT, &chain.next.concat());
-        if let RopeRead::Rows(rotary) = self.rope {
-            let rope_bytes = self.rope.row_bytes();
-            let table = self.n * (self.k + 1) * rope_bytes;
-            for (d, next) in chain.next.iter().enumerate() {
-                let at = self.at[Self::ROPE] + d * table;
-                for (j, entry) in next.chunks(3).enumerate() {
-                    // SAFETY: as `put_bytes`'s: the rope section holds `table` bytes a pass, a row
-                    // of `rope_bytes` an entry.
-                    let row = unsafe {
-                        let dst = buffer.contents().as_ptr().cast::<u8>();
-                        std::slice::from_raw_parts_mut(dst.add(at + j * rope_bytes), rope_bytes)
-                    };
-                    rope_row(rotary, entry[0], row);
-                }
-            }
-        }
+        let next = chain.next.concat();
         let batches = std::iter::once(self.window.len() as u32)
             .chain((1..self.passes).map(|_| self.n as u32));
         let depths = 1..=self.passes as u32;
         let consts: Vec<u32> = batches.chain(depths).chain([self.window.start]).collect();
-        put(Self::CONSTS, &consts);
+        // SAFETY: no command buffer reads the buffer: the last that did was waited for.
+        unsafe {
+            buffer.write::<{ Self::SEQS }>(|out| put(out, chain.seqs.as_flattened()));
+            buffer.write::<{ Self::DRAFTED }>(|out| put(out, &chain.drafted));
+            buffer.write::<{ Self::NEXT }>(|out| put(out, &next));
+            buffer.write::<{ Self::CONSTS }>(|out| put(out, &consts));
+        }
+        if let RopeRead::Rows(rotary) = self.rope {
+            let rope_bytes = self.rope.row_bytes();
+            let table = self.n * (self.k + 1) * rope_bytes;
+            let rope = |out: &mut [u8]| {
+                for (d, next) in chain.next.iter().enumerate() {
+                    for (j, entry) in next.chunks(3).enumerate() {
+                        let at = d * table + j * rope_bytes;
+                        rope_row(rotary, entry[0], &mut out[at..at + rope_bytes]);
+                    }
+                }
+            };
+            // SAFETY: as the tables'.
+            unsafe { buffer.write::<{ Self::ROPE }>(rope) };
+        }
     }
 
-    fn address(
-        &self,
-        buffer: &scratchy_target_metal::mtl4_dispatch::Buffer,
-        section: usize,
-    ) -> u64 {
-        buffer.gpuAddress() + self.at[section] as u64
-    }
-
-    /// Bytes `section`'s first `len` hold, as a pass's device input to the head of `into`.
-    fn input(
-        &self,
-        buffer: &scratchy_target_metal::mtl4_dispatch::Buffer,
-        section: usize,
-        len: usize,
+    /// Section `S` whole — as `buffer` (laid out by this) holds it — as a pass's device input to
+    /// the head of `into`.
+    fn input<const S: usize>(
+        buffer: &ChainBuffer,
         into: scratchy_target_metal::interpreter::metal::DeviceInputInto,
     ) -> DeviceInput {
-        DeviceInput::head(buffer, self.at[section], len, into)
+        DeviceInput::head(chain_span::<S>(buffer), into)
     }
 }
 
@@ -5137,8 +5126,8 @@ fn vocab_suffix_draft(
 /// ([`HeadDevice::in_arena`]), and the ring slot of its command buffer.
 #[derive(Clone, Copy)]
 struct TargetLeft<'t> {
-    tokens: &'t scratchy_target_metal::mtl4_dispatch::Buffer,
-    hidden: &'t scratchy_target_metal::mtl4_dispatch::Buffer,
+    tokens: &'t ArgmaxSlot,
+    hidden: scratchy_target_metal::interpreter::metal::RowsOut<'t>,
     hosted: &'t Arc<scratchy_target_metal::interpreter::metal::HostArena>,
     /// The ring slot the target's command buffer is committed through, which the head's forwards
     /// played onto it stage by.
@@ -5186,7 +5175,7 @@ struct HeadPassesEncoder<'a> {
     suffix: Option<&'a mut scratchy_target_metal::vocab_suffix::SuffixDraft>,
     chain_kernel: Option<&'a mut scratchy_target_metal::mtp_chain::MtpChainKernel>,
     /// The buffer the chain's [`ChainLayout`] lays out; `None` without a chain.
-    buffer: Option<Arc<ChainBuffer>>,
+    buffer: Option<ChainBuffer>,
     layout: ChainLayout,
     /// The head's device ([`HeadDevice`]), lent for the step: reached for a forward in the arena
     /// of the target's pool, which its forward hands the passes.
@@ -5228,7 +5217,7 @@ impl<'a> HeadPassesEncoder<'a> {
         };
         let chain = &drafting.chain;
         let row_bytes = self.layout.hidden_bytes;
-        let buffer = &buffer.0;
+        let buffer = &buffer;
         let kernel =
             (self.chain_kernel.as_deref_mut()).ok_or("an MTP head without its chain kernel")?;
         let layout = &self.layout;
@@ -5239,29 +5228,23 @@ impl<'a> HeadPassesEncoder<'a> {
         creq.sliding_slot_mappings = &cslot_refs;
         let n = layout.n;
         // An MRoPE head reads its rope rows in place of positions, which index them.
+        // Each a section whole: `n` rows of it.
         let position = match layout.rope {
             RopeRead::AtPositions => {
-                layout.input(buffer, ChainLayout::POSITIONS, n * 4, Into::Positions)
+                ChainLayout::input::<{ ChainLayout::POSITIONS }>(buffer, Into::Positions)
             }
-            rope => layout.input(
-                buffer,
-                ChainLayout::NEXT_ROPE,
-                n * rope.row_bytes(),
-                Into::RopeRows,
-            ),
+            RopeRead::Rows(_) => {
+                ChainLayout::input::<{ ChainLayout::NEXT_ROPE }>(buffer, Into::RopeRows)
+            }
         };
         let inputs: [DeviceInput; ChainLayout::CHAIN_INPUTS] = [
-            layout.input(buffer, ChainLayout::IDS, n * 4, Into::InputIds),
+            ChainLayout::input::<{ ChainLayout::IDS }>(buffer, Into::InputIds),
             position,
-            layout.input(buffer, ChainLayout::SLOTS, n * 4, Into::SlotMapping),
-            layout.input(buffer, ChainLayout::USED, n * 4, Into::SeqUsedK),
-            layout.input(
-                buffer,
-                ChainLayout::HIDDEN,
-                n * row_bytes,
-                Into::TargetHidden,
-            ),
+            ChainLayout::input::<{ ChainLayout::SLOTS }>(buffer, Into::SlotMapping),
+            ChainLayout::input::<{ ChainLayout::USED }>(buffer, Into::SeqUsedK),
+            ChainLayout::input::<{ ChainLayout::HIDDEN }>(buffer, Into::TargetHidden),
         ];
+        let at = buffer.addresses();
         for depth in 1..=layout.passes {
             if depth > 1 {
                 let rows = (creq.sampled_into(self.sampled)).map_err(|e| e.to_string())?;
@@ -5275,8 +5258,8 @@ impl<'a> HeadPassesEncoder<'a> {
             let first = if depth == 1 { layout.window.start } else { 0 };
             let logits = left.logits + u64::from(first) * u64::from(left.vocab) * 2;
             let batch = if depth == 1 { layout.window.len() } else { n };
-            let consts = |i: usize| layout.address(buffer, ChainLayout::CONSTS) + (i * 4) as u64;
-            let picked = layout.address(buffer, ChainLayout::PICKED);
+            let consts = |i: usize| at[ChainLayout::CONSTS] + (i * 4) as u64;
+            let picked = at[ChainLayout::PICKED];
             match self.suffix.as_deref_mut().filter(|_| drafting.wide) {
                 // The reply lies past the prefix: draft over the whole vocabulary.
                 Some(suffix) => {
@@ -5300,14 +5283,14 @@ impl<'a> HeadPassesEncoder<'a> {
                     .map_err(|e| format!("encode head argmax: {e:?}"))?;
                 }
             }
-            let at = |section| layout.address(buffer, section);
+            let at = |section: usize| at[section];
             let table = (depth - 1) * n * (layout.k + 1);
             let next = at(ChainLayout::NEXT) + (table * 3 * 4) as u64;
             let rope = at(ChainLayout::ROPE) + (table * layout.rope.row_bytes()) as u64;
             let bindings = [
                 picked,
                 left.hidden,
-                tokens.gpuAddress(),
+                tokens.out().gpuAddress(),
                 at(ChainLayout::DRAFTED),
                 at(ChainLayout::SEQS),
                 at(ChainLayout::ACCEPTED),
@@ -5352,36 +5335,32 @@ impl<'a> HeadPassesEncoder<'a> {
             hosted,
             slot,
         } = left;
-        let row_bytes = self.layout.hidden_bytes;
         let device_inputs = &mut *self.inputs;
         device_inputs.clear();
         // The target's token at a sampled row: `tokens` holds one a sampled row, in order.
         device_inputs.extend((pass.token_rows.iter()).map(|&(row, sampled)| {
-            DeviceInput::token(tokens, sampled as usize * size_of::<u32>(), row as usize)
+            DeviceInput::token(DeviceSpan::token(tokens, sampled), row as usize)
         }));
-        device_inputs.extend((pass.hidden_rows.iter()).map(|&(row, step_row, rows)| {
-            let (row, step_row, rows) = (row as usize, step_row as usize, rows as usize);
-            DeviceInput::hidden_rows(hidden, step_row, row, rows, row_bytes)
-        }));
+        device_inputs.extend(
+            (pass.hidden_rows.iter())
+                .map(|&(row, run)| DeviceInput::hidden_rows(&hidden, run, row)),
+        );
         let behind = self.behind && reads == Reads::Outputs;
+        // Each a section whole: the drafting pass's rows (or sequences) of it.
         let picked = (self.buffer.as_ref()).filter(|_| behind).map(
             |b| -> [DeviceInput; ChainLayout::ONE_INPUTS] {
-                let (l, rows, seqs) = (&self.layout, pass.positions.len(), pass.seqused_k.len());
-                let position = match l.rope {
+                let position = match self.layout.rope {
                     RopeRead::AtPositions => {
-                        l.input(&b.0, ChainLayout::ONE_POSITIONS, rows * 4, Into::Positions)
+                        ChainLayout::input::<{ ChainLayout::ONE_POSITIONS }>(b, Into::Positions)
                     }
-                    rope => l.input(
-                        &b.0,
-                        ChainLayout::ONE_ROPE,
-                        rows * rope.row_bytes(),
-                        Into::RopeRows,
-                    ),
+                    RopeRead::Rows(_) => {
+                        ChainLayout::input::<{ ChainLayout::ONE_ROPE }>(b, Into::RopeRows)
+                    }
                 };
                 [
                     position,
-                    l.input(&b.0, ChainLayout::ONE_SLOTS, rows * 4, Into::SlotMapping),
-                    l.input(&b.0, ChainLayout::ONE_USED, seqs * 4, Into::SeqUsedK),
+                    ChainLayout::input::<{ ChainLayout::ONE_SLOTS }>(b, Into::SlotMapping),
+                    ChainLayout::input::<{ ChainLayout::ONE_USED }>(b, Into::SeqUsedK),
                 ]
             },
         );
@@ -5425,22 +5404,8 @@ impl<'a> HeadPassesEncoder<'a> {
         let Some(buffer) = &self.buffer else {
             return;
         };
-        let buffer = &buffer.0;
-        let (at, len) = (
-            self.layout.at[ChainLayout::DRAFTS],
-            self.layout.n * self.layout.k,
-        );
-        // SAFETY: the drafts section holds `n * k` words, and the command buffer that wrote them
-        // is done.
-        unsafe {
-            let words = buffer
-                .contents()
-                .as_ptr()
-                .cast::<u8>()
-                .add(at)
-                .cast::<u32>();
-            out.extend_from_slice(std::slice::from_raw_parts(words, len));
-        }
+        // SAFETY: the command buffer that wrote the drafts section, `n * k` words, is done.
+        out.extend_from_slice(unsafe { buffer.words::<{ ChainLayout::DRAFTS }>() });
     }
 }
 
@@ -5568,8 +5533,6 @@ struct Dflash2 {
     /// [`CycleLayout::keep`]: scratchy_target_metal::dflash2::CycleLayout::keep
     /// [`CycleLayout::verified`]: scratchy_target_metal::dflash2::CycleLayout::verified
     cycles: Vec<Option<RequestId>>,
-    /// A captured row's bytes: the target's hidden state at each layer the drafter reads.
-    captured_row_bytes: usize,
     /// Every cycle's buffer, laid out by `cycle_layout` at the worker's most lanes when the drafter
     /// loads: its sections at one address for every step.
     cycle_buffer: scratchy_target_metal::residency::Pinned,
@@ -5680,14 +5643,13 @@ impl<'a> BlockPassesEncoder<'a> {
     fn encode(
         &mut self,
         enc: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
-        tokens: &scratchy_target_metal::mtl4_dispatch::Buffer,
+        tokens: &ArgmaxSlot,
         outputs: scratchy_target_metal::model::FollowupOutputs<'_>,
     ) -> Result<(), String> {
         use ::objc2_metal::MTLBuffer as _;
         use scratchy_target_metal::interpreter::metal::DraftInputs;
         let step = self.step;
         let captured = (outputs.captured).ok_or("a DFlash2 drafter's target captured no rows")?;
-        let captured = retained(captured);
         let buffer = self.buffer().clone();
         let block = step.passes.block();
         let layout = self.layout();
@@ -5713,10 +5675,10 @@ impl<'a> BlockPassesEncoder<'a> {
             (self.dflash2.copies).encode(enc, &buffer, verified);
             if (step.verify.iter()).any(|l| l.sampling != 0 && l.drafts > 0) {
                 let logits = outputs.logits.gpuAddress();
-                let bindings = layout.sampling(base, logits, tokens.gpuAddress());
+                let bindings = layout.sampling(base, logits, tokens.out().gpuAddress());
                 (self.dflash2.sampling).encode(enc, &bindings, lanes);
             }
-            let accept = layout.accept(base, tokens.gpuAddress());
+            let accept = layout.accept(base, tokens.out().gpuAddress());
             (self.dflash2.accept).encode(enc, &accept, lanes);
         }
         // 2. The rings a restore gives back: each window from its snapshot, then the rings rebuilt
@@ -5781,7 +5743,6 @@ impl<'a> BlockPassesEncoder<'a> {
         }
         // 4. The commits over the step's rows: the target's captured rows, and a cycle's retained
         // counts. After each, the snapshots whose window its rows complete take those rows.
-        let row_bytes = self.dflash2.captured_row_bytes;
         for ((commit, slots), saved) in (step.passes.commits().iter())
             .zip(&step.commit_slots)
             .zip(&step.saved_after)
@@ -5789,10 +5750,10 @@ impl<'a> BlockPassesEncoder<'a> {
             if !commit.steps.is_empty() {
                 let inputs = &mut *self.inputs;
                 inputs.clear();
-                inputs.extend((commit.hidden_rows.iter()).map(|&(row, step_row, n)| {
-                    let (row, step_row, n) = (row as usize, step_row as usize, n as usize);
-                    DeviceInput::hidden_rows(&captured, step_row, row, n, row_bytes)
-                }));
+                inputs.extend(
+                    (commit.hidden_rows.iter())
+                        .map(|&(row, run)| DeviceInput::hidden_rows(&captured, run, row)),
+                );
                 if commit.cycle {
                     let lanes = self.lanes.ok_or("a cycle's commit without its block")?;
                     let retained: [DeviceInput; Dflash2::COMMIT_INPUTS] =
@@ -6090,15 +6051,14 @@ impl<'a> HeadEncoder<'a> {
     fn encode(
         &mut self,
         enc: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
-        tokens: &scratchy_target_metal::mtl4_dispatch::Buffer,
+        tokens: &ArgmaxSlot,
         outputs: scratchy_target_metal::model::FollowupOutputs<'_>,
     ) -> Result<(), String> {
         match self {
             Self::Mtp(h) => {
-                let hidden = retained(outputs.hidden);
                 let left = TargetLeft {
                     tokens,
-                    hidden: &hidden,
+                    hidden: outputs.hidden,
                     hosted: outputs.hosted,
                     slot: outputs.slot,
                 };
@@ -6426,46 +6386,6 @@ impl Drop for ResidencyPanicGuard {
     }
 }
 
-/// One step's greedy argmax: its output, a token per row, and the row count it reads.
-struct ArgmaxSlot {
-    out: scratchy_target_metal::residency::Pinned,
-    consts: scratchy_target_metal::residency::Pinned,
-}
-
-// SAFETY: as for `MetalWorker`, the markers objc2's buffers lack. The host reads `out` only once the
-// step that writes it is done (`InFlight::wait`), and writes `consts` only while no step reads it.
-unsafe impl Send for ArgmaxSlot {}
-unsafe impl Sync for ArgmaxSlot {}
-
-/// One of `slots` nothing else holds, with room for `rows` tokens — grown, or added, if none has.
-fn free_argmax_slot(
-    slots: &mut Vec<Arc<ArgmaxSlot>>,
-    device: &scratchy_target_metal::mtl4_dispatch::Device,
-    residency: &scratchy_target_metal::residency::MetalResidencySet,
-    rows: usize,
-) -> Arc<ArgmaxSlot> {
-    let bytes = rows.max(1) * size_of::<u32>();
-    let free = slots.iter().position(|s| Arc::strong_count(s) == 1);
-    if let Some(i) = free.filter(|&i| slots[i].out.length() >= bytes) {
-        return Arc::clone(&slots[i]);
-    }
-    let pin = |bytes| {
-        residency.pin(scratchy_target_metal::mtl4_dispatch::shared_zeroed(
-            device, bytes,
-        ))
-    };
-    let slot = Arc::new(ArgmaxSlot {
-        out: pin(bytes),
-        consts: pin(size_of::<u32>()),
-    });
-    match free {
-        Some(i) => slots[i] = Arc::clone(&slot),
-        None => slots.push(Arc::clone(&slot)),
-    }
-    residency.commit();
-    slot
-}
-
 /// The snapshots a step reads back from disk, put into their slots once its forward is committed
 /// ([`MetalWorker::begin_fills`]).
 #[derive(Default)]
@@ -6492,7 +6412,7 @@ struct Fill {
 /// `Armed`), which the ring lets go when it re-arms the readback.
 struct StepRead {
     /// `(request, argmax row)` of each row a plain step samples a token at ([`ReadKind::Plain`]).
-    rows: Bounded<(RequestId, usize)>,
+    rows: Bounded<(RequestId, SampledIx)>,
 }
 
 /// What a [`StepRead`] reads, while it is held: its step's command buffer, the argmax it wrote,
@@ -6552,7 +6472,7 @@ impl ::scratchy_serving_engine::executor::StepReadback for StepRead {
             }
             ReadKind::Plain { lead } => {
                 let words = (armed.sampled(lead.as_deref())).map_err(StepReadFailed::new)?;
-                let tokens = self.rows.iter().map(|&(_, row)| words[row]);
+                let tokens = self.rows.iter().map(|&(_, row)| words[usize::from(row)]);
                 ::scratchy_serving_engine::executor::push_one_per_row(rows, tokens);
             }
         }
@@ -6566,8 +6486,8 @@ fn argmax_words(argmax: &ArgmaxSlot) -> &[u32] {
     // that wrote it is done.
     unsafe {
         std::slice::from_raw_parts(
-            argmax.out.contents().as_ptr().cast::<u32>(),
-            argmax.out.length() / size_of::<u32>(),
+            argmax.out().contents().as_ptr().cast::<u32>(),
+            argmax.out().length() / size_of::<u32>(),
         )
     }
 }
@@ -6580,9 +6500,7 @@ struct SpecFlight {
     first: usize,
     rows: usize,
     k: usize,
-    chain: Arc<ChainBuffer>,
-    accepted_at: usize,
-    drafts_at: usize,
+    chain: ChainBuffer,
     /// The step this one is behind ([`SpecTail`]), whose chain its rows were selected by.
     lead: Option<Arc<InFlight>>,
 }
@@ -6601,25 +6519,18 @@ impl SpecFlight {
             lead.wait()?;
         }
         done.wait()?;
-        let chain: &'a ChainBuffer = &self.chain;
-        let words = |at: usize, len: usize| -> &'a [u32] {
-            // SAFETY: `at..at + 4 len` lies in the chain's sections, which the done command buffer
-            // wrote.
-            unsafe {
-                let base = chain
-                    .0
-                    .contents()
-                    .as_ptr()
-                    .cast::<u8>()
-                    .add(at)
-                    .cast::<u32>();
-                std::slice::from_raw_parts(base, len)
-            }
+        // SAFETY: the done command buffer wrote them, and no step holds the chain again while this
+        // one does.
+        let (accepted, drafts) = unsafe {
+            (
+                self.chain.words::<{ ChainLayout::ACCEPTED }>(),
+                self.chain.words::<{ ChainLayout::DRAFTS }>(),
+            )
         };
         // The count of drafts kept is the GPU's own word, and sizes an unchecked host read of the
         // argmax buffer, which holds this step's `rows`: the read through `first + kept + 1` must
         // stay within them (the bound the chain kernel keeps, and `resolve_oldest`'s draft count).
-        let kept = words(self.accepted_at, 1)[0] as usize;
+        let kept = accepted[0] as usize;
         if self.first + kept + 1 > self.rows {
             return Err(SpecReadError::KeptPastRows {
                 kept,
@@ -6627,7 +6538,7 @@ impl SpecFlight {
             });
         }
         let out = &argmax_words(argmax)[..self.first + kept + 1];
-        Ok((&out[self.first..], words(self.drafts_at, self.k)))
+        Ok((&out[self.first..], &drafts[..self.k]))
     }
 }
 
@@ -6662,45 +6573,10 @@ impl std::fmt::Display for SpecReadError {
 /// a row (`argmax`), the drafts its head made and how many of its own it kept (`chain`).
 struct SpecTail {
     req_id: RequestId,
-    first: usize,
     argmax: Arc<ArgmaxSlot>,
-    chain: Arc<ChainBuffer>,
-    accepted_at: usize,
-    drafts_at: usize,
+    chain: ChainBuffer,
     /// Its command buffer, which a step behind it waits on before it reads its own.
     done: Arc<InFlight>,
-}
-
-/// A step's [`ChainLayout`] buffer.
-struct ChainBuffer(scratchy_target_metal::residency::Pinned);
-
-// SAFETY: as for `ArgmaxSlot`: the host writes a chain buffer only while no step holds it, and reads
-// it only once the step that wrote it is done.
-unsafe impl Send for ChainBuffer {}
-unsafe impl Sync for ChainBuffer {}
-
-/// A chain buffer of at least `bytes` no step holds: one of `slots`, or a new one replacing a free
-/// smaller one (or added).
-fn free_chain_buffer(
-    slots: &mut Vec<Arc<ChainBuffer>>,
-    device: &scratchy_target_metal::mtl4_dispatch::Device,
-    residency: &scratchy_target_metal::residency::MetalResidencySet,
-    bytes: usize,
-) -> Arc<ChainBuffer> {
-    use ::objc2_metal::MTLBuffer;
-    let free = slots.iter().position(|s| Arc::strong_count(s) == 1);
-    if let Some(i) = free.filter(|&i| slots[i].0.length() >= bytes) {
-        return Arc::clone(&slots[i]);
-    }
-    let buffer = Arc::new(ChainBuffer(residency.pin(
-        scratchy_target_metal::mtl4_dispatch::shared_zeroed(device, bytes.max(1)),
-    )));
-    match free {
-        Some(i) => slots[i] = Arc::clone(&buffer),
-        None => slots.push(Arc::clone(&buffer)),
-    }
-    residency.commit();
-    buffer
 }
 
 /// Grow `slot` to a pinned, zeroed buffer of at least `bytes`, replacing (and
@@ -8257,11 +8133,8 @@ impl Worker for MetalWorker {
                             .iter()
                             .find(|(req_id, _)| *req_id == input.req_id)
                             .expect("an in-flight token is its request's row in the newest step");
-                        DeviceInput::token(
-                            &step.step().argmax.out,
-                            row * size_of::<u32>(),
-                            input.flat_index,
-                        )
+                        let token = DeviceSpan::token(&step.step().argmax, *row);
+                        DeviceInput::token(token, input.flat_index)
                     }));
                     Some(room)
                 }
@@ -9104,7 +8977,9 @@ impl Worker for MetalWorker {
                 // rejection below keeps its drafts while the sampled tokens equal them: rejection
                 // sampling of one-token (greedy) drafts, whose tokens are the target's distribution.
                 match !req_slice.has_drafts() {
-                    true => fused_sample_jobs.push((i, sampled_rows.last_of(i) as u32)),
+                    true => {
+                        fused_sample_jobs.push((i, usize::from(sampled_rows.last_of(i)) as u32))
+                    }
                     false => {
                         let rows = sampled_rows.of_seq(i);
                         fused_sample_jobs.extend(rows.map(|row| (i, row as u32)));
@@ -9142,7 +9017,7 @@ impl Worker for MetalWorker {
                             .is_some_and(|p| p.logprobs.is_some())
                 })
                 .flat_map(|(i, _)| match !prepared.req_inputs[i].has_drafts() {
-                    true => vec![(i, sampled_rows.last_of(i) as u32)],
+                    true => vec![(i, usize::from(sampled_rows.last_of(i)) as u32)],
                     false => (sampled_rows.of_seq(i))
                         .map(|row| (i, row as u32))
                         .collect(),
@@ -9523,7 +9398,7 @@ impl Worker for MetalWorker {
                             // Each request's last sampled row is its last verify row.
                             let seeds = spec_seeds.iter().take(lock_num_reqs).enumerate();
                             for (i, &spec_seed) in seeds {
-                                let target_bonus_idx = sampled_rows.last_of(i);
+                                let target_bonus_idx = usize::from(sampled_rows.last_of(i));
                                 if target_bonus_idx < target_argmax.len() {
                                     let target_bonus = target_argmax[target_bonus_idx];
                                     eprintln!(
@@ -9741,7 +9616,7 @@ impl Worker for MetalWorker {
                 }
                 let row = &mut out.sampled_mut().rows_mut()[i];
                 if drafts.is_empty() {
-                    let at = sampled_rows.last_of(i);
+                    let at = usize::from(sampled_rows.last_of(i));
                     debug_assert!(at < total_n as usize);
                     // The row's token: its sampled token for a non-greedy request,
                     // the GPU argmax otherwise (or if the fused sampler was skipped).

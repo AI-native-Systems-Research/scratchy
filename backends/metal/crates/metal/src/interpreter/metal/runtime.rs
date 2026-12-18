@@ -1203,7 +1203,12 @@ impl<P: Padding> Input<P> {
     ) -> Result<(), usize> {
         self.cover(len, sink)?;
         if len > 0 {
-            sink.put(&self.buffer, 0, len, P::BYTE, fill);
+            // Inside the buffer: `cover` took no more than it holds.
+            let head = StepCover {
+                buffer: &self.buffer,
+                bytes: 0..len,
+            };
+            sink.put(Covered::Step(head), P::BYTE, fill);
         }
         Ok(())
     }
@@ -1216,7 +1221,12 @@ impl<P: Padding> Input<P> {
         }
         let stale = std::mem::replace(&mut self.written, len);
         if stale > len {
-            sink.pad(&self.buffer, len..stale, P::BYTE);
+            // Inside the buffer: what the last forward wrote, at most its bytes.
+            let past = StepCover {
+                buffer: &self.buffer,
+                bytes: len..stale,
+            };
+            sink.pad(past, P::BYTE);
         }
         Ok(())
     }
@@ -1273,8 +1283,13 @@ impl BlockTable {
             let len = live.of(i, row);
             let stale = (*written as usize).min(stride);
             *written = len as u32;
+            // Each inside the buffer: row `i` of the rows it holds at this stride (`fits`).
             if stale > len {
-                sink.pad(&self.buffer, at + len * word..at + stale * word, 0);
+                let past = StepCover {
+                    buffer: &self.buffer,
+                    bytes: at + len * word..at + stale * word,
+                };
+                sink.pad(past, 0);
             }
             if len > 0 {
                 let live = &row[..len];
@@ -1282,9 +1297,11 @@ impl BlockTable {
                 let src = unsafe {
                     std::slice::from_raw_parts(live.as_ptr().cast::<u8>(), size_of_val(live))
                 };
-                sink.put(&self.buffer, at, src.len(), 0, |out| {
-                    out.copy_from_slice(src)
-                });
+                let row = StepCover {
+                    buffer: &self.buffer,
+                    bytes: at..at + src.len(),
+                };
+                sink.put(Covered::Step(row), 0, |out| out.copy_from_slice(src));
             }
         }
         Ok(())
@@ -1330,16 +1347,68 @@ impl<'a> LiveBlocks<'a> {
 /// head of the step's command buffer (the onto set; a deferred step's sampler inputs). Each
 /// write's bytes are built once, where they are written.
 pub(crate) trait Put {
-    /// `len` bytes `fill` writes, `at` bytes (a whole word) into `to`; a writer of whole words
-    /// pads the last with `byte`.
-    fn put(&mut self, to: &Buffer, at: usize, len: usize, byte: u8, fill: impl FnOnce(&mut [u8]));
+    /// The bytes `to` covers, which `fill` writes, from a whole word; a writer of whole words pads
+    /// the last with `byte`.
+    fn put(&mut self, to: Covered<'_>, byte: u8, fill: impl FnOnce(&mut [u8]));
 }
 
 /// A [`Put`] of step inputs, which also re-pads what an earlier forward wrote past this one's
 /// ([`Input`]).
 pub(crate) trait Sink: Put {
-    /// `range` of `to`, every byte `byte`.
-    fn pad(&mut self, to: &Buffer, range: std::ops::Range<usize>, byte: u8);
+    /// The bytes `to` covers, every one `byte`.
+    fn pad(&mut self, to: StepCover<'_>, byte: u8);
+}
+
+/// Bytes of a step input's buffer a write covers: minted only where the write is laid out inside
+/// the buffer — [`Input::cover`]'s head and the bytes past it the last forward wrote, a
+/// [`BlockTable::write`]'s rows — so each lies inside its buffer, never checked again.
+pub(crate) struct StepCover<'a> {
+    buffer: &'a Buffer,
+    bytes: std::ops::Range<usize>,
+}
+
+impl<'a> StepCover<'a> {
+    /// Its whole words: from its first whole word through its last, to the buffer's end at most.
+    /// `None` for none.
+    pub(crate) fn whole_words(&self) -> Option<Self> {
+        let word = size_of::<u32>();
+        let start = self.bytes.start.next_multiple_of(word);
+        let end = self
+            .bytes
+            .end
+            .next_multiple_of(word)
+            .min(self.buffer.length());
+        (end > start).then(|| Self {
+            buffer: self.buffer,
+            bytes: start..start + (end - start) / word * word,
+        })
+    }
+
+    /// Its buffer, and the bytes it covers there.
+    pub(crate) fn parts(&self) -> (&'a Buffer, std::ops::Range<usize>) {
+        (self.buffer, self.bytes.clone())
+    }
+}
+
+/// What a host write covers: a step input's bytes ([`StepCover`]), or the head of a sampler
+/// arena's buffer ([`crate::sampling::ArenaHead`]), each bounded inside its buffer where it is
+/// minted.
+pub(crate) enum Covered<'a> {
+    Step(StepCover<'a>),
+    Arena(crate::sampling::ArenaHead<'a>),
+}
+
+impl<'a> Covered<'a> {
+    /// Its buffer, its first byte there, and its length in bytes.
+    pub(crate) fn parts(&self) -> (&'a Buffer, usize, usize) {
+        match self {
+            Self::Step(step) => (step.buffer, step.bytes.start, step.bytes.len()),
+            Self::Arena(head) => {
+                let (buffer, len) = head.parts();
+                (buffer, 0, len)
+            }
+        }
+    }
 }
 
 /// A forward's writes the device makes at the head of its command buffer, after the host's: at

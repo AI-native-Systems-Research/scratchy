@@ -172,6 +172,9 @@ pub trait Buckets: Copy + Sized + 'static {
 pub trait BakedBuckets {
     type Bucket: Buckets;
     type Sets: super::SetRole;
+    /// A row of the rows its forward captures for a DFlash2 drafter, in bytes: 0 on a model no
+    /// drafter reads.
+    const CAPTURED_ROW_BYTES: usize;
 }
 
 /// ⭐ THE DOOR: the bucket a request of `num_tokens` runs, of the rows `kept` — the smallest whose

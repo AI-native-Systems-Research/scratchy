@@ -36,8 +36,9 @@ use super::forward::{
 use super::lowered::PlayedTape;
 use super::pipelines::SpecializedPipelines;
 use super::runtime::{
-    DeviceWrites, DraftInputBuffers, Flushed, Input, InputSet, Int8KvBuffers, LiveBlocks, OntoSets,
-    Padding, PerSet, Put, RingSets, RuntimeBindings, SetRole, Sink, Staging, StagingBound,
+    Covered, DeviceWrites, DraftInputBuffers, Flushed, Input, InputSet, Int8KvBuffers, LiveBlocks,
+    OntoSets, Padding, PerSet, Put, RingSets, RuntimeBindings, SetRole, Sink, Staging,
+    StagingBound, StepCover,
 };
 use super::worker::{
     ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, BindSources, GuestArena, HostArena, Hosting,
@@ -46,7 +47,7 @@ use super::worker::{
 use crate::MetalAllocator;
 use crate::forward_ctx::{ForwardCtx, OntoCtx};
 use crate::model::{DraftSelection, OntoOutputs};
-use crate::select_rows::{DeviceSpan, SelectOp, Words};
+use crate::select_rows::{DeviceSpan, SelectOp};
 use crate::tape::constants::TapeVariant;
 use crate::tape::ids::{DecodeRows, MaxBlocksPerSeq, NumTokens};
 use crate::tape::lowered::PerScratch;
@@ -517,30 +518,80 @@ impl Staged<'_> {
 }
 
 impl Put for Staged<'_> {
-    fn put(&mut self, to: &Buffer, at: usize, len: usize, byte: u8, fill: impl FnOnce(&mut [u8])) {
+    fn put(&mut self, to: Covered<'_>, byte: u8, fill: impl FnOnce(&mut [u8])) {
+        let (_, _, len) = to.parts();
         let (from, words) = self.region.staging.put(len);
         let out = self.region.bytes(from, 4 * words);
         out[len..].fill(byte);
         fill(&mut out[..len]);
-        let dst = DeviceSpan::new(to, at.into(), Words::new(words));
-        self.ops.push(SelectOp::copy(from, &dst));
+        self.ops
+            .push(SelectOp::copy(from, &DeviceSpan::covered(&to)));
     }
 }
 
 impl Sink for Staged<'_> {
-    fn pad(&mut self, to: &Buffer, range: std::ops::Range<usize>, byte: u8) {
+    fn pad(&mut self, to: StepCover<'_>, byte: u8) {
         // Whole words: a write's last word is padded with it already ([`Put::put`]), and a device
         // write covers whole rows of words.
-        let start = range.start.next_multiple_of(4);
-        let end = range.end.next_multiple_of(4).min(to.length());
-        if end <= start {
+        let Some(words) = to.whole_words() else {
             return;
-        }
+        };
         let at = self.region.staging.pad();
         self.region.bytes(at, 4).fill(byte);
-        let dst = DeviceSpan::new(to, start.into(), Words::new((end - start) / 4));
+        let dst = DeviceSpan::covered(&Covered::Step(words));
         self.ops.push(SelectOp::fill(at, &dst));
     }
+}
+
+/// Rows a forward left on the device, a row each of its bucket's rows: its final hidden states, or
+/// the rows a target captures for its DFlash2 drafter. Minted only by [`target_rows`], from the
+/// bucket the pool picked: a run of the step's rows ([`scratchy_core_common::StepRun`]) lies in
+/// it, as the bucket holds the step.
+#[derive(Clone, Copy)]
+pub struct RowsOut<'a> {
+    buffer: &'a ProtocolObject<dyn MTLBuffer>,
+    row_bytes: usize,
+}
+
+impl<'a> RowsOut<'a> {
+    /// The buffer the rows lie in.
+    pub fn buffer(&self) -> &'a ProtocolObject<dyn MTLBuffer> {
+        self.buffer
+    }
+
+    /// A row's bytes.
+    pub(crate) fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+}
+
+/// What a target's forward of a bucket leaves a head reading it ([`target_rows`]).
+#[derive(Clone, Copy)]
+pub struct TargetRows<'a> {
+    /// The final (post-norm) hidden states, `[rows, hidden]` (the bucket's backbone slot).
+    pub hidden: RowsOut<'a>,
+    /// The rows a DFlash2 head's target captured, `[rows, slots · hidden]`; `None` for a model
+    /// that captures none.
+    pub captured: Option<RowsOut<'a>>,
+}
+
+/// The rows `worker`'s forward of `bucket` left: its final hidden states in its arena, and the rows
+/// it captured for a DFlash2 drafter in `runtime` — each a row of the bucket's rows.
+pub fn target_rows<'w, W: CanonicalParams + BakedBuckets, K: SetRole>(
+    worker: &'w MetalWorker<W>,
+    runtime: &'w RuntimeBindings<K>,
+    bucket: &W::Bucket,
+) -> TargetRows<'w> {
+    let spec = bucket.row();
+    let hidden = RowsOut {
+        buffer: &worker.arena[spec.backbone_slot as usize],
+        row_bytes: W::FACTS.hidden().get() * 2,
+    };
+    let captured = (W::CAPTURED_ROW_BYTES > 0).then(|| RowsOut {
+        buffer: &runtime.draft_capture,
+        row_bytes: W::CAPTURED_ROW_BYTES,
+    });
+    TargetRows { hidden, captured }
 }
 
 /// A set written by the host in place: one no command buffer reads (a ring slot's, once that
@@ -548,9 +599,10 @@ impl Sink for Staged<'_> {
 struct InPlace(());
 
 impl Put for InPlace {
-    fn put(&mut self, to: &Buffer, at: usize, len: usize, _byte: u8, fill: impl FnOnce(&mut [u8])) {
-        // SAFETY: `at + len` bytes inside a shared step input buffer (`Input::cover` and
-        // `BlockTable::write` checked it), which no command buffer reads (`InPlace`).
+    fn put(&mut self, to: Covered<'_>, _byte: u8, fill: impl FnOnce(&mut [u8])) {
+        let (to, at, len) = to.parts();
+        // SAFETY: `at + len` bytes inside a shared step input buffer (`Covered`: laid out inside
+        // it), which no command buffer reads (`InPlace`).
         fill(unsafe {
             let to = to.contents().as_ptr().cast::<u8>().add(at);
             std::slice::from_raw_parts_mut(to, len)
@@ -559,8 +611,9 @@ impl Put for InPlace {
 }
 
 impl Sink for InPlace {
-    fn pad(&mut self, to: &Buffer, range: std::ops::Range<usize>, byte: u8) {
-        // SAFETY: as `put`; the range is inside the buffer (`Input::cover`).
+    fn pad(&mut self, to: StepCover<'_>, byte: u8) {
+        let (to, range) = to.parts();
+        // SAFETY: as `put`; the range is inside the buffer (`StepCover`).
         unsafe {
             let at = to.contents().as_ptr().cast::<u8>().add(range.start);
             std::ptr::write_bytes(at, byte, range.len());
@@ -2514,7 +2567,7 @@ fn select<K: SetRole>(
     selections: &crate::select_rows::Selections,
     staged: &mut Staged<'_>,
 ) {
-    use crate::select_rows::{SelectFrom, SelectInto};
+    use crate::select_rows::SelectFrom;
     let words = bytemuck_words(selections.words());
     let tables = match words.is_empty() {
         true => 0,
@@ -2529,11 +2582,8 @@ fn select<K: SetRole>(
             SelectFrom::Table(table) => tables + table.start * size_of::<u32>(),
             SelectFrom::Device(_) => 0,
         };
-        let to = match &s.pick.to {
-            SelectInto::Input(into) => device_input(runtime, set, *into),
-            SelectInto::Buffer(to) => to,
-        };
-        (staged.ops).push(SelectOp::new(src_at, s, &s.lands(to)));
+        let lands = s.lands(&|into| device_input(runtime, set, into));
+        (staged.ops).push(SelectOp::new(src_at, s, lands));
     }
 }
 
@@ -2950,6 +3000,30 @@ fn bytes_of(src: &[u32]) -> &[u8] {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use crate::select_rows::Sectioned;
+
+    /// `words`, a section each, written in a buffer pinned in `residency`: what an earlier forward
+    /// left on the device.
+    fn laid<const N: usize>(
+        device: &Device,
+        residency: &crate::residency::MetalResidencySet,
+        words: [&[u32]; N],
+    ) -> Sectioned<N> {
+        let laid = Sectioned::lay(&mut Vec::new(), words.map(size_of_val), device, residency);
+        let base = laid.buffer().gpuAddress();
+        let host = laid.buffer().contents().as_ptr().cast::<u8>();
+        for (words, at) in words.iter().zip(laid.addresses()) {
+            // SAFETY: its section, inside the buffer, which no command buffer reads yet.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    words.as_ptr().cast::<u8>(),
+                    host.add((at - base) as usize),
+                    size_of_val(*words),
+                );
+            }
+        }
+        laid
+    }
     use crate::interpreter::metal::__re::{Buffer, MTLDevice, MTLResourceOptions};
     use crate::interpreter::metal::lowered::{
         Binding, DispatchShape, KernelId, LoweredCommand, LoweredMetalTape, WeightTensor,
@@ -4016,13 +4090,15 @@ mod tests {
         let played = (&head, Arc::clone(&allocator));
         let played = build_pool_on(device, played, &[4], 1, |_| true, placeholder_runtime(onto));
         pool.ensure_mtl4();
-        let pin = |words: &[u32]| {
-            let buffer = crate::mtl4_dispatch::shared_bytes(&pool.device, bytes_of(words));
-            pool.allocator.residency().pin(buffer)
-        };
-        let (sampled, picked) = (pin(&[7, 42]), pin(&[2]));
-        let src = pin(&[10, 11, 12, 13, 20, 21, 22, 23]);
-        pool.allocator.residency().commit();
+        let residency = pool.allocator.residency();
+        let sampled = laid(&pool.device, residency, [&[7], &[42]]);
+        let picked = laid(&pool.device, residency, [&[2]]);
+        // Two positions, two hidden rows, a position and a hidden row.
+        let src = laid(
+            &pool.device,
+            residency,
+            [&[10, 11], &[11, 12], &[20], &[21]],
+        );
         fn inputs<'a>(
             ids: &'a [u32],
             positions: &'a [u32],
@@ -4055,15 +4131,27 @@ mod tests {
             }
         }
         // The target's: its last token sampled on the device, rows 1 and 2 picked there.
-        let sampled = [DeviceInput::token(&sampled, size_of::<u32>(), 3)];
+        let sampled = [DeviceInput::token(DeviceSpan::section::<1, 2>(&sampled), 3)];
         // The played forwards': positions and hidden rows the target's command buffer wrote.
         let first = [
-            DeviceInput::head(&src, 0, 8, DeviceInputInto::Positions),
-            DeviceInput::hidden_rows(&src, 1, 0, 2, 4),
+            DeviceInput::head(
+                DeviceSpan::section::<0, 4>(&src),
+                DeviceInputInto::Positions,
+            ),
+            DeviceInput::head(
+                DeviceSpan::section::<1, 4>(&src),
+                DeviceInputInto::TargetHidden,
+            ),
         ];
         let second = [
-            DeviceInput::head(&src, 16, 4, DeviceInputInto::Positions),
-            DeviceInput::head(&src, 20, 4, DeviceInputInto::TargetHidden),
+            DeviceInput::head(
+                DeviceSpan::section::<2, 4>(&src),
+                DeviceInputInto::Positions,
+            ),
+            DeviceInput::head(
+                DeviceSpan::section::<3, 4>(&src),
+                DeviceInputInto::TargetHidden,
+            ),
         ];
         let play = |enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
                     _: &MetalWorker<TestWeights>,
@@ -4084,7 +4172,7 @@ mod tests {
                 crate::select_rows::Pick {
                     stride: 2.into(),
                     len: 2.into(),
-                    selector: crate::select_rows::DeviceSpan::word(&picked, 0.into()),
+                    selector: DeviceSpan::section::<0, 1>(&picked),
                     variants: 3.into(),
                     to: crate::select_rows::SelectInto::Input(DeviceInputInto::InputIds),
                     at: size_of::<u32>().into(),
@@ -4124,14 +4212,7 @@ mod tests {
             return;
         };
         pool.ensure_mtl4();
-        let sampled = pool
-            .allocator
-            .residency()
-            .pin(crate::mtl4_dispatch::shared_bytes(
-                &pool.device,
-                bytes_of(&[7, 42]),
-            ));
-        pool.allocator.residency().commit();
+        let sampled = laid(&pool.device, pool.allocator.residency(), [&[7], &[42]]);
         let mut guard = pool.checkout().expect("a worker");
         let input_ids = |g: &PooledWorker<_>, set| {
             let input_ids = g.runtime.sets.get(set).input_ids.buffer();
@@ -4174,20 +4255,13 @@ mod tests {
             input_ids(&guard, set)
         };
         let device_input =
-            crate::interpreter::metal::DeviceInput::token(&sampled, size_of::<u32>(), 1);
+            crate::interpreter::metal::DeviceInput::token(DeviceSpan::section::<1, 2>(&sampled), 1);
         assert_eq!(run(&[5, 0, 9], &[device_input]), [5, 42, 9, 0]);
         assert_eq!(run(&[8], &[]), [8, 0, 0, 0]);
 
         // A selection: the variant a device-side selector names (2) of a host table, over the host's
         // placeholders in the middle of `input_ids`.
-        let picked = pool
-            .allocator
-            .residency()
-            .pin(crate::mtl4_dispatch::shared_bytes(
-                &pool.device,
-                bytes_of(&[2]),
-            ));
-        pool.allocator.residency().commit();
+        let picked = laid(&pool.device, pool.allocator.residency(), [&[2]]);
         let positions: Vec<u32> = (0..4).collect();
         let mut deferral = crate::interpreter::metal::Deferral::default();
         deferral.selections.table(
@@ -4195,7 +4269,7 @@ mod tests {
             crate::select_rows::Pick {
                 stride: 2.into(),
                 len: 2.into(),
-                selector: crate::select_rows::DeviceSpan::word(&picked, 0.into()),
+                selector: DeviceSpan::section::<0, 1>(&picked),
                 variants: 3.into(),
                 to: crate::select_rows::SelectInto::Input(DeviceInputInto::InputIds),
                 at: size_of::<u32>().into(),
@@ -4316,13 +4390,10 @@ mod tests {
         };
         pool.ensure_mtl4();
         let residency = pool.allocator.residency();
-        let sampled = residency.pin(crate::mtl4_dispatch::shared_bytes(
-            &pool.device,
-            bytes_of(&[42]),
-        ));
-        residency.commit();
+        let sampled = laid(&pool.device, residency, [&[42]]);
         let mut guard = pool.checkout().expect("a worker");
-        let token = crate::interpreter::metal::DeviceInput::token(&sampled, 0, 0);
+        let token =
+            crate::interpreter::metal::DeviceInput::token(DeviceSpan::section::<0, 1>(&sampled), 0);
         let kv = KvSlots {
             slot_mapping: &[3],
             seqused_k: &[4],
@@ -4469,10 +4540,12 @@ mod tests {
         let played = build_pool_on(device, played, &[4], 1, |_| true, placeholder_runtime(onto));
         pool.ensure_mtl4();
         let pin = |buffer| pool.allocator.residency().pin(buffer);
-        let src = pin(crate::mtl4_dispatch::shared_bytes(
+        // Two positions, two hidden rows, a position and a hidden row.
+        let src = laid(
             &pool.device,
-            bytes_of(&[10, 11, 12, 13, 20, 21, 22, 23]),
-        ));
+            pool.allocator.residency(),
+            [&[10, 11], &[11, 12], &[20], &[21]],
+        );
         let seen = pin(crate::mtl4_dispatch::shared_zeroed(&pool.device, 96));
         pool.allocator.residency().commit();
         let inputs = |ids, positions, device_inputs| ForwardInputs {
@@ -4500,12 +4573,24 @@ mod tests {
             backbone_rows: None,
         };
         let first = [
-            DeviceInput::head(&src, 0, 8, DeviceInputInto::Positions),
-            DeviceInput::hidden_rows(&src, 1, 0, 2, 4),
+            DeviceInput::head(
+                DeviceSpan::section::<0, 4>(&src),
+                DeviceInputInto::Positions,
+            ),
+            DeviceInput::head(
+                DeviceSpan::section::<1, 4>(&src),
+                DeviceInputInto::TargetHidden,
+            ),
         ];
         let second = [
-            DeviceInput::head(&src, 16, 4, DeviceInputInto::Positions),
-            DeviceInput::head(&src, 20, 4, DeviceInputInto::TargetHidden),
+            DeviceInput::head(
+                DeviceSpan::section::<2, 4>(&src),
+                DeviceInputInto::Positions,
+            ),
+            DeviceInput::head(
+                DeviceSpan::section::<3, 4>(&src),
+                DeviceInputInto::TargetHidden,
+            ),
         ];
         // What each forward's tape read: its input ids, positions and target hidden rows.
         let record = |enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
@@ -4661,14 +4746,8 @@ mod tests {
             mrope_cos_sin: 0,
             draft_rows: DRAFTS as u64 + 1,
         };
-        // What the device inputs copy from: an earlier forward's rows.
-        let src = allocator
-            .residency()
-            .pin(crate::mtl4_dispatch::shared_zeroed(
-                &device,
-                WIDEST as usize * HIDDEN_ROW,
-            ));
-        allocator.residency().commit();
+        // What the device inputs copy from, an earlier forward's rows: laid out a step at a time.
+        let mut src: Vec<Sectioned<4>> = Vec::new();
         // Each schedule's plays' rows, every play over every sequence: the chained passes' two
         // over the step's rows, then a row a sequence a further draft; the block drafter's rebuild
         // of every sequence's window, its commits cutting the step's rows, and its block draft.
@@ -4730,21 +4809,32 @@ mod tests {
                             // Every row full, then none: each re-padded the play after.
                             let used = [if i % 2 == 0 { 1 << 30 } else { 1 }; SEQS as usize];
                             let (seqs, per) = (SEQS as usize, n / SEQS as usize);
+                            // A token, a sequence's hidden rows, a row each, a sequence each.
+                            let words = [1, per * HIDDEN_ROW / 4, n, seqs].map(|w| vec![0; w]);
+                            let words = [&words[0][..], &words[1], &words[2], &words[3]];
+                            let residency = allocator.residency();
+                            src.push(laid(&device, residency, words));
+                            let src = src.last().expect("laid");
                             let device_inputs: Vec<DeviceInput> = (0..n)
-                                .map(|r| DeviceInput::token(&src, 4 * r, r))
-                                .chain((0..seqs).map(|q| {
-                                    DeviceInput::hidden_rows(
-                                        &src,
-                                        q * per,
-                                        q * per,
-                                        per,
-                                        HIDDEN_ROW,
-                                    )
+                                .map(|r| DeviceInput::token(DeviceSpan::section::<0, 4>(src), r))
+                                .chain((0..seqs).map(|q| DeviceInput {
+                                    src: DeviceSpan::section::<1, 4>(src),
+                                    into: DeviceInputInto::TargetHidden,
+                                    at: q * per * HIDDEN_ROW,
                                 }))
                                 .chain::<[DeviceInput; WHOLE]>([
-                                    DeviceInput::head(&src, 0, 4 * n, DeviceInputInto::Positions),
-                                    DeviceInput::head(&src, 0, 4 * n, DeviceInputInto::SlotMapping),
-                                    DeviceInput::head(&src, 0, 4 * seqs, DeviceInputInto::SeqUsedK),
+                                    DeviceInput::head(
+                                        DeviceSpan::section::<2, 4>(src),
+                                        DeviceInputInto::Positions,
+                                    ),
+                                    DeviceInput::head(
+                                        DeviceSpan::section::<2, 4>(src),
+                                        DeviceInputInto::SlotMapping,
+                                    ),
+                                    DeviceInput::head(
+                                        DeviceSpan::section::<3, 4>(src),
+                                        DeviceInputInto::SeqUsedK,
+                                    ),
                                 ])
                                 .collect();
                             let kv = KvSlots {
@@ -5061,6 +5151,7 @@ mod tests {
     impl BakedBuckets for TestWeights {
         type Bucket = TestBucket;
         type Sets = RingSets;
+        const CAPTURED_ROW_BYTES: usize = 0;
     }
 
     /// [`TestWeights`] as a model whose forwards are only played onto another's command buffer
@@ -5099,6 +5190,7 @@ mod tests {
     impl BakedBuckets for OntoTestWeights {
         type Bucket = TestBucket;
         type Sets = OntoSets;
+        const CAPTURED_ROW_BYTES: usize = 0;
     }
 
     /// The tests give a pool's forwards their inputs as built ([`MetalWorkerPool::begin_onto`]):
