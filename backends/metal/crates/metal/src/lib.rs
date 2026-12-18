@@ -525,6 +525,14 @@ impl MetalBuffer {
     }
 }
 
+/// The allocations the code under a unit test makes on its thread: this crate's tests run on the
+/// counting system allocator ([`scratchy_alloc_count`]), so a test can state that a warm commit
+/// and a steady step allocate nothing.
+#[cfg(test)]
+mod alloc_count {
+    scratchy_alloc_count::install!(pub(crate) fn allocations);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

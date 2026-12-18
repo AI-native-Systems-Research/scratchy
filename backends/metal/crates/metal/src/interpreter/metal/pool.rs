@@ -732,6 +732,25 @@ struct Mtl4Pool {
 /// each of its command buffers went into its [`CommitRecord`], and the region the device copies a
 /// step's sampler inputs and picks its selections from. A commit makes only its options
 /// ([`commit_options`]).
+///
+/// On the Rust heap a warm commit through a slot allocates nothing (the pool's test
+/// `a_warm_commit_allocates_nothing`). Below that, the Apple driver allocates through libmalloc,
+/// which no Rust allocator sees, eight times a command buffer — the floor scratchy cannot lower,
+/// measured by the out-of-tree census (`alloc-tools` README), not asserted here, as a macOS update
+/// may move it:
+/// - the commit, 5: `-[_MTL4CommitFeedback initWithQueue:commitOptions:…]` (the object and its
+///   handlers' `NSArrayM`) under `-[_MTL4CommandQueue preCommit:count:options:]`;
+///   `-[IOGPUMetal4CommandQueue _commit:count:commitFeedback:]`; `_Block_copy` under
+///   `-[IOGPUMetal4CommandQueue commitFillArgs:…]`; a `_dispatch_continuation_alloc_from_heap`
+///   under `-[AGXG17GFamilyCommandQueue_mtlnext noMergeCommit:…]`. The feedback handler stays:
+///   it is how a command buffer's failure and its GPU span are reported;
+/// - the signal, 2: `_Block_copy` and `_dispatch_continuation_alloc_from_heap` under
+///   `-[IOGPUMetal4CommandQueue signalEvent:value:]` (a continuation from the heap: libdispatch
+///   returns one to the cache of the thread that ran it, Metal's). It stays: an MTL4 queue does not
+///   order its command buffers, and the slots' reuse waits on the value it signals;
+/// - the encoder, 1: `_objc_rootAllocWithZone` under
+///   `-[AGXG17GFamilyCommandBuffer_mtlnext computeCommandEncoder]`, a pass's encoder, which the
+///   API never reuses.
 struct CommitSlot {
     allocator: crate::interpreter::metal::__re::Mtl4Allocator,
     command_buffer: objc2::rc::Retained<ProtocolObject<dyn objc2_metal::MTL4CommandBuffer>>,
@@ -2937,6 +2956,7 @@ mod tests {
         DraftBindings, DraftRuntimeBuffers, ForwardRows, InputSetLayout, InputSets, InputTables,
         KvSlots, OntoPlays, Positions, StepTokens,
     };
+    use crate::interpreter::metal::runtime::RING_SLOTS;
     use crate::tape::ids::{LayerId, SourceIx};
     use scratchy_layers::RmsNorm;
     use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
@@ -3913,6 +3933,165 @@ mod tests {
         // on its value arrived), so every slot's handler fired for each of its commits.
         let mtl4 = pool.mtl4.lock().expect("mtl4 mutex");
         assert_eq!(mtl4.as_ref().expect("built").signal_counter, 7);
+    }
+
+    /// ⭐ A WARM COMMIT ALLOCATES NOTHING on the Rust heap: once each ring slot has committed its
+    /// command buffer, committing one through the next slot and waiting for it — its allocator,
+    /// command buffer, feedback handler, record and region all the slot's, built once — takes no
+    /// room. What the Apple driver allocates for a commit (libmalloc, unseen here) is
+    /// [`CommitSlot`]'s floor, measured out of tree.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "objc2 verifies each message's signature under debug assertions, allocating: \
+                  run with --release"
+    )]
+    fn a_warm_commit_allocates_nothing() {
+        let Some(pool) = build_multi_bucket_pool(&[1], 1) else {
+            eprintln!("skipping: no Metal device");
+            return;
+        };
+        pool.ensure_mtl4();
+        let commit = || {
+            let ((), committed) = (pool
+                .commit(|ix, _| Ok(Written::Before(ix, &())), |_, _, _, ()| Ok(())))
+            .expect("commits");
+            committed.in_flight.wait().expect("runs");
+        };
+        // Every slot once, and one more: each slot's lazily made objects exist.
+        for _ in 0..=RING_SLOTS {
+            commit();
+        }
+        let commits: Vec<u64> = (0..2 * RING_SLOTS)
+            .map(|_| crate::alloc_count::allocations(commit).1)
+            .collect();
+        assert!(commits.iter().all(|&n| n == 0), "per commit: {commits:?}");
+    }
+
+    /// ⭐ A STEADY STEP ALLOCATES NOTHING on the Rust heap: a deferred forward whose input ids a
+    /// device input (the token an earlier command buffer sampled) and a selection (the variant a
+    /// device-side selector picks of a host table) write, with two forwards of another pool played
+    /// onto its command buffer (`begin_onto`, then `encode_onto` on the same worker) reading their
+    /// own device inputs, recycled into the room of the step before it — on every ring slot, once
+    /// each has run a step.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "objc2 verifies each message's signature under debug assertions, allocating: \
+                  run with --release"
+    )]
+    fn a_steady_step_allocates_nothing() {
+        use crate::interpreter::metal::{Deferral, DeviceInput, DeviceInputInto};
+        let Some(device) = crate::detect_device().filter(|_| crate::metal4_available()) else {
+            eprintln!("skipping: no Metal device");
+            return;
+        };
+        let device = Arc::new(device.device.clone());
+        let (weights, allocator) = build_test_weights(&device);
+        let head = weights.onto();
+        let onto = StagingBound::writes(64, 1 << 12).then(StagingBound::pads(64));
+        let pool = (&*weights, Arc::clone(&allocator));
+        let none = StagingBound::default();
+        let pool = build_pool_on(device.clone(), pool, &[4], 1, |_| true, placeholder_runtime(none));
+        let played = (&head, Arc::clone(&allocator));
+        let played = build_pool_on(device, played, &[4], 1, |_| true, placeholder_runtime(onto));
+        pool.ensure_mtl4();
+        let pin = |words: &[u32]| {
+            let buffer = crate::mtl4_dispatch::shared_bytes(&pool.device, bytes_of(words));
+            pool.allocator.residency().pin(buffer)
+        };
+        let (sampled, picked) = (pin(&[7, 42]), pin(&[2]));
+        let src = pin(&[10, 11, 12, 13, 20, 21, 22, 23]);
+        pool.allocator.residency().commit();
+        fn inputs<'a>(
+            ids: &'a [u32],
+            positions: &'a [u32],
+            device_inputs: &'a [DeviceInput],
+            deferred: Option<&'a Deferral>,
+        ) -> ForwardInputs<'a> {
+            ForwardInputs {
+                span_ids: None,
+                rows: one_sequence(ids, positions),
+                sampled_rows: &EVERY_ROW[..ids.len()],
+                gdn_state_indices: None,
+                gdn_is_fresh: None,
+                draft: None,
+                vision_rope_freqs: None,
+                vision_cu_seqlens_full: None,
+                vision_cu_seqlens_window: None,
+                vision_window_index: None,
+                vision_reverse_indices: None,
+                vision_position_ids: None,
+                pixels: None,
+                pos_embeds: None,
+                mm_embeds: None,
+                mm_dst_rows: None,
+                mrope_cos_sin: None,
+                target_hidden: None,
+                device_inputs,
+                deferred,
+                reads: ForwardReads::Outputs,
+                backbone_rows: None,
+            }
+        }
+        // The target's: its last token sampled on the device, rows 1 and 2 picked there.
+        let sampled = [DeviceInput::token(&sampled, size_of::<u32>(), 3)];
+        // The played forwards': positions and hidden rows the target's command buffer wrote.
+        let first = [
+            DeviceInput::head(&src, 0, 8, DeviceInputInto::Positions),
+            DeviceInput::hidden_rows(&src, 1, 0, 2, 4),
+        ];
+        let second = [
+            DeviceInput::head(&src, 16, 4, DeviceInputInto::Positions),
+            DeviceInput::head(&src, 20, 4, DeviceInputInto::TargetHidden),
+        ];
+        let play = |enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+                    _: &MetalWorker<TestWeights>,
+                    _: &RuntimeBindings<RingSets>,
+                    _: &TestBucket,
+                    slot| {
+            let first = inputs(&[1, 2], &[100, 101], &first, None);
+            let mut onto = played.begin_onto(&first, enc, slot)?;
+            let then = inputs(&[3], &[200], &second, None);
+            let bucket = played.bucket_for(&then)?;
+            // SAFETY: `onto` holds this pool's worker.
+            unsafe { played.encode_onto(&mut onto, bucket, &then, enc) }
+        };
+        let step = |deferral: Deferral| {
+            let mut deferral = deferral.recycle();
+            deferral.selections.table(
+                |words| words.copy_from_slice(&[60, 61, 70, 71, 80, 81]),
+                crate::select_rows::Pick {
+                    stride: 2,
+                    len: 2,
+                    selector: crate::select_rows::DeviceSpan::word(&picked, 0),
+                    variants: 3,
+                    to: crate::select_rows::SelectInto::Input(DeviceInputInto::InputIds),
+                    at: size_of::<u32>(),
+                },
+            );
+            {
+                let target = inputs(&[5, 0, 0, 0], &[0, 1, 2, 3], &sampled, Some(&deferral));
+                (pool.forward_with_tail(&target, |_, _| (), Some(play))).expect("steps");
+            }
+            (deferral.take_in_flight())
+                .expect("a deferred forward is committed")
+                .wait()
+                .expect("runs");
+            deferral
+        };
+        // A step on every slot, and one more.
+        let mut deferral = Deferral::default();
+        for _ in 0..=RING_SLOTS {
+            deferral = step(deferral);
+        }
+        let mut steps = Vec::with_capacity(2 * RING_SLOTS);
+        for _ in 0..2 * RING_SLOTS {
+            let (recycled, n) = crate::alloc_count::allocations(|| step(deferral));
+            deferral = recycled;
+            steps.push(n);
+        }
+        assert!(steps.iter().all(|&n| n == 0), "per step: {steps:?}");
     }
 
     /// A forward's input writes are made on the device, not the host: the staged ones, re-padding

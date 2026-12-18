@@ -109,6 +109,8 @@ half = { workspace = true }
 safetensors = { workspace = true }
 # `RequestId::named`: the tests name their requests.
 scratchy-core-common = { workspace = true, features = ["test-support"] }
+# The counting allocator the pool's allocation locks run on (`alloc_count`).
+scratchy-alloc-count = { workspace = true }
 
 # build.rs uses only `xcrun` via std::process::Command — no crate
 # dependencies needed.

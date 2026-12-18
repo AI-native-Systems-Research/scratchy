@@ -51,6 +51,11 @@ scratchy-target-metal-worker = { workspace = true, optional = true }
 spnl-core = { workspace = true, optional = true, features = ["rag"] }
 
 [dev-dependencies]
+# tests/e_steady_step_allocs.rs: the counting allocator its stepping thread runs on, the engine
+# step it drives on that thread, and the golden its per-workload counts are pinned in.
+scratchy-alloc-count = { workspace = true }
+scratchy-serving-engine = { workspace = true }
+scratchy-golden-hash = { path = "../../../../crates/testing/golden-hash" }
 tokio = { workspace = true, features = ["test-util", "macros"] }
 safetensors = { workspace = true }
 tempfile = { workspace = true }
