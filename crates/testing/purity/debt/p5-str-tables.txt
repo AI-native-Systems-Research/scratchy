@@ -27,7 +27,6 @@
 1	backends/spyre/crates/triton/triton-ktir/src/consumer.rs	THEIR_PRODUCER_EMITS_BUT_WALKER_LACKS
 1	backends/spyre/crates/triton/triton-ktir/src/consumer.rs	WALKED_OPS
 1	backends/spyre/crates/triton/triton-ktir/src/from_ttir.rs	ATTR_KEYS
-1	backends/spyre/crates/triton/triton-ktir/src/from_ttir.rs	OP_SET
 1	backends/spyre/crates/triton/triton-ktir/src/passes/dot_to_linalg.rs	TRANSPOSED_B_MAPS
 1	crates/cli/scr/src/commands/completions.rs	MODEL_ARG_IDS
 1	crates/cli/scr/src/commands/completions.rs	SOURCE_OVERRIDES

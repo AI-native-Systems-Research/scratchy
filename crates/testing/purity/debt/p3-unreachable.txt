@@ -24,7 +24,6 @@
 1	backends/spyre/crates/triton/triton-frontend/src/codegen.rs	CodeGen::visit_for
 1	backends/spyre/crates/triton/triton-frontend/src/opt.rs	op_at_path
 1	backends/spyre/crates/triton/triton-frontend/src/opt.rs	op_at_path_mut
-1	backends/spyre/crates/triton/triton-frontend/src/semantic.rs	Semantic::descriptor_store
 1	backends/spyre/crates/triton/triton-ktir/src/passes/decompose_dense_constants.rs	run
 1	backends/spyre/crates/triton/triton-ktir/src/passes/uniform_grid_corners.rs	uniform_corners
 1	crates/compiler/frontend/src/dim.rs	dim_cmp
@@ -37,6 +36,7 @@
 1	crates/compiler/subtile/src/subtile_tape.rs	reroll_replay_outside_remap
 1	crates/compiler/subtile/src/subtile_tape.rs	reroll_subtile_tape
 1	crates/compiler/subtile/src/tensor_parallel.rs	SplitGranule::of
+1	crates/compiler/ttir/src/semantic.rs	Semantic::descriptor_store
 1	crates/core/tp-world/src/lib.rs	PerRank::into_first
 1	crates/layers/src/weights.rs	GpuWeights::cast_cpu
 1	crates/layers/src/weights.rs	GpuWeights::pad_axis_to_mult8

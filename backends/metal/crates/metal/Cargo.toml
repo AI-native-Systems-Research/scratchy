@@ -28,6 +28,7 @@ scratchy-state-decoder-gdn = { workspace = true }
 # `src/from_tape.rs`. Target-specific lowering lives in the TARGET crate, which is why
 # this edge exists rather than a `metal_*` module inside the compiler.
 scratchy-subtile = { workspace = true }
+scratchy-ttir = { workspace = true }
 # The cfg-free contracts the relocated `forward_ctx` / `vision_arch` modules
 # name: `EmbedPatch` / `PixelInput` / `MultimodalForward` (the last gated on the
 # compiler's `metal` feature). Acyclic — the compiler no longer depends on this

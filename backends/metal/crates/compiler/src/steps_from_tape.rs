@@ -29,10 +29,14 @@ use scratchy_subtile::tape_colouring::{Colour, ColourCount, Residency, TapeColou
 use scratchy_subtile::tape_folding::{
     FusedShape, Fusion, ROW_PROGRAM_STEPS, StepOperand, StepRole, TapeFolds,
 };
+use scratchy_subtile::tape_steps::OperandIx;
+use scratchy_subtile::ttir_region::{
+    ParamRole, RegionGap, RowSource, of_row_program, region_kernel,
+};
 use scratchy_target_metal::from_tape::{StepInput, TapeItem};
 use scratchy_target_metal::op_abi::{
-    GuardRun, METAL_ELIDABLE, MetalFusion, MoeWrite, metal_colour_rule, metal_guard_gates,
-    moe_write, rope_append_weight_site,
+    GuardRun, METAL_ELIDABLE, METAL_FUSIONS, MetalFusion, MoeWrite, ROW_REGION_TYPES, RowRules,
+    metal_colour_rule, metal_guard_gates, moe_write, rope_append_weight_site,
 };
 use scratchy_target_metal::steel_paged::SteelPagedHead;
 use scratchy_target_metal::tape::codes::{Codes, CodesFormat};
@@ -43,6 +47,7 @@ use scratchy_target_metal::tape::step::{
     MetalStep, MoeRegion, MoeRows, MoeStep, PackedBits as Bits, PackedGroupSize as Gs,
     RowsPerToken as Rows, StepRow, UnaryAct as Act,
 };
+use scratchy_ttir::op::TtOp;
 
 use crate::canonical::MetalStepFacts;
 
@@ -153,6 +158,14 @@ pub enum Refused {
         cols: u32,
         heads: u32,
     },
+    /// A row program region whose TTIR the row-program builder could not spell.
+    RegionTtir(scratchy_ttir::Error),
+    /// An op of a row program's region no row of `ROW_ABI` lowers (`None`: one TTIR's vocabulary
+    /// has no spelling for).
+    NoRowWord(Option<TtOp>),
+    /// An op reading a row word's f32 result, which the word already rounded to T: only
+    /// `arith.truncf` may read one.
+    RoundedRead(TtOp),
 }
 
 impl std::fmt::Display for StepRefusal {
@@ -1506,7 +1519,7 @@ impl Recording<'_> {
                 let kept = self.kept(i)?;
                 kept.ok_or_else(|| self.no(i, Refused::FusionShape))
             }
-            (F::RowProgram, Sh::RowProgram { steps }) => self.row_program(i, &steps),
+            (F::RowProgram, Sh::RowProgram { steps }) => self.row_region(i, &steps),
             // The attention's own record, running its writer's — the writer's last fold's.
             (F::RopedAttention, Sh::RopedAttention { writer }) => {
                 let w = self.op_at(i, writer)?;
@@ -1748,126 +1761,54 @@ impl Recording<'_> {
         Ok((Some(program), site))
     }
 
-    /// A row program over its `steps` (tape order, the driver `i` last): each external row loaded
-    /// once, a register per step, and a store of every step read outside the program — the driver,
-    /// and the members the fold made its epilogues.
-    fn row_program(
+    /// The row program over `steps` (tape order, the driver `i` last): its region, formed and
+    /// spelled as TTIR by the shared compiler, its words read off that TTIR by `ROW_ABI`, its
+    /// parameters bound to the slots and weights the region names.
+    fn row_region(
         &self,
         i: usize,
         steps: &[Option<SlotId>; ROW_PROGRAM_STEPS],
     ) -> Result<Emission, StepRefusal> {
-        use st::RowInstr as R;
-        let members = steps.iter().flatten().map(|s| self.op_at(i, *s));
-        let members = members.collect::<Result<Vec<usize>, _>>()?;
-        let no = || self.no(i, Refused::FusionShape);
-        let width = W(self.graph.shape(self.graph.op_output[i]).cols.len());
-        let mut prog = st::RowProgram {
-            instrs: [None; st::ROW_PROGRAM_INSTRS],
-            inputs: [None; 4],
-            outputs: [None; 3],
-            gains: [None; 8],
-            scalars: [None; 2],
-            width,
+        let no = |why| self.no(i, why);
+        let rows = METAL_FUSIONS.rows.ok_or_else(|| no(Refused::FusionShape))?;
+        let shape = self.graph.shape(self.graph.op_output[i]);
+        let mut binder = RowBinder {
+            rec: self,
+            i,
+            prog: st::RowProgram {
+                instrs: [None; st::ROW_PROGRAM_INSTRS],
+                inputs: [None; 4],
+                outputs: [None; 3],
+                gains: [None; 8],
+                scalars: [None; 2],
+                width: W(shape.cols.len()),
+            },
+            sites: Vec::new(),
         };
-        let mut instrs: Vec<R> = Vec::new();
-        let mut reg_of: HashMap<usize, u8> = HashMap::new();
-        let mut loaded: Vec<(Slot, u8)> = Vec::new();
-        let (mut next, mut sites) = (0u8, Vec::new());
-        let (mut gains, mut scalars) = (0usize, 0usize);
-        for &m in &members {
-            // Operand `k` of `m` in a register: a member's, else its row loaded once.
-            let mut operand =
-                |k: u8, instrs: &mut Vec<R>, next: &mut u8| -> Result<u8, StepRefusal> {
-                    if let InputRef::Op(a) = self.arg(m, k)?
-                        && let Some(&r) = reg_of.get(&a)
-                    {
-                        return Ok(r);
-                    }
-                    let slot = self.read(m, k)?;
-                    if let Some(&(_, r)) = loaded.iter().find(|(s, _)| *s == slot) {
-                        return Ok(r);
-                    }
-                    let input = u8::try_from(loaded.len()).map_err(|_| no())?;
-                    *prog.inputs.get_mut(usize::from(input)).ok_or_else(no)? = Some(slot);
-                    instrs.push(R::Load { dst: *next, input });
-                    loaded.push((slot, *next));
-                    *next += 1;
-                    Ok(*next - 1)
-                };
-            let a = operand(0, &mut instrs, &mut next)?;
-            let add = matches!(self.op(m), SubOp::Elementwise(EwKind::Add));
-            let b = if add {
-                operand(1, &mut instrs, &mut next)?
-            } else {
-                a
-            };
-            let dst = next;
-            let instr = match *self.op(m) {
-                SubOp::Elementwise(EwKind::Add) => R::Add { dst, a, b },
-                SubOp::RmsNorm { eps, gain } => {
-                    let e = self.weight_of(m)?;
-                    *prog.gains.get_mut(gains).ok_or_else(no)? = Some(self.layer(e));
-                    sites.extend(self.site(m, WeightKind::RmsNorm, e)?);
-                    gains += 1;
-                    R::Norm {
-                        dst,
-                        a,
-                        gain: (gains - 1) as u8,
-                        eps: st::Eps(eps),
-                        offset: offset(gain),
-                    }
-                }
-                SubOp::ScalarWeightMul => {
-                    let e = self.weight_of(m)?;
-                    *prog.scalars.get_mut(scalars).ok_or_else(no)? = Some(self.layer(e));
-                    sites.extend(self.site(m, WeightKind::RmsNorm, e)?);
-                    scalars += 1;
-                    R::ScaleWeight {
-                        dst,
-                        a,
-                        scalar: (scalars - 1) as u8,
-                    }
-                }
-                SubOp::ScalarMul { scale } => R::Scale {
-                    dst,
-                    a,
-                    scale: st::Scale(scale),
-                },
-                _ => return Err(no()),
-            };
-            instrs.push(instr);
-            reg_of.insert(m, dst);
-            next += 1;
-        }
-        let mut writes = Vec::new();
-        for &m in &members {
-            let written = m == i
-                || matches!(
-                    self.folds.role(self.steps.slot[m]),
-                    StepRole::Epilogue { .. }
-                );
-            if !written {
-                continue;
+        let driver = self.steps.slot[i];
+        let region = of_row_program(&mut binder, &rows, self.folds, steps, driver, shape)?;
+        let kernel = region_kernel(&region, RowRules, ROW_REGION_TYPES);
+        let kernel = kernel.map_err(|e| no(Refused::RegionTtir(e)))?;
+        let words = crate::ttir_rows::words(&kernel).map_err(no)?;
+        let RowBinder {
+            mut prog, sites, ..
+        } = binder;
+        let writes: Vec<Slot> = region.outputs().collect();
+        let bound = [
+            (&mut prog.inputs[..], region.inputs()),
+            (&mut prog.outputs[..], &writes[..]),
+        ];
+        for (held, slots) in bound {
+            for (k, slot) in slots.iter().enumerate() {
+                *held.get_mut(k).ok_or_else(|| no(Refused::FusionShape))? = Some(*slot);
             }
-            let output = u8::try_from(writes.len()).map_err(|_| no())?;
-            let slot = self.colour(m)?;
-            *prog.outputs.get_mut(usize::from(output)).ok_or_else(no)? = Some(slot);
-            instrs.push(R::Store {
-                output,
-                a: reg_of[&m],
-            });
-            writes.push(slot);
         }
-        if instrs.len() > st::ROW_PROGRAM_INSTRS || usize::from(next) > st::ROW_PROGRAM_REGISTERS {
-            return Err(no());
+        for (k, w) in words.into_iter().enumerate() {
+            prog.instrs[k] = Some(w);
         }
-        for (k, instr) in instrs.into_iter().enumerate() {
-            prog.instrs[k] = Some(instr);
-        }
-        let reads: Vec<Slot> = loaded.iter().map(|(s, _)| *s).collect();
         Ok(em(
             MetalStep::RowProgram(Box::new(prog)),
-            &reads,
+            region.inputs(),
             &writes,
             sites,
         ))
@@ -2800,6 +2741,67 @@ impl Recording<'_> {
 /// The constant a `(1 + w)` gain adds to the stored weight.
 fn offset(gain: GainConvention) -> st::GainOffset {
     st::GainOffset(gain.offset())
+}
+
+/// A row program's region as Metal records it: each read and write through the recording (which
+/// names its slot), each weight's layer into the program's gains or scalars, and its site.
+struct RowBinder<'r, 'a> {
+    rec: &'r Recording<'a>,
+    /// The driver.
+    i: usize,
+    prog: st::RowProgram,
+    sites: Vec<WeightSlot>,
+}
+
+impl RowBinder<'_, '_> {
+    fn member(&self, s: SlotId) -> Result<usize, StepRefusal> {
+        self.rec.op_at(self.i, s)
+    }
+}
+
+impl RowSource for RowBinder<'_, '_> {
+    type Key = Slot;
+    type Weight = LayerId;
+    type Error = StepRefusal;
+
+    fn op(&self, s: SlotId) -> Result<&SubOp, StepRefusal> {
+        Ok(self.rec.op(self.member(s)?))
+    }
+
+    fn producer(&self, s: SlotId, k: OperandIx) -> Result<Option<SlotId>, StepRefusal> {
+        Ok(match self.rec.arg(self.member(s)?, k.0)? {
+            InputRef::Op(a) => Some(self.rec.steps.slot[a]),
+            InputRef::Ext(_) => None,
+        })
+    }
+
+    fn read(&mut self, s: SlotId, k: OperandIx) -> Result<Slot, StepRefusal> {
+        self.rec.read(self.member(s)?, k.0)
+    }
+
+    fn weight(&mut self, s: SlotId, role: ParamRole) -> Result<LayerId, StepRefusal> {
+        let m = self.member(s)?;
+        let e = self.rec.weight_of(m)?;
+        let held = match role {
+            ParamRole::Gain => &mut self.prog.gains[..],
+            _ => &mut self.prog.scalars[..],
+        };
+        let at = held.iter().flatten().count();
+        let layer = self.rec.layer(e);
+        *held
+            .get_mut(at)
+            .ok_or_else(|| self.rec.no(self.i, Refused::FusionShape))? = Some(layer);
+        self.sites.extend(self.rec.site(m, WeightKind::RmsNorm, e)?);
+        Ok(layer)
+    }
+
+    fn write(&mut self, s: SlotId) -> Result<Slot, StepRefusal> {
+        self.rec.colour(self.member(s)?)
+    }
+
+    fn refuse(&self, _: RegionGap) -> StepRefusal {
+        self.rec.no(self.i, Refused::FusionShape)
+    }
 }
 
 /// The MLX qmv batch limit for an affine-quantized matmul, from the target's table — fixed at M4

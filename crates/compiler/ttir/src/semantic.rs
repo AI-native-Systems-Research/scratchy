@@ -1,7 +1,7 @@
 //! A port of `python/triton/language/semantic.py`: the type rules and the op emission.
 //!
 //! Every rule here is sourced to a DEFINITION in that file, cited by line, and the port is
-//! faithful except where [`crate::target`] says otherwise. Two habits this file keeps
+//! faithful except where the caller's [`Rules`] say otherwise. Two habits this file keeps
 //! deliberately, because both were needed to match the oracle:
 //!
 //!   * **Dead ops are emitted where Triton emits them.** `binary_op_type_checking_impl`
@@ -12,12 +12,11 @@
 //!     six ops BEFORE the multiply it is checking, because
 //!     `binary_op_sanitize_overflow_impl` runs before `create_mul`.
 
-use crate::target::Target;
-use crate::ttir::{
+use crate::{
     Attr, Block, F64Bits, FloatKind, Loc, Module, Op, Region, Shape, Signedness, Type, ValueId,
     ValueInfo,
 };
-use crate::{Error, Result};
+use crate::{Error, Result, Rules};
 
 /// A language-level value: either an IR value or a compile-time constant.
 ///
@@ -29,9 +28,9 @@ pub enum Val {
     Ir(ValueId),
     Int(i128),
     /// An integer computed from the kernel's `tl.constexpr` parameters: its number, and the
-    /// arithmetic it was computed by ([`Ext`](crate::ttir::Ext)). Every reading of it but a shape's
+    /// arithmetic it was computed by ([`Ext`](crate::Ext)). Every reading of it but a shape's
     /// is its number's: an [`Val::Int`] of the same value.
-    Ext(crate::ttir::Ext),
+    Ext(crate::Ext),
     Float(f64),
     Bool(bool),
     Str(String),
@@ -149,10 +148,10 @@ impl Val {
 
     /// The integer as an extent: an [`Val::Ext`] as itself, an [`Val::Int`] (or a bool) as the
     /// literal it is.
-    pub fn as_ext(&self) -> Option<crate::ttir::Ext> {
+    pub fn as_ext(&self) -> Option<crate::Ext> {
         match self {
             Val::Ext(e) => Some(e.clone()),
-            other => other.as_int().map(|n| crate::ttir::Ext::lit(n as i64)),
+            other => other.as_int().map(|n| crate::Ext::lit(n as i64)),
         }
     }
 
@@ -202,12 +201,12 @@ impl Frame {
     }
 }
 
-/// The IR builder plus the semantic rules.
-pub struct Semantic {
+/// The IR builder plus the semantic rules, under the policies `R` the caller's target decides.
+pub struct Semantic<R: Rules> {
     pub module: Module,
-    pub target: Target,
+    pub target: R,
     /// The file every `Loc::File` refers to. The goldens embed an absolute path from the
-    /// machine that generated them, which is why `crate::diff` does not compare it.
+    /// machine that generated them, which is why a golden diff does not compare it.
     pub file: std::rc::Rc<str>,
     frames: Vec<Frame>,
     /// The location new ops get, set from the AST node being visited.
@@ -216,8 +215,8 @@ pub struct Semantic {
     pub name_prefix: Option<String>,
 }
 
-impl Semantic {
-    pub fn new(file: &str, target: Target) -> Semantic {
+impl<R: Rules> Semantic<R> {
+    pub fn new(file: &str, target: R) -> Semantic<R> {
         Semantic {
             module: Module::default(),
             target,
@@ -284,7 +283,7 @@ impl Semantic {
     }
 
     /// Set an op's location AND its results' locations together, keeping the invariant that
-    /// a result's location is its op's (see [`crate::ttir::Op`]). `nest` selects
+    /// a result's location is its op's (see [`crate::Op`]). `nest` selects
     /// `_maybe_set_loc_to_name`'s wrapping behaviour over plain replacement.
     pub fn name_op_results(&mut self, block: usize, op_index: usize, name: &str, nest: bool) {
         let f = self.frames.last_mut().expect("no frame");
@@ -591,11 +590,10 @@ impl Semantic {
     /// # THE ONE DELIBERATE DIVERGENCE, gated on the target.
     ///
     /// Rules 0, 3 and 4 promote `/` and `%` on f16/bf16 to f32. Triton's stated reason is
-    /// that they "do not exist natively in PTX for fp16" -- a PTX fact, FALSE on this
-    /// device, where divide is the templated `REALDIV`. When
-    /// `target.div_promotes_narrow_floats` is false the promotion does not happen and the
-    /// narrow type is kept. See [`crate::target::Target::div_promotes_narrow_floats`] for
-    /// the full measurement.
+    /// that they "do not exist natively in PTX for fp16" -- a PTX fact, which a target whose
+    /// divide is native denies. When [`Rules::div_promotes_narrow_floats`] is false the
+    /// promotion does not happen and the narrow type is kept; the target's answer carries the
+    /// measurement.
     pub fn computation_type(
         &self,
         a: &Type,
@@ -607,7 +605,7 @@ impl Semantic {
         // The narrow-float promotion, applied only where the target says it should be.
         let narrow_div = |t: &Type| -> bool {
             div_or_mod
-                && self.target.div_promotes_narrow_floats
+                && self.target.div_promotes_narrow_floats()
                 && matches!(
                     t.scalar(),
                     Type::Float(FloatKind::F16) | Type::Float(FloatKind::BF16)
@@ -639,7 +637,7 @@ impl Semantic {
         let a16 = matches!(asc, Type::Float(FloatKind::F16));
         let b16 = matches!(bsc, Type::Float(FloatKind::F16));
         if a16 || b16 {
-            if div_or_mod && self.target.div_promotes_narrow_floats {
+            if div_or_mod && self.target.div_promotes_narrow_floats() {
                 return Ok(Type::f32());
             }
             return Ok(Type::f16());
@@ -648,7 +646,7 @@ impl Semantic {
         let abf = matches!(asc, Type::Float(FloatKind::BF16));
         let bbf = matches!(bsc, Type::Float(FloatKind::BF16));
         if abf && bbf {
-            if div_or_mod && self.target.div_promotes_narrow_floats {
+            if div_or_mod && self.target.div_promotes_narrow_floats() {
                 return Ok(Type::f32());
             }
             return Ok(Type::Float(FloatKind::BF16));
@@ -1038,7 +1036,7 @@ impl Semantic {
     /// (`semantic.py:1810` returns early), so the `andi` is dead -- which is exactly what
     /// the oracle shows.
     fn sanitize_overflow(&mut self, l: ValueId, r: ValueId, kind: OverflowOp) -> Result<()> {
-        if !self.target.sanitize_overflow {
+        if !self.target.sanitize_overflow() {
             return Ok(());
         }
         let lt = self.ty(l);
@@ -1770,8 +1768,8 @@ impl Semantic {
     /// ALSO admits `[batch, M, K] x [batch, K, N] -> [batch, M, N]`, both operands rank-3
     /// over one SHARED leading batch dim -- the batched paged-decode kernel's form, where the
     /// KV heads and the GQA group ride the dot's batch and M axes rather than becoming new
-    /// descriptors (torch-spyre's `batched_decode_head_major` rides the same axes as bmm batch
-    /// dims, and the vendor's matmul descriptor carries batch dims). The emitted op is the
+    /// descriptors (a vendor's batched decode rides the same axes as bmm batch dims, and its
+    /// matmul descriptor carries batch dims). The emitted op is the
     /// SAME `tt.dot` with rank-3 operand and result types -- the rank rides the types, so the
     /// rank-2 emission is byte-identical to upstream's -- and `dot_to_linalg` discriminates on
     /// the rank to lower the batched form as `linalg.batch_matmul`. A mixed-rank pair (2x3,
@@ -2252,8 +2250,8 @@ impl Indirect {
 /// The rows an indirect access moves: `count` (the index vector's length) of `cols` elements
 /// of `elem` (the descriptor block's width and element type).
 struct IndirectRows {
-    count: crate::ttir::Ext,
-    cols: crate::ttir::Ext,
+    count: crate::Ext,
+    cols: crate::Ext,
     elem: Type,
 }
 

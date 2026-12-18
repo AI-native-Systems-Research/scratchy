@@ -208,7 +208,7 @@ impl Scope {
 const STANDARD_PY: &str = "triton/language/standard.py";
 
 struct CodeGen<'a> {
-    sem: Semantic,
+    sem: Semantic<Target>,
     py: &'a PyModule,
     spec: &'a KernelSpec,
     scope: Scope,
@@ -824,7 +824,7 @@ impl<'a> CodeGen<'a> {
             b.args = block_args;
         }
         // `iv_placeholder.replace_all_uses_with(iv)`, now that the body is built.
-        Semantic::replace_uses(&mut blocks, _placeholder, iv);
+        Semantic::<Target>::replace_uses(&mut blocks, _placeholder, iv);
 
         // Restore the enclosing scope before binding the results.
         self.scope = liveins;

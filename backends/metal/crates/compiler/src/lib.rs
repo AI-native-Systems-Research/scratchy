@@ -28,5 +28,7 @@ pub mod static_tape;
 pub mod steps_from_tape;
 /// The shared tape metal lowers from, re-rolled.
 pub mod tape_program;
+/// A row program's words, read off its region's TTIR.
+mod ttir_rows;
 
 pub use emitter::Metal;

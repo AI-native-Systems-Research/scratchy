@@ -32,6 +32,9 @@ use scratchy_subtile::tape_folding::{
     CountedOperands, FoldPattern, FusionTable, GatedKernel, NormReader, RoutedBands, RowFold,
 };
 use scratchy_subtile::tape_steps::OperandIx;
+use scratchy_subtile::ttir_region::{LibFn, ParamRole, RegionTypes};
+use scratchy_ttir::FloatKind;
+use scratchy_ttir::op::TtOp;
 
 // ── The KV writer's weight site ─────────────────────────────────────
 //
@@ -758,4 +761,198 @@ pub const METAL_FUSIONS_NARROW: FusionTable<MetalFusion> = FusionTable {
     counted: METAL_FUSIONS.counted,
     sweeps: &[SWEEP_ELEMENTWISE, SWEEP_EXPERTS, SWEEP_AFTER_ROPE_NARROW],
     rows: METAL_FUSIONS.rows,
+};
+
+// ── Row programs from TTIR ──────────────────────────────────────────
+//
+// A row program's region is spelled once, as TTIR, by the shared compiler
+// (`scratchy_subtile::ttir_region`). Metal reads it op by op: each op is one
+// row of `ROW_ABI`, keyed by the op, the library function it calls, and the
+// modes of its operands. An op no row lowers is refused at expansion.
+
+/// Where a value of a region lives in a row program (`row_program.metal`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RowMode {
+    /// A pointer parameter of the region.
+    Ptr(ParamRole),
+    /// A tensor descriptor over a pointer parameter.
+    Desc(ParamRole),
+    /// A constant (a row offset, a shape, a stride, an epsilon, a scale): its value rides the
+    /// words that read it.
+    Imm,
+    /// A register: a row of T.
+    Reg,
+    /// A register read widened to f32 (`arith.extf`), exactly.
+    Widened,
+    /// A word's f32 result, which the word already rounded to T as it wrote its register (op 4,
+    /// `T(float(a) · F)`): only `arith.truncf` may read it, as the register it is.
+    Rounded,
+    /// A norm's gain row, read in place by the norm.
+    Gain,
+    /// A scalar weight, read in place by the word that scales by it.
+    Scalar,
+}
+
+/// `row_program.metal`'s opcodes, each one word (`From<&RowProgram>` encodes them).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RowOpcode {
+    Load,
+    Add,
+    Norm,
+    ScaleWeight,
+    Scale,
+    Store,
+}
+
+/// What a row program does with an op.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RowAct {
+    /// Emits the word; its result (when the row has one) is the next register.
+    Word(RowOpcode),
+    /// Emits nothing: its result is operand 0's, read in the row's result mode.
+    Carry,
+    /// Emits nothing: its result is the op's constant.
+    Imm,
+    /// The program's end.
+    End,
+}
+
+/// One row of [`ROW_ABI`]: the op, the library function it calls, its operands' modes, what the
+/// program does with it, and the mode of its result.
+#[derive(Clone, Copy, Debug)]
+pub struct RowAbi {
+    pub op: TtOp,
+    pub callee: Option<LibFn>,
+    pub operands: &'static [RowMode],
+    pub act: RowAct,
+    pub result: Option<RowMode>,
+}
+
+const fn row(
+    op: TtOp,
+    operands: &'static [RowMode],
+    act: RowAct,
+    result: Option<RowMode>,
+) -> RowAbi {
+    RowAbi {
+        op,
+        callee: None,
+        operands,
+        act,
+        result,
+    }
+}
+
+/// Every op a row program lowers.
+pub const ROW_ABI: &[RowAbi] = {
+    use RowMode::{Desc, Gain, Imm, Ptr, Reg, Rounded, Scalar, Widened};
+    &[
+        row(TtOp::GetProgramId, &[], RowAct::Imm, Some(Imm)),
+        row(TtOp::Constant, &[], RowAct::Imm, Some(Imm)),
+        row(
+            TtOp::MakeTensorDescriptor,
+            &[Ptr(ParamRole::Input), Imm, Imm, Imm, Imm],
+            RowAct::Carry,
+            Some(Desc(ParamRole::Input)),
+        ),
+        row(
+            TtOp::MakeTensorDescriptor,
+            &[Ptr(ParamRole::Output), Imm, Imm, Imm, Imm],
+            RowAct::Carry,
+            Some(Desc(ParamRole::Output)),
+        ),
+        row(
+            TtOp::MakeTensorDescriptor,
+            &[Ptr(ParamRole::Gain), Imm, Imm],
+            RowAct::Carry,
+            Some(Desc(ParamRole::Gain)),
+        ),
+        // op 0
+        row(
+            TtOp::DescriptorLoad,
+            &[Desc(ParamRole::Input), Imm, Imm],
+            RowAct::Word(RowOpcode::Load),
+            Some(Reg),
+        ),
+        row(
+            TtOp::DescriptorLoad,
+            &[Desc(ParamRole::Gain), Imm],
+            RowAct::Carry,
+            Some(Gain),
+        ),
+        row(
+            TtOp::Load,
+            &[Ptr(ParamRole::Scalar)],
+            RowAct::Carry,
+            Some(Scalar),
+        ),
+        row(TtOp::Splat, &[Scalar], RowAct::Carry, Some(Scalar)),
+        row(TtOp::Extf, &[Reg], RowAct::Carry, Some(Widened)),
+        row(TtOp::Truncf, &[Rounded], RowAct::Carry, Some(Reg)),
+        // op 1
+        row(
+            TtOp::Addf,
+            &[Reg, Reg],
+            RowAct::Word(RowOpcode::Add),
+            Some(Reg),
+        ),
+        // op 2
+        RowAbi {
+            op: TtOp::Call,
+            callee: Some(LibFn::RmsNorm),
+            operands: &[Reg, Gain, Imm, Imm],
+            act: RowAct::Word(RowOpcode::Norm),
+            result: Some(Reg),
+        },
+        // op 3
+        row(
+            TtOp::Mulf,
+            &[Reg, Scalar],
+            RowAct::Word(RowOpcode::ScaleWeight),
+            Some(Reg),
+        ),
+        // op 4
+        row(
+            TtOp::Mulf,
+            &[Widened, Imm],
+            RowAct::Word(RowOpcode::Scale),
+            Some(Rounded),
+        ),
+        // op 5
+        row(
+            TtOp::DescriptorStore,
+            &[Desc(ParamRole::Output), Imm, Imm, Reg],
+            RowAct::Word(RowOpcode::Store),
+            None,
+        ),
+        row(TtOp::Return, &[], RowAct::End, None),
+    ]
+};
+
+/// The front-end policies of the region builder, as row programs decide them.
+#[derive(Clone, Copy, Debug)]
+pub struct RowRules;
+
+impl scratchy_ttir::Rules for RowRules {
+    /// A row program never divides: no promotion to choose.
+    fn div_promotes_narrow_floats(self) -> bool {
+        false
+    }
+
+    /// A row program's integers are its constant offsets, shapes and strides: no arithmetic to
+    /// check.
+    fn sanitize_overflow(self) -> bool {
+        false
+    }
+}
+
+/// The element types Metal spells its row-program regions at. A row program's words do not
+/// depend on them: registers hold the activation type T, every word rounds to T as it writes,
+/// and lowering picks the kernel specialized at the model's activation and gain dtypes. f16
+/// stands for T, so the region is well typed and its f32 island (`arith.extf` ... `truncf`)
+/// is spelled.
+pub const ROW_REGION_TYPES: RegionTypes = RegionTypes {
+    act: FloatKind::F16,
+    gain: FloatKind::F16,
+    scalar: FloatKind::F16,
 };

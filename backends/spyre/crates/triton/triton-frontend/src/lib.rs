@@ -22,7 +22,7 @@
 //! ## THE SWAPPABLE BOUNDARY.
 //!
 //! The shared vocabulary between the two bridges is confined to ONE module: [`ttir`]
-//! (`src/ttir/mod.rs`). Whether the KTIR types downstream end up being scratchy's
+//! (the `scratchy-ttir` crate, re-exported). Whether the KTIR types downstream end up being scratchy's
 //! vendored `ktir-core` or ours is an open decision, so replacing this vocabulary must be
 //! a contained change. What depends on it:
 //!
@@ -59,44 +59,23 @@
 
 pub mod diff;
 pub mod mangle;
-pub mod ttir;
+
+/// The TTIR value: [`scratchy_ttir`], shared with every target that consumes the compiler's TTIR
+/// regions, and this front end's two text instruments beside it.
+pub mod ttir {
+    pub use scratchy_ttir::*;
+
+    pub mod parse;
+    pub mod print;
+}
 
 pub mod codegen;
 pub mod opt;
 pub mod py;
-pub mod semantic;
 pub mod target;
 
+/// Triton's TTIR builder, shared ([`scratchy_ttir::semantic`]): [`codegen`] drives it under
+/// [`target::Target`]'s rules.
+pub use scratchy_ttir::semantic;
+pub use scratchy_ttir::{Error, Result};
 pub use ttir::Module;
-
-/// A compile error: a message, and where in the Python source it came from.
-///
-/// Every refusal in this crate carries a line and column, because the whole point of the
-/// census gate is that an unsupported construct is named AT ITS SOURCE SITE rather than
-/// producing a partial lowering that fails later somewhere worse.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Error {
-    pub message: String,
-    pub line: u32,
-    pub col: u32,
-}
-
-impl Error {
-    pub fn new(message: impl Into<String>, line: u32, col: u32) -> Error {
-        Error {
-            message: message.into(),
-            line,
-            col,
-        }
-    }
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "at {}:{}: {}", self.line, self.col, self.message)
-    }
-}
-
-impl std::error::Error for Error {}
-
-pub type Result<T> = std::result::Result<T, Error>;

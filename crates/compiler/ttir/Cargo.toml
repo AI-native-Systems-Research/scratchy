@@ -1,0 +1,14 @@
+[package]
+name = "scratchy-ttir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "The in-memory Triton TTIR value and Triton's own builder of it, shared by every target that consumes the compiler's TTIR regions"
+
+[lib]
+
+# No dependencies: a Triton front end reaches this crate by path from its own workspace, and an
+# offline build (a card host has no crates.io) resolves it as it is.
+[dependencies]

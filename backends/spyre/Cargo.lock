@@ -1688,6 +1688,7 @@ dependencies = [
  "scratchy-ir",
  "scratchy-tensors",
  "scratchy-tp-world",
+ "scratchy-ttir",
  "serde_json",
 ]
 
@@ -1896,6 +1897,10 @@ dependencies = [
  "triton-ktir",
  "triton-ktir-superdsc",
 ]
+
+[[package]]
+name = "scratchy-ttir"
+version = "0.1.0"
 
 [[package]]
 name = "serde"
@@ -2304,6 +2309,7 @@ version = "0.1.0"
 dependencies = [
  "ktir-superdsc",
  "scratchy-triton-splice",
+ "scratchy-ttir",
  "triton-ktir",
 ]
 

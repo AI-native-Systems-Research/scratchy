@@ -47,6 +47,7 @@
 //! name from it and that is what makes a golden diff legible; the file, line and column do
 //! not survive, and nothing downstream of here has ever had them.
 
+use triton_frontend::ttir::op::TtOp;
 use triton_frontend::ttir::{self, FloatKind, Signedness, ValueId};
 
 use crate::ir::{self, Attr, AttrKey, DType, FloatBits, IrType, Module, Op, OpKind, Region, Ssa};
@@ -71,29 +72,29 @@ const PASS: &str = "from-ttir";
 /// side and this side agree. The three router-index spellings ride the same rule with the
 /// same justification: `to_ktir_emit`'s Other arm names their `KOpKind`, and the compare's
 /// `predicate` is an attribute carried verbatim, so no consumer is left keying on a guess.
-pub const OP_SET: &[&str] = &[
+pub const OP_SET: &[TtOp] = &[
     // structure
-    "tt.func",
-    "tt.return",
-    "scf.for",
-    "scf.yield",
+    TtOp::Func,
+    TtOp::Return,
+    TtOp::For,
+    TtOp::Yield,
     // arith
-    "arith.constant",
-    "arith.addf",
-    "arith.addi",
-    "arith.subf",
-    "arith.mulf",
-    "arith.muli",
-    "arith.divf",
-    "arith.divsi",
-    "arith.remsi",
-    "arith.maxnumf",
+    TtOp::Constant,
+    TtOp::Addf,
+    TtOp::Addi,
+    TtOp::Subf,
+    TtOp::Mulf,
+    TtOp::Muli,
+    TtOp::Divf,
+    TtOp::Divsi,
+    TtOp::Remsi,
+    TtOp::Maxnumf,
     // The MoE kernel's fp8 clamps (`moe.py`): `tl.minimum` beside `tl.maximum`. `ArithMinnumf`
     // is modelled one to one, as `ArithMaxnumf` is.
-    "arith.minnumf",
-    "arith.extf",
-    "arith.truncf",
-    "arith.negf",
+    TtOp::Minnumf,
+    TtOp::Extf,
+    TtOp::Truncf,
+    TtOp::Negf,
     // THE ROUTER-INDEX EXTENSION (Phase 2b): the MoE router rows spell a
     // 0/1 compare mask and slot selection, which have no compare-free form,
     // and their index arithmetic integerizes through fp<->int casts. The
@@ -106,11 +107,11 @@ pub const OP_SET: &[&str] = &[
     // so is `cmpf` (`ArithCmpf`, pure, so DCE takes a compare nothing reads);
     // `fptosi` still rides `Other`, with `to_ktir_emit`'s Other arm naming its
     // variant.
-    "arith.cmpf",
-    "arith.cmpi",
-    "arith.select",
-    "arith.sitofp",
-    "arith.fptosi", // Other, on purpose
+    TtOp::Cmpf,
+    TtOp::Cmpi,
+    TtOp::Select,
+    TtOp::Sitofp,
+    TtOp::Fptosi, // Other, on purpose
     // THE MASK-WIDENING CAST (the sampler's ladder extension): `(x == m).to(tl.float32)` --
     // a 0/1 compare mask widened to the float domain for the ramp multiply -- lowers to
     // `arith.uitofp` (i1 -> f32), a spelling no golden carries because the router rows
@@ -119,56 +120,56 @@ pub const OP_SET: &[&str] = &[
     // (`ktir-emulator:src/dialects/arith.rs:100`), and like `cmpf`/`fptosi` it rides
     // `Other`, with `to_ktir_emit`'s Other arm naming its `KOpKind`. The executed proof is
     // `triton-numeric:tests/argmax_first_max.rs`, whose kernel widens a live mask.
-    "arith.uitofp", // Other, on purpose
+    TtOp::Uitofp, // Other, on purpose
     // `tl.min` over an int32 index (`standard.py:228`'s `_elementwise_min` → `core.minimum`):
     // the paged decode kernel's first row of an ascending `kv_row_pool` run under Triton's gather
     // floor. Still rides `Other` (uitofp's neighbor); `to_ktir_emit`'s Other arm names `KOpKind::ArithMinsi`,
     // which the emulator serves.
-    "arith.minsi", // Other, on purpose
+    TtOp::Minsi, // Other, on purpose
     // math
-    "math.exp",
-    "math.exp2",
+    TtOp::Exp,
+    TtOp::Exp2,
     // `tl.log` (front-b-noise, auditor order 2026-10-26): the on-card Gumbel noise's
     // `g = -log(-log(u))`. The card's own `log` opFunc (arch_enums.cpp:423) is the target;
     // `math.log2` was in the set all along but log2(x)·ln2 is a DIFFERENT rounding than the
     // card's log, so the draw-for-draw reference would not match. Threaded like `math.exp`:
     // modelled in `OpKind` (`MathLog`), mapped in `to_ktir_emit` (`KOpKind::MathLog`, which
     // ktir-core has served all along), no attrs.
-    "math.log",
-    "math.rsqrt",
-    "math.tanh",
+    TtOp::Log,
+    TtOp::Rsqrt,
+    TtOp::Tanh,
     // `tl.abs` on a float (`moe.py`'s per-token `amax(|x|)`). A named variant, like
     // `rsqrt`/`tanh` beside it: a device-facts key (`DeviceOp::Abs`).
-    "math.absf",
+    TtOp::Absf,
     // `x.to(tl.float8e4nv)` and back (`semantic.py:840`): the fp8 weight widening and the
     // MoE kernel's activation codes. [`fp_to_fp_as_arith`] admits it AS `arith.extf` /
     // `arith.truncf` at the fp8 element type, so no `tt.fp_to_fp` exists past this adapter.
-    "tt.fp_to_fp",
+    TtOp::FpToFp,
     // triton
-    "tt.get_program_id",
+    TtOp::GetProgramId,
     // `tl.arange` -- the lane vector the router index kernels select with. Its
     // `start`/`end` ride `ATTR_KEYS` below as `AttrKey::Other` (the escape hatch
     // for a key with no variant), and `to_ktir`'s `convert_make_range` rewrites
     // the op into the `tensor.generate` index-grid group the emulator's
     // `generate` handler runs -- the branch's own `index_grid` shape.
-    "tt.make_range",
-    "tt.make_tensor_descriptor",
-    "tt.descriptor_load",
-    "tt.descriptor_store",
-    "tt.descriptor_gather",
+    TtOp::MakeRange,
+    TtOp::MakeTensorDescriptor,
+    TtOp::DescriptorLoad,
+    TtOp::DescriptorStore,
+    TtOp::DescriptorGather,
     // The gather's write twin -- `reshape_and_cache_head_major.py`'s KV cache store. `convert_ttir_to_ktdp`
     // lowers it to the gather's own indirect access tile plus a `ktdp.store`.
-    "tt.descriptor_scatter",
+    TtOp::DescriptorScatter,
     // The routed expert id of `expert_slab.ttir.mlir`: one SCALAR read through a pointer,
     // `tt.addptr %ids, %p : !tt.ptr<i32>, i32` then `tt.load %ptr : !tt.ptr<i32>` -- no
     // mask, no other, no attributes (the default `isVolatile` prints as nothing). Both
     // types map one to one (`IrType::Ptr`, `IrType::Scalar`). `convert_ttir_to_ktdp`
     // consumes the read as the INDIRECT offset of a slab load; a raw TILE load stays
     // refused by name there (`refuse_raw_tile_access`).
-    "tt.addptr",
-    "tt.load",
-    "tt.dot",
-    "tt.trans",
+    TtOp::Addptr,
+    TtOp::Load,
+    TtOp::Dot,
+    TtOp::Trans,
     // ⭐ THE FIRST ENTRY ADDED SINCE THE CENSUS, deliberately. `tl.reshape` is the front
     // end's own `semantic.rs::reshape` (numel-preserving flat reinterpretation, NO
     // attributes -- the destination extents ride the result type, which `ty` maps for any
@@ -177,17 +178,17 @@ pub const OP_SET: &[&str] = &[
     // paged-decode kernel reshapes gather results and arithmetic tiles, so the op crosses
     // this bridge as itself: one operand, one result, the result's type the destination.
     // `to_ktir`'s `convert_reshape` is what turns it into a scheduler-dialect op.
-    "tt.reshape",
-    "tt.reduce",
-    "tt.reduce.return",
-    "tt.expand_dims",
-    "tt.broadcast",
+    TtOp::Reshape,
+    TtOp::Reduce,
+    TtOp::ReduceReturn,
+    TtOp::ExpandDims,
+    TtOp::Broadcast,
     // A splat of a RUNTIME scalar argument (`tt.splat %scale : tensor<64xf16>`), which
     // `make_ttir` leaves standing exactly because the operand has no value to fold --
     // every CONSTANT splat is already a `dense<>` `arith.constant` by then, so this
     // spelling appears if and only if the splatted value is an argument. `to_ktir`'s
     // `convert_splat_of_argument` is the only consumer that may accept it.
-    "tt.splat",
+    TtOp::Splat,
 ];
 
 /// EVERY attribute key this adapter accepts. Same census, same reasoning.
@@ -379,7 +380,7 @@ fn fp_to_fp_as_arith(m: &ttir::Module, o: &ttir::Op) -> Result<Option<OpKind>> {
 }
 
 fn operation(m: &ttir::Module, o: &ttir::Op) -> Result<Op> {
-    if !OP_SET.contains(&o.name.as_str()) {
+    if !TtOp::of(o).is_some_and(|t| OP_SET.contains(&t)) {
         return Err(Refusal::new(
             PASS,
             format!(

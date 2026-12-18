@@ -63,6 +63,7 @@ scratchy-serving-scheduler = { path = "../../crates/serving/scheduler" }
 scratchy-serving-worker = { path = "../../crates/serving/worker" }
 scratchy-state-decoder-gdn = { path = "../../crates/state/decoder/gdn" }
 scratchy-subtile = { path = "../../crates/compiler/subtile" }
+scratchy-ttir = { path = "../../crates/compiler/ttir" }
 scratchy-target-metal-worker = { path = "crates/worker" }
 scratchy-tensors = { path = "../../crates/tensors" }
 scratchy-tls-provider = { path = "../../crates/core/tls-provider" }

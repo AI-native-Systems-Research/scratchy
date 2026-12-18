@@ -17,6 +17,7 @@ scratchy-forward-compiler-frontend = { workspace = true }
 # The facts the emission states (`KvCodec`, `LentWeight`).
 scratchy-forward-compiler = { workspace = true }
 scratchy-subtile = { workspace = true }
+scratchy-ttir = { workspace = true }
 scratchy-target-metal = { path = "../metal" }
 scratchy-ir = { workspace = true }
 # `typed::unsigned_path`: the bake states a GEMM's numbers as types. Already in the graph (through

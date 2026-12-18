@@ -2935,6 +2935,7 @@ dependencies = [
  "scratchy-ir",
  "scratchy-tensors",
  "scratchy-tp-world",
+ "scratchy-ttir",
  "serde_json",
 ]
 
@@ -2964,6 +2965,7 @@ dependencies = [
  "scratchy-state-decoder-gdn",
  "scratchy-subtile",
  "scratchy-tensors",
+ "scratchy-ttir",
  "scratchy-vision",
  "serde",
  "serde_json",
@@ -3001,6 +3003,7 @@ dependencies = [
  "scratchy-subtile",
  "scratchy-target-metal",
  "scratchy-tensors",
+ "scratchy-ttir",
  "serde",
  "syn 3.0.10",
 ]
@@ -3092,6 +3095,10 @@ dependencies = [
 
 [[package]]
 name = "scratchy-tp-world"
+version = "0.1.0"
+
+[[package]]
+name = "scratchy-ttir"
 version = "0.1.0"
 
 [[package]]

@@ -31,6 +31,7 @@ members = [
     "crates/compiler/macros",
     "crates/compiler/frontend",
     "crates/compiler/subtile",
+    "crates/compiler/ttir",
     "crates/compiler/const-tokens",
 ]
 # backends/spyre-hw is its own workspace by design (the card side, compiled
@@ -242,6 +243,7 @@ scratchy-state-decoder-gdn = { version = "0.1.0", path = "crates/state/decoder/g
 scratchy-ir = { version = "0.1.0", path = "crates/compiler/ir" }
 scratchy-forward-compiler-frontend = { version = "0.1.0", path = "crates/compiler/frontend" }
 scratchy-subtile = { version = "0.1.0", path = "crates/compiler/subtile" }
+scratchy-ttir = { version = "0.1.0", path = "crates/compiler/ttir" }
 scratchy-bench = { path = "crates/benches" }
 scratchy-cli = { path = "crates/cli/scr", default-features = false }
 

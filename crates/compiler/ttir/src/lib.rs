@@ -1,41 +1,76 @@
-//! # THE MODULE BOUNDARY: the in-memory TTIR value.
+//! # scratchy-ttir: the in-memory Triton TTIR value, and Triton's own builder of it.
 //!
-//! **This module is the interface between bridge one (Python -> TTIR) and bridge two
-//! (TTIR -> KTIR), and it is the ONLY module either side shares.** It is deliberately
-//! small and deliberately dumb: types, attributes, ops, regions, and a value arena.
-//! There is no builder logic here, no semantics, no Python, and no target policy.
+//! The shared compiler's pointwise regions are emitted as TTIR, and every target consumes that
+//! one value: a Triton front end lowers it further, and a target with no Triton path translates
+//! it op by op into its own program words. This crate holds the vocabulary both sides share, and
+//! nothing target-specific:
+//!
+//!   * the value: types, attributes, ops, regions and a value arena (this module, [`shape`]);
+//!   * [`semantic`], the port of Triton's `semantic.py` that CONSTRUCTS it with Triton's own
+//!     conventions (i32 shape and i64 stride operands, scalar-constant typing, descriptor
+//!     `described` derivations). The policies Triton bakes in for the device it was written for
+//!     are an input, [`Rules`], which the caller's target answers;
+//!   * [`op::TtOp`], the one table of TTIR op spellings.
 //!
 //! ## NOTHING IS SERIALIZED AND NOTHING IS PARSED.
 //!
-//! There is no text form of a program at any point in the compile path. `print.rs`
-//! renders this value to TTIR text and `parse.rs` reads TTIR text back, but BOTH ARE
-//! TEST INSTRUMENTS: `print` exists for the golden diff and for debugging, `parse` exists
-//! only to read the goldens the existing toolchain emits so they can be compared. No
-//! stage of the compiler calls either one. If you find yourself printing a module so
-//! another stage can parse it, that is the bug.
-//!
-//! ## WHY THE BOUNDARY IS ONE MODULE.
-//!
-//! The KTIR types downstream may become scratchy's vendored `ktir-core` rather than
-//! ours; that decision is open. Confining the shared vocabulary to this module means
-//! swapping it is a contained change. What depends on it:
-//!
-//!   * `crate::semantic` and `crate::codegen` CONSTRUCT it (through `Builder`, below).
-//!   * `crate::ttir::print` and `crate::ttir::parse` RENDER and READ it (tests only).
-//!   * bridge two CONSUMES it.
-//!
-//! Nothing else. In particular `crate::py` (the Python AST) never mentions a TTIR type,
-//! and this module never mentions a Python one.
+//! There is no text form of a program at any point in the compile path. A front end may render
+//! this value to TTIR text and read TTIR text back, but only as test instruments (a golden
+//! diff, debugging). If you find yourself printing a module so another stage can parse it,
+//! that is the bug.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::rc::Rc;
 
-pub mod parse;
-pub mod print;
+pub mod op;
+pub mod semantic;
 pub mod shape;
 
 pub use shape::{Derive, Ext, ParamIx, Shape};
+
+/// A compile error: a message, and where in the kernel source it came from.
+///
+/// Every refusal carries a line and column, so an unsupported construct is named AT ITS SOURCE
+/// SITE rather than producing a partial lowering that fails later somewhere worse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    pub message: String,
+    pub line: u32,
+    pub col: u32,
+}
+
+impl Error {
+    pub fn new(message: impl Into<String>, line: u32, col: u32) -> Error {
+        Error {
+            message: message.into(),
+            line,
+            col,
+        }
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "at {}:{}: {}", self.line, self.col, self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// The front-end policies a target decides: rules Triton's front end bakes in that are not
+/// semantic necessities but properties of the GPU it was written for. [`semantic::Semantic`]
+/// reads them; the caller's target answers them, with the measurement that decides each.
+pub trait Rules: Copy {
+    /// `/` and `%` on f16/bf16 operands promote to f32 (`computation_type_impl`,
+    /// `semantic.py:68`).
+    fn div_promotes_narrow_floats(self) -> bool;
+    /// Emit the integer-overflow check `binary_op_sanitize_overflow_impl` builds around every
+    /// `+`, `-` or `*` on integers narrower than 64 bits (`semantic.py:212`).
+    fn sanitize_overflow(self) -> bool;
+}
 
 // ===----------------------------------------------------------------------===//
 //                                    Types

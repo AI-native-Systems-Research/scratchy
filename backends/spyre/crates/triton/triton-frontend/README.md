@@ -233,7 +233,7 @@ back would be the bug this note exists to prevent.
 
 ### The swappable boundary
 
-The shared vocabulary between the two bridges is confined to **one module**: `src/ttir/mod.rs`
+The shared vocabulary between the two bridges is confined to **one crate**: `scratchy-ttir` (`crates/compiler/ttir`)
 (types, attributes, ops, regions, a value arena — no builder logic, no semantics, no Python,
 no target policy). Whether the KTIR types downstream become scratchy's vendored `ktir-core`
 or stay ours is an open decision, so replacing this vocabulary must be a contained change.

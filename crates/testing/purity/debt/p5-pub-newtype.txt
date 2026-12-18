@@ -53,9 +53,6 @@
 1	backends/spyre/crates/spyre/src/sen_convert.rs	IeeeF16
 1	backends/spyre/crates/spyre/src/sen_convert.rs	SenF16
 1	backends/spyre/crates/spyre/src/superdsc_bake.rs	ModelName
-1	backends/spyre/crates/triton/triton-frontend/src/ttir/mod.rs	F64Bits
-1	backends/spyre/crates/triton/triton-frontend/src/ttir/mod.rs	ValueId
-1	backends/spyre/crates/triton/triton-frontend/src/ttir/shape.rs	ParamIx
 1	backends/spyre/crates/triton/triton-ktir/src/ir.rs	Ssa
 1	backends/spyre/crates/triton/triton-ktir/src/passes/walk.rs	OpPath
 1	backends/spyre/crates/triton/triton-typed/src/tl.rs	Float
@@ -73,6 +70,9 @@
 1	crates/compiler/subtile/src/subtile_tape.rs	sealed::Seal
 1	crates/compiler/subtile/src/tape_steps.rs	OperandIx
 1	crates/compiler/subtile/src/tape_steps.rs	StepPos
+1	crates/compiler/ttir/src/lib.rs	F64Bits
+1	crates/compiler/ttir/src/lib.rs	ValueId
+1	crates/compiler/ttir/src/shape.rs	ParamIx
 1	crates/core/hf-hub-downloader/src/limit.rs	Flow
 1	crates/core/model/src/baked_tokenizer.rs	Aligned
 1	crates/layers/src/stored.rs	Numel

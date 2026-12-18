@@ -3277,6 +3277,7 @@ dependencies = [
  "scratchy-ir",
  "scratchy-tensors",
  "scratchy-tp-world",
+ "scratchy-ttir",
  "serde_json",
 ]
 
@@ -3315,6 +3316,10 @@ dependencies = [
 
 [[package]]
 name = "scratchy-tp-world"
+version = "0.1.0"
+
+[[package]]
+name = "scratchy-ttir"
 version = "0.1.0"
 
 [[package]]

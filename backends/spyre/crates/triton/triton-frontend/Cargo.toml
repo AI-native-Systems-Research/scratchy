@@ -33,3 +33,6 @@ scratchy-triton-splice = { path = "../splice" }
 ktir-superdsc = { path = "../../ktir/ktir-superdsc" }
 
 [dependencies]
+# The TTIR value and Triton's builder of it (`ttir`, `semantic`), shared with every target that
+# consumes the compiler's TTIR regions; re-exported where they lived.
+scratchy-ttir = { path = "../../../../../crates/compiler/ttir" }

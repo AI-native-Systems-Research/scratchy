@@ -80,6 +80,18 @@ impl Target {
     }
 }
 
+/// The shared builder's policies ([`scratchy_ttir::semantic::Semantic`]), as this target decides
+/// them: each field above, with its measurement.
+impl scratchy_ttir::Rules for Target {
+    fn div_promotes_narrow_floats(self) -> bool {
+        self.div_promotes_narrow_floats
+    }
+
+    fn sanitize_overflow(self) -> bool {
+        self.sanitize_overflow
+    }
+}
+
 impl Default for Target {
     fn default() -> Self {
         Target::spyre()
