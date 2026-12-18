@@ -292,7 +292,14 @@ mod tests {
     #[test]
     fn a_list_written_over_holds_what_it_is_given() {
         let mut list = Bounded::<u32>::new(Bound::new(4));
-        for values in [&[1, 2][..], &[1, 2], &[1, 2, 3], &[1, 5], &[7, 8, 9, 10], &[]] {
+        for values in [
+            &[1, 2][..],
+            &[1, 2],
+            &[1, 2, 3],
+            &[1, 5],
+            &[7, 8, 9, 10],
+            &[],
+        ] {
             list.write_over(values);
             assert_eq!(list, values.to_vec());
         }
