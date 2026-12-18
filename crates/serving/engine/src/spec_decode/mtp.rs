@@ -667,14 +667,7 @@ impl MtpDrafter {
             if split < rows.end {
                 let first = one.token_rows.len();
                 let used = step.seqused_k[i];
-                one.push(
-                    step,
-                    i,
-                    split..rows.end,
-                    tokens,
-                    self.reads_target_kv,
-                    used,
-                );
+                one.push(step, i, split..rows.end, tokens, self.reads_target_kv, used);
                 drafting.push((i, first..one.token_rows.len()));
                 wide |= past_prefix(i, tokens);
             }
@@ -1341,7 +1334,14 @@ pub(crate) mod tests {
             let produced = StepTokens::of(&[&a, &[]], 3);
             let mut drafts = DraftRows::with_room(crate::executor::OutputBound::new(2, 3));
             let rows = step.rows();
-            DRAFTER.drafts(&chain, &picked, &rows, &produced, &step.after(kept), &mut drafts);
+            DRAFTER.drafts(
+                &chain,
+                &picked,
+                &rows,
+                &produced,
+                &step.after(kept),
+                &mut drafts,
+            );
             assert_eq!(
                 drafts.to_map(),
                 HashMap::from([("a".into(), picked.to_vec())]),
@@ -1479,7 +1479,11 @@ pub(crate) mod tests {
             planned.clone()
         };
         assert_eq!(
-            plan(&mut proposer, scheduled(&[("a", 10), ("b", 20), ("c", 30)]), &takes),
+            plan(
+                &mut proposer,
+                scheduled(&[("a", 10), ("b", 20), ("c", 30)]),
+                &takes
+            ),
             ids(&["a", "b", "c"])
         );
 

@@ -1804,12 +1804,18 @@ mod tests {
         batch.add_request_hybrid(rid("a"), &[1, 2, 3], vec![0], vec![vec![100]], 0);
         let mut home = StepInputs::default();
         let first = batch.prepare_inputs(&step(&[(rid("a"), 0, 3)]), &mut home);
-        let (ids, blocks) = (first.flat_token_ids.as_ptr(), first.attn_meta.q_lens.as_ptr());
+        let (ids, blocks) = (
+            first.flat_token_ids.as_ptr(),
+            first.attn_meta.q_lens.as_ptr(),
+        );
         let again = batch.prepare_inputs(&step(&[(rid("a"), 0, 2)]), &mut home);
         assert_eq!(again.flat_token_ids, &[1, 2]);
         assert_eq!(again.attn_meta.q_lens, [2]);
         assert_eq!(
-            (again.flat_token_ids.as_ptr(), again.attn_meta.q_lens.as_ptr()),
+            (
+                again.flat_token_ids.as_ptr(),
+                again.attn_meta.q_lens.as_ptr()
+            ),
             (ids, blocks),
             "the first step's buffers, refilled"
         );
@@ -1876,8 +1882,7 @@ mod tests {
         batch.add_request(rid("r1"), &[10], vec![0], 0);
         run(&mut batch, &step(&[(rid("r1"), 0, 1)]), |_| vec![20]);
 
-        let prepared =
-            batch.prepare(&drafted(step(&[(rid("r1"), 1, 3)]), rid("r1"), &[30, 40]));
+        let prepared = batch.prepare(&drafted(step(&[(rid("r1"), 1, 3)]), rid("r1"), &[30, 40]));
         // [last_token=20, draft_30, draft_40].
         assert_eq!(prepared.req_inputs[0].token_count, 3);
         assert_eq!(prepared.drafts(0), [30, 40]);

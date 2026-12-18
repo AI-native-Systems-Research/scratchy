@@ -508,7 +508,8 @@ impl BlockDrafter {
         }
         positions.clear();
         positions.extend(
-            (lanes.iter()).flat_map(|l| (0..rows as u32).map(move |r| l.position + l.drafts + 1 + r)),
+            (lanes.iter())
+                .flat_map(|l| (0..rows as u32).map(move |r| l.position + l.drafts + 1 + r)),
         );
         input_ids.clear();
         input_ids.resize(lanes.len() * rows, 0);
@@ -612,7 +613,8 @@ mod tests {
             contexts: &[SequenceContext<'_>],
         ) -> Result<Option<Passes>, DraftContextError> {
             let mut fresh = BlockPasses::default();
-            let fresh = (self.passes(step, plan, contexts, &mut fresh)?).then(|| Passes::of(&fresh));
+            let fresh =
+                (self.passes(step, plan, contexts, &mut fresh)?).then(|| Passes::of(&fresh));
             let reused = ARENA.with_borrow_mut(|arena| {
                 let planned = self.passes(step, plan, contexts, arena);
                 planned.map(|p| p.then(|| Passes::of(arena)))
@@ -701,7 +703,14 @@ mod tests {
             let produced = StepTokens::of(&[produced], 7);
             let mut out = DraftRows::with_room(crate::executor::OutputBound::new(1, 7));
             let rows = step.rows();
-            DRAFTER.drafts(&block, &proposals, &[verify_rows], &rows, &produced, &mut out);
+            DRAFTER.drafts(
+                &block,
+                &proposals,
+                &[verify_rows],
+                &rows,
+                &produced,
+                &mut out,
+            );
             assert!(out.drafted());
             out.to_map()
         };

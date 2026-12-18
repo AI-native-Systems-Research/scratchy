@@ -58,7 +58,9 @@
 use std::sync::Arc;
 
 use crate::interpreter::metal::__re::ComputePipelineState;
-use crate::specialized_pipeline_cache::{ConstantValue, PipelineKey, SpecializedPipelineCache};
+use crate::specialized_pipeline_cache::{
+    ConstantValue, PipelineKey, PipelineKeyView, SpecializedPipelineCache,
+};
 use crate::stream::MetalStreamError;
 use scratchy_ir::CanonicalParams;
 
@@ -183,10 +185,10 @@ impl SpecializedPipelines {
         &self,
         cmd: &LoweredCommand<L>,
     ) -> Result<ComputePipelineState, PipelineLookupError> {
-        let constants = (cmd.constants.iter())
-            .map(|c| c.resolve(self.variant))
-            .collect();
-        let key = PipelineKey::new(cmd.library, cmd.function, constants);
+        let key = CommandKey {
+            cmd,
+            variant: self.variant,
+        };
         self.cache
             .get_or_build(&key)
             .map_err(PipelineLookupError::Build)
@@ -215,6 +217,59 @@ impl SpecializedPipelines {
     }
 }
 
+/// A command's pipeline key under a tape variant, read off the command: its constants as it
+/// holds them, each variant-bound one taking the variant's value ([`ConstantValue::resolve`]).
+struct CommandKey<'a, L: crate::tape::lowered::SourceLayer> {
+    cmd: &'a LoweredCommand<L>,
+    variant: TapeVariant,
+}
+
+impl<L: crate::tape::lowered::SourceLayer> PipelineKeyView for CommandKey<'_, L> {
+    fn library_name(&self) -> &'static str {
+        self.cmd.library
+    }
+    fn kernel_name(&self) -> &'static str {
+        self.cmd.function
+    }
+    fn constant_count(&self) -> usize {
+        self.cmd.constants.len()
+    }
+    fn constant(&self, i: usize) -> ConstantValue {
+        self.cmd.constants[i].resolve(self.variant)
+    }
+}
+
+/// A dense GEMM's pipeline key: its kernel and the three dims it is specialized on, held by
+/// value ([`gemm_pipeline`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GemmKey {
+    pub library_name: &'static str,
+    pub kernel_name: &'static str,
+    pub constants: [ConstantValue; 3],
+}
+
+impl GemmKey {
+    /// The key as the bake takes it ([`crate::aot::bake`]).
+    pub fn key(self) -> PipelineKey {
+        PipelineKey::new(self.library_name, self.kernel_name, self.constants.to_vec())
+    }
+}
+
+impl PipelineKeyView for GemmKey {
+    fn library_name(&self) -> &'static str {
+        self.library_name
+    }
+    fn kernel_name(&self) -> &'static str {
+        self.kernel_name
+    }
+    fn constant_count(&self) -> usize {
+        self.constants.len()
+    }
+    fn constant(&self, i: usize) -> ConstantValue {
+        self.constants[i]
+    }
+}
+
 /// A dense GEMM's pipeline key at `dtype` and `dims` for `body`, keyed on its `(M, N, K)` (the
 /// simdgroup bodies' constants 0 / 1 / 2; the lowering has them on its `Gemm`'s `dims`).
 /// Up to [`GEMV_MAX_ROWS`] rows of at least [`GEMV_ROWS`] outputs are matrix-vector products:
@@ -231,7 +286,7 @@ pub fn gemm_pipeline(
     dtype: MetalDtype,
     dims: GemmDims,
     body: GemmBody,
-) -> Result<(PipelineKey, DispatchShape), PipelineLookupError> {
+) -> Result<(GemmKey, DispatchShape), PipelineLookupError> {
     let GemmDims { m, n, k } = dims;
     let gemv = m <= GEMV_MAX_ROWS && n >= GEMV_ROWS;
     // The NAX body's own library and constants: the quantized_qmm_nax kernels read K, N, M as
@@ -248,15 +303,16 @@ pub fn gemm_pipeline(
             threads_per_threadgroup: (32, 2, 2),
             m_scaling: None,
         };
-        let constants = vec![
-            ConstantValue::int(0, k as i32),
-            ConstantValue::int(1, n as i32),
-            ConstantValue::int(2, m as i32),
-        ];
-        return Ok((
-            PipelineKey::new("quantized_qmm_nax", "gemm_nax_bf16_dense", constants),
-            dispatch,
-        ));
+        let key = GemmKey {
+            library_name: "quantized_qmm_nax",
+            kernel_name: "gemm_nax_bf16_dense",
+            constants: [
+                ConstantValue::int(0, k as i32),
+                ConstantValue::int(1, n as i32),
+                ConstantValue::int(2, m as i32),
+            ],
+        };
+        return Ok((key, dispatch));
     }
     // The kernel, the outputs a threadgroup covers along N (and M), and its threads.
     let (function, tile, threads) = match (dtype, gemv, body) {
@@ -281,12 +337,16 @@ pub fn gemm_pipeline(
         threads_per_threadgroup: (threads, 1, 1),
         m_scaling: None,
     };
-    let constants = vec![
-        ConstantValue::uint(0, m),
-        ConstantValue::uint(1, n),
-        ConstantValue::uint(2, k),
-    ];
-    Ok((PipelineKey::new("gemm", function, constants), dispatch))
+    let key = GemmKey {
+        library_name: "gemm",
+        kernel_name: function,
+        constants: [
+            ConstantValue::uint(0, m),
+            ConstantValue::uint(1, n),
+            ConstantValue::uint(2, k),
+        ],
+    };
+    Ok((key, dispatch))
 }
 
 #[derive(Debug)]
@@ -359,7 +419,7 @@ mod tests {
         assert_eq!(key.kernel_name, "gemm_nax_bf16_dense");
         assert_eq!(
             key.constants,
-            vec![
+            [
                 ConstantValue::int(0, 2048),
                 ConstantValue::int(1, 256),
                 ConstantValue::int(2, 512)
@@ -1056,6 +1116,68 @@ mod tests {
             .pipeline_for::<TinyLlamaProbe>(KernelId::FusedGateUpSiluMul, 8)
             .expect("silu bucket=8");
         assert_eq!(pipelines.cached_count(), 6);
+    }
+
+    /// ⭐ A WARM PIPELINE LOOKUP ALLOCATES NOTHING, and a key is its set of constants in any
+    /// order: a command holding its constants in reverse slot order finds the pipeline its baked
+    /// kernel was built for, and neither it nor a dense GEMM's lookup takes room on the heap once
+    /// the pipeline is built — the lookup reads each key where it lies
+    /// ([`PipelineKeyView`]).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_warm_lookup_allocates_nothing_and_reads_constants_in_any_order() {
+        let Some(device) = crate::detect_device().filter(|_| crate::metal4_available()) else {
+            eprintln!("skipping: no Metal device");
+            return;
+        };
+        let dims = GemmDims { m: 1, n: 64, k: 64 };
+        let body = gemm_body(dims.m, dims.n, dims.k, false);
+        let (gemm, _) = gemm_pipeline(MetalDtype::F16, dims, body).expect("gemm key");
+        let pipelines = probe_pipelines(&device.device);
+        pipelines
+            .cache
+            .register_baked(&crate::aot::baked_kernels(&[gemm.key()]));
+        let (library, function) =
+            kernel_msl_names(KernelId::RmsNorm, 1, MetalDtype::F16).expect("norm");
+        let mut constants = constants_for::<TinyLlamaProbe>(KernelId::RmsNorm, 1).expect("norm");
+        constants.sort_by_key(|c| std::cmp::Reverse(c.index));
+        assert!(constants.len() > 1, "a set whose order can differ");
+        let cmd: LoweredCommand = LoweredCommand {
+            kernel: KernelId::RmsNorm,
+            library,
+            function,
+            constants: super::super::lowered::baked(constants),
+            dispatch: DispatchShape {
+                threadgroups: (1, 1, 1),
+                threads_per_threadgroup: (1, 1, 1),
+                m_scaling: None,
+            },
+            bindings: &[],
+        };
+        let sorted = pipelines
+            .pipeline_for::<TinyLlamaProbe>(KernelId::RmsNorm, 1)
+            .expect("rmsnorm bucket=1");
+        let reversed = pipelines
+            .pipeline_for_command::<TinyLlamaProbe, _>(&cmd)
+            .expect("rmsnorm, constants reversed");
+        assert_eq!(
+            objc2::rc::Retained::as_ptr(&sorted),
+            objc2::rc::Retained::as_ptr(&reversed)
+        );
+        pipelines
+            .pipeline_for_gemm(MetalDtype::F16, dims)
+            .expect("gemm");
+        assert_eq!(pipelines.cached_count(), 2);
+        let (_, by_command) = crate::alloc_count::allocations(|| {
+            pipelines
+                .pipeline_for_command::<TinyLlamaProbe, _>(&cmd)
+                .expect("warm")
+        });
+        let (_, by_gemm) = crate::alloc_count::allocations(|| {
+            (pipelines.pipeline_for_gemm(MetalDtype::F16, dims)).expect("warm")
+        });
+        assert_eq!((by_command, by_gemm), (0, 0));
+        assert_eq!(pipelines.cached_count(), 2);
     }
 
     /// Device-bound smoke test for the Phase 5.C.4 specialized

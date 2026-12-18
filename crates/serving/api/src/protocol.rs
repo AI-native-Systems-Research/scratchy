@@ -1075,8 +1075,7 @@ impl<R: StreamChunk> ChunkHead<R> {
             serde_json::to_writer(&mut out, usage)?;
         }
         if !self.tail.is_empty() {
-            out.write_all(&self.tail)
-                .map_err(serde_json::Error::io)?;
+            out.write_all(&self.tail).map_err(serde_json::Error::io)?;
         }
         // A literal of known length is a store, not a copy.
         out.write_all(CLOSE).map_err(serde_json::Error::io)

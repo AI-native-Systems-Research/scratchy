@@ -249,7 +249,10 @@ mod tests {
         t.push_row([]);
         t.push_row([3, 4]);
         assert_eq!(t.len(), 3);
-        assert_eq!(t.iter().collect::<Vec<_>>(), vec![&[1, 2][..], &[], &[3, 4]]);
+        assert_eq!(
+            t.iter().collect::<Vec<_>>(),
+            vec![&[1, 2][..], &[], &[3, 4]]
+        );
         assert_eq!(t.get(3), None);
         let room = t.elements.capacity();
         t.clear();

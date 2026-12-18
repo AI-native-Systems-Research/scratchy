@@ -393,10 +393,16 @@ mod tests {
         let mut carrier = StepCarrier::new(OutputBound::new(4, 0));
         exec.execute_model(&sched_output, carrier.output_mut())
             .unwrap();
-        let t1 = carrier.output_mut().get_tokens(RequestId::named("req-1")).unwrap()[0];
+        let t1 = carrier
+            .output_mut()
+            .get_tokens(RequestId::named("req-1"))
+            .unwrap()[0];
         exec.execute_model(&sched_output, carrier.output_mut())
             .unwrap();
-        let t2 = carrier.output_mut().get_tokens(RequestId::named("req-1")).unwrap()[0];
+        let t2 = carrier
+            .output_mut()
+            .get_tokens(RequestId::named("req-1"))
+            .unwrap()[0];
         assert_ne!(t1, t2);
         assert_eq!(t2, t1 + 1);
     }

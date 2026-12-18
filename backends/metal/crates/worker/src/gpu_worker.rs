@@ -6588,7 +6588,13 @@ impl SpecFlight {
             // SAFETY: `at..at + 4 len` lies in the chain's sections, which the done command buffer
             // wrote.
             unsafe {
-                let base = chain.0.contents().as_ptr().cast::<u8>().add(at).cast::<u32>();
+                let base = chain
+                    .0
+                    .contents()
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(at)
+                    .cast::<u32>();
                 std::slice::from_raw_parts(base, len)
             }
         };
@@ -8878,8 +8884,10 @@ impl Worker for MetalWorker {
                                 .collect::<ExecutorResult<Vec<_>>>()?;
                             let window = d.drafter.window as u32;
                             step.saves.clear();
-                            step.saved_after.resize_with(passes.commits().len(), Vec::new);
-                            for (commit, after) in passes.commits().iter().zip(&mut step.saved_after)
+                            step.saved_after
+                                .resize_with(passes.commits().len(), Vec::new);
+                            for (commit, after) in
+                                passes.commits().iter().zip(&mut step.saved_after)
                             {
                                 after.clear();
                                 for &(i, at) in &commit.saves {
@@ -9132,14 +9140,12 @@ impl Worker for MetalWorker {
                         && (self.sampling_params_map.get(req_id))
                             .is_some_and(|p| p.logprobs.is_some())
                 })
-                .flat_map(
-                    |(i, _)| match prepared.req_inputs[i].num_drafts == 0 {
-                        true => vec![(i, sampled_rows.last_of(i) as u32)],
-                        false => (sampled_rows.of_seq(i))
-                            .map(|row| (i, row as u32))
-                            .collect(),
-                    },
-                )
+                .flat_map(|(i, _)| match prepared.req_inputs[i].num_drafts == 0 {
+                    true => vec![(i, sampled_rows.last_of(i) as u32)],
+                    false => (sampled_rows.of_seq(i))
+                        .map(|row| (i, row as u32))
+                        .collect(),
+                })
                 .collect();
             self.logprobs_step = (!logprobs_entries.is_empty()).then(|| LogprobsStep {
                 layout: scratchy_target_metal::logprobs::LogprobsLayout::of(logprobs_entries.len()),
@@ -9592,7 +9598,8 @@ impl Worker for MetalWorker {
                 let read = readbacks.open(|read| {
                     read.rows.clear();
                     for i in (0..num_reqs).filter(emits) {
-                        read.rows.push((req_ids_in_order[i], sampled_rows.last_of(i)));
+                        read.rows
+                            .push((req_ids_in_order[i], sampled_rows.last_of(i)));
                     }
                     ArmedRead {
                         done: Arc::new(done),
@@ -9801,12 +9808,8 @@ impl Worker for MetalWorker {
             // strictly before it (standard vLLM behavior).
             for (i, &req_id) in req_ids_in_order.iter().enumerate() {
                 let q_len = q_lens[i];
-                self.input_batch.commit_step(
-                    req_id,
-                    &out.sampled()[i],
-                    q_len,
-                    was_spec_decode[i],
-                );
+                self.input_batch
+                    .commit_step(req_id, &out.sampled()[i], q_len, was_spec_decode[i]);
             }
 
             // ── 8. The head's drafts ────────────────────────────────
@@ -9857,7 +9860,8 @@ impl Worker for MetalWorker {
                             }
                             let rows = &head_outcome.verify_rows;
                             let picked = &head_outcome.drafts;
-                            d.drafter.drafts(b, picked, rows, &step_rows, produced, drafts);
+                            d.drafter
+                                .drafts(b, picked, rows, &step_rows, produced, drafts);
                         }
                     }
                 }
@@ -9914,7 +9918,8 @@ impl Worker for MetalWorker {
             )?;
             // A scoring request whose chunk ends its prompt — the step that emits its first token, the
             // one the engine reports — hands over its prompt logprobs whole.
-            for i in (0..num_reqs).filter(|&i| scores_prompt[i] && prepared.req_inputs[i].emits_token)
+            for i in
+                (0..num_reqs).filter(|&i| scores_prompt[i] && prepared.req_inputs[i].emits_token)
             {
                 let req_id = req_ids_in_order[i];
                 let scored = self.prompt_logprobs_acc.remove(&req_id).unwrap_or_default();

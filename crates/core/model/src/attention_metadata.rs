@@ -191,10 +191,23 @@ mod tests {
         });
         let fresh = batch(&[(3, 2, false, &[7])]);
         assert_eq!(
-            (meta.num_reqs, meta.total_tokens, &meta.query_start_loc, &meta.q_lens),
-            (fresh.num_reqs, fresh.total_tokens, &fresh.query_start_loc, &fresh.q_lens)
+            (
+                meta.num_reqs,
+                meta.total_tokens,
+                &meta.query_start_loc,
+                &meta.q_lens
+            ),
+            (
+                fresh.num_reqs,
+                fresh.total_tokens,
+                &fresh.query_start_loc,
+                &fresh.q_lens
+            )
         );
-        assert_eq!((&meta.seq_lens, &meta.block_ids), (&fresh.seq_lens, &fresh.block_ids));
+        assert_eq!(
+            (&meta.seq_lens, &meta.block_ids),
+            (&fresh.seq_lens, &fresh.block_ids)
+        );
         assert_eq!(
             (&meta.tokens_before, &meta.is_prefill),
             (&fresh.tokens_before, &fresh.is_prefill)

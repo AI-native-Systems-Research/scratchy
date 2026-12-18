@@ -92,7 +92,8 @@ fn gemm_tile_blocked_nax_crossover_on_this_gpu() {
                 keys.push(
                     gemm_pipeline(MetalDtype::Bf16, GemmDims { m, n, k }, body)
                         .expect("gemm key")
-                        .0,
+                        .0
+                        .key(),
                 );
             }
         }
@@ -131,7 +132,7 @@ fn gemm_tile_blocked_nax_crossover_on_this_gpu() {
             for body in GemmBody::ALL {
                 let (key, shape) =
                     gemm_pipeline(MetalDtype::Bf16, GemmDims { m, n, k }, body).expect("gemm key");
-                let pso = baked_build(&cache, &key).expect("pipeline");
+                let pso = baked_build(&cache, &key.key()).expect("pipeline");
                 let grid = size(shape.threadgroups);
                 let threads = threads3(shape.threads_per_threadgroup);
                 // Warm-up batch (first-run pipeline + residency), then best of 3.

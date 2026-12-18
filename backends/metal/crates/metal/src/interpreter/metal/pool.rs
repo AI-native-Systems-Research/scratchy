@@ -2952,11 +2952,11 @@ mod tests {
     use crate::interpreter::metal::lowered::{
         Binding, DispatchShape, KernelId, LoweredCommand, LoweredMetalTape, WeightTensor,
     };
+    use crate::interpreter::metal::runtime::RING_SLOTS;
     use crate::interpreter::metal::{
         DraftBindings, DraftRuntimeBuffers, ForwardRows, InputSetLayout, InputSets, InputTables,
         KvSlots, OntoPlays, Positions, StepTokens,
     };
-    use crate::interpreter::metal::runtime::RING_SLOTS;
     use crate::tape::ids::{LayerId, SourceIx};
     use scratchy_layers::RmsNorm;
     use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
@@ -3992,7 +3992,14 @@ mod tests {
         let onto = StagingBound::writes(64, 1 << 12).then(StagingBound::pads(64));
         let pool = (&*weights, Arc::clone(&allocator));
         let none = StagingBound::default();
-        let pool = build_pool_on(device.clone(), pool, &[4], 1, |_| true, placeholder_runtime(none));
+        let pool = build_pool_on(
+            device.clone(),
+            pool,
+            &[4],
+            1,
+            |_| true,
+            placeholder_runtime(none),
+        );
         let played = (&head, Arc::clone(&allocator));
         let played = build_pool_on(device, played, &[4], 1, |_| true, placeholder_runtime(onto));
         pool.ensure_mtl4();

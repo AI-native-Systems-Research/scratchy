@@ -16,9 +16,7 @@ use tracing::info;
 
 use crate::engine_core::{EngineCore, EngineCoreConfig, StepOutcome, StepOutputs};
 use crate::error::{EngineError, EngineResult};
-use crate::executor::{
-    Executor, ModelRunnerOutput, OutputBound, Pumped, StepCarrier, drain_knock,
-};
+use crate::executor::{Executor, ModelRunnerOutput, OutputBound, Pumped, StepCarrier, drain_knock};
 
 // ---------------------------------------------------------------------------
 // EngineCoreClient trait

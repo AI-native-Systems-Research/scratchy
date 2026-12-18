@@ -772,7 +772,11 @@ impl EngineCore {
         let scheduler = &self.scheduler;
         // Into the set the scheduler cleared: its room stays the carrier's.
         let mut planned = std::mem::take(&mut sched.draft_req_ids);
-        proposer.plan_into(sched, &|req_id| takes_drafts(scheduler, req_id), &mut planned);
+        proposer.plan_into(
+            sched,
+            &|req_id| takes_drafts(scheduler, req_id),
+            &mut planned,
+        );
         sched.draft_req_ids = planned;
         // A step whose head reads nothing back runs its pass 1 KV-only — no chain — so the step
         // behind it pre-schedules as behind a plain one: past the gate, or when every planned
@@ -1865,7 +1869,8 @@ mod tests {
                 ..Default::default()
             };
             let (seal, prompt) = (next(3) == 0, 1 + next(40) as usize);
-            let (mut oracle, mut scan) = (engine(seal, &params, prompt), engine(seal, &params, prompt));
+            let (mut oracle, mut scan) =
+                (engine(seal, &params, prompt), engine(seal, &params, prompt));
             for round in 0..4 {
                 let generated: Vec<u32> = (0..next(5))
                     .map(|_| [5, 6, 1000, 1001][next(4) as usize])
@@ -1890,7 +1895,8 @@ mod tests {
                     scan.scheduler
                         .append_output_tokens(rid("r"), &generated[..got_kept]);
                 }
-                let at = format!("case {case}, round {round}, {generated:?}, {params:?}, seal {seal}");
+                let at =
+                    format!("case {case}, round {round}, {generated:?}, {params:?}, seal {seal}");
                 assert_eq!((got_kept, finish, stop), (kept, want.0, want.1), "{at}");
                 let held = |e: &EngineCore| {
                     let r = e.scheduler.get_request(rid("r")).expect("held");
@@ -1927,7 +1933,9 @@ mod tests {
             let mut carrier = StepCarrier::new(OutputBound::new(1, 3));
             let out = carrier.output_mut();
             out.lay([rid("req-1")]);
-            out.sampled_mut().row_mut(0).extend_from_slice(&[42, 1000, 43, 44]);
+            out.sampled_mut()
+                .row_mut(0)
+                .extend_from_slice(&[42, 1000, 43, 44]);
             let model_output = &**carrier.output_mut();
 
             let mut outputs = EngineCoreOutputs::default();
