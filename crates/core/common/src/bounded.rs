@@ -77,12 +77,13 @@ impl<T: Copy> Bounded<T> {
         }
     }
 
-    /// Holds `len` elements: the first `len` it holds, then `value` up to `len`.
-    pub fn resize(&mut self, len: usize, value: T) {
-        // As `extend_from_slice`: the slots it grows into come from the room not yet written.
-        let grows = len.saturating_sub(self.slots.len());
-        let _ = &self.slots.spare_capacity_mut()[..grows];
-        self.slots.resize(len, value);
+    /// Holds `values` and nothing else, in order: how many is the iterator's own length, never a
+    /// count beside it.
+    pub fn refill(&mut self, values: impl ExactSizeIterator<Item = T>) {
+        self.slots.clear();
+        // As `extend_from_slice`: the slots they land in come from the room not yet written.
+        let _ = &self.slots.spare_capacity_mut()[..values.len()];
+        self.slots.extend(values);
     }
 }
 
@@ -206,34 +207,24 @@ impl<T: Copy> RaggedRows<T> {
         self.ends.clear();
     }
 
-    /// How many rows it holds.
-    pub fn len(&self) -> usize {
-        self.ends.len()
-    }
-
     /// Whether it holds no row.
     pub fn is_empty(&self) -> bool {
         self.ends.is_empty()
     }
 
-    /// Row `i`, if it holds one.
-    pub fn get(&self, i: usize) -> Option<&[T]> {
-        let end = *self.ends.get(i)?;
-        let start = i.checked_sub(1).map_or(0, |p| self.ends[p]);
-        Some(&self.elements[start..end])
-    }
-
-    /// Its rows, in order.
+    /// Its rows, in order: how many is the iterator's own length.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &[T]> + '_ {
-        (0..self.len()).map(|i| &self[i])
+        (0..self.ends.len()).map(|i| &self[i])
     }
 }
 
+/// Row `i`: past the rows it holds, a slice-index panic.
 impl<T: Copy> std::ops::Index<usize> for RaggedRows<T> {
     type Output = [T];
 
     fn index(&self, i: usize) -> &[T] {
-        self.get(i).expect("a row the table holds")
+        let start = i.checked_sub(1).map_or(0, |p| self.ends[p]);
+        &self.elements[start..self.ends[i]]
     }
 }
 
@@ -263,12 +254,12 @@ mod tests {
         t.push_row([1, 2]);
         t.push_row([]);
         t.push_row([3, 4]);
-        assert_eq!(t.len(), 3);
+        assert_eq!(t.iter().len(), 3);
         assert_eq!(
             t.iter().collect::<Vec<_>>(),
             vec![&[1, 2][..], &[], &[3, 4]]
         );
-        assert_eq!(t.get(3), None);
+        assert_eq!(t.iter().nth(3), None);
         let room = t.elements.capacity();
         t.clear();
         assert!(t.is_empty());
@@ -287,10 +278,10 @@ mod tests {
         assert_eq!(list, vec![2, 4]);
         list.truncate(1);
         assert_eq!(list, vec![2]);
-        list.resize(3, 9);
-        assert_eq!(list, vec![2, 9, 9]);
-        list.resize(1, 0);
-        assert_eq!(list, vec![2]);
+        list.refill(std::iter::repeat_n(9, 3));
+        assert_eq!(list, vec![9, 9, 9]);
+        list.refill(std::iter::repeat_n(0, 1));
+        assert_eq!(list, vec![0]);
         list.clear();
         assert!(list.is_empty());
         assert_eq!(list.bound(), Bound::new(4));
@@ -329,9 +320,9 @@ mod tests {
 
     #[test]
     #[should_panic]
-    fn a_resize_past_the_bound_is_a_slice_index_panic() {
+    fn a_refill_past_the_bound_is_a_slice_index_panic() {
         let mut list = Bounded::<u32>::new(Bound::new(2));
-        list.resize(3, 0);
+        list.refill(std::iter::repeat_n(0, 3));
     }
 
     #[test]
