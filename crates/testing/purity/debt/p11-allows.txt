@@ -1,4 +1,3 @@
-3	backends/metal/crates/compiler/src/dispatch.rs	emit
 1	backends/metal/crates/compiler/src/emitter.rs	<Metal as TargetEmitter>::load_fn
 3	backends/metal/crates/compiler/src/model.rs	emit
 2	backends/metal/crates/metal/src/cpu_golden.rs	(file)
@@ -143,7 +142,6 @@
 1	crates/compiler/subtile/src/subtile_tape.rs	Instr
 1	crates/compiler/subtile/src/subtile_tape.rs	PlayStep
 1	crates/core/common/src/request.rs	Request::new
-1	crates/core/model/src/attention_metadata.rs	AttentionMetadata::new
 1	crates/layers/src/kv_cache.rs	KvCachePool::new_chunked
 1	crates/layers/src/weights.rs	GpuWeights::from_shards
 1	crates/layers/src/weights.rs	GpuWeights::merge_lora
