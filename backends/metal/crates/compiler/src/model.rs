@@ -101,6 +101,80 @@ impl ArenaTypes {
     }
 }
 
+/// A model's row inputs, one `T` each: their bytes a row (`RowInputs<u64>`, zero for an input the
+/// model reads none of), or what its forward writes into each (`RowInputs<TokenStream>`, an
+/// `Option` of the input).
+///
+/// The bytes — non-zero exactly for each input a tape of the model binds — are the one fact both
+/// renderings read: what `METAL_INPUT_SET` sizes ([`Self::layout_args`]) and which inputs the
+/// forward writes ([`Self::forward_fields`]). A forward writes an input exactly when its set holds
+/// room for it — a vision tower, with no multimodal splice, writes no splice rows — and a new
+/// input names its bytes and its write in the one struct both read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowInputs<T> {
+    /// A vision tower's 2D-RoPE angles: f32 `[vision_head_dim/2]`.
+    vision_rope_freqs: T,
+    /// A vision tower's patch rows: model-dtype `[vision_in_features]`.
+    pixels: T,
+    /// A vision tower's learned positional embedding: model-dtype `[vision_embed_dim]`.
+    pos_embeds: T,
+    /// An MTP head's target hidden rows: model-dtype `[target hidden]`.
+    target_hidden: T,
+    /// A body with the multimodal splice: its embeddings, bf16 `[hidden]`.
+    mm_embeds: T,
+    /// A body with the multimodal splice: its destination rows, one u32.
+    mm_dst_rows: T,
+    /// An MRoPE decoder's cos/sin rows: model-dtype `[rot_dim]`.
+    mrope_cos_sin: T,
+}
+
+impl<T> RowInputs<T> {
+    /// Each input, by its `ForwardInputs` field, in `InputSetLayout::of`'s order.
+    fn named(self) -> [(&'static str, T); 7] {
+        let Self {
+            vision_rope_freqs,
+            pixels,
+            pos_embeds,
+            target_hidden,
+            mm_embeds,
+            mm_dst_rows,
+            mrope_cos_sin,
+        } = self;
+        [
+            ("vision_rope_freqs", vision_rope_freqs),
+            ("pixels", pixels),
+            ("pos_embeds", pos_embeds),
+            ("target_hidden", target_hidden),
+            ("mm_embeds", mm_embeds),
+            ("mm_dst_rows", mm_dst_rows),
+            ("mrope_cos_sin", mrope_cos_sin),
+        ]
+    }
+}
+
+impl RowInputs<u64> {
+    /// The bytes a row of each, as `InputSetLayout::of`'s row consts.
+    fn layout_args(self) -> TokenStream {
+        let bytes =
+            (self.named().into_iter()).map(|(_, b)| proc_macro2::Literal::u64_unsuffixed(b));
+        quote!(#(#bytes,)*)
+    }
+
+    /// The `ForwardInputs` fields of the inputs: `writes`' of each the set holds room for, `None`
+    /// of each it holds none of.
+    fn forward_fields(self, writes: RowInputs<TokenStream>) -> TokenStream {
+        let fields =
+            (self.named().into_iter().zip(writes.named())).map(|((name, bytes), (_, write))| {
+                let name = format_ident!("{name}");
+                match bytes {
+                    0 => quote!(#name: ::core::option::Option::None,),
+                    _ => quote!(#name: #write,),
+                }
+            });
+        quote!(#(#fields)*)
+    }
+}
+
 /// Whether an extent of `shape` computes over a bucket's rows: names `num_tokens` or `sk_bucket`
 /// anywhere but as its rows themselves (`Act<M, D>`), so it is an extent only where its dims' laws
 /// hold at the bucket's rows.
@@ -1385,82 +1459,64 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         proc_macro2::Literal::u32_unsuffixed(max_m as u32)
     };
 
-    // Vision runtime-extern buffer sizes (bytes a row), baked from the
-    // vision geometry. Zero (→ alloc's 16-byte floor) on
-    // non-vision arches (the `vision_*` bounds are absent in text
-    // configs). `freqs` is f32 `[total_L, vision_head_dim/2]`; `pixels`
-    // is the model dtype (bf16) `[num_tokens, vision_in_features]`.
-    // The width of those rows (the `TargetHidden` extern's): its target's hidden size — which a
-    // drafter of its own width (Gemma 4's assistant) reads and exports at, its passes chained at.
+    // The model's row inputs' bytes a row ([`RowInputs`]): what its step input sets size and its
+    // forward writes, each zero (→ alloc's 16-byte floor, and no write) on a model that reads
+    // none of it.
+    // The width of the `TargetHidden` extern's rows: its target's hidden size — which a drafter
+    // of its own width (Gemma 4's assistant) reads and exports at, its passes chained at.
     let target_hidden_width: u64 = model
         .bounds
         .get("backbone_hidden_size")
         .or_else(|| model.bounds.get("hidden_size"))
         .copied()
         .unwrap_or(0);
-    let (
-        vision_freqs_bytes_lit,
-        vision_pixels_bytes_lit,
-        vision_posemb_bytes_lit,
-        target_hidden_bytes_lit,
-        mm_embeds_bytes_lit,
-        mm_dst_rows_bytes_lit,
-        mrope_cos_sin_bytes_lit,
-    ) = {
+    // An MRoPE text decoder's (config carries `rope_scaling.mrope_section`) rotary width:
+    // `partial_rotary_factor * head_dim` (Qwen3.5: 0.25*256 = 64), mirroring the rope-cache
+    // builder / `ROT_DIM` fn-const. What its cos/sin rows are sized at and its recipe fills.
+    let mrope_rot_dim: Option<u32> = model.mrope_section.map(|_| {
+        let head_dim = u64::from(model.text.head_dim.get());
+        model
+            .scalars
+            .get("partial_rotary_factor")
+            .copied()
+            .filter(|&f| (f - 1.0).abs() > 1e-9)
+            .map(|f| (f * head_dim as f64).round() as u32)
+            .unwrap_or(head_dim as u32)
+    });
+    let row_inputs: RowInputs<u64> = {
+        use scratchy_target_metal::tape::lowered::RuntimeBindingKind as K;
         let vis_head_dim = model.bounds.get("vision_head_dim").copied().unwrap_or(0);
         let vis_in_features = model.bounds.get("vision_in_features").copied().unwrap_or(0);
         let vis_embed_dim = model.bounds.get("vision_embed_dim").copied().unwrap_or(0);
         let hidden_size = model.bounds.get("hidden_size").copied().unwrap_or(0);
-        let freqs_bytes = (vis_head_dim / 2) * 4;
-        let pixels_bytes = vis_in_features * 2;
-        // pos_embeds: model-dtype (bf16) `[num_tokens, vision_embed_dim]`,
-        // host-interpolated and added to the patch-embed output.
-        let posemb_bytes = vis_embed_dim * 2;
-        // target_hidden (MTP heads): model-dtype `[num_tokens, target_hidden_width]`, the
-        // target's final hidden rows. Zero unless the body reads the extern.
-        let target_hidden_bytes = match reads_target_hidden {
-            true => target_hidden_width * 2,
+        // An input's bytes a row: its `width` where a tape of the model binds it (a kernel of its
+        // forward reads it), none where none does — a vision tower reads no splice rows, a
+        // decoder no patches. A tape reading an input the model has no width for is a defect of
+        // the bake.
+        let row = |kind: K, width: u64| match metal_tape_cmds.reads(kind) {
+            true if width > 0 => width,
+            true => panic!(
+                "[metal row inputs] {}: its tapes read {kind:?}, which it has no width for",
+                model.source_stem
+            ),
             false => 0,
         };
-        // mm splice: mm_embeds = bf16 `[max_m, hidden]`; mm_dst_rows = u32 `[max_m]`. Zero on
-        // a body without the splice (`OpKind::MmEmbedSplice`), which binds neither.
-        let splices = fuf
-            .nodes
-            .iter()
-            .any(|n| n.op == scratchy_forward_compiler_frontend::classified::OpKind::MmEmbedSplice);
-        let (mm_embeds_bytes, mm_dst_rows_bytes) = match splices {
-            true => (hidden_size * 2, 4),
-            false => (0, 0),
-        };
-        // MRoPE cos/sin override (MRoPE text decoders only): model-dtype
-        // (f16/bf16 → 2 bytes) `[max_m, rot_dim]`. 0 on 1D-rope arches
-        // (the `resolve_bindings` swap never fires, so the buffer is
-        // never bound — `alloc`'s 16-byte floor covers the placeholder).
-        // `rot_dim = partial_rotary_factor * head_dim` (Qwen3.5: 0.25*256
-        // = 64), mirroring the rope-cache builder / `ROT_DIM` fn-const.
-        let mrope_cos_sin_bytes = if model.mrope_section.is_some() {
-            let head_dim = u64::from(model.text.head_dim.get());
-            let rot_dim = model
-                .scalars
-                .get("partial_rotary_factor")
-                .copied()
-                .filter(|&f| (f - 1.0).abs() > 1e-9)
-                .map(|f| (f * head_dim as f64).round() as u64)
-                .unwrap_or(head_dim);
-            rot_dim * 2
-        } else {
-            0
-        };
-        (
-            proc_macro2::Literal::u64_unsuffixed(freqs_bytes),
-            proc_macro2::Literal::u64_unsuffixed(pixels_bytes),
-            proc_macro2::Literal::u64_unsuffixed(posemb_bytes),
-            proc_macro2::Literal::u64_unsuffixed(target_hidden_bytes),
-            proc_macro2::Literal::u64_unsuffixed(mm_embeds_bytes),
-            proc_macro2::Literal::u64_unsuffixed(mm_dst_rows_bytes),
-            proc_macro2::Literal::u64_unsuffixed(mrope_cos_sin_bytes),
-        )
+        RowInputs {
+            vision_rope_freqs: row(K::VisionRopeFreqs, (vis_head_dim / 2) * 4),
+            pixels: row(K::Pixels, vis_in_features * 2),
+            pos_embeds: row(K::VisionPosEmbeds, vis_embed_dim * 2),
+            target_hidden: row(K::TargetHidden, target_hidden_width * 2),
+            // The multimodal splice's (`OpKind::MmEmbedSplice`, a decoder's after its embedding).
+            mm_embeds: row(K::MmEmbeds, hidden_size * 2),
+            mm_dst_rows: row(K::MmDstRows, 4),
+            // Model dtype (f16/bf16 → 2 bytes).
+            mrope_cos_sin: row(
+                K::MropeCosSin,
+                mrope_rot_dim.map_or(0, |rot_dim| u64::from(rot_dim) * 2),
+            ),
+        }
     };
+    let row_inputs_layout = row_inputs.layout_args();
     // The rows a target captures for its DFlash2 drafter (model dtype, `[max_m, slots · hidden]`;
     // 0 on a model no drafter reads), and a drafter's block (its drafts and their anchor).
     let (draft_capture_bytes_lit, draft_rows_lit) = {
@@ -1532,17 +1588,12 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     // `Positions` (the worker hands `Mrope` only when image tokens are present).
     // MRoPE (Qwen3.5-VL): the per-token rotary cos/sin rows a forward reads in place of the
     // position-indexed cache, built on the host from its positions (`metal_rope_rows`); `None` on
-    // 1D-rope arches, whose rope reads the positions.
-    let (metal_rope_recipe_fn, mrope_runtime_block) = match model.mrope_section {
-        Some([t, h, w]) => {
-            let head_dim = u64::from(model.text.head_dim.get());
-            let rot_dim_val = model
-                .scalars
-                .get("partial_rotary_factor")
-                .copied()
-                .filter(|&f| (f - 1.0).abs() > 1e-9)
-                .map(|f| (f * head_dim as f64).round() as u32)
-                .unwrap_or(head_dim as u32);
+    // 1D-rope arches, whose rope reads the positions. Keyed on the input set's room for them
+    // (`row_inputs.mrope_cos_sin`), as the forward's write of them is.
+    let (metal_rope_recipe_fn, mrope_runtime_block) = match (model.mrope_section.zip(mrope_rot_dim))
+        .filter(|_| row_inputs.mrope_cos_sin > 0)
+    {
+        Some(([t, h, w], rot_dim_val)) => {
             let rope_theta_val: f64 = model.text.rope_theta.get();
             // inv_freq[i] = 1 / θ^(2i/rot_dim) — the RotaryCache builder's, each an exact literal
             // of its bits.
@@ -1594,8 +1645,8 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 }
             };
             let runtime_block = quote! {
-                let mrope_cos_sin = rows.tokens().and_then(|__t| metal_rope_recipe(__t.positions()));
-                let rows = match (mrope_cos_sin, rows) {
+                let rope_rows = rows.tokens().and_then(|__t| metal_rope_recipe(__t.positions()));
+                let rows = match (rope_rows, rows) {
                     (
                         ::core::option::Option::Some(_),
                         ::scratchy_target_metal::interpreter::metal::ForwardRows::Tokens(__t),
@@ -1619,10 +1670,47 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     ::core::option::Option::None
                 }
             },
-            quote! {
-                let mrope_cos_sin = ::core::option::Option::None;
-            },
+            // Its forward writes no cos/sin rows (`row_inputs.mrope_cos_sin` is zero).
+            TokenStream::new(),
         ),
+    };
+    // What the forward writes into each row input its set holds room for (`row_inputs`).
+    let row_input_fields = {
+        // A `ctx` view's bytes, as the worker copies them verbatim: a vision tower's f32 angles
+        // and model-dtype patches and positional embeddings, an MTP head's target hidden rows,
+        // the splice's vision embeddings — each `None` on a step that carries none.
+        let view = |field: &str| {
+            let field = format_ident!("{field}");
+            quote! {
+                ctx.#field.map(|tv| {
+                    ::std::slice::from_raw_parts(
+                        tv.as_raw().raw_ptr() as *const u8,
+                        tv.as_raw().size_bytes(),
+                    )
+                })
+            }
+        };
+        row_inputs.forward_fields(RowInputs {
+            vision_rope_freqs: view("vision_rope_freqs"),
+            pixels: view("pixels"),
+            pos_embeds: view("pos_embeds"),
+            target_hidden: view("target_hidden"),
+            mm_embeds: view("mm_embeds"),
+            // Every forward of a splicing body writes them (all-`u32::MAX` for a text-only
+            // batch): its splice command reads `MAX` (= skip) for a non-image row, where an
+            // unwritten buffer would scatter garbage into the residual. A recipe the pool writes
+            // in place.
+            mm_dst_rows: quote! {
+                ::core::option::Option::Some(
+                    ::scratchy_target_metal::interpreter::metal::MmDstRows {
+                        rows: rows.num_tokens(),
+                        patches: ctx.embed_patches,
+                    },
+                )
+            },
+            // The MRoPE block's recipe (`mrope_runtime_block`).
+            mrope_cos_sin: quote!(rope_rows),
+        })
     };
 
     // What it lends or borrows: a head (its body reads the target's hidden rows) is lent its
@@ -2131,19 +2219,11 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 // Its role's ([`SetRole`]): a ring slot's each, or a head's one.
                 <Weights as ::scratchy_target_metal::interpreter::metal::BakedBuckets>::Sets,
                 METAL_MAX_BUCKET_M,
-                // A vision tower's: f32 `[max_m, vision_head_dim/2]` angles, model-dtype
-                // `[max_m, vision_in_features]` patches and `[max_m, vision_embed_dim]` learned
-                // positional embeddings.
-                #vision_freqs_bytes_lit,
-                #vision_pixels_bytes_lit,
-                #vision_posemb_bytes_lit,
-                // An MTP head's: model-dtype `[max_m, target hidden]`.
-                #target_hidden_bytes_lit,
-                // A body with the multimodal splice: bf16 `[max_m, hidden]` and u32 `[max_m]`.
-                #mm_embeds_bytes_lit,
-                #mm_dst_rows_bytes_lit,
-                // An MRoPE text decoder's: model-dtype `[max_m, rot_dim]`.
-                #mrope_cos_sin_bytes_lit,
+                // Its row inputs' bytes a row: a vision tower's angles, patches and positional
+                // embeddings, an MTP head's target hidden rows, a splicing body's embeddings and
+                // destination rows, an MRoPE decoder's cos/sin rows — the inputs its forward
+                // writes.
+                #row_inputs_layout
                 METAL_DRAFT_ROWS,
             >();
 
@@ -2542,33 +2622,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             // seq, a step code per seq. `None` for non-hybrid arches.
             let gdn_state_indices = ctx.recurrent_state_indices;
             let gdn_is_fresh = ctx.recurrent_is_fresh;
-            // Vision externs (vision towers): read as raw bytes from the
-            // ctx TensorViews. `freqs` is f32, `pixels` is the model
-            // dtype; the worker copies bytes verbatim. `None` for text.
-            let vision_rope_freqs = ctx.vision_rope_freqs.map(|tv| {
-                ::std::slice::from_raw_parts(
-                    tv.as_raw().raw_ptr() as *const u8,
-                    tv.as_raw().size_bytes(),
-                )
-            });
-            let pixels = ctx.pixels.map(|tv| {
-                ::std::slice::from_raw_parts(
-                    tv.as_raw().raw_ptr() as *const u8,
-                    tv.as_raw().size_bytes(),
-                )
-            });
-            let pos_embeds = ctx.pos_embeds.map(|tv| {
-                ::std::slice::from_raw_parts(
-                    tv.as_raw().raw_ptr() as *const u8,
-                    tv.as_raw().size_bytes(),
-                )
-            });
-            let target_hidden = ctx.target_hidden.map(|tv| {
-                ::std::slice::from_raw_parts(
-                    tv.as_raw().raw_ptr() as *const u8,
-                    tv.as_raw().size_bytes(),
-                )
-            });
             // Qwen2.5-VL windowed-attention externs (i32/u32 byte
             // views; `None` on non-windowed towers and text bodies).
             // A windowed tower's full-attention layers segment by its own `cu_seqlens_q`.
@@ -2597,26 +2650,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     tv.as_raw().size_bytes(),
                 )
             });
-            // Multimodal splice: vision embeddings (bytes) + a per-source-
-            // row destination map built from `embed_patches`. Text-only
-            // batches leave `embed_patches` empty → both `None` (no-op).
-            let mm_embeds = ctx.mm_embeds.map(|tv| {
-                ::std::slice::from_raw_parts(
-                    tv.as_raw().raw_ptr() as *const u8,
-                    tv.as_raw().size_bytes(),
-                )
-            });
-            // ALWAYS written (all-`u32::MAX` for text-only batches):
-            // the splice command sits in every decoder tape, so the kernel
-            // must read `MAX` (= skip) for non-image rows — an unwritten
-            // placeholder buffer would scatter garbage into the residual.
-            // A recipe the pool writes in place.
-            let mm_dst_rows = ::core::option::Option::Some(
-                ::scratchy_target_metal::interpreter::metal::MmDstRows {
-                    rows: rows.num_tokens(),
-                    patches: ctx.embed_patches,
-                },
-            );
             // MRoPE (Qwen3.5-VL) only: build the per-token cos/sin override
             // table and read the tokens at identity positions; `None` (the tokens
             // as they are) on 1D-rope arches.
@@ -2630,18 +2663,14 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 sampled_rows,
                 gdn_state_indices,
                 gdn_is_fresh,
-                vision_rope_freqs,
-                pixels,
-                pos_embeds,
-                target_hidden,
+                // The row inputs: each the model's set holds room for, `None` of each it holds
+                // none of ([`RowInputs::forward_fields`]).
+                #row_input_fields
                 vision_cu_seqlens_full,
                 vision_cu_seqlens_window,
                 vision_window_index,
                 vision_reverse_indices,
                 vision_position_ids,
-                mm_embeds,
-                mm_dst_rows,
-                mrope_cos_sin,
                 draft: ctx.draft,
                 device_inputs: ctx.device_inputs,
                 deferred: ctx.deferred,
@@ -2677,5 +2706,53 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     ModelEmission {
         weights: (weights, weights_packed_rows),
         items,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A forward writes a row input exactly when its model's input set holds room for it — its
+    /// write of each the set sizes, `None` of each it sizes none of — and the set's consts are the
+    /// same bytes, in `InputSetLayout::of`'s order.
+    #[test]
+    fn a_forward_writes_exactly_the_row_inputs_its_set_sizes() {
+        let bytes = RowInputs {
+            vision_rope_freqs: 0,
+            pixels: 2352,
+            pos_embeds: 0,
+            target_hidden: 0,
+            mm_embeds: 4096,
+            mm_dst_rows: 0,
+            mrope_cos_sin: 256,
+        };
+        let write = |name: &str| {
+            let name = format_ident!("write_{name}");
+            quote!(#name())
+        };
+        let writes = RowInputs {
+            vision_rope_freqs: write("vision_rope_freqs"),
+            pixels: write("pixels"),
+            pos_embeds: write("pos_embeds"),
+            target_hidden: write("target_hidden"),
+            mm_embeds: write("mm_embeds"),
+            mm_dst_rows: write("mm_dst_rows"),
+            mrope_cos_sin: write("mrope_cos_sin"),
+        };
+        let want = quote! {
+            vision_rope_freqs: ::core::option::Option::None,
+            pixels: write_pixels(),
+            pos_embeds: ::core::option::Option::None,
+            target_hidden: ::core::option::Option::None,
+            mm_embeds: write_mm_embeds(),
+            mm_dst_rows: ::core::option::Option::None,
+            mrope_cos_sin: write_mrope_cos_sin(),
+        };
+        assert_eq!(bytes.forward_fields(writes).to_string(), want.to_string());
+        assert_eq!(
+            bytes.layout_args().to_string(),
+            quote!(0, 2352, 0, 0, 4096, 0, 256,).to_string()
+        );
     }
 }

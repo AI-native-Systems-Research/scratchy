@@ -19,7 +19,7 @@ use scratchy_target_metal::tape::lowered::WeightTensor;
 use scratchy_target_metal::tape::lowered::{
     Activation, Binding, CommandTableBuilder, CommandTableParts, GatedCommand, Gemm, GenClass,
     KvAddressing, LoweredCommand, LoweredMetalTape, LoweringError, MetalDtype, PackedKind,
-    TapeCommand, TapeCommands, baked,
+    RuntimeBindingKind, TapeCommand, TapeCommands, baked,
 };
 use scratchy_target_metal::tape::slots::{RunId, Slots, SourceSlots};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -76,6 +76,9 @@ pub struct CommandPool {
     sources: SourceReads,
     /// Every tensor the tapes of each device class bind ([`SourcesBound`]).
     bound: SourcesBound,
+    /// Every runtime input any tape binds: what its model's step input sets hold room for and
+    /// its forward writes ([`Self::reads`]).
+    runtime: std::collections::HashSet<RuntimeBindingKind>,
 }
 
 /// Every tensor a model's tapes bind, by the device class whose tapes bind it ([`ClassBound`]).
@@ -103,6 +106,12 @@ impl CommandPool {
     /// Every tensor the tapes of each device class bind.
     pub fn bound(&self) -> &SourcesBound {
         &self.bound
+    }
+
+    /// Whether any of the model's tapes binds runtime input `kind`: a kernel of its forward reads
+    /// it.
+    pub fn reads(&self, kind: RuntimeBindingKind) -> bool {
+        self.runtime.contains(&kind)
     }
 
     /// The model's slots, numbered once every tape is played: what the binder binds, and what
@@ -1604,6 +1613,15 @@ pub fn bake_bucket_tapes(
         };
         // Every tensor the rung binds, for the generated binder of its class.
         pool.bound.note(class, &tape);
+        // Every runtime input it binds, which its model's input sets size and its forward writes.
+        pool.runtime.extend(
+            (tape.commands_expanded().iter())
+                .flat_map(|c| c.command.bindings())
+                .filter_map(|b| match b {
+                    Binding::Runtime { kind, .. } => Some(kind),
+                    _ => None,
+                }),
+        );
         // The cap-sized scratch is the variant's; the rest of the tape is the body.
         let roped_k = tape.roped_k_scratch_bytes;
         let body = LoweredMetalTape {

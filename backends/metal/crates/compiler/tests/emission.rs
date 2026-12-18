@@ -161,3 +161,41 @@ fn a_preset_metal_does_not_lower_is_tracked_by_the_dense_bases() {
         );
     }
 }
+
+/// A model's forward writes the multimodal splice's destination rows exactly when a tape of it
+/// binds them, and its input set holds room for them then alone: a Qwen2.5-VL vision tower — no
+/// splice — writes none (its set sized none, its forward once wrote them anyway, and every image
+/// request failed), and a text decoder, whose embedding the splice follows, writes them every
+/// forward.
+#[test]
+fn a_forward_writes_the_splice_rows_only_where_its_tapes_read_them() {
+    let root = root();
+    let emit = |arch: &str, dsl: &str, stem: &str| {
+        let py = std::fs::read_to_string(root.join("crates/models/arch/dsl").join(dsl)).unwrap();
+        let carrier = scratchy_forward_compiler_macro::parse_python_file(&py).expect("parse");
+        let tokens = scratchy_forward_compiler_macro::compile_carrier(
+            carrier,
+            &root.join("crates/models/arch/configs").join(arch),
+            None,
+            &Scope::stems(&[(arch, stem)]),
+            &Metal,
+        )
+        .unwrap_or_else(|e| panic!("{arch}/{stem}: {e}"));
+        let mut rendered = String::with_capacity(1 << 20);
+        scratchy_forward_compiler_macro::render_tokens(tokens, &mut rendered);
+        rendered.split_whitespace().collect::<String>()
+    };
+    let writes = |emission: &str| emission.contains("interpreter::metal::MmDstRows{");
+    let tower = emit(
+        "qwen2-5-vl",
+        "qwen2-5-vl.py",
+        "qwen2.5-vl-3b-instruct-parity-tiny",
+    );
+    assert!(
+        tower.contains("ForwardInputs{"),
+        "the tower emits a forward"
+    );
+    assert!(!writes(&tower), "a vision tower writes no splice rows");
+    let decoder = emit("qwen2", "qwen2.py", "qwen2-7b-parity-tiny");
+    assert!(writes(&decoder), "a decoder writes its splice's rows");
+}
