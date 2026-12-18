@@ -212,8 +212,12 @@ pub struct AttentionViaCacheBindingSet {
     /// `[num_heads]` sink-logit tensor (slot 16, below the fold buffers 17..23 and past
     /// `Int8AttentionBindingSet`'s slots 7..=10 and 13); `None` → sinks-off.
     pub sinks: Option<SourceIx>,
-    /// Per-token rows read their sequences from `cu_seqlens_q` (slot 23).
-    pub query_rows: super::kernel_constants::QueryRows,
+    /// Per-token rows read their sequences from `cu_seqlens_q` (slot 23); a prefix's write their
+    /// log-sum-exps to the op scratch (slot 24).
+    pub query_rows: super::kernel_constants::DecodeRows,
+    /// Where the class's values sit: a V store of their own binds at slot 5; a key row's leading
+    /// lanes bind nothing more.
+    pub values: scratchy_ir::model_facts::ValuesAt,
 }
 
 impl From<AttentionViaCacheBindingSet> for Vec<Binding> {
@@ -240,11 +244,13 @@ impl From<AttentionViaCacheBindingSet> for Vec<Binding> {
                 kind: RuntimeBindingKind::KvCacheK { layer: s.kv_layer },
                 binding_index: 4,
             },
-            Binding::Runtime {
+        ];
+        if s.values == scratchy_ir::model_facts::ValuesAt::OwnStore {
+            v.push(Binding::Runtime {
                 kind: RuntimeBindingKind::KvCacheV { layer: s.kv_layer },
                 binding_index: 5,
-            },
-        ];
+            });
+        }
         if let Some(table) = s.rope_on_read {
             push_rope_on_read_bindings(&mut v, s.kv_layer, table, 6);
         }
@@ -256,10 +262,16 @@ impl From<AttentionViaCacheBindingSet> for Vec<Binding> {
                 DECODE_SINKS_SLOT,
             ));
         }
-        if s.query_rows == super::kernel_constants::QueryRows::PerToken {
+        if s.query_rows.query_rows() == super::kernel_constants::QueryRows::PerToken {
             v.push(Binding::Runtime {
                 kind: RuntimeBindingKind::CuSeqlensQ,
                 binding_index: 23,
+            });
+        }
+        if s.query_rows == super::kernel_constants::DecodeRows::Prefix {
+            v.push(Binding::MoeScratch {
+                binding_index: 24,
+                byte_offset: super::kernel_constants::PREFIX_LSE_AT,
             });
         }
         v
@@ -298,7 +310,8 @@ impl From<AttentionDecodeInt8BindingSet> for Vec<Binding> {
             kv_layer: layer,
             rope_on_read: s.rope_on_read,
             sinks: None,
-            query_rows: s.query_rows,
+            query_rows: super::kernel_constants::DecodeRows::Causal(s.query_rows),
+            values: scratchy_ir::model_facts::ValuesAt::OwnStore,
         });
         v.extend(
             [

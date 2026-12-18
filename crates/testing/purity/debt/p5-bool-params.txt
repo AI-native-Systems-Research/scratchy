@@ -12,7 +12,6 @@
 1	backends/metal/crates/metal/src/tape/constants.rs	ConstantValue::boolean
 1	backends/metal/crates/metal/src/tape/lowering.rs	RowSources::table
 1	backends/metal/crates/metal/src/tape/lowering.rs	attention_blocks_per_chunk
-1	backends/metal/crates/metal/src/tape/lowering.rs	decode_cache
 1	backends/metal/crates/metal/src/tape/lowering.rs	draft_constants
 1	backends/metal/crates/metal/src/tape/lowering.rs	fused_gate_up_mul_cmd
 1	backends/metal/crates/metal/src/tape/lowering.rs	gather_qmm_t_symbol

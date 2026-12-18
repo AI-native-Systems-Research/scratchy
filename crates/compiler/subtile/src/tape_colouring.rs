@@ -221,7 +221,7 @@ pub struct TapeColouring {
     by_slot: HashMap<SlotId, (Colour, Option<Colour>)>,
     count: ColourCount,
     result: Colour,
-    /// The `(rows, cols)` of every colour the scan minted: the one shape every holder of it has.
+    /// The `(rows, cols)` of every colour the scan minted: its largest holder's.
     colour_shape: HashMap<Colour, (u32, u32)>,
 }
 
@@ -245,11 +245,11 @@ impl TapeColouring {
         self.result
     }
 
-    /// The `(rows, cols)` of every value colour `c` holds: a colour is reused only by a value of
-    /// the same shape, so this is exact. A two-output step's second colour has the shape its op
-    /// states ([`SubOp::second_output_shape`]); it is never reused. `None` for colour 0, which is
-    /// the colour-zero source's buffer and sized by that source, and for a second colour whose op
-    /// states no second shape.
+    /// The `(rows, cols)` of the largest value colour `c` holds, which sizes it: a colour is
+    /// reused by any value, and grows to one larger than it. A two-output step's second colour
+    /// has the shape its op states ([`SubOp::second_output_shape`]); it is never reused. `None`
+    /// for colour 0, which is the colour-zero source's buffer and sized by that source, and for a
+    /// second colour whose op states no second shape.
     pub fn shape_of(&self, c: Colour) -> Option<(u32, u32)> {
         self.colour_shape.get(&c).copied()
     }
@@ -506,8 +506,8 @@ pub fn colour_tape(
     // Last use per OWNER, at step granularity; a read of an off-arena value reads what it carries,
     // and an absorbed step reads where its command runs.
     let mut last_use: Vec<usize> = (0..n).collect();
-    for (r, s) in steps.iter().enumerate() {
-        let r = runs_at[r].max(r);
+    for (step, s) in steps.iter().enumerate() {
+        let r = runs_at[step].max(step);
         for operand in &s.operands {
             if let Operand::Step(q) = operand {
                 let own = BTreeSet::from([owner[*q]]);
@@ -520,8 +520,8 @@ pub fn colour_tape(
 
     // A fused command's further reads, where it runs.
     for (w, read) in &folds.reads {
-        let r = at(w)?;
-        let r = runs_at[r].max(r);
+        let step = at(w)?;
+        let r = runs_at[step].max(step);
         for q in read {
             let q = at(q)?;
             let own = BTreeSet::from([owner[q]]);
@@ -560,6 +560,34 @@ pub fn colour_tape(
         defined_at[def_at[p]].push(p);
     }
 
+    // The barriers the reads already place. A step read by a later command is written, no earlier
+    // than where its buffer is first written, by a command before the reading one: a barrier lies
+    // between them whatever the colouring. `fenced[a]` is the earliest command by which some such
+    // write at or after `a` has been fenced from its read.
+    let cmd = |p: usize| runs_at[p].max(p);
+    let mut fenced: Vec<usize> = vec![usize::MAX; n + 1];
+    let mut fence = |y: usize, x: usize| {
+        if cmd(y) < cmd(x) {
+            fenced[def_at[y]] = fenced[def_at[y]].min(cmd(x));
+        }
+    };
+    for (x, s) in steps.iter().enumerate() {
+        for o in &s.operands {
+            if let Operand::Step(y) = o {
+                fence(*y, x);
+            }
+        }
+    }
+    for (w, read) in &folds.reads {
+        let w = at(w)?;
+        for q in read {
+            fence(at(q)?, w);
+        }
+    }
+    for a in (0..n).rev() {
+        fenced[a] = fenced[a].min(fenced[a + 1]);
+    }
+
     // Whether `q`'s alias chain passes through a window ([`FoldFacts::windows`]).
     let windowed = |q: usize| {
         let mut p = Some(q);
@@ -582,10 +610,16 @@ pub fn colour_tape(
     }
     let mut later: Vec<usize> = Vec::new();
 
-    // Linear scan.
+    // Linear scan. A freed colour is taken by the next value defined, whatever its shape, that a
+    // barrier the reads place already separates from the colour's last holder and every command
+    // that read it — so the reuse adds no barrier: the smallest such colour that holds it, else the
+    // largest, grown to it; a new colour only when none is free. The arena is the sum of its
+    // colours' largest values, so a value takes the free bytes it fits before any are added.
     let mut active: Vec<(usize, Colour, usize)> = Vec::new(); // (last use, colour, owner)
-    let mut free_by_shape: HashMap<(u32, u32), BTreeSet<Colour>> = HashMap::new();
+    // Each free colour's last holder.
+    let mut free: BTreeMap<Colour, usize> = BTreeMap::new();
     let mut colour_shape: HashMap<Colour, (u32, u32)> = HashMap::new();
+    let elements = |(rows, cols): (u32, u32)| u64::from(rows) * u64::from(cols);
     let mut colour: Vec<Option<Colour>> = vec![None; n];
     let mut next = Colour::ZERO.0 + 1;
     for p in 0..n {
@@ -602,7 +636,7 @@ pub fn colour_tape(
         };
         active.retain(|&(lu, c, o)| {
             if lu < p && !held.contains(&o) && o != result_owner {
-                free_by_shape.entry(colour_shape[&c]).or_default().insert(c);
+                free.insert(c, o);
                 false
             } else {
                 true
@@ -629,8 +663,25 @@ pub fn colour_tape(
                 continue;
             }
             let shape = steps[q].shape;
-            let c = match free_by_shape.entry(shape).or_default().pop_first() {
-                Some(c) => c,
+            let held = |c: &Colour| elements(colour_shape[c]);
+            // A barrier the reads place lies after the holder's last command and by `q`'s first.
+            let ordered = |o: usize| fenced[cmd(o).max(last_use[o])] <= def_at[q];
+            let takeable: Vec<Colour> = (free.iter())
+                .filter(|&(_, &o)| ordered(o))
+                .map(|(&c, _)| c)
+                .collect();
+            let fits = (takeable.iter())
+                .filter(|c| held(c) >= elements(shape))
+                .min_by_key(|c| (held(c), **c));
+            let grows = || (takeable.iter()).max_by_key(|c| (held(c), std::cmp::Reverse(**c)));
+            let c = match fits.or_else(grows).copied() {
+                Some(c) => {
+                    free.remove(&c);
+                    if held(&c) < elements(shape) {
+                        colour_shape.insert(c, shape);
+                    }
+                    c
+                }
                 None => {
                     let c = Colour(next);
                     next += 1;
@@ -724,11 +775,26 @@ pub fn colour_tape(
         };
         by_slot.insert(s.writes, (c, second));
     }
+
+    // Colours numbered largest first. A model's tapes share the arena's slots, each slot sized by
+    // the largest colour any tape gives it, so each tape's large colours take the same low slots.
+    let size = |c: &Colour| colour_shape.get(c).map_or(0, |&s| elements(s));
+    let mut by_size: Vec<Colour> = (Colour::ZERO.0 + 1..next).map(Colour).collect();
+    by_size.sort_by_key(|c| (std::cmp::Reverse(size(c)), *c));
+    let renumbered: HashMap<Colour, Colour> = (by_size.into_iter().zip(1..))
+        .map(|(c, i)| (c, Colour(i)))
+        .chain([(Colour::ZERO, Colour::ZERO)])
+        .collect();
+    let to = |c: Colour| renumbered[&c];
     Ok(TapeColouring {
-        by_slot,
+        by_slot: (by_slot.into_iter())
+            .map(|(slot, (c, second))| (slot, (to(c), second.map(to))))
+            .collect(),
         count: ColourCount(next),
-        result: colour[result_owner].expect("the scan colours every step"),
-        colour_shape,
+        result: to(colour[result_owner].expect("the scan colours every step")),
+        colour_shape: (colour_shape.into_iter())
+            .map(|(c, shape)| (to(c), shape))
+            .collect(),
     })
 }
 
@@ -947,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn a_free_colour_is_reused_only_by_its_shape_and_only_after_its_last_read() {
+    fn a_free_colour_is_reused_by_any_value_and_only_after_its_last_read() {
         let ops = vec![
             gemm(64, vec![Ext(0), Ext(1)]),
             gemm(64, vec![Op(0), Ext(1)]),
@@ -956,11 +1022,70 @@ mod tests {
         ];
         let src = [(1, 64), (64, 64), (64, 128), (128, 64)];
         let (c, colouring) = colour(&src, weights(4), ops, no_folds).unwrap();
-        // Op 1 reads op 0 last, so it cannot take op 0's colour; op 2 is a different shape; op 3
-        // takes the smallest free colour of its own shape.
-        assert_eq!(c, [1, 2, 3, 1]);
-        assert_eq!(colouring.count().get(), 4);
+        // Op 1 reads op 0 last, so it cannot take op 0's colour; op 2, wider, takes op 0's freed
+        // colour, which grows to it; op 3 takes op 1's, the one free.
+        assert_eq!(c, [1, 2, 1, 2]);
+        assert_eq!(colouring.count().get(), 3);
+        assert_eq!(colouring.result().index(), 2);
+        assert_eq!(colouring.shape_of(Colour(1)), Some((1, 128)));
+    }
+
+    /// Colours are numbered largest first, so every tape of a model gives its largest values the
+    /// same low slots of the arena they share.
+    #[test]
+    fn colours_are_numbered_largest_first() {
+        let ops = vec![
+            gemm(64, vec![Ext(0), Ext(1)]),
+            gemm(128, vec![Op(0), Ext(2)]),
+        ];
+        let src = [(1, 64), (64, 64), (64, 128)];
+        let (c, colouring) = colour(&src, weights(3), ops, no_folds).unwrap();
+        // Op 1, the wider, is minted second and numbered first.
+        assert_eq!(c, [2, 1]);
+        assert_eq!(colouring.shape_of(Colour(1)), Some((1, 128)));
+        assert_eq!(colouring.shape_of(Colour(2)), Some((1, 64)));
         assert_eq!(colouring.result().index(), 1);
+    }
+
+    /// A value takes the smallest free colour that holds it; where none holds it, the largest free
+    /// colour grows to it.
+    #[test]
+    fn a_value_takes_the_smallest_free_colour_that_holds_it() {
+        let ops = vec![
+            gemm(128, vec![Ext(0), Ext(1)]),
+            gemm(64, vec![Ext(0), Ext(2)]),
+            gemm(32, vec![Op(0), Ext(3)]),
+            gemm(64, vec![Op(2), Ext(4)]),
+            op(MUL, 1, vec![Op(1), Op(3)]),
+            gemm(64, vec![Op(4), Ext(2)]),
+        ];
+        let src = [(1, 64), (64, 128), (64, 64), (128, 32), (32, 64)];
+        let (c, colouring) = colour(&src, weights(5), ops, no_folds).unwrap();
+        // Op 3 takes op 0's freed 128-wide colour; the product, with only op 2's 32-wide colour
+        // free, grows it; op 5 takes op 1's 64-wide colour over op 3's 128.
+        assert_eq!(c, [1, 2, 3, 1, 3, 2]);
+        assert_eq!(colouring.count().get(), 4);
+        assert_eq!(colouring.shape_of(Colour(3)), Some((1, 64)));
+        assert_eq!(colouring.shape_of(Colour(1)), Some((1, 128)));
+    }
+
+    /// A freed colour is taken only by a value a barrier the reads already place separates from
+    /// every command that wrote or read the colour's last holder: one that might run beside them
+    /// waits for a new colour, so the reuse adds no barrier.
+    #[test]
+    fn a_colour_is_taken_only_past_a_barrier_the_reads_place() {
+        let ops = vec![
+            gemm(64, vec![Ext(0), Ext(1)]),
+            gemm(64, vec![Op(0), Ext(1)]),
+            gemm(64, vec![Ext(0), Ext(1)]),
+            gemm(64, vec![Op(2), Ext(1)]),
+            op(MUL, 1, vec![Op(1), Op(3)]),
+        ];
+        let (c, _) = colour(&[(1, 64), (64, 64)], weights(2), ops, no_folds).unwrap();
+        // Op 2 reads no step: it may run beside op 1, op 0's reader, so it takes a new colour.
+        // Op 3 reads op 2: the barrier before it follows op 1, so it takes op 0's colour, though
+        // it reads nothing op 1 wrote.
+        assert_eq!(c, [1, 2, 3, 1, 3]);
     }
 
     /// A fused command reads its absorbed steps' operands where it runs: a step between them may
@@ -971,12 +1096,12 @@ mod tests {
             vec![
                 gemm(64, vec![Ext(0), Ext(1)]),
                 gemm(64, vec![Op(0), Ext(1)]),
-                gemm(64, vec![Ext(0), Ext(1)]),
+                gemm(64, vec![Op(1), Ext(1)]),
                 op(MUL, 1, vec![Op(1), Op(2)]),
             ]
         };
         let src = [(1, 64), (64, 64)];
-        // Unfused, op 0's last reader is op 1, so op 2 takes its colour.
+        // Unfused, op 0's last reader is op 1, which op 2 reads, so op 2 takes its colour.
         let (c, _) = colour(&src, weights(2), ops(), no_folds).unwrap();
         assert_eq!(c[2], c[0]);
         // Op 1 inside op 3's command reads op 0 at op 3.
@@ -1066,11 +1191,11 @@ mod tests {
                 gemm(64, vec![Ext(0), Ext(1)]),
                 gemm(64, vec![Op(0), Ext(1)]),
                 gemm(32, vec![Ext(0), Ext(2)]),
-                gemm(64, vec![Ext(0), Ext(1)]),
+                gemm(64, vec![Op(2), Ext(3)]),
                 op(MUL, 1, vec![Op(1), Op(3)]),
             ]
         };
-        let src = [(1, 64), (64, 64), (64, 32)];
+        let src = [(1, 64), (64, 64), (64, 32), (32, 64)];
         let folds = |chain: &'static [(usize, usize)]| {
             move |s: &[SlotId]| FoldFacts {
                 absorbed: chain.iter().map(|&(a, w)| (s[a], s[w])).collect(),
@@ -1078,10 +1203,10 @@ mod tests {
             }
         };
         // Op 1 inside op 2's command: op 0 is read at op 2, and op 3 takes its colour after.
-        let (c, _) = colour(&src, weights(3), ops(), folds(&[(1, 2)])).unwrap();
+        let (c, _) = colour(&src, weights(4), ops(), folds(&[(1, 2)])).unwrap();
         assert_eq!(c[3], c[0]);
         // Op 2 inside op 4's in turn: op 0 is read at op 4, so op 3 may not write over it.
-        let (c, _) = colour(&src, weights(3), ops(), folds(&[(1, 2), (2, 4)])).unwrap();
+        let (c, _) = colour(&src, weights(4), ops(), folds(&[(1, 2), (2, 4)])).unwrap();
         assert_ne!(c[3], c[0]);
     }
 
@@ -1117,8 +1242,7 @@ mod tests {
         assert_ne!(peeled[0], peeled[2]);
     }
 
-    /// Every fresh step's colour reports that step's output shape; colour 0 and a second colour
-    /// report none.
+    /// Every colour reports its largest holder's shape; colour 0 and a second colour report none.
     #[test]
     fn shape_of_is_each_colours_value_shape() {
         // The neutral table, with the product declared two-output.
@@ -1165,20 +1289,30 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let mut fresh = 0;
+        let mut largest: BTreeMap<Colour, (u32, u32)> = BTreeMap::new();
         for &(slot, op, shape) in &steps {
             let colour = c.colour_of(slot).unwrap();
             if matches!(op, SubOp::Elementwise(EwKind::Add)) {
                 // Written over the colour-zero source.
                 assert_eq!(colour, Colour::ZERO);
             } else {
-                assert_eq!(c.shape_of(colour), Some(shape), "{}", op.name());
-                fresh += 1;
+                let held = largest.entry(colour).or_insert(shape);
+                if shape.0 * shape.1 > held.0 * held.1 {
+                    *held = shape;
+                }
             }
         }
-        assert_eq!(fresh, 5);
-        // The last projection reuses the first `[1, 128]` colour, whose shape stays its own.
-        assert_eq!(c.colour_of(steps[5].0), c.colour_of(steps[2].0));
+        for (&colour, &shape) in &largest {
+            assert_eq!(c.shape_of(colour), Some(shape), "{colour:?}");
+        }
+        // The first `[1, 128]` projection grows the first projection's freed `[1, 64]` colour to
+        // its shape; the last `[1, 64]` takes it back, and the last `[1, 128]` the product's.
+        let colours: Vec<u32> = steps
+            .iter()
+            .map(|s| c.colour_of(s.0).unwrap().index())
+            .collect();
+        assert_eq!(colours, [1, 0, 1, 2, 1, 2]);
+        assert_eq!(c.shape_of(Colour(1)), Some((1, 128)));
         assert_eq!(c.shape_of(Colour::ZERO), None);
         let second = c
             .second_colour_of(steps[3].0)

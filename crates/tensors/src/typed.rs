@@ -156,6 +156,29 @@ pub trait FitsIn<A>: Dim {}
 
 impl<A: Dim, R: Dim> FitsIn<A> for R where R::Num: typenum::IsLessOrEqual<A::Num, Output: Holds> {}
 
+/// `Self` is narrower than `A`: its number is less than `A`'s.
+///
+/// ```
+/// # use scratchy_tensors::typed::NarrowerThan;
+/// # use scratchy_tensors::typed::typenum::{U512, U576};
+/// fn narrower<R: NarrowerThan<H>, H>() {}
+/// narrower::<U512, U576>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// # use scratchy_tensors::typed::NarrowerThan;
+/// # use scratchy_tensors::typed::typenum::U576;
+/// fn narrower<R: NarrowerThan<H>, H>() {}
+/// narrower::<U576, U576>();
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not narrower than `{A}`",
+    label = "a dim that must be narrower than another is as wide or wider"
+)]
+pub trait NarrowerThan<A>: Dim {}
+
+impl<A: Dim, R: Dim> NarrowerThan<A> for R where R::Num: typenum::IsLess<A::Num, Output: Holds> {}
+
 /// A number that is true: the outcome of an equality that holds.
 #[diagnostic::on_unimplemented(
     message = "the two dims are not equal",

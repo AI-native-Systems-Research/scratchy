@@ -1,25 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The tiled key-window attention (`key_window.metal`'s `key_window_attend_tiles`) on the matrix
-// unit (M5+): the same queries, keys, masks and online softmax, its products `matmul2d` ops as
+// The group-tiled attention (`attention_group_tiles.metal`) on the matrix unit (M5+): the same
+// queries, keys, values, masks and online softmax, its products `matmul2d` ops as
 // `attention_nax_paged_wide`'s (steel_attention_nax_paged_kernel.h) are, which this kernel's loop
 // follows.
 //
 // A threadgroup takes BLOCKS blocks of BLOCK_ROWS of a sequence's queries over one kv head (its
 // rows' heads of the kv head's group, consecutive), each a block of VALUES / WARP_LANES warps. A step, warp `wn` of a block scores
 // page group `wn` (KEYS cached rows) over the whole query: one op of the query's leading VALUES
-// lanes against the rows' value lanes, one of its rest against the rows' rest, both from the K
-// store's rows. The block's scores meet in threadgroup memory, and each warp accumulates its
-// WARP_LANES output lanes, the rows' value lanes, as ops of SLICE lanes, P converted to their left
+// lanes against the key rows' leading lanes, one of its rest against the rows' rest, both from
+// the K store's rows. The block's scores meet in threadgroup memory, and each warp accumulates its
+// WARP_LANES output lanes, the value rows' (the V store's, or the key rows' leading lanes), as ops
+// of SLICE lanes, P converted to their left
 // input in registers. Every op reads its operands from device memory itself.
 //
-// Bindings, dispatch and PREFIX as `key_window_attend_tiles`'.
-// Constants: `key_window.h`'s; the tile's shape is `KeyWindowTiles::new`'s, its numbers slots 16
+// Bindings, dispatch and PREFIX as `attention_group_tiles`'.
+// Constants: `attention_group_tiles.h`'s; the tile's shape is `GroupTiles::new`'s, its numbers slots 16
 // to 22.
 
 #include <metal_stdlib>
 #include "baked.h"
-#include "key_window.h"
+#include "attention_group_tiles.h"
 #include "metal_nax.h"
 #include "mlx_steel_attn/attn_ops.h"
 
@@ -27,25 +28,26 @@ using namespace metal;
 using namespace mlx::steel;
 
 // Unset (another kernel's compile of this file): one fragment each, never dispatched.
-constant constexpr uint KW_NAX_FRAG = KW_FRAGMENT_SET ? KW_FRAGMENT : uint(BaseNAXFrag::kFragRows);
-constant constexpr uint KW_NAX_ROWS = KW_BLOCK_ROWS_SET ? KW_BLOCK_ROWS : KW_NAX_FRAG;
-constant constexpr uint KW_NAX_SLICE = KW_SLICE_SET ? KW_SLICE : KW_NAX_FRAG;
-constant constexpr uint KW_NAX_LANES = KW_WARP_LANES_SET ? KW_WARP_LANES : KW_NAX_SLICE;
-constant constexpr uint KW_NAX_KEYS = KW_KEYS_SET ? KW_KEYS : KW_NAX_FRAG;
+constant constexpr uint GT_NAX_FRAG = GT_FRAGMENT_SET ? GT_FRAGMENT : uint(BaseNAXFrag::kFragRows);
+constant constexpr uint GT_NAX_ROWS = GT_BLOCK_ROWS_SET ? GT_BLOCK_ROWS : GT_NAX_FRAG;
+constant constexpr uint GT_NAX_SLICE = GT_SLICE_SET ? GT_SLICE : GT_NAX_FRAG;
+constant constexpr uint GT_NAX_LANES = GT_WARP_LANES_SET ? GT_WARP_LANES : GT_NAX_SLICE;
+constant constexpr uint GT_NAX_KEYS = GT_KEYS_SET ? GT_KEYS : GT_NAX_FRAG;
 // The tiles' registers lie as the matrix unit's fragments do.
-static_assert(KW_NAX_FRAG == uint(BaseNAXFrag::kFragRows), "the matrix unit's fragment");
+static_assert(GT_NAX_FRAG == uint(BaseNAXFrag::kFragRows), "the matrix unit's fragment");
 // A block's queries are one fragment's rows: the ops' destinations lie as a row of fragments.
-static_assert(KW_NAX_ROWS == KW_NAX_FRAG, "a block of one fragment's rows");
+static_assert(GT_NAX_ROWS == GT_NAX_FRAG, "a block of one fragment's rows");
 
 template <typename T>
-[[kernel, max_total_threads_per_threadgroup(KW_TILE_THREADS)]]
-void key_window_attend_tiles_nax(
+[[kernel, max_total_threads_per_threadgroup(GT_TILE_THREADS)]]
+void attention_group_tiles_nax(
     device       T*        out          [[buffer(0)]],
     device const T*        q            [[buffer(1)]],
     device const uint*     seq_used_k   [[buffer(2)]],
     device const uint*     block_table  [[buffer(3)]],
     device const uint64_t* k_cache      [[buffer(4)]],
     device const uint*     cu_seqlens_q [[buffer(5)]],
+    device const uint64_t* v_cache      [[buffer(6)]],
     device       float*    lse          [[buffer(7)]],
     uint  simd_lane_id  [[thread_index_in_simdgroup]],
     uint  simd_group_id [[simdgroup_index_in_threadgroup]],
@@ -54,21 +56,21 @@ void key_window_attend_tiles_nax(
     using namespace mpp::tensor_ops;
     using Ext = dextents<int32_t, 2>;
     typedef float AccumType;
-    constexpr short kU = short(KW_NAX_FRAG);
-    constexpr short BR = short(KW_NAX_ROWS);
-    constexpr int WM = int(KW_TILE_BLOCKS);
+    constexpr short kU = short(GT_NAX_FRAG);
+    constexpr short BR = short(GT_NAX_ROWS);
+    constexpr int WM = int(GT_TILE_BLOCKS);
     constexpr int BQ = WM * BR;
-    constexpr int WN = int(KW_TILE_WN);
-    constexpr int DW = int(KW_NAX_LANES);
-    constexpr int SL = int(KW_NAX_SLICE);
+    constexpr int WN = int(GT_TILE_WN);
+    constexpr int DW = int(GT_NAX_LANES);
+    constexpr int SL = int(GT_NAX_SLICE);
     constexpr int NSL = DW / SL;
-    constexpr int KQ = int(KW_NAX_KEYS);
+    constexpr int KQ = int(GT_NAX_KEYS);
     constexpr short TK = KQ / kU;
     // The query's parts against the row's: its leading VALUES lanes against the rows' value
     // lanes, its rest against the rows' rest.
-    constexpr int D_K = int(KW_VALUES);
-    constexpr int D_R = int(KW_ROW) - D_K;
-    constexpr int ROW = int(KW_ROW);
+    constexpr int D_K = int(GT_VALUES);
+    constexpr int D_R = int(GT_ROW) - D_K;
+    constexpr int ROW = int(GT_ROW);
 
     const uint seq = tid.z;
     const uint kv = tid.y;
@@ -76,13 +78,21 @@ void key_window_attend_tiles_nax(
     const uint new_q = cu_seqlens_q[seq + 1u] - seq_start;
     const uint prefix = seq_used_k[seq] - new_q;
     // PREFIX: the cached rows before the step's own, all before every query's position.
-    const uint kv_len = KW_PREFIX_ON ? prefix : seq_used_k[seq];
-    const uint queries = new_q * KW_GROUP;
+    const uint kv_len = GT_PREFIX_ON ? prefix : seq_used_k[seq];
+    const uint queries = new_q * GT_GROUP;
     const uint item0 = tid.x * uint(BQ);
     if (item0 >= queries) {
         return;
     }
     const uint tile_items = min(uint(BQ), queries - item0);
+    // A prefix of no key weighs nothing: its log-sum-exp is -inf, and its lanes are left unwritten
+    // — the own rows' attention seeds nothing from a row whose log-sum-exp is -inf.
+    if (GT_PREFIX_ON && kv_len == 0u) {
+        for (uint i = simd_group_id * 32u + simd_lane_id; i < tile_items; i += GT_TILE_THREADS) {
+            lse[group_tiles_item(seq_start, kv, item0 + i)] = -INFINITY;
+        }
+        return;
+    }
 
     using stile_t = NAXTile<AccumType, 1, TK>;
     using otile_t = NAXTile<AccumType, 1, SL / kU>;
@@ -95,8 +105,8 @@ void key_window_attend_tiles_nax(
     const short lim_rows = short(int(tile_items) - int(tm));
     const int rows = max(min(int(lim_rows), int(BR)), 1);
     // A block past the tile's queries still meets every step: it reads the tile's first queries
-    // and stores nothing. A block's queries are consecutive rows of `q` (`KeyWindowTiles::new`).
-    const uint load_item = key_window_item(seq_start, kv, item0 + (lim_rows > 0 ? uint(tm) : 0u));
+    // and stores nothing. A block's queries are consecutive rows of `q` (`GroupTiles::new`).
+    const uint load_item = group_tiles_item(seq_start, kv, item0 + (lim_rows > 0 ? uint(tm) : 0u));
 
     const short2 simd_coord = stile_t::NAXFrag_t::get_coord();
     const short sm = simd_coord.y;
@@ -111,16 +121,20 @@ void key_window_attend_tiles_nax(
         max_score[i] = neg_inf;
     }
 
-    const int pos_block = int(prefix + (item0 + uint(tm)) / KW_GROUP);
-    const int pos_last = int(prefix + (item0 + tile_items - 1u) / KW_GROUP);
+    const int pos_block = int(prefix + (item0 + uint(tm)) / GT_GROUP);
+    const int pos_last = int(prefix + (item0 + tile_items - 1u) / GT_GROUP);
     const int kv_tiles = int((kv_len + uint(KQ) - 1u) / uint(KQ));
     const int kb_lim = min((pos_last + KQ) / KQ, kv_tiles);
-    const int num_pages = int((kv_len + KW_BLOCK_SIZE - 1u) / KW_BLOCK_SIZE);
-    device const uint* blocks = block_table + seq * KW_MAX_BLOCKS;
-    const AccumType scale2 = AccumType(KW_SCALE) * AccumType(M_LOG2E_F);
+    const int num_pages = int((kv_len + GT_BLOCK_SIZE - 1u) / GT_BLOCK_SIZE);
+    device const uint* blocks = block_table + seq * GT_MAX_BLOCKS;
+    const AccumType scale2 = AccumType(GT_SCALE) * AccumType(M_LOG2E_F);
 
     auto rows_at = [&](int key) -> device T* {
-        return key_window_rows_at<T>(k_cache, blocks, num_pages, key, kv);
+        return group_tiles_rows_at<T, GT_ROW>(k_cache, blocks, num_pages, key, kv);
+    };
+    device const uint64_t* v_store = GT_KEY_VALUES ? k_cache : v_cache;
+    auto values_at = [&](int key) -> device T* {
+        return group_tiles_rows_at<T, GT_VALUE_ROW>(v_store, blocks, num_pages, key, kv);
     };
 
     constexpr auto qk_k_desc = matmul2d_descriptor(
@@ -135,15 +149,16 @@ void key_window_attend_tiles_nax(
 
     // Tensor extents bound the rows the ops read: queries past the tile's and V rows past kv_len
     // read as 0.
-    tensor<device T, Ext, tensor_inline> q_rows((device T*)(q + load_item * KW_ROW), Ext(ROW, rows));
+    tensor<device T, Ext, tensor_inline> q_rows((device T*)(q + load_item * GT_ROW), Ext(ROW, rows));
     auto q_k = q_rows.template slice<D_K, dynamic_extent>(0, 0);
     auto q_r = q_rows.template slice<D_R, dynamic_extent>(D_K, 0);
-    // KQ cached rows from `base`, each ROW lanes: its value lanes, then the rest.
+    // KQ cached key rows from `base`, each ROW lanes: its leading VALUES lanes, then the rest.
     auto keys = [&](device T* base) {
         return tensor<device T, Ext, tensor_inline>(base, Ext(ROW, KQ));
     };
+    // `live` cached value rows from `base`, each VALUE_ROW lanes, SL of them.
     auto v_slice = [&](device T* base, int live) {
-        tensor<device T, Ext, tensor_inline> v(base, Ext(ROW, live));
+        tensor<device T, Ext, tensor_inline> v(base, Ext(int(GT_VALUE_ROW), live));
         return v.template slice<SL, dynamic_extent>(0, 0);
     };
     using sqk_t = decltype(q_k);
@@ -161,7 +176,7 @@ void key_window_attend_tiles_nax(
     for (short s = 0; s < NSL; s++) O[s].clear();
 
     constexpr int kPart = 32 * kSPerLane;
-    constexpr int kBufs = 2 * WM * WN * kPart * int(sizeof(AccumType)) <= int(KW_TG_BYTES) ? 2 : 1;
+    constexpr int kBufs = 2 * WM * WN * kPart * int(sizeof(AccumType)) <= int(GT_TG_BYTES) ? 2 : 1;
     threadgroup AccumType sx[kBufs * WM * WN * kPart];
 
     for (int kb0 = 0; kb0 < kb_lim; kb0 += WN) {
@@ -216,7 +231,7 @@ void key_window_attend_tiles_nax(
                     STEEL_PRAGMA_UNROLL
                     for (short ii = 0; ii < stile_t::kFragThrRows; ii++) {
                         const int row = sm + ii * stile_t::kFragRowsJump;
-                        const int pos = int(prefix + (item0 + uint(tm + row)) / KW_GROUP);
+                        const int pos = int(prefix + (item0 + uint(tm + row)) / GT_GROUP);
                         STEEL_PRAGMA_UNROLL
                         for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {
                             const int c = key0 + ik * kU + sn + jj;
@@ -241,16 +256,16 @@ void key_window_attend_tiles_nax(
             STEEL_PRAGMA_UNROLL
             for (short s = 0; s < NSL; s++) O[s].template row_bin_op<MulOp>(factor);
 
-            // O += P V, this warp's lanes SL at a time from the rows' value lanes.
+            // O += P V, this warp's lanes SL at a time from the value rows.
             const int live = min(int(kv_len) - key0, KQ);
             auto p = qk_k_op.template get_destination_cooperative_tensor<sqk_t, skk_t, AccumType>();
             STEEL_PRAGMA_UNROLL
             for (short i = 0; i < kSPerLane; i++) p[i] = S.elems()[i];
             auto P = pv_op.template get_left_input_cooperative_tensor<AccumType, T, AccumType>(p);
-            device T* kg = rows_at(key0);
+            device T* vg = values_at(key0);
             STEEL_PRAGMA_UNROLL
             for (short s = 0; s < NSL; s++) {
-                auto sV = v_slice(kg + int(wn) * DW + s * SL, live);
+                auto sV = v_slice(vg + int(wn) * DW + s * SL, live);
                 auto oc = pv_op.template get_destination_cooperative_tensor<pin_t, sv_t, AccumType>();
                 STEEL_PRAGMA_UNROLL
                 for (uint16_t i = 0; i < oc.get_capacity(); ++i) oc[i] = O[s].elems()[i];
@@ -264,35 +279,33 @@ void key_window_attend_tiles_nax(
         }
     }
 
-    // A prefix of no key weighs nothing: its lanes are 0, its log-sum-exp -inf.
+    // Every row has a key here: the prefix's rows all precede it, else its own row does.
     metal::vec<AccumType, kRowsPT> rcp;
     for (short i = 0; i < kRowsPT; ++i) {
-        rcp[i] = KW_PREFIX_ON && sum_score[i] == 0.f ? 0.f : 1.f / sum_score[i];
+        rcp[i] = 1.f / sum_score[i];
     }
     if (lim_rows <= 0) {
         return;
     }
-    if (KW_PREFIX_ON && wn == 0 && sn == 0) {
+    if (GT_PREFIX_ON && wn == 0 && sn == 0) {
         for (short i = 0; i < kRowsPT; ++i) {
             const int r = int(sm) + i * stile_t::kFragRowsJump;
             if (r < lim_rows) {
-                lse[load_item + uint(r)] = sum_score[i] > 0.f
-                    ? (max_score[i] + log2(sum_score[i])) * M_LN2_F
-                    : -INFINITY;
+                lse[load_item + uint(r)] = (max_score[i] + log2(sum_score[i])) * M_LN2_F;
             }
         }
     }
-    device T* o = out + load_item * KW_VALUES + uint(wn) * uint(DW);
+    device T* o = out + load_item * GT_VALUES + uint(wn) * uint(DW);
     STEEL_PRAGMA_UNROLL
     for (short s = 0; s < NSL; s++) {
         O[s].template row_bin_op<MulOp>(rcp);
         if (lim_rows < BR) {
-            O[s].store_rows(o + s * SL, int(KW_VALUES), lim_rows);
+            O[s].store_rows(o + s * SL, int(GT_VALUES), lim_rows);
         } else {
-            O[s].store(o + s * SL, int(KW_VALUES));
+            O[s].store(o + s * SL, int(GT_VALUES));
         }
     }
 }
 
-SCRATCHY_KERNEL(key_window_attend_tiles_nax_f16, key_window_attend_tiles_nax<half>)
-SCRATCHY_KERNEL(key_window_attend_tiles_nax_bf16, key_window_attend_tiles_nax<bfloat>)
+SCRATCHY_KERNEL(attention_group_tiles_nax_f16, attention_group_tiles_nax<half>)
+SCRATCHY_KERNEL(attention_group_tiles_nax_bf16, attention_group_tiles_nax<bfloat>)

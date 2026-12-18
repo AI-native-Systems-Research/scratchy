@@ -15,7 +15,7 @@ use core::marker::PhantomData;
 use scratchy_state_decoder_gdn::geometry::Gdn;
 use scratchy_tensors::positive;
 use scratchy_tensors::typed::typenum::U2;
-use scratchy_tensors::typed::{Add, Dim, DimN, Divides, Equals, FitsIn, Mul};
+use scratchy_tensors::typed::{Add, Dim, DimN, Divides, Equals, FitsIn, Mul, NarrowerThan};
 pub use scratchy_tensors::{ActDtype, ScaleDtype};
 
 positive! {
@@ -364,14 +364,14 @@ impl HeadGeometry {
             attended_width: AttendedWidth::new(q_width),
         }
     }
-    /// This geometry, its values `values`, refused when they are a key row's leading lanes the row
-    /// lacks: [`HeadGeometry::of`]'s `V: ValuesOf<Hd>` law, a panic here where the numbers are
-    /// values.
+    /// This geometry, its values `values`, refused when they are a key row's leading lanes not
+    /// fewer than the row's: [`HeadGeometry::of`]'s `V: ValuesOf<Hd>` law, a panic here where the
+    /// numbers are values.
     pub const fn with_values(self, values: Values) -> Self {
         if let Values::KeyLeading(d) = values {
             assert!(
-                d.get() <= self.head_dim.get(),
-                "HeadGeometry: a key row's leading value lanes fit its head"
+                d.get() < self.head_dim.get(),
+                "HeadGeometry: a key row's leading value lanes are fewer than its lanes"
             );
         }
         let attended_width = AttendedWidth::new(
@@ -510,7 +510,8 @@ pub struct OwnValues<Vd>(PhantomData<Vd>);
 pub struct KeyLeading<Vd>(PhantomData<Vd>);
 
 /// A class's values over heads of `Hd` key lanes, their law their bound: values a key row holds
-/// fit the row (`KeyLeading<Vd>`: `Vd: FitsIn<Hd>`).
+/// are fewer lanes than the row (`KeyLeading<Vd>`: `Vd: NarrowerThan<Hd>`), so a class whose values
+/// lead its key rows is one whose values are narrower than its keys.
 pub trait ValuesOf<Hd: Dim> {
     /// A head's lanes across the K and V stores.
     type RowLanes: Dim;
@@ -526,7 +527,7 @@ where
     const VALUES: Values = Values::Own(ValueDim::new(<Vd as DimN>::N));
 }
 
-impl<Hd: Dim, Vd: FitsIn<Hd>> ValuesOf<Hd> for KeyLeading<Vd> {
+impl<Hd: Dim, Vd: NarrowerThan<Hd>> ValuesOf<Hd> for KeyLeading<Vd> {
     type RowLanes = Hd;
     const VALUES: Values = Values::KeyLeading(ValueDim::new(<Vd as DimN>::N));
 }

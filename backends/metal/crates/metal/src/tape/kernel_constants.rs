@@ -419,8 +419,8 @@ pub struct AttentionViaCacheConstants {
     /// the GQA group that fits the per-lane state, so the walk reads each key once for the whole
     /// group. The dispatch counts `num_q_heads / heads` threadgroups.
     pub heads: DecodeHeads,
-    /// What a threadgroup row queries (slot 22, `ATTN_ROW_QUERIES`).
-    pub query_rows: QueryRows,
+    /// What a threadgroup row queries and how far it attends (slots 22 and 29).
+    pub query_rows: DecodeRows,
 }
 
 impl AttentionViaCacheConstants {
@@ -453,6 +453,32 @@ impl QueryRows {
     }
 }
 
+/// Where a prefix attention writes each `(row, head)`'s log-sum-exp of its scaled scores, which the
+/// own rows' attention then reads: the head of the op scratch (a byte offset), `[rows,
+/// num_q_heads]` f32.
+pub const PREFIX_LSE_AT: u32 = 0;
+
+/// What the decode attention's threadgroup rows query, and the keys each attends to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeRows {
+    /// Its rows' own ([`QueryRows`]): every key up to the row's position.
+    Causal(QueryRows),
+    /// One row per token over its sequence's cached prefix alone, the rows before the step's own
+    /// (slot 29, `ATTN_PREFIX`), its log-sum-exps written at [`PREFIX_LSE_AT`] (buffer 24): an
+    /// attention whose softmax a dense attention over the step's own rows continues.
+    Prefix,
+}
+
+impl DecodeRows {
+    /// What its threadgroup rows are.
+    pub const fn query_rows(self) -> QueryRows {
+        match self {
+            Self::Causal(rows) => rows,
+            Self::Prefix => QueryRows::PerToken,
+        }
+    }
+}
+
 impl From<AttentionViaCacheConstants> for Vec<ConstantValue> {
     fn from(c: AttentionViaCacheConstants) -> Self {
         let mut v = Vec::new();
@@ -464,7 +490,10 @@ impl From<AttentionViaCacheConstants> for Vec<ConstantValue> {
             AttentionViaCacheConstants::HEADS,
             c.heads.get(),
         ));
-        push_query_rows(&mut v, c.query_rows);
+        push_query_rows(&mut v, c.query_rows.query_rows());
+        if c.query_rows == DecodeRows::Prefix {
+            v.push(ConstantValue::uint(ConstSlot(29), 1));
+        }
         v
     }
 }
@@ -501,6 +530,9 @@ pub struct DecodeCache {
     /// `ATTN_WINDOW` (slot 7): the class's sliding window, `0` for a full class.
     pub window: AttnWindow,
     pub rope_on_read: Option<RopeOnRead>,
+    /// The class's values: their lanes (slot 27, `ATTN_VALUES`, where fewer than a key row's) and
+    /// where they sit (slot 28, `ATTN_VALUES_IN_KEYS`, each key row's leading lanes).
+    pub values: scratchy_ir::model_facts::Values,
 }
 
 impl DecodeCache {
@@ -520,6 +552,13 @@ impl DecodeCache {
             if r.lanes == PairLanes::Coresident {
                 v.push(ConstantValue::uint(ConstSlot(12), 1));
             }
+        }
+        let lanes = self.values.dim().get();
+        if lanes != self.head_dim.get() {
+            v.push(ConstantValue::uint(ConstSlot(27), lanes));
+        }
+        if self.values.at() == scratchy_ir::model_facts::ValuesAt::KeyRow {
+            v.push(ConstantValue::uint(ConstSlot(28), 1));
         }
     }
 }
@@ -1571,95 +1610,28 @@ impl From<HeadMatmulConstants> for Vec<ConstantValue> {
     }
 }
 
-/// A key-window attention's geometry (`key_window.h` slots 0 to 2 and 27): its query heads, a key
-/// row's lanes (a query head's too), the row's leading lanes that are its values, and its kv heads
-/// (each a key row its group of query heads shares). Only [`Self::of`] makes one, from a class
-/// whose values a key row holds; the class's law divides its query heads into its kv heads' groups.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KeyWindow {
-    heads: NumQHeads,
-    kv_heads: NumKvHeads,
-    group: scratchy_ir::model_facts::Gqa,
-    row: HeadDim,
-    values: scratchy_ir::model_facts::ValueDim,
-}
-
-impl KeyWindow {
-    /// The key window of `class`: `None` where its values have a store of their own.
-    pub fn of(class: &scratchy_ir::model_facts::HeadGeometry) -> Option<Self> {
-        match class.values() {
-            scratchy_ir::model_facts::Values::KeyLeading(values) => Some(Self {
-                heads: NumQHeads(class.q_heads().get()),
-                kv_heads: NumKvHeads(class.kv_heads().get()),
-                group: class.gqa(),
-                row: HeadDim(class.head_dim().get()),
-                values,
-            }),
-            scratchy_ir::model_facts::Values::Own(_) => None,
-        }
-    }
-
-    /// The query heads.
-    pub const fn heads(self) -> NumQHeads {
-        self.heads
-    }
-
-    /// The kv heads.
-    pub const fn kv_heads(self) -> NumKvHeads {
-        self.kv_heads
-    }
-
-    /// A kv head's query heads, the class's group.
-    pub const fn group(self) -> scratchy_ir::model_facts::Gqa {
-        self.group
-    }
-
-    /// A key row's lanes, and a query head's.
-    pub const fn row(self) -> HeadDim {
-        self.row
-    }
-
-    /// The row's leading lanes that are its values.
-    pub const fn values(self) -> scratchy_ir::model_facts::ValueDim {
-        self.values
-    }
-}
-
-/// The paged cache a key-window attention reads: its block's rows and the chunks it is held in
-/// (`key_window.h` slots 4 to 6; slot 5, the block table's stride, is the tape's KV cap rung;
-/// slot 23, the block index bits of a block-table entry, is [`crate::UNROTATED_BLOCK_BIT`]'s
-/// complement). A row is the K store's whole; the V store holds none of it.
+/// The paged cache a group-tiled attention reads: its block's rows and the chunks it is held in
+/// (`attention_group_tiles.h` slots 4 to 6; slot 5, the block table's stride, is the tape's KV cap
+/// rung; slot 23, the block index bits of a block-table entry, is
+/// [`crate::UNROTATED_BLOCK_BIT`]'s complement).
 #[derive(Clone, Copy)]
-pub struct KeyWindowCache {
+pub struct GroupTilesCache {
     pub block_size: BlockSize,
     pub blocks_per_chunk: BlocksPerChunk,
 }
 
-/// How a row-parallel key-window attention spreads over threadgroups: the query heads one
-/// serves, and its simdgroups.
-#[derive(Clone, Copy)]
-pub struct KeyWindowRows {
-    pub heads_per_tg: NumQHeads,
-    pub simdgroups: crate::tape::ids::SimdgroupCount,
-    /// The partitions each sequence's cached rows split into: one writes the output, more write
-    /// partials (each `partial` elements) a merge of `merge_threads` threads a head combines.
-    pub parts: crate::tape::ids::KvPartitions,
-    pub partial: crate::tape::ids::PartialStride,
-    pub merge_threads: crate::tape::ids::ThreadCount,
-}
-
-/// The unit a tiled key-window attention's products run on.
+/// The unit a group-tiled attention's products run on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyWindowTileUnit {
-    /// Simdgroup MMA (`key_window.metal`'s `key_window_attend_tiles`).
+pub enum GroupTileUnit {
+    /// Simdgroup MMA (`attention_group_tiles.metal`).
     Simdgroup,
-    /// The matrix unit, M5+ (`key_window_nax.metal`'s `key_window_attend_tiles_nax`).
+    /// The matrix unit, M5+ (`attention_group_tiles_nax.metal`).
     Matrix,
 }
 
-impl KeyWindowTileUnit {
-    /// The edge of the unit's fragment (`key_window.h` slot 19): a query part's, a row half's and
-    /// a page group's lanes are whole fragments.
+impl GroupTileUnit {
+    /// The edge of the unit's fragment (slot 19): a query part's, a row half's and a page group's
+    /// lanes are whole fragments.
     const fn fragment(self) -> u32 {
         match self {
             Self::Simdgroup => 8,
@@ -1717,47 +1689,52 @@ impl KeyWindowTileUnit {
     }
 
     /// The value lanes of a warp's output, of `values` value lanes: the simdgroup MMA's
-    /// [`KEY_WINDOW_TILE_WARP_LANES`] (all of narrower values'), the matrix unit's
-    /// [`KEY_WINDOW_TILE_MATRIX_OPS`] ops'.
+    /// [`GROUP_TILE_WARP_LANES`] (all of narrower values'), the matrix unit's
+    /// [`GROUP_TILE_MATRIX_OPS`] ops'.
     fn warp_lanes(self, values: u32) -> u32 {
         match self {
-            Self::Simdgroup => values.min(KEY_WINDOW_TILE_WARP_LANES),
-            Self::Matrix => KEY_WINDOW_TILE_MATRIX_OPS * self.op_lanes(),
+            Self::Simdgroup => values.min(GROUP_TILE_WARP_LANES),
+            Self::Matrix => GROUP_TILE_MATRIX_OPS * self.op_lanes(),
         }
     }
 }
 
-/// The value lanes of a simdgroup-MMA tiled key-window attention's output one warp accumulates
+/// The value lanes of a simdgroup-MMA group-tiled attention's output one warp accumulates
 /// (16 queries' worth: a thread's `lanes / 2` f32 registers). Hand-tuned: measured on
 /// GLM-4.7-Flash's geometry on a base M5, 2048 queries' rows over as many cached, 32-row page
 /// groups: 64 lanes 37.4 ms a layer, 128 lanes 40.8.
-const KEY_WINDOW_TILE_WARP_LANES: u32 = 64;
+const GROUP_TILE_WARP_LANES: u32 = 64;
 
-/// The P @ V ops of a matrix-unit tiled key-window attention's warp, each
-/// [`KeyWindowTileUnit::slice`] lanes of its output. Hand-picked, not swept.
-const KEY_WINDOW_TILE_MATRIX_OPS: u32 = 4;
+/// The P @ V ops of a matrix-unit group-tiled attention's warp, each [`GroupTileUnit::slice`]
+/// lanes of its output. Hand-picked, not swept.
+const GROUP_TILE_MATRIX_OPS: u32 = 4;
 
-/// How a tiled key-window attention (a prefill-shaped bucket's) spreads a threadgroup's queries
-/// over its warps: its unit's blocks of queries, each `values / warp_lanes` warps, a warp the
-/// output's `warp_lanes` value lanes and a step's `keys` cached rows (one page group). Only
-/// [`Self::new`] makes one, so every tile is of a shape its kernel takes.
+/// How a group-tiled attention (a prefill-shaped bucket's) spreads a threadgroup's queries over
+/// its warps: its unit's blocks of queries, each `values / warp_lanes` warps, a warp the output's
+/// `warp_lanes` value lanes and a step's `keys` cached rows (one page group). Only [`Self::new`]
+/// makes one, so every tile is of a shape its kernel takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KeyWindowTiles {
-    unit: KeyWindowTileUnit,
+pub struct GroupTiles {
+    unit: GroupTileUnit,
     warp_lanes: crate::tape::ids::WarpLanes,
     keys: crate::tape::ids::KeysPerStep,
     warps: crate::tape::ids::SimdgroupCount,
 }
 
-impl KeyWindowTiles {
-    /// The tile on `unit` of `window`'s attention over `cache`'s pages. `None` where the unit's
-    /// kernel does not take the shape: a block's queries not consecutive rows of the query (a kv
-    /// head's group of heads neither every head nor whole blocks), values (a cached row's first
-    /// lanes) not of whole warp slices, the row's rest not of whole fragments, a page its page
-    /// groups do not tile, more warps than a threadgroup holds.
-    pub fn new(unit: KeyWindowTileUnit, window: KeyWindow, cache: &KeyWindowCache) -> Option<Self> {
-        let values = window.values().get();
-        let rest = window.row().get() - values;
+impl GroupTiles {
+    /// The tile on `unit` of `class`'s attention over `cache`'s pages. `None` where the unit's
+    /// kernel does not take the shape: values wider than a key row, a block's queries not
+    /// consecutive rows of the query (a kv head's group of heads neither every head nor whole
+    /// blocks), values not of whole warp
+    /// slices, a key row's lanes past them not of whole fragments, a page its page groups do not
+    /// tile, more warps than a threadgroup holds.
+    pub fn new(
+        unit: GroupTileUnit,
+        class: &scratchy_ir::model_facts::HeadGeometry,
+        cache: &GroupTilesCache,
+    ) -> Option<Self> {
+        let values = class.values().dim().get();
+        let rest = class.head_dim().get().checked_sub(values)?;
         let block_size = cache.block_size.get();
         let fragment = unit.fragment();
         let op = unit.op_lanes();
@@ -1765,7 +1742,7 @@ impl KeyWindowTiles {
         let keys = block_size.min(unit.keys());
         let warps = unit.blocks() * values / warp_lanes.max(1);
         let consecutive =
-            window.kv_heads().get() == 1 || window.group().get().is_multiple_of(unit.block_rows());
+            class.kv_heads().get() == 1 || class.gqa().get().is_multiple_of(unit.block_rows());
         let shaped = consecutive
             && warp_lanes.is_multiple_of(op)
             && values.is_multiple_of(warp_lanes)
@@ -1782,7 +1759,7 @@ impl KeyWindowTiles {
     }
 
     /// The unit the tile's products run on.
-    pub const fn unit(self) -> KeyWindowTileUnit {
+    pub const fn unit(self) -> GroupTileUnit {
         self.unit
     }
 
@@ -1800,16 +1777,21 @@ impl KeyWindowTiles {
     pub fn kernel(self, act: crate::tape::lowered::MetalDtype) -> (&'static str, &'static str) {
         use crate::tape::lowered::MetalDtype::Bf16;
         match (self.unit, act) {
-            (KeyWindowTileUnit::Simdgroup, Bf16) => ("key_window", "key_window_attend_tiles_bf16"),
-            (KeyWindowTileUnit::Simdgroup, _) => ("key_window", "key_window_attend_tiles_f16"),
-            (KeyWindowTileUnit::Matrix, Bf16) => {
-                ("key_window_nax", "key_window_attend_tiles_nax_bf16")
+            (GroupTileUnit::Simdgroup, Bf16) => {
+                ("attention_group_tiles", "attention_group_tiles_bf16")
             }
-            (KeyWindowTileUnit::Matrix, _) => ("key_window_nax", "key_window_attend_tiles_nax_f16"),
+            (GroupTileUnit::Simdgroup, _) => ("attention_group_tiles", "attention_group_tiles_f16"),
+            (GroupTileUnit::Matrix, Bf16) => (
+                "attention_group_tiles_nax",
+                "attention_group_tiles_nax_bf16",
+            ),
+            (GroupTileUnit::Matrix, _) => {
+                ("attention_group_tiles_nax", "attention_group_tiles_nax_f16")
+            }
         }
     }
 
-    /// The tile's slots (`key_window.h` 16 to 22).
+    /// The tile's slots (16 to 22).
     fn constants(self) -> impl Iterator<Item = ConstantValue> {
         let u = self.unit;
         [
@@ -1827,19 +1809,9 @@ impl KeyWindowTiles {
     }
 }
 
-/// How a key-window attention's kernel spreads its work: a row-parallel one's (a decode-shaped
-/// bucket's, its merge's, and a step's reading span blocks), or a tiled one's.
-#[derive(Clone, Copy)]
-pub enum KeyWindowKernel {
-    /// The row-parallel attention, re-roping a span block's rows as it reads them where the model
-    /// ropes on read: its rot window (slots 14 and 25) and lane pairing (15 and 26).
-    Rows(KeyWindowRows, Option<(RotWindow, RopeLanes)>),
-    Tiles(KeyWindowTiles),
-}
-
-/// The keys a key-window attention reads of each sequence's cache.
+/// The keys a group-tiled attention reads of each sequence's cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyWindowReach {
+pub enum AttendReach {
     /// Every row up to its query's own.
     Causal,
     /// The cached prefix alone (the rows before the step's own), each `(row, head)`'s log-sum-exp
@@ -1848,98 +1820,80 @@ pub enum KeyWindowReach {
     Prefix,
 }
 
-/// A key-window attention's kernel and its reach.
-#[derive(Clone, Copy)]
-pub struct KeyWindowAttend {
-    pub kernel: KeyWindowKernel,
-    pub reach: KeyWindowReach,
+/// `KernelId::AttentionGroupTiles` (`attention_group_tiles.metal`,
+/// `attention_group_tiles_nax.metal`): the class's geometry (slots 0 to 2 and 27: its query heads,
+/// its value lanes, a key row's lanes, its kv heads) and where its values sit (28, each key row's
+/// leading lanes), the cache (4 to 6 and 23), the softmax scale (7), the tile (16 to 22) and the
+/// reach (24).
+pub struct GroupTilesConstants {
+    pub class: scratchy_ir::model_facts::HeadGeometry,
+    pub cache: GroupTilesCache,
+    pub tiles: GroupTiles,
+    pub reach: AttendReach,
     /// The model's softmax scale (its attention's, `Attention::scale`).
     pub scale: crate::tape::ids::AttnScale,
 }
 
-/// `KernelId::KeyWindowAttend` / `KeyWindowAttendTiles` / `KeyWindowAttendMerge`
-/// (`key_window.metal`, `key_window_nax.metal`): the geometry (slots 0 to 2 and 27), the cache (4 to 6
-/// and 23), the softmax scale (7), the kernel's tiling (8 to 12 a row-parallel one's, with its
-/// rope on read at 14, 15, 25 and 26; 16 to 22 a tiled one's) and its reach (24).
-pub struct KeyWindowConstants {
-    pub window: KeyWindow,
-    pub cache: KeyWindowCache,
-    pub attend: KeyWindowAttend,
-}
-
-impl From<KeyWindowConstants> for Vec<ConstantValue> {
-    fn from(c: KeyWindowConstants) -> Self {
-        let KeyWindowConstants {
-            window,
+impl From<GroupTilesConstants> for Vec<ConstantValue> {
+    fn from(c: GroupTilesConstants) -> Self {
+        let GroupTilesConstants {
+            class,
             cache,
-            attend,
-        } = c;
-        let KeyWindowAttend {
-            kernel,
+            tiles,
             reach,
             scale,
-        } = attend;
+        } = c;
         let mut v = vec![
-            ConstantValue::uint(ConstSlot(0), window.heads().get()),
-            ConstantValue::uint(ConstSlot(1), window.values().get()),
-            ConstantValue::uint(ConstSlot(2), window.row().get()),
+            ConstantValue::uint(ConstSlot(0), class.q_heads().get()),
+            ConstantValue::uint(ConstSlot(1), class.values().dim().get()),
+            ConstantValue::uint(ConstSlot(2), class.head_dim().get()),
             ConstantValue::uint(ConstSlot(4), cache.block_size.get()),
             ConstantValue::kv_cap(ConstSlot(5)),
             ConstantValue::uint(ConstSlot(6), cache.blocks_per_chunk.get()),
             ConstantValue::float(ConstSlot(7), scale.get()),
             ConstantValue::uint(ConstSlot(23), !crate::UNROTATED_BLOCK_BIT),
-            ConstantValue::uint(ConstSlot(27), window.kv_heads().get()),
+            ConstantValue::uint(ConstSlot(27), class.kv_heads().get()),
         ];
-        if reach == KeyWindowReach::Prefix {
+        if class.values().at() == scratchy_ir::model_facts::ValuesAt::KeyRow {
+            v.push(ConstantValue::uint(ConstSlot(28), 1));
+        }
+        if reach == AttendReach::Prefix {
             v.push(ConstantValue::uint(ConstSlot(24), 1));
         }
-        match kernel {
-            KeyWindowKernel::Rows(t, rope_on_read) => {
-                v.push(ConstantValue::uint(ConstSlot(8), t.heads_per_tg.get()));
-                v.push(ConstantValue::uint(ConstSlot(9), t.simdgroups.get()));
-                v.push(ConstantValue::uint(ConstSlot(10), t.parts.get()));
-                v.push(ConstantValue::uint(ConstSlot(11), t.partial.get()));
-                v.push(ConstantValue::uint(ConstSlot(12), t.merge_threads.get()));
-                if let Some((rot, pairing)) = rope_on_read {
-                    push_rot(&mut v, rot, ConstSlot(14), ConstSlot(25));
-                    pairing.push(&mut v, ConstSlot(15), ConstSlot(26));
-                }
-            }
-            KeyWindowKernel::Tiles(t) => v.extend(t.constants()),
-        }
+        v.extend(tiles.constants());
         v
     }
 }
 
-/// `KernelId::KeyWindowOwnRows` (`key_window.metal::key_window_own_rows_<dtype>`): the geometry
-/// (slots 0 to 2 and 27), a decompressed key head's lanes before its rot window (3), the row kernel's
-/// threads (13), the rot window (14 and 25) and its pairing (15 and 26), and a slot-mapping
-/// entry's slot bits (23), the rest flagging a row its writer left unrotated.
-pub struct KeyWindowOwnRowsConstants {
-    pub window: KeyWindow,
+/// `KernelId::OwnRows` (`own_rows.metal::own_rows_<dtype>`): the class's geometry (slots 0 to 2
+/// and 27: its query heads, its value lanes, a key row's lanes, its kv heads), a decompressed key head's lanes before its rot window (3), the kernel's threads (13),
+/// the rot window (14 and 25) and its pairing (15 and 26), and a slot-mapping entry's slot bits
+/// (23), the rest flagging a row its writer left unrotated.
+pub struct OwnRowsConstants {
+    pub class: scratchy_ir::model_facts::HeadGeometry,
     pub unrotated: scratchy_subtile::tape_folding::UnrotatedLanes,
     pub threads: crate::tape::ids::ThreadCount,
     pub rot: RotWindow,
     pub pairing: RopeLanes,
 }
 
-impl From<KeyWindowOwnRowsConstants> for Vec<ConstantValue> {
-    fn from(c: KeyWindowOwnRowsConstants) -> Self {
-        let KeyWindowOwnRowsConstants {
-            window,
+impl From<OwnRowsConstants> for Vec<ConstantValue> {
+    fn from(c: OwnRowsConstants) -> Self {
+        let OwnRowsConstants {
+            class,
             unrotated,
             threads,
             rot,
             pairing,
         } = c;
         let mut v = vec![
-            ConstantValue::uint(ConstSlot(0), window.heads().get()),
-            ConstantValue::uint(ConstSlot(1), window.values().get()),
-            ConstantValue::uint(ConstSlot(2), window.row().get()),
+            ConstantValue::uint(ConstSlot(0), class.q_heads().get()),
+            ConstantValue::uint(ConstSlot(1), class.values().dim().get()),
+            ConstantValue::uint(ConstSlot(2), class.head_dim().get()),
             ConstantValue::uint(ConstSlot(3), unrotated.get()),
             ConstantValue::uint(ConstSlot(13), threads.get()),
             ConstantValue::uint(ConstSlot(23), !crate::UNROTATED_BLOCK_BIT),
-            ConstantValue::uint(ConstSlot(27), window.kv_heads().get()),
+            ConstantValue::uint(ConstSlot(27), class.kv_heads().get()),
         ];
         push_rot(&mut v, rot, ConstSlot(14), ConstSlot(25));
         pairing.push(&mut v, ConstSlot(15), ConstSlot(26));

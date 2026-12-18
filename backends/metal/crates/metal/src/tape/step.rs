@@ -305,14 +305,6 @@ pub enum MetalStep {
     AttentionPrefillPaged(Slot, Slot, LayerId),
     /// `(q, out, layer)`: sliding-window prefill attention.
     SlidingAttentionPrefillPaged(Slot, Slot, LayerId),
-    /// `(q, out, layer, window)`: an attention whose values are its key rows' leading lanes over
-    /// the paged cache, at any bucket (the key-window kernels).
-    KeyWindowAttention(
-        Slot,
-        Slot,
-        LayerId,
-        crate::tape::kernel_constants::KeyWindow,
-    ),
     /// `(q, k, v, out)`: bidirectional encoder attention.
     EncoderAttention(Slot, Slot, Slot, Slot),
     /// `(q, k, v, out, segments)`: vision variable-length attention.
@@ -394,7 +386,7 @@ pub enum MetalStep {
     RowProgram(Box<RowProgram>),
     /// A one-row step's decode attention that runs its KV writer (`MetalFusion::RopedAttention`).
     RopedAttention(Box<RopedAttention>),
-    /// A key-window attention attending to its own rows through their decompressions
+    /// A paged attention attending to its own rows through their decompressions
     /// (`MetalFusion::DecompressedOwnRows`).
     DecompressedOwnRows(Box<DecompressedOwnRows>),
     /// A concat whose parts land in place (`MetalFusion::ConcatParts`).
@@ -609,10 +601,9 @@ pub struct RopedAttention {
     pub writer_sources: usize,
 }
 
-/// A key-window attention's own rows through their decompressions: the attention of `window` (its
-/// rotated query `q`, into `attended`, over `layer`'s cache) over each sequence's cached prefix
-/// alone, and
-/// the output matmul it ends in, of the prefix's attention into the matmul's buffer. Then the
+/// A paged attention's own rows through their decompressions, its values each key row's leading
+/// lanes: the global class's attention (its rotated query `q`, into `attended`, over `layer`'s
+/// cache) over each sequence's cached prefix alone, and the output matmul it ends in, of the prefix's attention into the matmul's buffer. Then the
 /// step's own rows: each head's query, its un-rotated lanes off `query` and its rot window off
 /// `q`; the key rows' (`key_rows`, the cache writer's) leading value lanes decompressed per head
 /// into keys, through the query embedding's weight (`keys`, at `embed`), whose rot windows are the
@@ -625,7 +616,6 @@ pub struct DecompressedOwnRows {
     pub q: Slot,
     pub attended: Slot,
     pub layer: LayerId,
-    pub window: super::kernel_constants::KeyWindow,
     pub query: Slot,
     pub key_rows: Slot,
     pub widths: scratchy_subtile::tape_folding::OwnRowsWidths,
@@ -1052,7 +1042,6 @@ impl MetalStep {
             | S::SlidingAttentionViaCache(_, _, l)
             | S::AttentionPrefillPaged(_, _, l)
             | S::SlidingAttentionPrefillPaged(_, _, l)
-            | S::KeyWindowAttention(_, _, l, _)
             | S::NormAddScalarMul(_, _, _, l, _)
             | S::NormAdd(_, _, _, RowNorm { layer: l, .. }, _)
             | S::RopeAppend(_, _, _, _, _, _, l, ..)

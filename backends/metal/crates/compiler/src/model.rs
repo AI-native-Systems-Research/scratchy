@@ -511,7 +511,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                                 } else if m <= band {
                                     u32::MAX - 1
                                 } else {
-                                    // A key-window attention decompressing its own rows makes
+                                    // An attention decompressing its own rows makes
                                     // its buckets a class of their own.
                                     u32::MAX - 2 - u32::from(decompressed[at])
                                 }

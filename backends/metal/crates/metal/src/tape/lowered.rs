@@ -318,18 +318,14 @@ pub enum KernelId {
     /// A matmul per head (`head_qmv_<dtype>_s_<scale>` / `head_mv_<dtype>`,
     /// `head_matmul.metal`).
     HeadMatmul,
-    /// A key-window attention over the paged cache, row-parallel (`key_window_attend_<dtype>`,
-    /// `key_window.metal`): its values each key row's leading lanes.
-    KeyWindowAttend,
-    /// A key-window attention over the paged cache, tiled (`key_window_attend_tiles_<dtype>`,
-    /// `key_window.metal`; `key_window_attend_tiles_nax_<dtype>`, `key_window_nax.metal`).
-    KeyWindowAttendTiles,
-    /// The merge of a partitioned key-window attention's partials
-    /// (`key_window_attend_merge_<dtype>`, `key_window.metal`).
-    KeyWindowAttendMerge,
-    /// A key-window attention's own rows' queries and their keys' rot windows, the prologue of
-    /// their decompressed attention (`key_window_own_rows_<dtype>`, `key_window.metal`).
-    KeyWindowOwnRows,
+    /// The paged attention of a class whose values are narrower than its keys, a kv head's group
+    /// of query heads packed into a tile's queries (`attention_group_tiles_<dtype>`,
+    /// `attention_group_tiles.metal`; `attention_group_tiles_nax_<dtype>`,
+    /// `attention_group_tiles_nax.metal`).
+    AttentionGroupTiles,
+    /// The own rows' queries and their keys' rot windows, the prologue of an attention's
+    /// decompressed own rows (`own_rows_<dtype>`, `own_rows.metal`).
+    OwnRows,
     /// Sum-along-axis-0 reduce for the `[split_k, M, N]` intermediate
     /// `PackedQmmTSplitK` produces. Maps to
     /// `splitk_reduce_sum_<dtype>` in `quantized_splitk_reduce.metallib`.
@@ -682,10 +678,8 @@ impl KernelId {
             // through `cu_seqlens_q`.
             | Self::SliceCols
             | Self::HeadMatmul
-            | Self::KeyWindowAttend
-            | Self::KeyWindowAttendTiles
-            | Self::KeyWindowAttendMerge
-            | Self::KeyWindowOwnRows => SeqScope::AllRows,
+            | Self::AttentionGroupTiles
+            | Self::OwnRows => SeqScope::AllRows,
         }
     }
 
@@ -756,10 +750,8 @@ impl KernelId {
             | Self::GateScale
             | Self::GatedDeltaNet
             | Self::HeadMatmul
-            | Self::KeyWindowAttend
-            | Self::KeyWindowAttendTiles
-            | Self::KeyWindowAttendMerge
-            | Self::KeyWindowOwnRows
+            | Self::AttentionGroupTiles
+            | Self::OwnRows
             | Self::SplitKReduceSum
             | Self::PackedEmbed
             | Self::Softmax
@@ -3074,9 +3066,9 @@ pub enum LoweringError {
     /// A GDN conv whose `kernel` taps or `drafts` drafted tokens a step its kernel's token block
     /// ([`crate::tape::ids::GdnConvBlock`]) does not cover.
     GdnConvBlockShort { kernel: u32, drafts: u32 },
-    /// A key-window attention whose `values` lanes of f32 partials, for even one simdgroup,
-    /// overflow the merge's threadgroup `budget` bytes.
-    KeyWindowMergeOverflow { values: u32, budget: u32 },
+    /// A sliding class whose `values` lanes are fewer than its `keys`': the group tiles that take
+    /// such a class attend with no window.
+    NarrowValuesWindowed { values: u32, keys: u32 },
 }
 
 /// A scratch buffer whose size scales with the KV cap rung: of the [`ScratchKind`]s, the ones a
@@ -3090,11 +3082,10 @@ pub enum RungScratch {
 impl std::fmt::Display for LoweringError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::KeyWindowMergeOverflow { values, budget } => write!(
+            Self::NarrowValuesWindowed { values, keys } => write!(
                 f,
-                "a key-window attention's merge holds a simdgroup's {values} value lanes as f32 \
-                 ({} bytes), past its {budget}-byte threadgroup budget",
-                4 * values
+                "a sliding class's values ({values} lanes) are fewer than its keys ({keys}): the \
+                 group tiles that take such a class attend with no window"
             ),
             Self::UnstagedHeadDim { head_dim } => write!(
                 f,

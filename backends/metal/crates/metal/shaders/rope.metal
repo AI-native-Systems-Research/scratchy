@@ -123,11 +123,11 @@ constant bool ROPE_QUERY_ONLY = ROPE_Q_ONLY_SET && ROPE_Q_ONLY != 0u;
 // The values are each key row's leading KEY_VALUES lanes (`Values::KeyLeading`): the V store holds
 // nothing, so buffers 2 and 7 are not read. Unset: V is its own row, written beside K.
 SCRATCHY_CONSTANT_OPTIONAL(uint, ROPE_KEY_VALUES, 13);
-constant constexpr bool ROPE_KEY_WINDOW = ROPE_KEY_VALUES_SET;
-static_assert(!ROPE_KEY_WINDOW || ROPE_KEY_VALUES <= ROPE_HEAD_DIM,
+constant constexpr bool ROPE_VALUES_IN_KEYS = ROPE_KEY_VALUES_SET;
+static_assert(!ROPE_VALUES_IN_KEYS || ROPE_KEY_VALUES <= ROPE_HEAD_DIM,
               "a key row's value lanes lie in the row");
-static_assert(!(ROPE_KEY_WINDOW && ROPE_KV_INT8_SET),
-              "the int8 KV encode reads a V row; a key window's values take no store");
+static_assert(!(ROPE_VALUES_IN_KEYS && ROPE_KV_INT8_SET),
+              "the int8 KV encode reads a V row; values in the key rows take no store");
 constant constexpr uint ROPE_KV_FLOATS = ROPE_KV_INT8_SET ? kv_encode_floats(2, ROPE_HEAD_DIM) : 1u;
 // The rows a rot window is copied in from, rotated (`RotSource`): the query's from buffer 8, each
 // head's from row `t · NUM_Q_HEADS + head`, a row of Q_FROM_ROW lanes, its window from lane
@@ -244,7 +244,7 @@ kernel void rope_append_f16_specialized(
     // the lanes outside the rot window of k_row are unrotated and copied
     // through unchanged.
     k_dst[d] = k_row[d];
-    if (!ROPE_KEY_WINDOW) {
+    if (!ROPE_VALUES_IN_KEYS) {
         device half* v_dst = (device half*)kv_cache_v[chunk]
             + blk_in_chunk * kv_blk_stride
             + kv_head      * kv_head_stride
@@ -353,7 +353,7 @@ kernel void rope_append_bf16_specialized(
         + block_offset * kv_tok_stride;
 
     k_dst[d] = k_row[d];
-    if (!ROPE_KEY_WINDOW) {
+    if (!ROPE_VALUES_IN_KEYS) {
         device bfloat* v_dst = (device bfloat*)kv_cache_v[chunk]
             + blk_in_chunk * kv_blk_stride
             + kv_head      * kv_head_stride

@@ -555,17 +555,13 @@ u32_newtype!(
     SimdgroupCount,
     /// The output rows one simdgroup of a per-head matmul computes.
     RowsPerSimdgroup,
-    /// The partitions a split attention divides each sequence's cached rows into.
-    KvPartitions,
-    /// A buffer row's elements: a key-window attention partial's (its max, its sum, then its lanes).
-    PartialStride,
     /// The threads of a threadgroup.
     ThreadCount,
-    /// The value lanes of a tiled key-window attention's output one warp accumulates.
+    /// The value lanes of a group-tiled attention's output one warp accumulates.
     WarpLanes,
-    /// The cached rows one warp of a tiled key-window attention scores a step: a page group.
+    /// The cached rows one warp of a group-tiled attention scores a step: a page group.
     KeysPerStep,
-    /// The queries one threadgroup of a tiled key-window attention takes.
+    /// The queries one threadgroup of a group-tiled attention takes.
     TileQueries,
     /// A reshape's row divisor (`num_tokens / d` rows — the vision merger's factor).
     RowsDivisor,
@@ -602,15 +598,15 @@ u32_newtype!(
 
 impl DecodeHeads {
     /// The most heads a threadgroup serves for this geometry: the largest divisor of the GQA
-    /// group whose per-lane state fits (`heads * head_dim / 32 <= 32`, at most 8 heads). The walk
-    /// is bound by the K/V reads, which the largest group reads the fewest times over.
+    /// group whose per-lane state fits (`heads * ceil(head_dim / 32) <= 32`, at most 8 heads). The
+    /// walk is bound by the K/V reads, which the largest group reads the fewest times over.
     pub fn largest_group(
         head_dim: HeadDim,
         num_q_heads: NumQHeads,
         num_kv_heads: NumKvHeads,
     ) -> Self {
         let group = num_q_heads.get() / num_kv_heads.get().max(1);
-        let lanes = head_dim.get() / 32;
+        let lanes = head_dim.get().div_ceil(32);
         (1..=group.min(8))
             .rev()
             .find(|&h| group.is_multiple_of(h) && h * lanes <= 32)

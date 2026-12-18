@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Golden tests for the key-window attention's kernels (`key_window.metal`, its values each key
-//! row's leading lanes) and the core kernels such an attention lowers through — the column window (`slice_cols.metal`), the per-head matmul
-//! (`head_matmul.metal`), the own rows' prologue and the paged attention's dense mode — each
-//! against reference math
+//! Golden tests for the attention of a class whose values are narrower than its keys — the decode
+//! attention (`attention.metal`'s `attention_via_cache_v2`) and the group-tiled attention
+//! (`attention_group_tiles.metal`, `attention_group_tiles_nax.metal`), its values each key row's
+//! leading lanes or a store of their own — and the core kernels such an attention lowers through:
+//! the column window (`slice_cols.metal`), the per-head matmul (`head_matmul.metal`), the own rows'
+//! prologue (`own_rows.metal`) and the paged attention's dense mode, each against reference math
 //! inlined here.
 //!
 //! Each kernel is baked with its constants and dispatched standalone through
@@ -24,12 +26,11 @@ use scratchy_target_metal::specialized_pipeline_cache::{
 };
 use scratchy_target_metal::tape::ids;
 use scratchy_target_metal::tape::kernel_constants::{
-    KeyWindow, KeyWindowAttend, KeyWindowCache, KeyWindowConstants, KeyWindowKernel,
-    KeyWindowOwnRowsConstants, KeyWindowReach, KeyWindowRows, KeyWindowTileUnit, KeyWindowTiles,
-    RopeLanes,
+    AttendReach, AttentionViaCacheConstants, DecodeCache, DecodeRows, GroupTileUnit, GroupTiles,
+    GroupTilesCache, GroupTilesConstants, OwnRowsConstants, PairLanes, QueryRows, RopeLanes,
+    RopeOnRead, SinkColumn,
 };
 use scratchy_target_metal::tape::lowered::MetalDtype;
-use scratchy_target_metal::tape::lowering::key_window_rows;
 use scratchy_target_metal::targets::is_nax_capable;
 
 type Device = objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>>;
@@ -557,8 +558,9 @@ fn head_qmm_writes_each_heads_output_window() {
     }
 }
 
-/// A key-window attention's own rows' decompression: every head's matmul over one shared row of
-/// value lanes (QMM_IN_STRIDE 0) into its lanes of an `out_stride`-wide part (QMM_OUT_STRIDE), `qmm_n`
+/// The own rows' decompression of an attention whose values lead its key rows: every head's
+/// matmul over one shared row of value lanes (QMM_IN_STRIDE 0) into its lanes of an
+/// `out_stride`-wide part (QMM_OUT_STRIDE), `qmm_n`
 /// reading each head's `[k, n]` block untransposed (the keys' un-rotated parts) and `qmm_t` its
 /// `[n, k]` block (the values), at the widths the decompression takes: on the simdgroup tile
 /// everywhere, and on the matrix unit's where the chip has one (its `qmm_t` writes a head's own
@@ -737,17 +739,19 @@ fn head_matmul_writes_each_heads_output_window() {
     }
 }
 
-// ── The key-window attention ───────────────────────────────────────────────────────────────
+// ── The attention of values narrower than keys ─────────────────────────────────────────────
 
-/// A key-window attention's geometry: its query heads, its kv heads (each a key row its group of
-/// consecutive query heads shares), a key row's lanes (a query head's too), and the row's leading
-/// lanes that are its values; the rest is the rot window.
+/// An attention's geometry: its query heads, its kv heads (each a key row its group of
+/// consecutive query heads shares), a key row's lanes (a query head's too), a head's value lanes,
+/// and where they sit: each key row's leading lanes, or a V store of their own. A key row's lanes
+/// past the values' are its rot window.
 #[derive(Clone, Copy)]
 struct Geom {
     heads: usize,
     kv_heads: usize,
     values: usize,
     row: usize,
+    at: mf::ValuesAt,
 }
 
 impl Geom {
@@ -763,21 +767,25 @@ impl Geom {
     fn scale(self) -> f32 {
         1.0 / (self.row as f32).sqrt()
     }
-    /// The geometry as the kernels' constants take it: a class whose values are its key rows'
-    /// leading lanes, over `block_size`-row pages.
-    fn window(self, block_size: usize) -> KeyWindow {
-        let class = mf::HeadGeometry::new(
+    /// The class's values.
+    fn values(self) -> mf::Values {
+        let d = mf::ValueDim::new(self.values as u32);
+        match self.at {
+            mf::ValuesAt::KeyRow => mf::Values::KeyLeading(d),
+            mf::ValuesAt::OwnStore => mf::Values::Own(d),
+        }
+    }
+    /// The geometry as the kernels' constants take it, over `block_size`-row pages.
+    fn class(self, block_size: usize) -> mf::HeadGeometry {
+        mf::HeadGeometry::new(
             mf::QueryHeads::new(self.heads as u32),
             mf::KvHeads::new(self.kv_heads as u32),
             mf::HeadDim::new(self.row as u32),
             mf::RotDim::new(self.rope() as u32),
             mf::BlockSize::new(block_size as u32),
         )
-        .with_values(mf::Values::KeyLeading(mf::ValueDim::new(
-            self.values as u32,
-        )))
-        .with_rot(self.rot());
-        KeyWindow::of(&class).expect("a class whose values its key rows hold")
+        .with_values(self.values())
+        .with_rot(self.rot())
     }
     /// The rot window: the row's lanes past its values.
     fn rot(self) -> mf::RotWindow {
@@ -790,44 +798,78 @@ impl Geom {
 
 /// A small geometry; GLM-4.7-Flash's (its latent, then its rotated shared rope key); two of two
 /// kv heads: groups of 4 heads (no tile's block of queries lies in one group's heads of a row, so
-/// the row-parallel kernel serves it) and of 16 (a tile's block is one row's group).
+/// the decode attention serves it) and of 16 (a tile's block is one row's group); a key row of
+/// lanes no whole 32 slices (a decode lane's last ragged); a rot window across a decode lane's
+/// contiguous body and strided tail (lane 512); and two whose values are a V store's, narrower
+/// than their keys.
 const SMALL: Geom = Geom {
     heads: 4,
     kv_heads: 1,
     values: 64,
-    row: 80,
+    row: 128,
+    at: mf::ValuesAt::KeyRow,
 };
 const GLM: Geom = Geom {
     heads: 20,
     kv_heads: 1,
     values: 512,
     row: 576,
+    at: mf::ValuesAt::KeyRow,
 };
 const GQA: Geom = Geom {
     heads: 8,
     kv_heads: 2,
     values: 64,
-    row: 80,
+    row: 128,
+    at: mf::ValuesAt::KeyRow,
 };
 const GQA_WIDE: Geom = Geom {
     heads: 32,
     kv_heads: 2,
     values: 64,
-    row: 80,
+    row: 128,
+    at: mf::ValuesAt::KeyRow,
+};
+const RAGGED: Geom = Geom {
+    heads: 6,
+    kv_heads: 1,
+    values: 128,
+    row: 144,
+    at: mf::ValuesAt::KeyRow,
+};
+const STRADDLE: Geom = Geom {
+    heads: 4,
+    kv_heads: 1,
+    values: 480,
+    row: 576,
+    at: mf::ValuesAt::KeyRow,
+};
+const OWN: Geom = Geom {
+    heads: 8,
+    kv_heads: 2,
+    values: 64,
+    row: 128,
+    at: mf::ValuesAt::OwnStore,
+};
+const OWN_WIDE: Geom = Geom {
+    heads: 32,
+    kv_heads: 2,
+    values: 128,
+    row: 192,
+    at: mf::ValuesAt::OwnStore,
 };
 
-/// `c`'s slots, its block table's stride `max_blocks`.
-fn constants(c: KeyWindowConstants, max_blocks: usize) -> Vec<ConstantValue> {
+/// `slots`, the block table's stride theirs at `max_blocks`.
+fn resolved(slots: Vec<ConstantValue>, max_blocks: usize) -> Vec<ConstantValue> {
     let variant = scratchy_target_metal::tape::constants::TapeVariant {
         cap: ids::MaxBlocksPerSeq(max_blocks as u32),
     };
-    let slots: Vec<ConstantValue> = c.into();
     slots.into_iter().map(|c| c.resolve(variant)).collect()
 }
 
-/// The cache a pool of `block_size`-row blocks, `bpc` a chunk, is to the kernels.
-fn pool_cache(block_size: usize, bpc: usize) -> KeyWindowCache {
-    KeyWindowCache {
+/// The cache a pool of `block_size`-row blocks, `bpc` a chunk, is to the group tiles.
+fn pool_cache(block_size: usize, bpc: usize) -> GroupTilesCache {
+    GroupTilesCache {
         block_size: ids::BlockSize(block_size as u32),
         blocks_per_chunk: ids::BlocksPerChunk(bpc as u32),
     }
@@ -916,12 +958,14 @@ enum Stored<'a> {
     },
 }
 
-/// A key-window attention's inputs, each sequence's cached rows written through its block table
-/// into a paged pool (`[block][kv head][token][row]`, through a chunk table of `bpc` blocks), and
-/// the reference output: every row of each sequence over its sequence's cached rows of its head's
-/// kv head up to its own position.
+/// An attention's inputs, each sequence's cached rows written through its block table into a paged
+/// pool (`[block][kv head][token][row]`, through a chunk table of `bpc` blocks; the values, where
+/// they have a store, likewise), and the reference output: every row of each sequence over its
+/// sequence's cached rows of its head's kv head up to its own position.
 struct AttendCase {
     k_table: Buffer,
+    /// The V store's chunk table: a throwaway where the values are the key rows'.
+    v_table: Buffer,
     seq_used: Buffer,
     cu: Buffer,
     block_table: Buffer,
@@ -932,8 +976,8 @@ struct AttendCase {
     want: Vec<f32>,
     /// Each (row, head)'s log-sum-exp of its scaled scores: a prefix attention's second output.
     want_lse: Vec<f32>,
-    /// The K store its chunk table addresses: bound past the kernel's bindings, so it is resident.
-    k: Buffer,
+    /// The stores the chunk tables address: bound past the kernel's bindings, so they are resident.
+    stores: [Buffer; 2],
 }
 
 impl AttendCase {
@@ -947,7 +991,7 @@ impl AttendCase {
         seq_used: &[u32],
         cu: &[u32],
         tables: &[Vec<u32>],
-        (reach, stored): (KeyWindowReach, Stored<'_>),
+        (reach, stored): (AttendReach, Stored<'_>),
     ) -> Self {
         let (block_size, bpc, blocks, max_blocks) = pages;
         let seqs = seq_used.len();
@@ -972,6 +1016,9 @@ impl AttendCase {
         let raw: Vec<Vec<f32>> = (0..seqs)
             .map(|s| fill(seq_used[s] as usize * g.kv_heads * g.row, 41 + s as u32))
             .collect();
+        let raw_v: Vec<Vec<f32>> = (0..seqs)
+            .map(|s| fill(seq_used[s] as usize * g.kv_heads * g.values, 53 + s as u32))
+            .collect();
         let projected =
             |s: usize, pos: usize, kv: usize| &raw[s][(pos * g.kv_heads + kv) * g.row..][..g.row];
         let roped = |s: usize, pos: usize, kv: usize| -> Vec<f32> {
@@ -984,9 +1031,22 @@ impl AttendCase {
                 }
             }
         };
+        // A row's values: its key row's leading lanes, or its V store row.
+        let value = |s: usize, pos: usize, kv: usize| -> Vec<f32> {
+            match g.at {
+                mf::ValuesAt::KeyRow => projected(s, pos, kv)[..g.values].to_vec(),
+                mf::ValuesAt::OwnStore => {
+                    raw_v[s][(pos * g.kv_heads + kv) * g.values..][..g.values].to_vec()
+                }
+            }
+        };
         // A block: each kv head's `block_size` rows.
-        let block_elems = g.kv_heads * block_size * g.row;
-        let mut k = vec![0.0f32; blocks * block_elems];
+        let (k_block, v_block) = (
+            g.kv_heads * block_size * g.row,
+            g.kv_heads * block_size * g.values,
+        );
+        let mut k = vec![0.0f32; blocks * k_block];
+        let mut v = vec![0.0f32; blocks * v_block];
         for s in 0..seqs {
             for pos in 0..seq_used[s] as usize {
                 let block = tables[s][pos / block_size];
@@ -997,11 +1057,13 @@ impl AttendCase {
                         false => roped(s, pos, kv),
                     };
                     k[slot * g.row..][..g.row].copy_from_slice(&row);
+                    v[slot * g.values..][..g.values].copy_from_slice(&value(s, pos, kv));
                 }
             }
         }
-        let pool_k = bf16_buf(device, &k);
-        let k_table = chunk_table(device, &pool_k, blocks, block_elems, bpc);
+        let (pool_k, pool_v) = (bf16_buf(device, &k), bf16_buf(device, &v));
+        let k_table = chunk_table(device, &pool_k, blocks, k_block, bpc);
+        let v_table = chunk_table(device, &pool_v, blocks, v_block, bpc);
         let rows = *cu.last().unwrap() as usize;
         let q = fill(rows * g.heads * g.row, 47);
         let scale = g.scale();
@@ -1011,18 +1073,21 @@ impl AttendCase {
             let s = (1..=seqs).find(|&s| row < cu[s] as usize).unwrap() - 1;
             // Up to the row's own position, or the rows before the step's own.
             let kv_len = match reach {
-                KeyWindowReach::Causal => seq_used[s] as usize - (cu[s + 1] as usize - 1 - row),
-                KeyWindowReach::Prefix => (seq_used[s] - (cu[s + 1] - cu[s])) as usize,
+                AttendReach::Causal => seq_used[s] as usize - (cu[s + 1] as usize - 1 - row),
+                AttendReach::Prefix => (seq_used[s] - (cu[s + 1] - cu[s])) as usize,
             };
             if kv_len == 0 {
                 continue;
             }
-            let rows_of: Vec<Vec<Vec<f32>>> = (0..g.kv_heads)
+            let keys_of: Vec<Vec<Vec<f32>>> = (0..g.kv_heads)
                 .map(|kv| (0..kv_len).map(|j| roped(s, j, kv)).collect())
+                .collect();
+            let values_of: Vec<Vec<Vec<f32>>> = (0..g.kv_heads)
+                .map(|kv| (0..kv_len).map(|j| value(s, j, kv)).collect())
                 .collect();
             for h in 0..g.heads {
                 // The head's group's kv head's rows.
-                let keys = &rows_of[h / g.group()];
+                let (keys, values) = (&keys_of[h / g.group()], &values_of[h / g.group()]);
                 let qh = &q[(row * g.heads + h) * g.row..][..g.row];
                 let scores: Vec<f32> = keys
                     .iter()
@@ -1034,12 +1099,13 @@ impl AttendCase {
                 want_lse[row * g.heads + h] = m + sum.ln();
                 for e in 0..g.values {
                     want[(row * g.heads + h) * g.values + e] =
-                        (0..kv_len).map(|j| p[j] * keys[j][e]).sum::<f32>() / sum;
+                        (0..kv_len).map(|j| p[j] * values[j][e]).sum::<f32>() / sum;
                 }
             }
         }
         Self {
             k_table,
+            v_table,
             seq_used: common::shared_slice(device, seq_used),
             cu: common::shared_slice(device, cu),
             block_table: common::shared_slice(device, &block_table),
@@ -1049,64 +1115,34 @@ impl AttendCase {
             max_blocks,
             want,
             want_lse,
-            k: pool_k,
+            stores: [pool_k, pool_v],
         }
     }
 }
 
-/// Every row of each sequence over its sequence's cached rows up to its own position: two
-/// sequences of several rows, their blocks scattered across chunks, heads served several to a
-/// threadgroup over fewer simdgroups than it has rows, and more. Then, roping on read, a span
+/// The decode attention (`attention_via_cache_v2`) of a class whose values are narrower than its
+/// keys, one row per token: every row of each sequence over its sequence's cached rows up to its
+/// own position, or over its cached prefix alone with each (row, head)'s log-sum-exp; two
+/// sequences of several rows, their blocks scattered across chunks; a head of lanes no whole 32
+/// slices. Then, roping on read, a span
 /// block of each sequence stored unrotated, which the attention re-ropes as it reads it, at each
 /// lane pairing.
 #[test]
-fn key_window_attend_matches_reference() {
+fn decode_attention_of_narrow_values_matches_reference() {
     let Some((device, cache)) = setup() else {
         return;
     };
-    // (geometry, heads a threadgroup serves, its simdgroups, the partitions of each sequence's
-    // rows: one writes the output, more write partials the merge combines). First the tilings
-    // the lowering ships, a decode-shaped (1-row) and a prefill-shaped (64-row) bucket's of each
-    // geometry, then hand-picked ones it does not pick.
-    let shipped = [SMALL, GLM, GQA, GQA_WIDE].into_iter().flat_map(|g| {
-        [1u32, 64].map(|bucket_m| {
-            let t = key_window_rows(g.window(16), ids::BucketM(bucket_m))
-                .expect("a tiling for the geometry");
-            let n = |x: u32| x as usize;
-            (
-                g,
-                n(t.heads_per_tg.get()),
-                n(t.simdgroups.get()),
-                n(t.parts.get()),
-            )
-        })
-    });
-    let shipped: Vec<_> = shipped.collect();
-    // GLM-4.7-Flash's decode tiling, the one its decode runs, stated as well as derived.
-    assert!(
-        shipped
-            .iter()
-            .any(|&(g, h, s, p)| g.values == GLM.values && (h, s, p) == (1, 8, 8))
-    );
-    let tilings = shipped.into_iter().chain([
-        (SMALL, 2usize, 32usize, 1usize),
-        (SMALL, 4, 2, 3),
-        (GLM, 4, 8, 16),
-        (GLM, 2, 4, 1),
-        (GQA, 2, 4, 3),
-        (GQA_WIDE, 4, 8, 1),
-    ]);
     // Blocks 2 and 4 hold spans: one of each sequence's (sequence 0's second page, sequence 1's
     // first).
     let spans = [2u32, 4];
-    for (g, heads_per_tg, simdgroups, parts) in tilings {
+    for g in [SMALL, GLM, GQA, GQA_WIDE, RAGGED, STRADDLE, OWN, OWN_WIDE] {
         let stores = [Stored::Rotated]
             .into_iter()
             .chain(pairings(g.rope()).map(|pairing| Stored::Spans {
                 spans: &spans,
                 pairing,
             }));
-        for (reach, stored) in [KeyWindowReach::Causal, KeyWindowReach::Prefix]
+        for (reach, stored) in [AttendReach::Causal, AttendReach::Prefix]
             .into_iter()
             .flat_map(|r| stores.clone().map(move |s| (r, s)))
         {
@@ -1123,99 +1159,99 @@ fn key_window_attend_matches_reference() {
                 (reach, stored),
             );
             let (rows, max_blocks) = (case.rows, case.max_blocks);
-            let tiling = KeyWindowRows {
-                heads_per_tg: ids::NumQHeads(heads_per_tg as u32),
-                simdgroups: ids::SimdgroupCount(simdgroups as u32),
-                parts: ids::KvPartitions(parts as u32),
-                partial: ids::PartialStride(g.values as u32 + 2),
-                merge_threads: ids::ThreadCount(256),
-            };
-            let rerope = match stored {
-                Stored::Rotated => None,
-                Stored::Spans { pairing, .. } => Some((g.rot(), pairing)),
-            };
-            let constants = constants(
-                KeyWindowConstants {
-                    window: g.window(block_size),
-                    cache: pool_cache(block_size, bpc),
-                    attend: KeyWindowAttend {
-                        kernel: KeyWindowKernel::Rows(tiling, rerope),
-                        reach,
-                        scale: ids::AttnScale(g.scale()),
-                    },
-                },
-                max_blocks,
+            let heads = ids::DecodeHeads::largest_group(
+                ids::HeadDim(g.row as u32),
+                ids::NumQHeads(g.heads as u32),
+                ids::NumKvHeads(g.kv_heads as u32),
             );
-            let key = PipelineKey::new("key_window", "key_window_attend_bf16", constants.clone());
-            let pso = baked_build(&cache, &key).expect("key_window_attend pipeline");
+            let constants: Vec<ConstantValue> = AttentionViaCacheConstants {
+                cache: DecodeCache {
+                    head_dim: ids::HeadDim(g.row as u32),
+                    num_q_heads: ids::NumQHeads(g.heads as u32),
+                    num_kv_heads: ids::NumKvHeads(g.kv_heads as u32),
+                    attn_scale: ids::AttnScale(g.scale()),
+                    block_size: ids::BlockSize(block_size as u32),
+                    blocks_per_chunk: ids::BlocksPerChunk(bpc as u32),
+                    window: ids::AttnWindow(0),
+                    rope_on_read: match stored {
+                        Stored::Rotated => None,
+                        Stored::Spans { pairing, .. } => Some(RopeOnRead {
+                            rot: g.rot(),
+                            pairing,
+                            lanes: PairLanes::Sliced,
+                        }),
+                    },
+                    values: g.values(),
+                },
+                sinks: SinkColumn::Absent,
+                heads,
+                query_rows: match reach {
+                    AttendReach::Causal => DecodeRows::Causal(QueryRows::PerToken),
+                    AttendReach::Prefix => DecodeRows::Prefix,
+                },
+            }
+            .into();
+            let key = PipelineKey::new(
+                "attention",
+                "attention_via_cache_v2_bf16_specialized",
+                resolved(constants, max_blocks),
+            );
+            let pso = baked_build(&cache, &key).expect("attention_via_cache_v2 pipeline");
             let out = common::shared_zeroed(&device, rows * g.heads * g.values * 2);
-            let partials =
-                common::shared_zeroed(&device, rows * g.heads * parts * (g.values + 2) * 4);
             let lse = common::shared_zeroed(&device, rows * g.heads * 4);
+            let unused = common::shared_zeroed(&device, 16);
+            // Buffers 0 to 6, 23 (cu_seqlens_q) and 24 (the log-sum-exps); the rest unread.
+            let mut bindings = vec![
+                &out,
+                &case.q,
+                &case.seq_used,
+                &case.block_table,
+                &case.k_table,
+                &case.v_table,
+                &case.cos_sin,
+            ];
+            bindings.resize(23, &unused);
+            bindings.extend([&case.cu, &lse, &case.stores[0], &case.stores[1]]);
             if !common::dispatch_threadgroups(
                 &device,
                 &pso,
-                &[
-                    &out,
-                    &case.q,
-                    &case.seq_used,
-                    &case.block_table,
-                    &case.k_table,
-                    &case.cu,
-                    &partials,
-                    &lse,
-                    &case.cos_sin,
-                    &case.k,
-                ],
-                size(rows, g.heads / heads_per_tg, parts),
-                size(32 * simdgroups, 1, 1),
+                &bindings,
+                size(rows, g.heads / heads.get() as usize, 1),
+                size(1024, 1, 1),
             ) {
                 return;
-            }
-            if parts > 1 {
-                let key = PipelineKey::new("key_window", "key_window_attend_merge_bf16", constants);
-                let merge = baked_build(&cache, &key).expect("key_window_attend_merge pipeline");
-                if !common::dispatch_threadgroups(
-                    &device,
-                    &merge,
-                    &[&out, &partials, &lse],
-                    size(rows, g.heads, 1),
-                    size(256, 1, 1),
-                ) {
-                    return;
-                }
             }
             let spans = match stored {
                 Stored::Rotated => "rotated".to_string(),
                 Stored::Spans { pairing, .. } => format!("spans {pairing:?}"),
             };
             let what = format!(
-                "key_window_attend {reach:?} {spans} heads={} kv_heads={} per_tg={heads_per_tg} \
-                 simdgroups={simdgroups} parts={parts}",
-                g.heads, g.kv_heads
+                "attention_via_cache_v2 {reach:?} {spans} heads={} kv_heads={} values={} \
+                 row={} {:?}",
+                g.heads, g.kv_heads, g.values, g.row, g.at
             );
             assert_close(&what, &BF16.decode(&out, case.want.len()), &case.want);
-            if reach == KeyWindowReach::Prefix {
+            if reach == AttendReach::Prefix {
                 assert_lse(&what, &lse, &case.want_lse);
             }
         }
     }
 }
 
-/// The tiled attention a matmul-band bucket runs, at the tile the lowering ships for each
+/// The group-tiled attention a matmul-band bucket runs, at the tile the lowering ships for each
 /// geometry and page: three sequences — a fresh prompt of several query tiles, a chunk after a
 /// cached prefix whose last tile is partial, and one decode row — their blocks scattered across
 /// chunks, every causal boundary inside a tile.
 #[test]
-fn key_window_attend_tiles_matches_reference() {
+fn group_tiles_attention_matches_reference() {
     let Some((device, cache)) = setup() else {
         return;
     };
     let nax = detect_device().is_some_and(|di| is_nax_capable(di.profile.generation));
-    let units = [KeyWindowTileUnit::Simdgroup, KeyWindowTileUnit::Matrix];
+    let units = [GroupTileUnit::Simdgroup, GroupTileUnit::Matrix];
     let units = units
         .into_iter()
-        .filter(|u| nax || *u == KeyWindowTileUnit::Simdgroup);
+        .filter(|u| nax || *u == GroupTileUnit::Simdgroup);
     let shapes = units.flat_map(|u| {
         [
             (SMALL, 16usize),
@@ -1225,11 +1261,14 @@ fn key_window_attend_tiles_matches_reference() {
             (GQA, 16),
             (GQA_WIDE, 16),
             (GQA_WIDE, 32),
+            (RAGGED, 16),
+            (OWN_WIDE, 16),
+            (OWN_WIDE, 32),
         ]
         .map(|(g, page)| (u, g, page))
     });
     let shapes: Vec<_> = shapes.collect();
-    let reaches = [KeyWindowReach::Causal, KeyWindowReach::Prefix];
+    let reaches = [AttendReach::Causal, AttendReach::Prefix];
     for (reach, (unit, g, block_size)) in reaches
         .into_iter()
         .flat_map(|r| shapes.iter().map(move |s| (r, *s)))
@@ -1237,11 +1276,11 @@ fn key_window_attend_tiles_matches_reference() {
         // Two blocks a chunk: a sequence's pages straddle chunks.
         let blocks_per_chunk = 2;
         let pool = pool_cache(block_size, blocks_per_chunk);
-        let window = g.window(block_size);
-        let Some(tile) = KeyWindowTiles::new(unit, window, &pool) else {
+        let class = g.class(block_size);
+        let Some(tiles) = GroupTiles::new(unit, &class, &pool) else {
             // The matrix unit's warp slices: 64 value lanes are none. A group of 4 heads: a
             // block's 16 queries are no row's group's heads.
-            let sliced = unit == KeyWindowTileUnit::Matrix && g.values == 64;
+            let sliced = unit == GroupTileUnit::Matrix && g.values == 64;
             assert!(
                 sliced || g.group() == GQA.group(),
                 "{unit:?} heads={}",
@@ -1287,24 +1326,19 @@ fn key_window_attend_tiles_matches_reference() {
             &tables,
             (reach, Stored::Rotated),
         );
-        let constants = constants(
-            KeyWindowConstants {
-                window,
-                cache: pool,
-                attend: KeyWindowAttend {
-                    kernel: KeyWindowKernel::Tiles(tile),
-                    reach,
-                    scale: ids::AttnScale(g.scale()),
-                },
-            },
-            max_blocks,
-        );
-        let (library, function) = tile.kernel(MetalDtype::Bf16);
-        let key = PipelineKey::new(library, function, constants);
-        let pso = baked_build(&cache, &key).expect("key_window_attend_tiles pipeline");
+        let constants: Vec<ConstantValue> = GroupTilesConstants {
+            class,
+            cache: pool,
+            tiles,
+            reach,
+            scale: ids::AttnScale(g.scale()),
+        }
+        .into();
+        let (library, function) = tiles.kernel(MetalDtype::Bf16);
+        let key = PipelineKey::new(library, function, resolved(constants, max_blocks));
+        let pso = baked_build(&cache, &key).expect("attention_group_tiles pipeline");
         let out = common::shared_zeroed(&device, case.rows * g.heads * g.values * 2);
         let lse = common::shared_zeroed(&device, case.rows * g.heads * 4);
-        let unused = common::shared_zeroed(&device, 16);
         let most = (0..seq_used.len())
             .map(|s| (cu[s + 1] - cu[s]) as usize)
             .max()
@@ -1319,26 +1353,27 @@ fn key_window_attend_tiles_matches_reference() {
                 &case.block_table,
                 &case.k_table,
                 &case.cu,
-                &unused,
+                &case.v_table,
                 &lse,
-                &case.k,
+                &case.stores[0],
+                &case.stores[1],
             ],
             size(
-                (most * g.group()).div_ceil(tile.queries().get() as usize),
+                (most * g.group()).div_ceil(tiles.queries().get() as usize),
                 g.kv_heads,
                 seq_used.len(),
             ),
-            size(tile.threads().get() as usize, 1, 1),
+            size(tiles.threads().get() as usize, 1, 1),
         ) {
             return;
         }
         let what = format!(
-            "key_window_attend_tiles {reach:?} {unit:?} heads={} kv_heads={} values={} \
+            "attention_group_tiles {reach:?} {unit:?} heads={} kv_heads={} values={} {:?} \
              page={block_size}",
-            g.heads, g.kv_heads, g.values
+            g.heads, g.kv_heads, g.values, g.at
         );
         assert_close(&what, &BF16.decode(&out, case.want.len()), &case.want);
-        if reach == KeyWindowReach::Prefix {
+        if reach == AttendReach::Prefix {
             assert_lse(&what, &lse, &case.want_lse);
         }
     }
@@ -1346,11 +1381,11 @@ fn key_window_attend_tiles_matches_reference() {
 
 /// The own rows' queries and their keys' rot windows, the prologue of their decompressed
 /// attention: each head's query its un-rotated lanes off the query, then its rot window off the
-/// rotated query, written over the query's own; each head's key's rot window the key row's, rotated at the row's position where
-/// its writer left it unrotated (its slot a span block's, flagged in the slot mapping), the rest of
+/// rotated query, written over the query's own; each head's key's rot window the key row's,
+/// rotated at the row's position where its writer left it unrotated (its slot a span block's, flagged in the slot mapping), the rest of
 /// the key left for the per-head decompressions.
 #[test]
-fn key_window_own_rows_gathers_queries_and_keys() {
+fn own_rows_gathers_queries_and_keys() {
     let Some((device, cache)) = setup() else {
         return;
     };
@@ -1371,16 +1406,16 @@ fn key_window_own_rows_gathers_queries_and_keys() {
     let query = fill(rows * g.heads * head, 72);
     let key_rows = fill(rows * g.row, 73);
     for pairing in pairings(rope) {
-        let c: Vec<ConstantValue> = KeyWindowOwnRowsConstants {
-            window: g.window(16),
+        let c: Vec<ConstantValue> = OwnRowsConstants {
+            class: g.class(16),
             unrotated: UnrotatedLanes::new(unrotated as u32),
             threads: ids::ThreadCount(threads as u32),
             rot: g.rot(),
             pairing,
         }
         .into();
-        let key = PipelineKey::new("key_window", "key_window_own_rows_bf16", c);
-        let pso = baked_build(&cache, &key).expect("key_window_own_rows pipeline");
+        let key = PipelineKey::new("own_rows", "own_rows_bf16", c);
+        let pso = baked_build(&cache, &key).expect("own_rows pipeline");
         let own_q = bf16_buf(&device, &query);
         let own_k = common::shared_zeroed(&device, rows * g.heads * head * 2);
         if !common::dispatch_threadgroups(
@@ -1419,7 +1454,7 @@ fn key_window_own_rows_gathers_queries_and_keys() {
                 want_k[at + unrotated..at + head].copy_from_slice(&key);
             }
         }
-        let what = format!("key_window_own_rows {pairing:?}");
+        let what = format!("own_rows {pairing:?}");
         assert_close(
             &format!("{what} queries"),
             &BF16.decode(&own_q, want_q.len()),
@@ -1433,8 +1468,8 @@ fn key_window_own_rows_gathers_queries_and_keys() {
     }
 }
 
-/// A step the decompressed own rows' dense attention runs: two sequences' own rows, the first with no
-/// cached prefix, the second after one. Its inputs — the queries, the own rows' keys and values
+/// A step the decompressed own rows' dense attention runs: two sequences' own rows, the first with
+/// no cached prefix, the second after one. Its inputs — the queries, the own rows' keys and values
 /// (`[rows, heads, head_dim]`, a sequence's first at its first row of the step), and the seed (each
 /// (row, head)'s normalized attention over its prefix, and its log-sum-exp; -inf and unread lanes
 /// over no prefix) — and `want`, the attention over each sequence's prefix and own rows together.
@@ -1586,9 +1621,9 @@ fn steel_attention_continues_the_prefixs_softmax_over_own_rows() {
     );
 }
 
-/// The matrix unit's paged attention's dense mode (NAXP_DENSE), at the head dim and page a
-/// key-window attention's decompressed own rows take it: as the steel one's, its values at binding 11 and the
-/// log-sum-exps at 12.
+/// The matrix unit's paged attention's dense mode (NAXP_DENSE), at the head dim and page an
+/// attention's decompressed own rows take it: as the steel one's, its values at binding 11 and
+/// the log-sum-exps at 12.
 #[test]
 fn nax_attention_continues_the_prefixs_softmax_over_own_rows() {
     let Some((device, cache)) = setup() else {

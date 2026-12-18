@@ -135,7 +135,7 @@ SCRATCHY_CONSTANT_OPTIONAL(bool, AFFINE_CODES_OFFSET8, 5);
 // `[h N, (h + 1) N)`, MLX's `MultiLinear` `[heads, out, in]`) into its N lanes of the output
 // row: an input row is QMM_HEADS * QMM_IN_STRIDE wide, an output row QMM_HEADS * QMM_N.
 // A QMM_IN_STRIDE of 0 gives every head the leading QMM_K lanes of the whole input row (slot
-// 11): a key-window attention's decompressed own rows decompress each token's key row's value
+// 11): an attention's decompressed own rows decompress each token's key row's value
 // lanes into each head's keys and values.
 // 7 / 10: a per-head matmul's output window: head `h` writes its N lanes from column QMM_OUT_AT of
 // the `h`th QMM_OUT_STRIDE-wide part of each output row. Unset: its N lanes at `h * N`.
@@ -1269,7 +1269,7 @@ INST_QMM_T_B8(bf16, bfloat, bf16, bfloat, 64, true,  true)
 INST_QMM_T_B8(bf16, bfloat, bf16, bfloat, 64, false, false)
 INST_QMM_T_B8(f16,  half,   f16,  half,   64, true,  true)
 INST_QMM_T_B8(f16,  half,   f16,  half,   64, false, false)
-// A key-window attention's decompressed own rows: each head's keys out of the row's value lanes,
+// An attention's decompressed own rows: each head's keys out of the row's value lanes,
 // through the query embedding's weight read untransposed.
 #include "quantized_qmm_n_instantiations.h"
 

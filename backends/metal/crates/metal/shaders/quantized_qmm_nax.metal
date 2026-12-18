@@ -86,7 +86,7 @@ SCRATCHY_CONSTANT_OPTIONAL(bool, AFFINE_CODES_OFFSET8, 5);
 // `affine_qmm_t_kernel` takes it: QMM_HEADS heads, grid z one each, head `h` the first QMM_K
 // lanes of its QMM_IN_STRIDE-wide part of each input row times its QMM_N-row weight block, into
 // its QMM_N lanes of the output row. A QMM_IN_STRIDE of 0 gives every head the whole input row
-// (QMM_K lanes): a key-window attention's decompressed own rows decompress one row of value
+// (QMM_K lanes): an attention's decompressed own rows decompress one row of value
 // lanes per token into each head's keys and values.
 // 7 / 10: a per-head matmul's output window (`affine_qmm_t_nax_kernel`, `affine_qmm_n_nax_kernel`):
 // head `h` writes its QMM_N lanes from column QMM_OUT_AT of the `h`th QMM_OUT_STRIDE-wide part of
@@ -658,7 +658,7 @@ template <typename T_act, typename T_scale, int group_size, int bits, bool align
 // `h` reads its `[QMM_K, QMM_N]` block of the weight (MLX's
 // `MultiLinear` `[heads, K, N]`), its QMM_IN_STRIDE-wide part of each
 // input row (0: the whole row) and writes its N lanes into its output
-// window (slots 7 / 10). A key-window attention's decompressed own rows
+// window (slots 7 / 10). An attention's decompressed own rows
 // decompress each head's keys with it.
 // ─────────────────────────────────────────────────────────────────
 

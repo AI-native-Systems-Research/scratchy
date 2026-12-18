@@ -36,7 +36,6 @@ use scratchy_target_metal::op_abi::{
 };
 use scratchy_target_metal::steel_paged::SteelPagedHead;
 use scratchy_target_metal::tape::codes::{Codes, CodesFormat};
-use scratchy_target_metal::tape::kernel_constants::KeyWindow;
 use scratchy_target_metal::tape::lowered::{Fence, PlayLive, RuntimeGate};
 use scratchy_target_metal::tape::quantized::QmmN;
 use scratchy_target_metal::tape::step::{
@@ -1546,7 +1545,7 @@ impl Recording<'_> {
                 let attention = self.kept(i)?.ok_or_else(shape)?;
                 Ok(roped_attention(rope, attention))
             }
-            // The key-window attention's decompressed own rows: its attention over the prefix and
+            // The attention's decompressed own rows: its attention over the prefix and
             // its output matmul, then the step's own rows' queries, keys and values (through the
             // query embedding's weight and the output matmul's) and their attention, at the rows of
             // Metal's tables the fold took it at. It reads the query embedding's input beside its
@@ -1570,7 +1569,7 @@ impl Recording<'_> {
                 let attention = self.kept(i)?.ok_or_else(shape)?;
                 let output = self.kept(u)?.ok_or_else(shape)?;
                 let (
-                    MetalStep::KeyWindowAttention(q, attended, layer, window),
+                    MetalStep::AttentionPrefillPaged(q, attended, layer),
                     MetalStep::HeadMatmul(om),
                 ) = (attention.step, output.step)
                 else {
@@ -1583,7 +1582,6 @@ impl Recording<'_> {
                     q,
                     attended,
                     layer,
-                    window,
                     query,
                     key_rows: self.read(i, 3)?,
                     widths,
@@ -2482,9 +2480,7 @@ impl Recording<'_> {
                 );
                 em(step, &[q], &[q], vec![self.rotary(i)])
             }
-            L::AttnDecode {
-                attention, mask, ..
-            } => {
+            L::AttnDecode { mask, .. } => {
                 let out = out()?;
                 let q = self.colour(self.step_arg(i, 0)?)?;
                 // The layer comes from the KV writer whose cache it reads; an un-rotated writer's
@@ -2510,25 +2506,16 @@ impl Recording<'_> {
                 use AttnMask::{Causal, SlidingWindow as Sliding};
                 // `Sliding` matches ANY window size — this dispatch cares only
                 // about the CLASS (which kernel lowers), never the span.
-                let window = KeyWindow::of(&attention.class(mask.class()));
                 let multi = self.l.input.ops[i].m.len() > 1;
-                let (step, sites) = match (window, multi, mask) {
-                    // A class whose values its key rows hold attends through the key-window
-                    // kernels, whatever its bucket.
-                    (Some(window), true, _) => {
-                        (S::KeyWindowAttention(q, out, layer, window), vec![])
-                    }
-                    (Some(window), false, _) => {
-                        (S::KeyWindowAttention(q, out, layer, window), rotary())
-                    }
-                    (None, true, Sliding { .. }) => {
+                let (step, sites) = match (multi, mask) {
+                    (true, Sliding { .. }) => {
                         (S::SlidingAttentionPrefillPaged(q, out, layer), vec![])
                     }
-                    (None, true, Causal) => (S::AttentionPrefillPaged(q, out, layer), vec![]),
-                    (None, false, Sliding { .. }) => {
+                    (true, Causal) => (S::AttentionPrefillPaged(q, out, layer), vec![]),
+                    (false, Sliding { .. }) => {
                         (S::SlidingAttentionViaCache(q, out, layer), rotary())
                     }
-                    (None, false, Causal) => (S::AttentionViaCache(q, out, layer), rotary()),
+                    (false, Causal) => (S::AttentionViaCache(q, out, layer), rotary()),
                 };
                 // gpt-oss attention sinks: the 6-input form's TRAILING
                 // weight input (arg 5) binds the per-layer

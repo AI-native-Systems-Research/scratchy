@@ -135,8 +135,43 @@ SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_PAIR_CORESIDENT, 12);
 constant bool ATTN_PAIR_CORESIDENT_DEF = ATTN_PAIR_CORESIDENT_SET;
 constant uint ATTN_PCR                 = ATTN_PAIR_CORESIDENT_DEF ? ATTN_PAIR_CORESIDENT : 0u;
 
+// A lane's share of a head's lanes, the size of the decode kernel's per-lane arrays: the 16 every
+// head up to 512 lanes fits, a wider head's own.
+constant constexpr uint ATTN_LANE_ELEMS = ATTN_HEAD_DIM > 512u ? (ATTN_HEAD_DIM + 31u) / 32u : 16u;
+
+// ── A head's values (decode) ──────────────────────────────────────────
+//
+//  27  ATTN_VALUES — a head's value lanes, where they are fewer than its key lanes: the output row
+//      is ATTN_VALUES lanes a head, read from each cached row's value lanes. Unset: HEAD_DIM.
+//  28  ATTN_VALUES_IN_KEYS — the values are each cached key row's leading ATTN_VALUES lanes: they
+//      are read from the K store, and the V store binding is never accessed.
+//  29  ATTN_PREFIX — each row (ATTN_ROW_QUERIES) attends to its sequence's cached prefix alone, its
+//      rows before the step's own, and writes each (row, head)'s log-sum-exp of its scaled scores
+//      (natural log; -inf over no key, whose output lanes are 0) at buffer 24.
+SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_VALUES_FC, 27);
+constant constexpr uint ATTN_VALUES = ATTN_VALUES_FC_SET ? ATTN_VALUES_FC : ATTN_HEAD_DIM;
+// The decode kernel's lanes a key's and a value's lanes split over: a lane's slice of each, the
+// last lanes' past a head's end ragged — read as 0, written nowhere — where its lanes are not a
+// whole 32 slices (e.g. a key row of 144 lanes: 5 a lane, the last 16 of them none).
+constant constexpr uint ATTN_KEY_SLICE = (ATTN_HEAD_DIM + 31u) / 32u;
+constant constexpr uint ATTN_VALUE_SLICE = (ATTN_VALUES + 31u) / 32u;
+constant constexpr bool ATTN_KEYS_RAGGED = ATTN_HEAD_DIM % 32u != 0u;
+constant constexpr bool ATTN_VALUES_RAGGED = ATTN_VALUES % 32u != 0u;
+SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_VALUES_IN_KEYS, 28);
+SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_PREFIX, 29);
+
+// A lane slice of `qk` elements: its leading `attn_body(qk)` contiguous (element `lane·body + j`
+// of the head's leading `32·body`), the rest strided past them (element `32·body + (j - body)·32 +
+// lane`). A contiguous run loads as whole 16-byte vectors where it is whole vectors (each lane's
+// run aligned) or within one; a slice past one vector and not whole ones (e.g. 18 elements, a
+// 576-lane head) keeps its whole vectors contiguous and takes its remainder a coalesced 64-byte
+// row of the head a load. Every other slice is all body.
+inline uint attn_body(uint qk) {
+    return qk > 8u && qk % 8u != 0u ? qk - qk % 8u : qk;
+}
+
 // Per-lane element offset (within a key's head_dim row) for local index
-// `j` in [0, qk_per_thread). Contiguous layout: `simd_lid*qk + j`.
+// `j` in [0, qk_per_thread): `attn_body`'s body then strided tail.
 // Co-resident layout: the lane owns `np = qk/2` first-side elements then
 // their `+half_dim` pairs, so element `j` is in-lane paired with element
 // `j ± np`. half_dim = head_dim/2 (full NeoX, the only case PCR is set).
@@ -147,18 +182,25 @@ inline uint attn_elem_off(uint simd_lid, uint j, uint qk_per_thread, uint head_d
         const uint halfd = head_dim / 2u;
         return (j < np) ? (base + j) : (base + (j - np) + halfd);
     }
-    return simd_lid * qk_per_thread + j;
+    const uint body = attn_body(qk_per_thread);
+    return j < body ? simd_lid * body + j : 32u * j + simd_lid;
 }
 
-// Rotate this lane's contiguous K slice (elements `simd_lid·qk + j`) to the reuse position whose
+// Rotate this lane's K slice (`attn_elem_off`'s elements, of a slice all body:
+// `simd_lid·qk + j`) to the reuse position whose
 // rotary row is `cs` (`half_rot` cosines, then the sines), paired as `rope_pairs.h` says (`at`,
 // `step`, `off`); lanes in no pair pass through. Each rotated lane is rounded to `TR`: the cache dtype,
 // so the K bit-matches what `rope_append` STORED and rope-on-read is transparent vs
 // rotate-on-write under greedy decode, or `float` for the int8 store's plain domain.
 //
-// The halves meet a partner `off / qk` lanes away, at the same local index. A slice lies on one
-// side, and inside the rotary width or outside it, whole (`at`, `off` and half the rotary width
-// all multiples of `qk`), so its side is the lane's own, decided once. Adjacent lanes meet theirs in
+// The halves meet a partner `off / qk` lanes away, at the same local index, where a slice lies on
+// one side, and inside the rotary width or outside it, whole (`at`, `off` and half the rotary width
+// all multiples of `qk`), so its side is the lane's own, decided once. Elsewhere (slices that
+// straddle the window's edges) each element reads its partner `off` lanes on or back, from the
+// lane and local index holding it — uniform across lanes for each local index, so two shuffles an
+// element. A slice of a body and a strided tail reads a window in its tail the same way, a
+// partner `d / 32` local indices and `d % 32` lanes away; a window reaching its body, each
+// partner by a shuffle of every local index. Adjacent lanes meet theirs in
 // this lane's own slice, or, a slice of odd `qk` straddling a pair, as the next lane's first or
 // the previous lane's last. Both read through uniform shuffles: call it simdgroup-uniformly
 // (every caller gates on a per-physical-block flag all lanes share, as they process the same
@@ -166,9 +208,77 @@ inline uint attn_elem_off(uint simd_lid, uint j, uint qk_per_thread, uint head_d
 template <typename TR, typename TCS>
 inline void rope_slice(thread float* x, uint qk, uint simd_lid, device const TCS* cs, uint at,
                        uint half_rot, uint step, uint off) {
-    float p[16];
+    float p[ATTN_LANE_ELEMS];
+    const uint body = attn_body(qk);
+    if (body != qk) {
+        // A body and a strided tail (`attn_body`): the pairs' partners `d` lanes of the head away.
+        const uint d = step == 1u ? off : 1u;
+        const uint tail0 = 32u * body;
+        if (at >= tail0) {
+            // The window in the tail: a partner `d` on sits `d % 32` lanes on, `d / 32` local
+            // indices up, one more where the lane wraps; two shuffles of uniform local indices
+            // cover both, each lane taking its own.
+            const uint dj = d / 32u;
+            const uint r = d % 32u;
+            const ushort on_lane = ushort((simd_lid + r) % 32u);
+            const ushort back_lane = ushort((simd_lid + 32u - r) % 32u);
+            const bool on_wraps = simd_lid + r >= 32u;
+            const bool back_wraps = simd_lid < r;
+            for (uint j = body; j < qk; ++j) {
+                const uint e = 32u * j + simd_lid;
+                const float on0 = simd_shuffle(x[min(j + dj, qk - 1u)], on_lane);
+                const float on1 = simd_shuffle(x[min(j + dj + 1u, qk - 1u)], on_lane);
+                const float back0 = simd_shuffle(x[j >= body + dj ? j - dj : body], back_lane);
+                const float back1 =
+                    simd_shuffle(x[j >= body + dj + 1u ? j - dj - 1u : body], back_lane);
+                // A first side's partner is `d` on; a second side's (or an adjacent pair's odd
+                // lane, counted from `at`) `d` back.
+                const bool ahead = step == 1u ? rope_first(e, at, half_rot, step)
+                                              : e >= at && ((e - at) & 1u) == 0u;
+                p[j] = ahead ? (on_wraps ? on1 : on0) : (back_wraps ? back1 : back0);
+            }
+        } else {
+            // The window reaching the body: each element's partner from the lane holding it, a
+            // shuffle of every local index a partner (its local index differs lane to lane).
+            for (uint j = 0; j < qk; ++j) {
+                const uint e = attn_elem_off(simd_lid, j, qk, 0u);
+                const bool ahead = step == 1u ? rope_first(e, at, half_rot, step)
+                                              : e >= at && ((e - at) & 1u) == 0u;
+                const uint pe = ahead ? e + d : (e >= d ? e - d : e);
+                const uint lane = pe < tail0 ? pe / body : (pe - tail0) % 32u;
+                const uint local = pe < tail0 ? pe % body : body + (pe - tail0) / 32u;
+                float v = 0.0f;
+                for (uint k = 0; k < qk; ++k) {
+                    const float got = simd_shuffle(x[k], ushort(lane));
+                    v = k == local ? got : v;
+                }
+                p[j] = v;
+            }
+        }
+        for (uint j = 0; j < qk; ++j) {
+            const uint e = attn_elem_off(simd_lid, j, qk, 0u);
+            if (rope_first(e, at, half_rot, step)) {
+                const uint i = (e - at) / step;
+                x[j] = float(TR(rope_rotate(x[j], p[j], float(cs[i]), float(cs[half_rot + i])).x));
+            } else if (rope_second(e, at, half_rot, step, off)) {
+                const uint i = (e - at - off) / step;
+                x[j] = float(TR(rope_rotate(p[j], x[j], float(cs[i]), float(cs[half_rot + i])).y));
+            }
+        }
+        return;
+    }
     const uint s0 = simd_lid * qk;
-    if (step == 1u) {
+    const bool whole_slices = at % qk == 0u && off % qk == 0u && half_rot % qk == 0u;
+    if (step == 1u && !whole_slices) {
+        const uint sh = off / qk;
+        const uint r = off % qk;
+        for (uint j = 0; j < qk; ++j) {
+            // The element `off` on (a first side's partner) and `off` back (a second side's).
+            const float on = simd_shuffle(x[(j + r) % qk], ushort(simd_lid + sh + (j + r >= qk)));
+            const float back = simd_shuffle(x[(j + qk - r) % qk], ushort(simd_lid - sh - (j < r)));
+            p[j] = rope_first(s0 + j, at, half_rot, step) ? on : back;
+        }
+    } else if (step == 1u) {
         const bool first = s0 >= at && s0 < at + half_rot;
         const bool second = s0 >= at + off && s0 < at + off + half_rot;
         const uint sh = off / qk;
@@ -188,13 +298,14 @@ inline void rope_slice(thread float* x, uint qk, uint simd_lid, device const TCS
             }
         }
         return;
-    }
-    const float next = simd_shuffle_down(x[0], ushort(1));
-    const float prev = simd_shuffle_up(x[qk - 1u], ushort(1));
-    for (uint j = 0; j < qk; ++j) {
-        // Lane `e`'s partner, its pair counted from `at` (read only for a lane in a pair).
-        const uint pe = at + ((s0 + j - at) ^ 1u);
-        p[j] = pe < s0 ? prev : pe >= s0 + qk ? next : x[pe - s0];
+    } else {
+        const float next = simd_shuffle_down(x[0], ushort(1));
+        const float prev = simd_shuffle_up(x[qk - 1u], ushort(1));
+        for (uint j = 0; j < qk; ++j) {
+            // Lane `e`'s partner, its pair counted from `at` (read only for a lane in a pair).
+            const uint pe = at + ((s0 + j - at) ^ 1u);
+            p[j] = pe < s0 ? prev : pe >= s0 + qk ? next : x[pe - s0];
+        }
     }
     for (uint j = 0; j < qk; ++j) {
         const uint e = s0 + j;
@@ -486,13 +597,14 @@ inline void attn_decode_merge(thread float* o_reg, thread float* max_score,
                               thread float* sum_exp_score, uint heads, uint simd_gid,
                               uint simd_lid, threadgroup float* tg_outputs,
                               threadgroup float* tg_max, threadgroup float* tg_sum,
-                              device T* o_row)
+                              device T* o_row, device float* lse)
 {
     constexpr int BN = 32; // simdgroups per threadgroup
     constexpr int BD = 32; // lanes per simdgroup
     typedef float U;
-    const uint head_dim = ATTN_HEAD_DIM;
-    const uint qk_per_thread = head_dim / uint(BD);
+    // The output's lanes: a head's values, a lane's slice of them.
+    const uint head_dim = ATTN_VALUES;
+    const uint qk_per_thread = ATTN_VALUE_SLICE;
     // ── Combine per-simdgroup partials ───────────────────────────
     //
     // Each simdgroup's lane 0 publishes its max + sum_exp per head; all
@@ -513,6 +625,9 @@ inline void attn_decode_merge(thread float* o_reg, thread float* max_score,
         U global_max = simd_max(other_max);
         U factor = metal::fast::exp(other_max - global_max);
         U global_sum = simd_sum(tg_sum[h * BN + simd_lid] * factor);
+        if (ATTN_PREFIX_SET && simd_gid == 0u && simd_lid == 0u) {
+            lse[h] = global_sum > 0 ? global_max + log(global_sum) : -INFINITY;
+        }
 
         // Combine output partials. Each simdgroup wrote o_reg[j] for
         // its slice; we need to weight each simdgroup's contribution by
@@ -546,8 +661,10 @@ inline void attn_decode_merge(thread float* o_reg, thread float* max_score,
         // Lane 0 of each simdgroup writes its heads' qk_per_thread output slices.
         for (uint h = 0; h < heads; ++h) {
             for (uint j = 0; j < qk_per_thread; ++j) {
-                o_row[h * head_dim + attn_elem_off(simd_gid, j, qk_per_thread, head_dim)] =
-                    T(o_reg[h * qk_per_thread + j]);
+                const uint e = attn_elem_off(simd_gid, j, qk_per_thread, head_dim);
+                if (!ATTN_VALUES_RAGGED || e < head_dim) {
+                    o_row[h * head_dim + e] = T(o_reg[h * qk_per_thread + j]);
+                }
             }
         }
     }
@@ -570,9 +687,9 @@ inline void attn_decode_merge(thread float* o_reg, thread float* max_score,
 //      so the work fans out across simdgroups without cross-simd
 //      reductions in the inner loop.
 //
-//   3. Each lane handles `qk_per_thread = HEAD_DIM / 32` elements of
-//      K and V. The dot product reduces inside one simdgroup via
-//      `simd_sum`.
+//   3. Each lane handles `qk_per_thread = ceil(HEAD_DIM / 32)` elements of
+//      K and `ceil(ATTN_VALUES / 32)` of V (ATTN_KEY_SLICE, ATTN_VALUE_SLICE). The dot product reduces inside one
+//      simdgroup via `simd_sum`.
 //
 // The combine step at the end (after the K loop) collects per-
 // simdgroup partials, reconciles their max+sum_exp via simd_max +
@@ -581,20 +698,22 @@ inline void attn_decode_merge(thread float* o_reg, thread float* max_score,
 //
 // Bindings (must match `AttentionViaCacheBindingSet` /
 // `Int8AttentionBindingSet` in tape/kernel_bindings.rs):
-//   buffer(0)  = output      [batch, num_q_heads, head_dim]
+//   buffer(0)  = output      [batch, num_q_heads, ATTN_VALUES]
 //   buffer(1)  = q           [batch, num_q_heads, head_dim]
 //   buffer(2)  = seq_used_k  [batch]
 //   buffer(3)  = block_table [batch, MAX_BLOCKS_PER_SEQ]
 //   buffer(4)  = k_cache     chunk table → [num_blocks, num_kv_heads, BLOCK_SIZE, HEAD_DIM]
-//   buffer(5)  = v_cache     chunk table → same
+//   buffer(5)  = v_cache     chunk table → [num_blocks, num_kv_heads, BLOCK_SIZE, ATTN_VALUES]
+//                (unread under ATTN_VALUES_IN_KEYS)
 //   buffer(6)  = cos_sin     (ATTN_ROPE_ON_READ only)
 //   buffer(13)   = slot_mapping [batch] (ATTN_FOLD).
 //   buffer(16) (ATTN_SINKS) = the layer's sink logits [num_q_heads], the
 //                model dtype (gpt-oss ships bf16).
 //   buffer(23)   (ATTN_ROW_QUERIES only) = cu_seqlens_q [num_seqs + 1].
+//   buffer(24)   (ATTN_PREFIX only) = the log-sum-exps [tokens, num_q_heads] f32.
 //
 // Dispatch: threadgroups (batch — ATTN_ROW_QUERIES: tokens — , num_q_heads / ATTN_DECODE_HEADS, 1),
-// threads (1024, 1, 1) = 32 simdgroups × 32 lanes. HEAD_DIM must be a multiple of 32.
+// threads (1024, 1, 1) = 32 simdgroups × 32 lanes.
 //
 // max_total_threads_per_threadgroup(1024) = BN*BD (32*32) — REQUIRED. Without
 // it the metal compiler picks a per-GPU register budget optimized for speed;
@@ -631,6 +750,7 @@ template <typename T>
     device const uint*  positions     [[buffer(19)]],
     device const T*     fold_cos_sin  [[buffer(21)]],
     device const uint*  cu_seqlens_q  [[buffer(23)]],
+    device       float* lse           [[buffer(24)]],
     uint3  tg_pos    [[threadgroup_position_in_grid]],
     uint   simd_gid  [[simdgroup_index_in_threadgroup]],
     uint   simd_lid  [[thread_index_in_simdgroup]])
@@ -638,6 +758,18 @@ template <typename T>
     constexpr int BN = 32; // simdgroups per threadgroup
     constexpr int BD = 32; // lanes per simdgroup
     typedef float U;
+    // A head whose values differ from its keys: its values sit in its rows' lanes as the K/Q
+    // slices do (no co-resident pairs), the fold builds no such row, and the prefix's rows are
+    // tokens with no sink column.
+    static_assert(sizeof(T) && ((ATTN_VALUES == ATTN_HEAD_DIM && !ATTN_VALUES_IN_KEYS_SET &&
+                                 !ATTN_KEYS_RAGGED) ||
+                                (ATTN_PCR == 0u && !ATTN_FOLD)),
+                  "a head's values apart from its keys, or ragged lanes: no co-resident pairs, "
+                  "no fold");
+    static_assert(sizeof(T) && ATTN_VALUES <= ATTN_HEAD_DIM,
+                  "a head's value lanes, within its key lanes");
+    static_assert(sizeof(T) && (!ATTN_PREFIX_SET || (ATTN_ROW_QUERIES != 0u && !ATTN_SINKS_ON)),
+                  "a prefix's rows are tokens, with no sink column");
     // Spans: block_table entries carry the unrotated flag in bit 31 when
     // ATTN_ROR; mask it off for the physical block id. Compile-const
     // false (non-spans) → no mask, byte-identical.
@@ -650,7 +782,10 @@ template <typename T>
     const uint max_blocks  = ATTN_MAX_BLOCKS_PER_SEQ;
     const float scale      = ATTN_SCALE_FC;
 
-    const uint qk_per_thread = head_dim / uint(BD);
+    const uint qk_per_thread = ATTN_KEY_SLICE;
+    // A head's value lanes, and a lane's share of them.
+    const uint values = ATTN_VALUES;
+    const uint v_per_thread = ATTN_VALUE_SLICE;
     // Query heads this threadgroup serves (ATTN_DECODE_HEADS): `heads`
     // consecutive heads of one KV head; per-head state is indexed
     // `[h * qk_per_thread + j]`.
@@ -667,15 +802,25 @@ template <typename T>
         while (cu_seqlens_q[seq_idx + 1] <= row) {
             ++seq_idx;
         }
-        kv_len = seq_used_k[seq_idx] - (cu_seqlens_q[seq_idx + 1] - 1u - row);
+        kv_len = ATTN_PREFIX_SET
+            ? seq_used_k[seq_idx] - (cu_seqlens_q[seq_idx + 1] - cu_seqlens_q[seq_idx])
+            : seq_used_k[seq_idx] - (cu_seqlens_q[seq_idx + 1] - 1u - row);
     }
 
     const uint kv_blk_stride  = num_kv * block_size * head_dim;
     const uint kv_head_stride = block_size * head_dim;
     const uint kv_tok_stride  = head_dim;
+    // The values' store: the K store's rows, or the V store's of `values` lanes.
+    device const uint64_t* v_store = ATTN_VALUES_IN_KEYS_SET ? k_cache : v_cache;
+    const uint v_row = ATTN_VALUES_IN_KEYS_SET ? head_dim : values;
+    const uint v_blk_stride  = num_kv * block_size * v_row;
+    const uint v_head_stride = block_size * v_row;
 
-    thread U q_reg[32];                 // [h * qk_per_thread + j], <= 32 (ATTN_DECODE_HEADS)
-    thread U o_reg[32];                 // [h * qk_per_thread + j], <= 32 (ATTN_DECODE_HEADS)
+    // [h * qk_per_thread + j] and [h * v_per_thread + j]: at most 32 (ATTN_DECODE_HEADS), or one
+    // head's wider slice.
+    constexpr uint LANE_STATE = ATTN_LANE_ELEMS > 32u ? ATTN_LANE_ELEMS : 32u;
+    thread U q_reg[LANE_STATE];
+    thread U o_reg[LANE_STATE];
 
     // Threadgroup scratch for per-simdgroup max + sum_exp combine.
     threadgroup U tg_outputs[ATTN_MERGE_SLICES * uint(BN) * ATTN_MERGE_STRIDE];
@@ -683,7 +828,7 @@ template <typename T>
     threadgroup U tg_sum[BN * 8];
 
     device const T*    q_row = q + (row * num_q + q_head_idx) * head_dim;
-    device       T*    o_row = output + (row * num_q + q_head_idx) * head_dim;
+    device       T*    o_row = output + (row * num_q + q_head_idx) * values;
     device const uint* row_block_table = block_table + seq_idx * max_blocks;
 
     // Fold: the step's KV writer, run here (`ATTN_FOLD`). The threadgroup ropes its query heads in
@@ -742,12 +887,13 @@ template <typename T>
     // ATTN_PAIR_CORESIDENT) — Q must match K's per-lane set.
     for (uint h = 0; h < heads; ++h) {
         for (uint i = 0; i < qk_per_thread; ++i) {
-            q_reg[h * qk_per_thread + i] =
-                U(scale) * U(q_row[h * head_dim
-                                   + attn_elem_off(simd_lid, i, qk_per_thread, head_dim)]);
+            const uint e = attn_elem_off(simd_lid, i, qk_per_thread, head_dim);
+            q_reg[h * qk_per_thread + i] = !ATTN_KEYS_RAGGED || e < head_dim
+                ? U(scale) * U(q_row[h * head_dim + e])
+                : U(0);
         }
     }
-    for (uint i = 0; i < heads * qk_per_thread; ++i) {
+    for (uint i = 0; i < heads * v_per_thread; ++i) {
         o_reg[i] = 0;
     }
     // Initialize per-thread max with finite minimum (MLX uses
@@ -817,20 +963,22 @@ template <typename T>
                 + kv_head_idx    * kv_head_stride
                 + token_in_block * kv_tok_stride;
             v_ptr =
-                (device const T*)v_cache[chunk]
-                + blk_in_chunk   * kv_blk_stride
-                + kv_head_idx    * kv_head_stride
-                + token_in_block * kv_tok_stride;
+                (device const T*)v_store[chunk]
+                + blk_in_chunk   * v_blk_stride
+                + kv_head_idx    * v_head_stride
+                + token_in_block * v_row;
 
             // Dot product q·k for this lane's slice. Span blocks (do_rot,
             // simdgroup-uniform) are re-roped to this key's position (= `i`)
             // in registers first; every other key dots directly from k_ptr —
             // byte-identical to the rope-on-write hot path (the rope-on-read
             // parity guarantee).
-            U k_loc[16];
+            U k_loc[ATTN_LANE_ELEMS];
             for (uint j = 0; j < qk_per_thread; ++j) {
                 const uint e = attn_elem_off(simd_lid, j, qk_per_thread, head_dim);
-                k_loc[j] = U(fold_tail ? fold_kv[e] : k_ptr[e]);
+                k_loc[j] = !ATTN_KEYS_RAGGED || e < head_dim
+                    ? U(fold_tail ? fold_kv[e] : k_ptr[e])
+                    : U(0);
             }
             if (do_rot) {
                 attn_rope_on_read<T>(k_loc, qk_per_thread, simd_lid, i, cos_sin);
@@ -869,17 +1017,19 @@ template <typename T>
 
         // Accumulate weighted V; rescale prior accumulator with factor.
         // V element ownership matches K/Q (attn_elem_off).
-        U v_loc[16];
+        U v_loc[ATTN_LANE_ELEMS];
         {
-            for (uint j = 0; j < qk_per_thread; ++j) {
-                const uint e = attn_elem_off(simd_lid, j, qk_per_thread, head_dim);
-                v_loc[j] = U(fold_tail ? fold_kv[ATTN_FOLD_DIM + e] : v_ptr[e]);
+            for (uint j = 0; j < v_per_thread; ++j) {
+                const uint e = attn_elem_off(simd_lid, j, v_per_thread, values);
+                v_loc[j] = !ATTN_VALUES_RAGGED || e < values
+                    ? U(fold_tail ? fold_kv[ATTN_FOLD_DIM + e] : v_ptr[e])
+                    : U(0);
             }
         }
         for (uint h = 0; h < heads; ++h) {
-            for (uint j = 0; j < qk_per_thread; ++j) {
-                o_reg[h * qk_per_thread + j] =
-                    o_reg[h * qk_per_thread + j] * factor[h] + exp_score[h] * v_loc[j];
+            for (uint j = 0; j < v_per_thread; ++j) {
+                o_reg[h * v_per_thread + j] =
+                    o_reg[h * v_per_thread + j] * factor[h] + exp_score[h] * v_loc[j];
             }
         }
     }
@@ -897,7 +1047,7 @@ template <typename T>
     }
 
     attn_decode_merge<T>(o_reg, max_score, sum_exp_score, heads, simd_gid, simd_lid, tg_outputs,
-                         tg_max, tg_sum, o_row);
+                         tg_max, tg_sum, o_row, lse + row * num_q + q_head_idx);
 }
 
 SCRATCHY_KERNEL(attention_via_cache_v2_f16_specialized, attention_via_cache_v2<half>)

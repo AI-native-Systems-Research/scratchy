@@ -217,8 +217,8 @@ pub enum FoldPattern<K: 'static> {
         values: scratchy_ir::model_facts::ValuesAt,
         kernel: K,
     },
-    /// A key-window attention over more rows than [`OwnRowsForm::rows_past`], enough that
-    /// decompressing them pays ([`Decompression::pays`]), attends to the step's own rows through
+    /// An attention whose values lead its key rows, over more rows than
+    /// [`OwnRowsForm::rows_past`], enough that decompressing them pays ([`Decompression::pays`]), attends to the step's own rows through
     /// their decompressions ([`Decompression::of`]): each head's keys, the rows' value lanes through
     /// the weight of the per-head matmul its query's leading lanes came out of, then the rows' rot
     /// window; each head's values, the same lanes through the weight of the per-head matmul that
@@ -301,7 +301,8 @@ impl OwnRowsForm {
         rows.get() > self.rows_past.get() && d.pays(rows)
     }
 
-    /// Whether each op of `ops` is a key-window attention whose own rows the form decompresses
+    /// Whether each op of `ops` is an attention whose values lead its key rows, its own rows the
+    /// form decompresses
     /// at `rows` rows ([`Self::decompresses`]).
     pub fn decompressed(&self, ops: &[OpDesc], rows: StepRows) -> Vec<bool> {
         (0..ops.len())
@@ -340,7 +341,7 @@ scratchy_tensors::positive! {
     UnrotatedLanes(u32),
 }
 
-/// The widths a key-window attention's own rows decompress at ([`Decompression`]), and the lane
+/// The widths an attention's own rows decompress at ([`Decompression`]), and the lane
 /// pairing their rot windows rotate in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OwnRowsWidths {
@@ -383,7 +384,8 @@ impl OwnRowsWidths {
     }
 }
 
-/// A key-window attention whose own rows can decompress ([`FoldPattern::DecompressedOwnRows`]):
+/// An attention whose values lead its key rows, its own rows decompressible
+/// ([`FoldPattern::DecompressedOwnRows`]):
 /// its query a rotation of each head's `[embedding | rot window]`, the embedding a per-head matmul
 /// (`embed`) of a query's leading lanes (`query`, read by no op after the attention) and the rot
 /// window that query's own; its key row its values (the value lanes the matmuls decompress) then
@@ -400,7 +402,7 @@ pub struct Decompression {
 }
 
 impl Decompression {
-    /// Attention `i` of `ops`'s decompression; `None` where `i` is no key-window attention of that
+    /// Attention `i` of `ops`'s decompression; `None` where `i` is no attention of that
     /// form.
     pub(crate) fn of(ops: &[OpDesc], i: usize) -> Option<Self> {
         use scratchy_ir::model_facts::{RotDim, ValueDim, Values};
@@ -799,7 +801,7 @@ pub enum FusedShape {
     SiblingMatmuls {
         slots: [Option<SlotId>; SIBLING_MATMULS],
     },
-    /// The key-window attention's decompressed own rows: the `query` its command reads beside its
+    /// The attention's decompressed own rows: the `query` its command reads beside its
     /// operands, its last use (the per-head matmul `embed`'s input, whose leading lanes it reads
     /// and whose rot windows it may write; both decompressions read its values operand), the
     /// `embed`ding whose weight decompresses the keys (its own command), the output `unembed`ding
@@ -4013,9 +4015,10 @@ mod tests {
         assert!(matches!(f.role(s[writer]), StepRole::Drives(_)));
     }
 
-    /// The key-window class a [`key_window_ops`] layer attends with: two query heads over one key
+    /// The values-in-keys class a [`values_in_keys_ops`] layer attends with: two query heads over
+    /// one key
     /// row of 64 value lanes then a rot window of 16 lanes.
-    fn key_window_attention(
+    fn values_in_keys_attention(
         values: scratchy_ir::model_facts::Values,
     ) -> scratchy_ir::model_facts::Attention {
         use scratchy_ir::model_facts::{
@@ -4043,14 +4046,14 @@ mod tests {
         )
     }
 
-    /// A key-window attention layer as a front end states it: a query of two 32-lane heads, each
-    /// its 16 un-rotated lanes then its 16-lane rot window; each head's un-rotated lanes taken
+    /// A values-in-keys attention layer as a front end states it: a query of two 32-lane heads,
+    /// each its 16 un-rotated lanes then its 16-lane rot window; each head's un-rotated lanes taken
     /// through a per-head matmul to the key row's 64 value lanes (op 2) beside its rot window
     /// (op 3); a key row of the 64 value lanes (op 6) then the rot window (op 7), written by the
     /// rope's KV writer (op 9); the attention (op 10); and a per-head matmul of each head's 64
     /// value lanes to 32 (op 11), the attention's one reader.
-    fn key_window_ops(values: scratchy_ir::model_facts::Values) -> Vec<OpDesc> {
-        let attention = key_window_attention(values);
+    fn values_in_keys_ops(values: scratchy_ir::model_facts::Values) -> Vec<OpDesc> {
+        let attention = values_in_keys_attention(values);
         let heads = scratchy_ir::model_facts::QueryHeads::new(2);
         let per_head = |cols, x| {
             let rows = RowScale::Times(std::num::NonZeroU32::new(2).unwrap());
@@ -4127,12 +4130,13 @@ mod tests {
     const KEY_LEADING: scratchy_ir::model_facts::Values =
         scratchy_ir::model_facts::Values::KeyLeading(scratchy_ir::model_facts::ValueDim::new(64));
 
-    /// A key-window layer's own rows decompress through its two per-head matmuls, at the widths
+    /// A values-in-keys layer's own rows decompress through its two per-head matmuls, at the
+    /// widths
     /// its ops state and the pairing its rope states.
     #[test]
-    fn a_key_window_attentions_decompression_reads_its_layer() {
+    fn a_values_in_keys_attentions_decompression_reads_its_layer() {
         use scratchy_ir::model_facts::{RopePairing, RotDim, ValueDim};
-        let ops = key_window_ops(KEY_LEADING);
+        let ops = values_in_keys_ops(KEY_LEADING);
         let d = Decompression::of(&ops, 10).expect("the layer decompresses");
         assert_eq!((d.query, d.embed, d.unembed), (0, 2, 11));
         assert_eq!(
@@ -4154,16 +4158,16 @@ mod tests {
     /// A layer whose values have their own store, whose query a later op reads again, or whose
     /// attention two ops read has no decompression.
     #[test]
-    fn a_key_window_attention_without_the_forms_layer_has_no_decompression() {
+    fn a_values_in_keys_attention_without_the_forms_layer_has_no_decompression() {
         let own =
             scratchy_ir::model_facts::Values::Own(scratchy_ir::model_facts::ValueDim::new(64));
-        assert_eq!(Decompression::of(&key_window_ops(own), 10), None);
+        assert_eq!(Decompression::of(&values_in_keys_ops(own), 10), None);
 
-        let mut read_again = key_window_ops(KEY_LEADING);
+        let mut read_again = values_in_keys_ops(KEY_LEADING);
         read_again.push(op(ADD, 1, vec![Op(11), Op(0)]));
         assert_eq!(Decompression::of(&read_again, 10), None);
 
-        let mut two_readers = key_window_ops(KEY_LEADING);
+        let mut two_readers = values_in_keys_ops(KEY_LEADING);
         two_readers.push(op(ADD, 1, vec![Op(10), Op(10)]));
         assert_eq!(Decompression::of(&two_readers, 10), None);
     }
@@ -4173,7 +4177,7 @@ mod tests {
     /// own rows too, and only where its tables hold the weights' format and the head.
     #[test]
     fn own_rows_decompress_where_they_pay_past_the_forms_rows() {
-        let d = Decompression::of(&key_window_ops(KEY_LEADING), 10).expect("decompresses");
+        let d = Decompression::of(&values_in_keys_ops(KEY_LEADING), 10).expect("decompresses");
         let rows = StepRows::new;
         assert!(!d.pays(rows(75)));
         assert!(d.pays(rows(76)));
@@ -4191,7 +4195,7 @@ mod tests {
         };
         assert!(!past_pay.decompresses(&d, rows(75)));
         assert!(past_pay.decompresses(&d, rows(76)));
-        let ops = key_window_ops(KEY_LEADING);
+        let ops = values_in_keys_ops(KEY_LEADING);
         let decompressed = past_pay.decompressed(&ops, rows(76));
         assert_eq!(decompressed.len(), ops.len());
         assert!(
@@ -4327,12 +4331,13 @@ mod tests {
         assert_eq!(f.role(s[4]), StepRole::Kept);
     }
 
-    /// An absorbed key-window layer: the query rows' leading lanes through a per-head matmul then
+    /// An absorbed values-in-keys layer: the query rows' leading lanes through a per-head matmul
+    /// then
     /// their rot window (op 5, read through a per-token view by the rotation, op 7); the key row a
     /// norm of a projection's leading lanes then the projection's rot window (op 12), its values
     /// the norm's rows, the KV writer's (op 13).
     fn absorbed_layer_ops() -> Vec<OpDesc> {
-        let attention = key_window_attention(KEY_LEADING);
+        let attention = values_in_keys_attention(KEY_LEADING);
         let heads = scratchy_ir::model_facts::QueryHeads::new(2);
         let two = std::num::NonZeroU32::new(2).unwrap();
         let view = |rows, cols, m, x| op(SubOp::Reshape { rows, cols }, m, vec![Op(x)]);

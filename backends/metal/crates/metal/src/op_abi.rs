@@ -459,7 +459,7 @@ pub enum MetalFusion {
     /// A one-row step's gathered expert combine that adds a shared expert's gated rows and the
     /// residual as it stores each row.
     CombineEpilogue,
-    /// A key-window attention's own rows through their decompressions: its attention over each
+    /// An attention's own rows through their decompressions: its attention over each
     /// sequence's cached prefix and its output matmul, then its own rows' keys and values
     /// decompressed per head and a dense attention over them that continues the prefix's softmax.
     DecompressedOwnRows,
@@ -691,10 +691,10 @@ const F_ROUTED_NARROW: FoldPattern<MetalFusion> = FoldPattern::RoutedExperts {
     kernel: MetalFusion::MoeRouted,
 };
 
-/// A prefill-shaped bucket's key-window attention attends to its own rows through their
-/// decompressions: past the verify rows (whole steel query tiles), at a head dim the steel paged
-/// attention is instantiated at, over whole 32-lane tiles of the per-head matmuls, of the formats
-/// `affine_qmm_n` is instantiated at (its keys'; the values' `qmm_t` takes every affine format).
+/// A prefill-shaped bucket's attention whose values lead its key rows attends to its own rows
+/// through their decompressions: past the verify rows (whole steel query tiles), at a head dim the
+/// steel paged attention is instantiated at, over whole 32-lane tiles of the per-head matmuls, of
+/// the formats `affine_qmm_n` is instantiated at (its keys'; the values' `qmm_t` takes every affine format).
 pub const OWN_ROWS_FORM: scratchy_subtile::tape_folding::OwnRowsForm =
     scratchy_subtile::tape_folding::OwnRowsForm {
         rows_past: scratchy_subtile::tape_folding::StepRows::new(METAL_VERIFY_ROWS),
