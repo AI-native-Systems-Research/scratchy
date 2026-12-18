@@ -22,7 +22,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, Sleep};
 
 use crate::engine::StreamDelta;
-use crate::protocol::{ChunkHead, UsageInfo};
+use crate::protocol::{ChunkHead, StreamChunk, UsageInfo};
 
 /// How long a stream stays silent before it sends a keep-alive comment.
 const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(15);
@@ -50,10 +50,10 @@ impl SseWriter<'_> {
 
     /// An OpenAI stream's chunk, unnamed: `head`'s stream's `choices`, and its `usage` when
     /// given ([`ChunkHead::write`]).
-    pub(crate) fn chunk(
+    pub(crate) fn chunk<R: StreamChunk>(
         &mut self,
-        head: &ChunkHead,
-        choices: &(impl Serialize + ?Sized),
+        head: &ChunkHead<R>,
+        choices: &[R::Choice<'_>],
         usage: Option<&UsageInfo>,
     ) {
         self.data(|out| head.write(out, choices, usage));

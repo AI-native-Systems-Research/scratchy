@@ -102,8 +102,9 @@ fn validate_n(n: u32, params: &SamplingParams) -> ServeResult<usize> {
 // Routing a step's outputs
 // ---------------------------------------------------------------------------
 
-/// One output's detokenized step: (detokenizer_stop_string, delta_text).
-type DetokResult = (Option<String>, Option<DeltaText>);
+/// One output's step text: (detokenizer_stop_string, delta_text). Its text is
+/// [`Content::Emitted`] only as its request's detokenizer emitted it.
+type DetokResult = (Option<String>, Option<Content>);
 
 /// What routing an output left of its request's entry ([`AsyncEngine::emit_output`]).
 enum Routed {
@@ -277,10 +278,11 @@ impl RequestState {
     }
 }
 
-/// ⭐ THE CONTENT A STREAMING TOOL PARSER HAS READ, KEPT ONCE. While every piece of it is the end of
-/// the text the request's detokenizer emitted, each following the last, it is a range of that
-/// text, read where the detokenizer keeps it; content that is not (a parser wrote it, or no
-/// detokenizer holds the request's text) is copied, from then on, into a buffer the engine lends.
+/// ⭐ THE CONTENT A STREAMING TOOL PARSER HAS READ, KEPT ONCE. While every piece of it is
+/// [`Content::Emitted`] (the end of the text the request's detokenizer emitted, by its type), each
+/// following the last, it is a range of that text, read where the detokenizer keeps it; content
+/// that is not (a parser wrote it, or it is a step's placeholders) is copied, from then on, into a
+/// buffer the engine lends.
 #[derive(Debug)]
 enum ToolContent {
     /// No content yet.
@@ -302,9 +304,7 @@ impl ToolContent {
         read: impl FnOnce(&str, &str) -> R,
     ) -> R {
         let text: &str = content.text();
-        if let Content::Emitted(_) = content
-            && emitted.ends_with(text)
-        {
+        if let Content::Emitted(_) = content {
             let (from, end) = (emitted.len() - text.len(), emitted.len());
             match *self {
                 ToolContent::Empty => {
@@ -2875,8 +2875,10 @@ impl AsyncEngine {
         let stop_terminated = output.finish_reason == Some(FinishReason::Stop);
         let detok_stop = detok.update(&output.new_token_ids, stop_terminated);
         let is_finished = output.finish_reason.is_some() || detok_stop.is_some();
-        let delta_text = lender.lend(detok.next_output_text(is_finished, true));
-        (detok_stop, Some(delta_text))
+        (
+            detok_stop,
+            Some(Content::Emitted(detok.next_delta(is_finished, lender))),
+        )
     }
 
     /// End the requests `pick` selects, which the engine will produce no more output for, with
@@ -2943,7 +2945,7 @@ impl AsyncEngine {
         let (detokenizer_stop, delta_text) = detok_result.unwrap_or_else(|| {
             let mut text = lender.lend("");
             write_placeholder_text(&mut text, &output.new_token_ids);
-            (None, Some(text))
+            (None, Some(Content::Written(text)))
         });
 
         // The engine's own finish for this step means it has already retired
@@ -2980,42 +2982,43 @@ impl AsyncEngine {
             // content has been seen.
             // The step's content: its text past the reasoning, which the tool parser reads
             // and, with none, is what the delta carries.
-            let (reasoning_delta, content_text) =
-                if let Some(ref mut rp_state) = req_state.reasoning_parser_state {
-                    if !req_state.reasoning_ended || rp_state.interleaved() {
-                        // The final delta folds in the parser's
-                        // end-of-stream flush: text it held back against
-                        // a marker that never arrived must not vanish.
-                        let routed = if let Some(text) = delta_text {
-                            // The request's tokens before this step's, which it already holds.
-                            let ids = &req_state.generated_token_ids;
-                            let previous_ids = &ids[..ids.len() - output.new_token_ids.len()];
-                            let routed = rp_state
-                                .process_delta(&text, previous_ids, &output.new_token_ids, lender)
-                                .route(text, lender);
-                            if is_finished {
-                                routed.then(rp_state.flush(lender).route())
-                            } else {
-                                routed
-                            }
-                        } else if is_finished {
-                            // Finished with no text (e.g. a stop-token-only
-                            // final step): still release held-back text.
-                            rp_state.flush(lender).route()
+            let (reasoning_delta, content_text) = if let Some(ref mut rp_state) =
+                req_state.reasoning_parser_state
+            {
+                if !req_state.reasoning_ended || rp_state.interleaved() {
+                    // The final delta folds in the parser's
+                    // end-of-stream flush: text it held back against
+                    // a marker that never arrived must not vanish.
+                    let routed = if let Some(text) = delta_text {
+                        // The request's tokens before this step's, which it already holds.
+                        let ids = &req_state.generated_token_ids;
+                        let previous_ids = &ids[..ids.len() - output.new_token_ids.len()];
+                        let routed = rp_state
+                            .process_delta(text.text(), previous_ids, &output.new_token_ids, lender)
+                            .route(text, lender);
+                        if is_finished {
+                            routed.then(rp_state.flush(lender).route())
                         } else {
-                            Routing::default()
-                        };
-                        req_state.reasoning_ended |= routed.ends;
-                        let reasoning = routed.reasoning.filter(|_| req_state.include_reasoning);
-                        (reasoning, routed.content)
+                            routed
+                        }
+                    } else if is_finished {
+                        // Finished with no text (e.g. a stop-token-only
+                        // final step): still release held-back text.
+                        rp_state.flush(lender).route()
                     } else {
-                        // Reasoning already ended — pass text to tool parser or as content.
-                        (None, delta_text.map(Content::Emitted))
-                    }
+                        Routing::default()
+                    };
+                    req_state.reasoning_ended |= routed.ends;
+                    let reasoning = routed.reasoning.filter(|_| req_state.include_reasoning);
+                    (reasoning, routed.content)
                 } else {
-                    // No reasoning parser — pass text through as-is.
-                    (None, delta_text.map(Content::Emitted))
-                };
+                    // Reasoning already ended — pass text to tool parser or as content.
+                    (None, delta_text)
+                }
+            } else {
+                // No reasoning parser — pass text through as-is.
+                (None, delta_text)
+            };
 
             // Phase 2: Tool parsing on content portion (only after reasoning ends).
             if let Some(ref mut parser_state) = req_state.tool_parser_state {
@@ -5387,7 +5390,10 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let detok = Some((Some("Century".to_string()), Some(lent("…Cent"))));
+        let detok = Some((
+            Some("Century".to_string()),
+            Some(Content::Written(lent("…Cent"))),
+        ));
         let to_abort = run_phase3(&mut requests, output, detok);
         assert_eq!(
             to_abort,
@@ -5421,7 +5427,10 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let detok = Some((Some("Century".to_string()), Some(lent("…Cent"))));
+        let detok = Some((
+            Some("Century".to_string()),
+            Some(Content::Written(lent("…Cent"))),
+        ));
         let to_abort = run_phase3(&mut requests, output, detok);
         assert!(to_abort.is_empty(), "the engine finished it itself");
     }
@@ -5442,7 +5451,7 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let detok = Some((None, Some(lent("…"))));
+        let detok = Some((None, Some(Content::Written(lent("…")))));
         let to_abort = run_phase3(&mut requests, output, detok);
         assert!(to_abort.is_empty());
         assert_eq!(requests[&RequestId::named("req-1")].finish_reason, None);
@@ -8504,7 +8513,7 @@ mod tests {
                 new_prompt_logprobs: None,
                 pooler_output: None,
             };
-            let detok = Some((None, Some(lent(text))));
+            let detok = Some((None, Some(Content::Written(lent(text)))));
             run_phase3(&mut requests, output, detok);
         }
 
@@ -8559,7 +8568,7 @@ mod tests {
             pooler_output: None,
         };
         // A `DetokResult` no longer carries the detokenizer — it never leaves the request state.
-        let detok1 = Some((None, Some(lent("<think>"))));
+        let detok1 = Some((None, Some(Content::Written(lent("<think>")))));
 
         run_phase3(&mut requests, output1, detok1);
 
@@ -8575,7 +8584,7 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let detok2 = Some((None, Some(lent("reasoning text"))));
+        let detok2 = Some((None, Some(Content::Written(lent("reasoning text")))));
 
         run_phase3(&mut requests, output2, detok2);
 
@@ -8591,7 +8600,7 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let detok3 = Some((None, Some(lent("</think>content"))));
+        let detok3 = Some((None, Some(Content::Written(lent("</think>content")))));
 
         run_phase3(&mut requests, output3, detok3);
 
@@ -8607,7 +8616,7 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let detok4 = Some((None, Some(lent(" done"))));
+        let detok4 = Some((None, Some(Content::Written(lent(" done")))));
 
         run_phase3(&mut requests, output4, detok4);
 
@@ -8675,7 +8684,7 @@ mod tests {
                 new_prompt_logprobs: None,
                 pooler_output: None,
             };
-            let detok = Some((None, Some(lent(text))));
+            let detok = Some((None, Some(Content::Written(lent(text)))));
             run_phase3(&mut requests, output, detok);
         }
         let (mut content, mut reasoning, mut calls) = (String::new(), String::new(), Vec::new());
@@ -8732,7 +8741,7 @@ mod tests {
                 new_prompt_logprobs: None,
                 pooler_output: None,
             };
-            let detok = Some((None, Some(lent(text))));
+            let detok = Some((None, Some(Content::Written(lent(text)))));
             run_phase3(&mut requests, output, detok);
         }
 
@@ -8780,7 +8789,7 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let detok = Some((None, Some(lent("<think>"))));
+        let detok = Some((None, Some(Content::Written(lent("<think>")))));
         run_phase3(&mut requests, output, detok);
 
         // Send reasoning text.
@@ -8795,7 +8804,7 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let detok = Some((None, Some(lent("thinking"))));
+        let detok = Some((None, Some(Content::Written(lent("thinking")))));
         run_phase3(&mut requests, output, detok);
 
         // Collect deltas.
@@ -8833,7 +8842,7 @@ mod tests {
             new_prompt_logprobs: None,
             pooler_output: None,
         };
-        let detok = Some((None, Some(lent("hello"))));
+        let detok = Some((None, Some(Content::Written(lent("hello")))));
 
         run_phase3(&mut requests, output, detok);
 
@@ -9079,7 +9088,7 @@ mod tests {
                 new_prompt_logprobs: None,
                 pooler_output: None,
             };
-            let text = Some((None, Some(lent(text))));
+            let text = Some((None, Some(Content::Written(lent(text)))));
             route_text(&mut requests, &output, text);
         }
         let mut content = String::new();
@@ -9238,7 +9247,7 @@ pub(crate) mod test_support {
                 new_prompt_logprobs: None,
                 pooler_output: None,
             };
-            let text = Some((None, Some(lent(text))));
+            let text = Some((None, Some(Content::Written(lent(text)))));
             route_text(&mut requests, &output, text);
         }
         let mut deltas = Vec::new();

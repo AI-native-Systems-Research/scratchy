@@ -943,48 +943,124 @@ pub struct ChatCompletionStreamResponse<'a> {
     pub usage: Option<UsageInfo>,
 }
 
-/// ⭐ ONE STREAM'S CHUNK HEAD, ENCODED ONCE. Every chunk of an OpenAI stream — chat's
-/// [`ChatCompletionStreamResponse`], a completion's [`CompletionStreamResponse`] — opens on the same
-/// `id`, `object` and `model`, around the `created` it reads anew. Their bytes are encoded once, by
-/// serde, when the stream starts; a chunk writes them around its own `created`, `choices` and
-/// `usage`, and so cannot encode them again. The bytes are those the chunk's struct of the same
-/// fields serializes to.
-#[derive(Debug, Clone)]
-pub struct ChunkHead {
+/// ⭐ AN OPENAI STREAM'S CHUNK STRUCT — chat's [`ChatCompletionStreamResponse`], a completion's
+/// [`CompletionStreamResponse`]: its `object`, the choices it carries, and the chunk of given parts.
+/// The struct is the one statement of the chunk's shape; a [`ChunkHead`] reads its bytes off it.
+pub trait StreamChunk {
+    /// Every chunk's `object`.
+    const OBJECT: &'static str;
+    /// One of a chunk's choices.
+    type Choice<'c>: Serialize + Clone;
+    /// The chunk, borrowing its parts.
+    type Chunk<'c>: Serialize;
+
+    /// The chunk of stream `id` from `model`, created at `created`, of `choices` and `usage`.
+    fn chunk<'c>(
+        id: &'c str,
+        created: i64,
+        model: &'c str,
+        choices: &'c [Self::Choice<'c>],
+        usage: Option<UsageInfo>,
+    ) -> Self::Chunk<'c>;
+}
+
+impl StreamChunk for ChatCompletionStreamResponse<'static> {
+    const OBJECT: &'static str = "chat.completion.chunk";
+    type Choice<'c> = ChatCompletionResponseStreamChoice<'c>;
+    type Chunk<'c> = ChatCompletionStreamResponse<'c>;
+
+    fn chunk<'c>(
+        id: &'c str,
+        created: i64,
+        model: &'c str,
+        choices: &'c [Self::Choice<'c>],
+        usage: Option<UsageInfo>,
+    ) -> Self::Chunk<'c> {
+        ChatCompletionStreamResponse {
+            id: Cow::Borrowed(id),
+            object: Cow::Borrowed(Self::OBJECT),
+            created,
+            model: Cow::Borrowed(model),
+            choices: Cow::Borrowed(choices),
+            usage,
+        }
+    }
+}
+
+impl StreamChunk for CompletionStreamResponse<'static> {
+    const OBJECT: &'static str = "text_completion";
+    type Choice<'c> = CompletionResponseStreamChoice<'c>;
+    type Chunk<'c> = CompletionStreamResponse<'c>;
+
+    fn chunk<'c>(
+        id: &'c str,
+        created: i64,
+        model: &'c str,
+        choices: &'c [Self::Choice<'c>],
+        usage: Option<UsageInfo>,
+    ) -> Self::Chunk<'c> {
+        CompletionStreamResponse {
+            id: Cow::Borrowed(id),
+            object: Cow::Borrowed(Self::OBJECT),
+            created,
+            model: Cow::Borrowed(model),
+            choices: Cow::Borrowed(choices),
+            usage,
+        }
+    }
+}
+
+/// ⭐ ONE STREAM'S CHUNK HEAD, ENCODED ONCE. Every chunk of an OpenAI stream of `R` chunks opens on
+/// the same `id`, `object` and `model`, around the `created` it reads anew. Their bytes are read
+/// once, when the stream starts, off `R`'s own serde of a chunk with no choices, split at its
+/// `created`, its `choices` and its `usage`; a chunk writes them around its own `created`,
+/// `choices` (`R`'s alone) and `usage`, and so cannot encode them again.
+pub struct ChunkHead<R: StreamChunk> {
     /// `{"id":<id>,"object":<object>,"created":`
     to_created: Box<[u8]>,
     /// `,"model":<model>,"choices":`
     to_choices: Box<[u8]>,
+    /// `,"usage":`
+    to_usage: Box<[u8]>,
+    /// `}`
+    end: Box<[u8]>,
+    chunk: std::marker::PhantomData<fn() -> R>,
 }
 
-impl ChunkHead {
-    /// Chat's chunks: `chat.completion.chunk`.
-    pub const CHAT: &'static str = "chat.completion.chunk";
-    /// A text completion's chunks: `text_completion`.
-    pub const COMPLETION: &'static str = "text_completion";
-
-    /// The head of stream `id`'s chunks of `object` from `model`.
-    pub fn new(id: &str, object: &str, model: &str) -> Self {
-        // Each value as serde writes it (`Value`'s `Display` is serde_json's compact writer); the
-        // keys and the glue between them are the struct's, in its field order.
-        let string = |s: &str| serde_json::Value::from(s);
-        let to_created = format!(
-            "{{\"id\":{},\"object\":{},\"created\":",
-            string(id),
-            string(object)
-        );
-        let to_choices = format!(",\"model\":{},\"choices\":", string(model));
+impl<R: StreamChunk> ChunkHead<R> {
+    /// The head of stream `id`'s chunks from `model`.
+    pub fn new(id: &str, model: &str) -> Self {
+        let chunk = |created: i64, usage: Option<UsageInfo>| {
+            encode(&R::chunk(id, created, model, &[], usage))
+        };
+        // Two chunks that differ only in `created`, at a value as long in each: `created` starts
+        // at their first unequal byte.
+        let (zero, one) = (chunk(0, None), chunk(1, None));
+        let created = common_prefix(&zero, &one);
+        let created_end = created + encode(&0_i64).len();
+        // A chunk with a usage leaves the one without where the choices end, which the usage
+        // follows.
+        let usage = UsageInfo::default();
+        let used = chunk(0, Some(usage.clone()));
+        let choices_end = common_prefix(&zero, &used);
+        let no_choices: &[R::Choice<'_>] = &[];
+        let choices = choices_end - encode(&no_choices).len();
+        let end = &zero[choices_end..];
+        let usage_at = used.len() - end.len() - encode(&usage).len();
         Self {
-            to_created: to_created.into_bytes().into_boxed_slice(),
-            to_choices: to_choices.into_bytes().into_boxed_slice(),
+            to_created: zero[..created].into(),
+            to_choices: zero[created_end..choices].into(),
+            to_usage: used[choices_end..usage_at].into(),
+            end: end.into(),
+            chunk: std::marker::PhantomData,
         }
     }
 
     /// A chunk of this stream, created now: its `choices`, then its `usage` when it has one.
-    pub fn write<W: std::io::Write, C: Serialize + ?Sized>(
+    pub fn write<W: std::io::Write>(
         &self,
         mut out: W,
-        choices: &C,
+        choices: &[R::Choice<'_>],
         usage: Option<&UsageInfo>,
     ) -> serde_json::Result<()> {
         out.write_all(&self.to_created)
@@ -994,12 +1070,24 @@ impl ChunkHead {
             .map_err(serde_json::Error::io)?;
         serde_json::to_writer(&mut out, choices)?;
         if let Some(usage) = usage {
-            out.write_all(b",\"usage\":")
+            out.write_all(&self.to_usage)
                 .map_err(serde_json::Error::io)?;
             serde_json::to_writer(&mut out, usage)?;
         }
-        out.write_all(b"}").map_err(serde_json::Error::io)
+        out.write_all(&self.end).map_err(serde_json::Error::io)
     }
+}
+
+/// `value`'s compact JSON: a chunk's, or a part's. Every key these write is a string, and they
+/// write into memory, so serde_json has no error to return.
+fn encode(value: &impl Serialize) -> Vec<u8> {
+    serde_json::to_vec(value)
+        .expect("a stream chunk's JSON has string keys only, written to memory")
+}
+
+/// The bytes `a` and `b` share from their start.
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 // ---------------------------------------------------------------------------
@@ -1653,7 +1741,7 @@ mod tests {
             stop_reason: None,
         }];
         let mut json = Vec::new();
-        ChunkHead::new("chatcmpl-123", ChunkHead::CHAT, "gpt-4")
+        ChunkHead::<ChatCompletionStreamResponse>::new("chatcmpl-123", "gpt-4")
             .write(&mut json, &choice, None)
             .unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&json).unwrap();
@@ -1668,13 +1756,12 @@ mod tests {
     fn a_chunk_head_writes_the_struct_bytes() {
         const ID: &str = "chatcmpl-\"q\"\\\n\u{1}é";
         const MODEL: &str = "m/odel \"x\"";
-        fn written<C: Serialize + ?Sized>(
-            object: &str,
-            choices: &C,
+        fn written<R: StreamChunk>(
+            choices: &[R::Choice<'_>],
             usage: Option<&UsageInfo>,
         ) -> Vec<u8> {
             let mut out = Vec::new();
-            ChunkHead::new(ID, object, MODEL)
+            ChunkHead::<R>::new(ID, MODEL)
                 .write(&mut out, choices, usage)
                 .unwrap();
             out
@@ -1708,11 +1795,11 @@ mod tests {
         }];
         for usage in [None, Some(&usage)] {
             for choices in [&chat[..], &[][..]] {
-                let bytes = written(ChunkHead::CHAT, choices, usage);
+                let bytes = written::<ChatCompletionStreamResponse>(choices, usage);
                 let parsed: ChatCompletionStreamResponse = serde_json::from_slice(&bytes).unwrap();
                 let expected = ChatCompletionStreamResponse {
                     id: ID.into(),
-                    object: ChunkHead::CHAT.into(),
+                    object: ChatCompletionStreamResponse::OBJECT.into(),
                     created: parsed.created,
                     model: MODEL.into(),
                     choices: Cow::Borrowed(choices),
@@ -1721,11 +1808,11 @@ mod tests {
                 assert_eq!(bytes, serde_json::to_vec(&expected).unwrap());
             }
             for choices in [&completion[..], &[][..]] {
-                let bytes = written(ChunkHead::COMPLETION, choices, usage);
+                let bytes = written::<CompletionStreamResponse>(choices, usage);
                 let parsed: CompletionStreamResponse = serde_json::from_slice(&bytes).unwrap();
                 let expected = CompletionStreamResponse {
                     id: ID.into(),
-                    object: ChunkHead::COMPLETION.into(),
+                    object: CompletionStreamResponse::OBJECT.into(),
                     created: parsed.created,
                     model: MODEL.into(),
                     choices: Cow::Borrowed(choices),

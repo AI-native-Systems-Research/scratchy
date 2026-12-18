@@ -897,16 +897,16 @@ struct UsageTotals {
 
 /// What every chunk of an OpenAI stream names, encoded once ([`protocol::ChunkHead`]), and the
 /// usage chunk it sends after its last delta.
-struct OpenAiStream {
-    head: protocol::ChunkHead,
+struct OpenAiStream<R: protocol::StreamChunk> {
+    head: protocol::ChunkHead<R>,
     /// The counts the usage chunk sends: `None` when the request asked for no usage chunk.
     usage: Option<ChoiceUsage>,
 }
 
-impl OpenAiStream {
-    fn new(id: &str, object: &str, model: &str, include_usage: bool) -> Self {
+impl<R: protocol::StreamChunk> OpenAiStream<R> {
+    fn new(id: &str, model: &str, include_usage: bool) -> Self {
         Self {
-            head: protocol::ChunkHead::new(id, object, model),
+            head: protocol::ChunkHead::new(id, model),
             usage: include_usage.then(ChoiceUsage::default),
         }
     }
@@ -921,7 +921,7 @@ impl OpenAiStream {
 /// A chat completion stream's events: a chunk a delta, then the usage chunk if asked, then
 /// `[DONE]`.
 struct ChatEvents {
-    stream: OpenAiStream,
+    stream: OpenAiStream<protocol::ChatCompletionStreamResponse<'static>>,
     /// The choices that have sent a tool-call delta. The engine sends a tool call's finish as a
     /// delta of its own, with no tool-call pieces, so the finish reason reads the whole stream, as
     /// `/v1/messages` does. Only a call the model finished is `tool_calls`: one cut off by
@@ -938,12 +938,7 @@ fn stream_chat_response(
     include_usage: bool,
 ) -> Sse<Deltas<ChatEvents>> {
     let events = ChatEvents {
-        stream: OpenAiStream::new(
-            &format!("chatcmpl-{}", request_id),
-            protocol::ChunkHead::CHAT,
-            &model,
-            include_usage,
-        ),
+        stream: OpenAiStream::new(&format!("chatcmpl-{}", request_id), &model, include_usage),
         called_tools: std::collections::HashSet::new(),
     };
     Sse::deltas(rx, events)
@@ -1076,18 +1071,13 @@ pub(crate) fn stop_reason_json(reason: scratchy_core_common::StopReason) -> serd
 
 /// A text completion stream's events: a chunk a delta, then the usage chunk if asked, then
 /// `[DONE]`.
-pub(crate) struct CompletionEvents(OpenAiStream);
+pub(crate) struct CompletionEvents(OpenAiStream<protocol::CompletionStreamResponse<'static>>);
 
 impl CompletionEvents {
     /// The events of request `request_id`'s stream from `model`.
     pub(crate) fn new(request_id: RequestId, model: String, include_usage: bool) -> Self {
         let id = format!("cmpl-{}", request_id);
-        Self(OpenAiStream::new(
-            &id,
-            protocol::ChunkHead::COMPLETION,
-            &model,
-            include_usage,
-        ))
+        Self(OpenAiStream::new(&id, &model, include_usage))
     }
 }
 

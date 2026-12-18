@@ -19,6 +19,7 @@ use scratchy_core_common::sampling::ThinkTokens;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::detokenizer::Emitted;
 use crate::text_lender::{DeltaText, TextLender};
 
 // ---------------------------------------------------------------------------
@@ -74,12 +75,14 @@ pub struct Routing {
     pub ends: bool,
 }
 
-/// A delta's content: the end of the text the detokenizer emitted, or text a parser wrote.
+/// A step's text, or its content: the end of the text the detokenizer emitted, or text no
+/// detokenizer emitted (a parser's, a fold of two, or a step's token-id placeholders when the
+/// engine has no tokenizer).
 #[derive(Debug)]
 pub enum Content {
-    /// A suffix of the step's delta, so of the request's emitted text.
-    Emitted(DeltaText),
-    /// Text that is not where the detokenizer emitted it: a parser's, or a fold of two.
+    /// A suffix of the request's emitted text.
+    Emitted(Emitted),
+    /// Text that is not where the detokenizer emitted it.
     Written(DeltaText),
 }
 
@@ -87,45 +90,53 @@ impl Content {
     /// The text.
     pub fn text(&self) -> &DeltaText {
         match self {
-            Content::Emitted(text) | Content::Written(text) => text,
+            Content::Emitted(text) => text.text(),
+            Content::Written(text) => text,
         }
     }
 
     /// The text, whatever its source.
     pub fn into_text(self) -> DeltaText {
         match self {
-            Content::Emitted(text) | Content::Written(text) => text,
+            Content::Emitted(text) => text.into_text(),
+            Content::Written(text) => text,
+        }
+    }
+
+    /// Its bytes from `from` on, from the same source: the whole moves, a part is copied into a
+    /// buffer `lender` lends.
+    fn suffix(self, from: usize, lender: &Arc<TextLender>) -> Self {
+        match self {
+            Content::Emitted(text) => Content::Emitted(text.suffix(from, lender)),
+            Content::Written(text) if from == 0 => Content::Written(text),
+            Content::Written(text) => Content::Written(lender.lend(&text[from..])),
         }
     }
 }
 
 impl ReasoningDelta {
-    /// `delta`, the text this routing was made from, where it goes. The whole delta moves where
-    /// it goes; a part of it is copied into a buffer `lender` lends.
-    pub fn route(self, delta: DeltaText, lender: &Arc<TextLender>) -> Routing {
+    /// `delta`, the step's text this routing was made from, where it goes. The whole delta moves
+    /// where it goes; a part of it is copied into a buffer `lender` lends. Its content keeps the
+    /// delta's source.
+    pub fn route(self, delta: Content, lender: &Arc<TextLender>) -> Routing {
         match self {
             ReasoningDelta::Reasoning(range) => Routing {
-                reasoning: Some(if range == (0..delta.len()) {
-                    delta
+                reasoning: Some(if range == (0..delta.text().len()) {
+                    delta.into_text()
                 } else {
-                    lender.lend(&delta[range])
+                    lender.lend(&delta.text()[range])
                 }),
                 content: None,
                 ends: false,
             },
             ReasoningDelta::Content(from) => Routing {
                 reasoning: None,
-                content: Some(Content::Emitted(if from == 0 {
-                    delta
-                } else {
-                    lender.lend(&delta[from..])
-                })),
+                content: Some(delta.suffix(from, lender)),
                 ends: true,
             },
             ReasoningDelta::Split { reasoning, content } => Routing {
-                reasoning: (!reasoning.is_empty()).then(|| lender.lend(&delta[reasoning])),
-                content: (content < delta.len())
-                    .then(|| Content::Emitted(lender.lend(&delta[content..]))),
+                reasoning: (!reasoning.is_empty()).then(|| lender.lend(&delta.text()[reasoning])),
+                content: (content < delta.text().len()).then(|| delta.suffix(content, lender)),
                 ends: true,
             },
             ReasoningDelta::Held(held) => held.route(),

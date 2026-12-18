@@ -43,8 +43,8 @@ pub struct IncrementalDetokenizer {
     include_stop_str_in_output: bool,
     stop_buffer_length: usize,
 
-    /// Which of the two decodes below the stream runs ([`Phase`]).
-    phase: Phase,
+    /// How the stream decodes its next token ([`Decode`]).
+    decode: Decode,
 
     // DecodeStream state (from tokenizers library)
     /// Buffer of token IDs for streaming decode: in [`Phase::Window`], the window; in
@@ -64,15 +64,26 @@ pub struct IncrementalDetokenizer {
     render: String,
     /// [`Tokenizer::decode_into`]'s scratch.
     run: Vec<u8>,
-    /// The piece table's decode past a whole-character prefix ([`Phase::Past`]), with its room;
-    /// `None` when the tokenizer decodes through `tokenizers`, which stays in the window.
-    past: Option<(Joined<'static>, Past)>,
 }
 
 /// ⭐ HOW A STREAM DECODES ITS NEXT TOKEN. Every stream starts in the window, `tokenizers`'
 /// `step_decode_stream`; on a piece table it leaves it at the first emission whose own render is
 /// a prefix that is not empty and does not end in U+FFFD, and from there copies each token's
-/// bytes once, into the text ([`Past`]), re-rendering no window.
+/// bytes once, into the text ([`Past`]), re-rendering no window. Only a piece table can be past
+/// the window, and one always holds the decode that is.
+enum Decode {
+    /// The tokenizer decodes through `tokenizers`: the window, always.
+    Window,
+    /// The tokenizer's piece table, with its decode past a whole-character prefix (whose room it
+    /// keeps across the stream's returns to the window), in `phase`.
+    Table {
+        joined: Joined<'static>,
+        past: Past,
+        phase: Phase,
+    },
+}
+
+/// Which of a piece table's two decodes the stream runs ([`Decode::Table`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     /// `step_decode_stream` over `stream_ids`: two renders of the window a token.
@@ -167,9 +178,13 @@ impl IncrementalDetokenizer {
             output_text.reserve(Bound::new((completion.get() + Self::WINDOW) * longest));
         }
         // Past the window, a character not yet whole is at most a window's bytes.
-        let past = (tokenizer.joined()).map(|joined| {
+        let decode = (tokenizer.joined()).map_or(Decode::Window, |joined| {
             let room = Self::WINDOW * tokenizer.longest_render().unwrap_or_default();
-            (joined, joined.past(room))
+            Decode::Table {
+                joined,
+                past: joined.past(room),
+                phase: Phase::Window,
+            }
         });
         let stream_prefix = String::with_capacity(render.capacity());
 
@@ -187,7 +202,7 @@ impl IncrementalDetokenizer {
             min_tokens: params.min_tokens,
             include_stop_str_in_output,
             stop_buffer_length,
-            phase: Phase::Window,
+            decode,
             // Initialize DecodeStream state with prompt tokens
             stream_ids,
             stream_prefix,
@@ -195,7 +210,6 @@ impl IncrementalDetokenizer {
             prompt_floor: None,
             render,
             run,
-            past,
         }
     }
 
@@ -254,7 +268,12 @@ impl IncrementalDetokenizer {
     fn decode_next(&mut self, next_token_id: u32) {
         self.num_output_tokens += 1;
         let skip = self.skip_special_tokens;
-        if let (Phase::Past, Some((joined, past))) = (self.phase, &mut self.past) {
+        if let Decode::Table {
+            joined,
+            past,
+            phase: phase @ Phase::Past,
+        } = &mut self.decode
+        {
             self.stream_ids.push(next_token_id);
             match joined.next(past, next_token_id, skip, self.output_text.as_mut_string()) {
                 Next::Held => {}
@@ -264,7 +283,7 @@ impl IncrementalDetokenizer {
                 Next::Window => {
                     self.stream_prefix.clear();
                     self.stream_prefix_index = self.stream_ids.len();
-                    self.phase = Phase::Window;
+                    *phase = Phase::Window;
                 }
             }
             return;
@@ -346,13 +365,17 @@ impl IncrementalDetokenizer {
         self.stream_prefix_index = new_prefix_index;
 
         // A prefix that is a whole character's end: past it, the piece table follows the stream.
-        if let Some((joined, past)) = &mut self.past
+        if let Decode::Table {
+            joined,
+            past,
+            phase,
+        } = &mut self.decode
             && !self.stream_prefix.is_empty()
             && !self.stream_prefix.ends_with('�')
         {
             joined.resume(past, &self.stream_ids, skip);
             self.stream_ids.clear();
-            self.phase = Phase::Past;
+            *phase = Phase::Past;
         }
     }
 
@@ -419,6 +442,41 @@ impl IncrementalDetokenizer {
     /// The text returned so far ([`Self::next_output_text`] in delta mode): every delta, in order.
     pub fn emitted_text(&self) -> &str {
         &self.output_text[..self.last_output_text_offset]
+    }
+
+    /// The next delta ([`Self::next_output_text`] in delta mode), in a buffer `lender` lends: the
+    /// end of [`Self::emitted_text`] from here until the next one is taken.
+    pub fn next_delta(&mut self, finished: bool, lender: &Arc<TextLender>) -> Emitted {
+        Emitted(lender.lend(self.next_output_text(finished, true)))
+    }
+}
+
+/// ⭐ TEXT A DETOKENIZER EMITTED: the end of its [`IncrementalDetokenizer::emitted_text`] as it
+/// stands until its next delta is taken. Made only by [`IncrementalDetokenizer::next_delta`], and
+/// cut only to an end of itself ([`Emitted::suffix`]), so a holder reads its bytes as the last of
+/// the emitted text's.
+#[derive(Debug)]
+pub struct Emitted(DeltaText);
+
+impl Emitted {
+    /// The text.
+    pub fn text(&self) -> &DeltaText {
+        &self.0
+    }
+
+    /// The text, no longer known to be emitted.
+    pub fn into_text(self) -> DeltaText {
+        self.0
+    }
+
+    /// Its bytes from `from` on, a character boundary: the whole moves, a part is copied into a
+    /// buffer `lender` lends.
+    pub fn suffix(self, from: usize, lender: &Arc<TextLender>) -> Self {
+        if from == 0 {
+            self
+        } else {
+            Emitted(lender.lend(&self.0[from..]))
+        }
     }
 }
 
@@ -1297,7 +1355,13 @@ mod tests {
                     }
                 }
                 assert_eq!(past.output_text(), window.output_text());
-                went_past += usize::from(past.phase == Phase::Past);
+                went_past += usize::from(matches!(
+                    past.decode,
+                    Decode::Table {
+                        phase: Phase::Past,
+                        ..
+                    }
+                ));
             }
         }
         assert!(
