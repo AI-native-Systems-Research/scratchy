@@ -1022,8 +1022,8 @@ pub struct ChunkHead<R: StreamChunk> {
     to_choices: Box<[u8]>,
     /// `,"usage":`
     to_usage: Box<[u8]>,
-    /// `}`
-    end: Box<[u8]>,
+    /// `R`'s fields after `usage`, if any, before the object's close (`}`, JSON's, not `R`'s)
+    tail: Box<[u8]>,
     chunk: std::marker::PhantomData<fn() -> R>,
 }
 
@@ -1051,7 +1051,7 @@ impl<R: StreamChunk> ChunkHead<R> {
             to_created: zero[..created].into(),
             to_choices: zero[created_end..choices].into(),
             to_usage: used[choices_end..usage_at].into(),
-            end: end.into(),
+            tail: end[..end.len() - CLOSE.len()].into(),
             chunk: std::marker::PhantomData,
         }
     }
@@ -1074,9 +1074,17 @@ impl<R: StreamChunk> ChunkHead<R> {
                 .map_err(serde_json::Error::io)?;
             serde_json::to_writer(&mut out, usage)?;
         }
-        out.write_all(&self.end).map_err(serde_json::Error::io)
+        if !self.tail.is_empty() {
+            out.write_all(&self.tail)
+                .map_err(serde_json::Error::io)?;
+        }
+        // A literal of known length is a store, not a copy.
+        out.write_all(CLOSE).map_err(serde_json::Error::io)
     }
 }
+
+/// A JSON object's close: the last byte of every chunk, whatever `R` is.
+const CLOSE: &[u8] = b"}";
 
 /// `value`'s compact JSON: a chunk's, or a part's. Every key these write is a string, and they
 /// write into memory, so serde_json has no error to return.
