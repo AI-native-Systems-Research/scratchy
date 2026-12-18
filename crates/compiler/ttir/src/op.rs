@@ -1,9 +1,9 @@
-//! The TTIR op vocabulary: every op spelling the builder emits or a consumer keys on, written once.
+//! The TTIR op vocabulary: every op spelling the builder emits, written once.
 //!
-//! The builder names every op it emits by its [`TtOp`] ([`crate::Op::new`] takes one), and a
-//! consumer turns an op back into one ([`TtOp::of`]) to match on. A consumer's own op set (the
-//! ops it admits) is a list of [`TtOp`]s, and its own op type is reached from a [`TtOp`], never by
-//! a second list of these spellings.
+//! The builder names every op it emits by its [`TtOp`] ([`crate::Op::new`] takes one). A
+//! consumer turns an op back into one ([`TtOp::of`]) to match on it: an op set it admits is a
+//! list of [`TtOp`]s, and an op type of its own is reached from a [`TtOp`] rather than from a
+//! second list of these spellings.
 
 /// The ops, each with its MLIR spelling, in one table.
 macro_rules! tt_ops {
