@@ -251,10 +251,7 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             | O::SiluMul
             | O::Mean
             | O::SliceCols { .. }
-            | O::MlaRopeQ { .. }
-            | O::MlaAppend { .. }
             | O::HeadMatmul { .. }
-            | O::MlaAttend { .. }
             | O::AllReduce
             | O::AllGather { .. }
             | O::ReduceScatter { .. }

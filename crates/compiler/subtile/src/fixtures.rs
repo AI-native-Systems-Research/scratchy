@@ -17,7 +17,7 @@ use crate::subtile_ir::{
 };
 use scratchy_ir::model_facts::HeadDim;
 use scratchy_ir::model_facts::{
-    Attention, AttnScale, BlockSize, HeadGeometry, KvHeads, KvRope, QueryHeads, Rope, RopePairing,
+    Attention, AttnScale, BlockSize, HeadGeometry, KvHeads, QueryHeads, Rope, RopePairing,
     RotDim,
 };
 
@@ -270,7 +270,6 @@ pub fn attention_at(hq: u32, hkv: u32, hd: u32, scale: f32) -> Attention {
         None,
         Some(scratchy_ir::model_facts::Rope::new(
             scratchy_ir::model_facts::RopePairing::Standard,
-            scratchy_ir::model_facts::KvRope::AtWrite,
             None,
         )),
     )
@@ -284,7 +283,7 @@ pub fn one_layer_attention(h: u32, kv: u32, hd: u32) -> Attention {
         AttnScale::new(1.0 / (hd as f32).sqrt()),
         None,
         None,
-        Some(Rope::new(RopePairing::Standard, KvRope::AtWrite, None)),
+        Some(Rope::new(RopePairing::Standard, None)),
     )
 }
 
@@ -299,7 +298,7 @@ pub fn hybrid_attention(base_hd: u32, global_hd: u32) -> Attention {
         AttnScale::new(1.0 / (base_hd as f32).sqrt()),
         None,
         None,
-        Some(Rope::new(RopePairing::Standard, KvRope::AtWrite, None)),
+        Some(Rope::new(RopePairing::Standard, None)),
     )
 }
 

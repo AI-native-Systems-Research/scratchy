@@ -90,11 +90,12 @@ impl<A: DimType, B: DimType> DimType for Add<A, B> {
     }
 }
 
-/// A sum written in its parts' order (`Add<A, B>`), as [`canonical_add`] orders `A` before `B`.
+/// A sum or product written in its parts' order (`Add<A, B>`, `Mul<A, B>`), as [`canonical_add`]
+/// and [`canonical_mul`] order `A` before `B`.
 pub enum InOrder {}
 
-/// A sum written in its parts' reverse order (`Add<B, A>`), as [`canonical_add`] orders `B`
-/// before `A`.
+/// A sum or product written in its parts' reverse order (`Add<B, A>`, `Mul<B, A>`), as
+/// [`canonical_add`] and [`canonical_mul`] order `B` before `A`.
 pub enum Reversed {}
 
 /// `Self` is the sum of exactly `A` and `B`, its parts in `Order` ([`InOrder`] or [`Reversed`]):
@@ -109,6 +110,42 @@ pub trait SumOf<A, B, Order> {}
 impl<A, B> SumOf<A, B, InOrder> for Add<A, B> {}
 
 impl<A, B> SumOf<A, B, Reversed> for Add<B, A> {}
+
+/// `Self` is the product of exactly `A` and `B`, its factors in `Order` ([`InOrder`] or
+/// [`Reversed`]): the law an op's output product states where its factors' roles, not their
+/// [`canonical_mul`] order, are what it knows. Its reader's type, written in that order, is the
+/// one the output takes.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not the product of `{A}` and `{B}`",
+    label = "a product is exactly its two factors"
+)]
+pub trait ProductOf<A, B, Order> {}
+
+impl<A, B> ProductOf<A, B, InOrder> for Mul<A, B> {}
+
+impl<A, B> ProductOf<A, B, Reversed> for Mul<B, A> {}
+
+/// A row of `N` kv heads, each `W` lanes, written as their product `W · N` ([`canonical_mul`] puts
+/// a head width first).
+pub enum EachHead {}
+
+/// A row of one kv head: the head's own `W` lanes (a sum or a bound), no product.
+pub enum OneHead {}
+
+/// `Self` is a row of `N` kv heads of `W` lanes each, as `Form` writes it ([`EachHead`] or
+/// [`OneHead`]): the law an attention's keys and values state, so that a single kv head whose row
+/// is a sum of parts (a latent then a rope key) is its own one head.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a row of `{N}` kv heads of `{W}` lanes",
+    label = "a key or value row is its heads' product, or one head's own width"
+)]
+pub trait KvHeads<W, N, Form> {}
+
+impl<W, N> KvHeads<W, N, EachHead> for Mul<W, N> {}
+
+impl<A, B> KvHeads<Add<A, B>, Lit<1>, OneHead> for Add<A, B> {}
+
+impl<B: Bound> KvHeads<B, Lit<1>, OneHead> for B {}
 
 /// A literal dim, `N`.
 pub enum Lit<const N: u64> {}
@@ -438,8 +475,7 @@ pub mod ops {
     use super::HiddenSize;
     use super::{Act, Add, BlockTable, CuSeqlens, Div, KvCache, Lit, MaxSeqlen, Mul, PhantomData};
     use super::{ExpertBank, ExpertBiases, Experts, GdnMixer, LatentExperts, MambaMixer};
-    use super::{KvLoraRank, NumAttentionHeads, QkNopeHeadDim, QkRopeHeadDim};
-    use super::{Rotary, RowIndex, Scalar, SumOf, Tokens, W1, W2, W3};
+    use super::{KvHeads, ProductOf, Rotary, RowIndex, Scalar, SumOf, Tokens, W1, W2, W3};
     use super::{RoutedAt, ScaledRouter, Swiglu};
 
     // ── Weight bundles: each kind's constructor over its roles (derived by `bundles::derive`,
@@ -591,36 +627,49 @@ pub mod ops {
     /// value's width. rustc infers each class's from its projections (a uniform model's `HeadDim`
     /// for both widths, Gemma 4's global class's `GlobalHeadDim`). A product puts the head width
     /// first: [`canonical_mul`]'s order, which the tests pin for every head-width and head-count
-    /// bound.
-    pub fn attention<T, Hd, Vd, H, Kv>(
+    /// bound. A key or value row of one kv head is that head's own width ([`KvHeads`]): a latent
+    /// attention's key, its latent then its rope key, and its values, the latent.
+    pub fn attention<T, Hd, Vd, H, Kv, K, V, Fk, Fv>(
         _q: Act<T, Mul<Hd, H>>,
-        _k: Act<T, Mul<Hd, Kv>>,
-        _v: Act<T, Mul<Vd, Kv>>,
+        _k: Act<T, K>,
+        _v: Act<T, V>,
         _kv_cache: KvCache,
         _block_table: BlockTable,
-    ) -> Act<T, Mul<Vd, H>> {
+    ) -> Act<T, Mul<Vd, H>>
+    where
+        K: KvHeads<Hd, Kv, Fk>,
+        V: KvHeads<Vd, Kv, Fv>,
+    {
         Act(PhantomData)
     }
 
     /// `attention(q, k, v)`: an encoder's (bidirectional, no KV cache or block table), with
     /// [`attention`]'s q/k/v law.
-    pub fn encoder_attention<T, Hd, Vd, H, Kv>(
+    pub fn encoder_attention<T, Hd, Vd, H, Kv, K, V, Fk, Fv>(
         _q: Act<T, Mul<Hd, H>>,
-        _k: Act<T, Mul<Hd, Kv>>,
-        _v: Act<T, Mul<Vd, Kv>>,
-    ) -> Act<T, Mul<Vd, H>> {
+        _k: Act<T, K>,
+        _v: Act<T, V>,
+    ) -> Act<T, Mul<Vd, H>>
+    where
+        K: KvHeads<Hd, Kv, Fk>,
+        V: KvHeads<Vd, Kv, Fv>,
+    {
         Act(PhantomData)
     }
 
     /// `sliding_attention(..)`: [`attention`]'s signature, for the sliding class.
-    pub fn sliding_attention<T, Hd, Vd, H, Kv>(
+    pub fn sliding_attention<T, Hd, Vd, H, Kv, K, V, Fk, Fv>(
         q: Act<T, Mul<Hd, H>>,
-        k: Act<T, Mul<Hd, Kv>>,
-        v: Act<T, Mul<Vd, Kv>>,
+        k: Act<T, K>,
+        v: Act<T, V>,
         kv_cache: KvCache,
         block_table: BlockTable,
-    ) -> Act<T, Mul<Vd, H>> {
-        attention(q, k, v, kv_cache, block_table)
+    ) -> Act<T, Mul<Vd, H>>
+    where
+        K: KvHeads<Hd, Kv, Fk>,
+        V: KvHeads<Vd, Kv, Fv>,
+    {
+        attention::<T, Hd, Vd, H, Kv, K, V, Fk, Fv>(q, k, v, kv_cache, block_table)
     }
 
     /// `rmsnorm_unit(x: [T, D]) -> [T, D]`: an RMS norm with no gain.
@@ -787,27 +836,35 @@ pub mod ops {
 
     /// `sink_attention(q, k, v, sinks: [H], kv_cache, block_table)`: [`attention`]'s law, with one
     /// learned sink logit per query head.
-    pub fn sink_attention<T, Hd, Vd, H, Kv>(
+    pub fn sink_attention<T, Hd, Vd, H, Kv, K, V, Fk, Fv>(
         q: Act<T, Mul<Hd, H>>,
-        k: Act<T, Mul<Hd, Kv>>,
-        v: Act<T, Mul<Vd, Kv>>,
+        k: Act<T, K>,
+        v: Act<T, V>,
         _sinks: W1<H>,
         kv_cache: KvCache,
         block_table: BlockTable,
-    ) -> Act<T, Mul<Vd, H>> {
-        attention(q, k, v, kv_cache, block_table)
+    ) -> Act<T, Mul<Vd, H>>
+    where
+        K: KvHeads<Hd, Kv, Fk>,
+        V: KvHeads<Vd, Kv, Fv>,
+    {
+        attention::<T, Hd, Vd, H, Kv, K, V, Fk, Fv>(q, k, v, kv_cache, block_table)
     }
 
     /// `sink_sliding_attention(..)`: [`sink_attention`]'s signature, for the sliding class.
-    pub fn sink_sliding_attention<T, Hd, Vd, H, Kv>(
+    pub fn sink_sliding_attention<T, Hd, Vd, H, Kv, K, V, Fk, Fv>(
         q: Act<T, Mul<Hd, H>>,
-        k: Act<T, Mul<Hd, Kv>>,
-        v: Act<T, Mul<Vd, Kv>>,
+        k: Act<T, K>,
+        v: Act<T, V>,
         sinks: W1<H>,
         kv_cache: KvCache,
         block_table: BlockTable,
-    ) -> Act<T, Mul<Vd, H>> {
-        sink_attention(q, k, v, sinks, kv_cache, block_table)
+    ) -> Act<T, Mul<Vd, H>>
+    where
+        K: KvHeads<Hd, Kv, Fk>,
+        V: KvHeads<Vd, Kv, Fv>,
+    {
+        sink_attention::<T, Hd, Vd, H, Kv, K, V, Fk, Fv>(q, k, v, sinks, kv_cache, block_table)
     }
 
     /// `gptoss_moe(x: [T, D], mlp) -> [T, D]`: a fused routed MoE with per-expert biases, its bundle at the
@@ -864,41 +921,14 @@ pub mod ops {
         (Act(PhantomData), Act(PhantomData))
     }
 
-    /// A multi-head latent attention's query row: `H` heads of a no-rope then a rope part.
-    pub type MlaQuery = Mul<NumAttentionHeads, Add<QkNopeHeadDim, QkRopeHeadDim>>;
-
-    /// `mla_append(q, kv_latent, k_pe, positions, rotary, kv_cache) -> (q, kv_latent, k_pe)`:
-    /// multi-head latent attention's cache write. Each head of `q` is a no-rope part (`Nd`) then a
-    /// rope part (`Rd`), which it rotates; the shared rope key is rotated and the token's latent
-    /// row (`kv_latent`, then the rotated key) is written to the layer's cache.
-    pub fn mla_append<T>(
-        q: Act<T, MlaQuery>,
-        kv_latent: Act<T, KvLoraRank>,
-        k_pe: Act<T, QkRopeHeadDim>,
-        _positions: Tokens<T>,
-        _rotary: Rotary,
-        _kv_cache: KvCache,
-    ) -> (Act<T, MlaQuery>, Act<T, KvLoraRank>, Act<T, QkRopeHeadDim>) {
-        (q, kv_latent, k_pe)
-    }
-
-    /// `mla_attention(q_latent, q, k_pe, kv_cache, block_table) -> [T, H · Lr]`: absorbed
-    /// multi-head latent attention over the cache [`mla_append`] wrote. `q_latent` is each head's
-    /// latent query (a [`head_matmul`] through `embed_q`), `q` the rotated query its rope parts
-    /// are read from, `k_pe` the cache writer's output; out, each head's attended latent.
-    pub fn mla_attention<T>(
-        _q_latent: Act<T, Mul<NumAttentionHeads, KvLoraRank>>,
-        _q: Act<T, MlaQuery>,
-        _k_pe: Act<T, QkRopeHeadDim>,
-        _kv_cache: KvCache,
-        _block_table: BlockTable,
-    ) -> Act<T, Mul<NumAttentionHeads, KvLoraRank>> {
-        Act(PhantomData)
-    }
-
-    /// `head_matmul(x: [T, H · S], w: [H, K, N]) -> [T, H · N]`: a matmul per head, each of the
-    /// weight's `H` blocks times the first `K` of its head's `S` lanes of `x`.
-    pub fn head_matmul<T, H, S, K, N>(_x: Act<T, Mul<H, S>>, _w: W3<H, K, N>) -> Act<T, Mul<H, N>> {
+    /// `head_matmul(x: [T, S · H], w: [H, K, N]) -> [T, N · H]`: a matmul per head, each of the
+    /// weight's `H` blocks times the first `K` of its head's `S` lanes of `x`. Its input puts the
+    /// head width first, as [`attention`]'s operands do; its output is the product of `N` and `H`
+    /// in whichever order its reader's type writes it ([`ProductOf`]).
+    pub fn head_matmul<T, H, S, K, N, P, O>(_x: Act<T, Mul<S, H>>, _w: W3<H, K, N>) -> Act<T, P>
+    where
+        P: ProductOf<N, H, O>,
+    {
         Act(PhantomData)
     }
 

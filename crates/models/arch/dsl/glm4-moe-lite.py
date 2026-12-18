@@ -29,9 +29,19 @@ def glm4_moe_lite():
         kv_a = gemm(normed, self_attn.kv_a_proj_with_mqa[layer])
         (kv_latent, k_pe) = split(kv_a, [kv_lora_rank, qk_rope_head_dim])
         kv_latent = rmsnorm(kv_latent, self_attn.kv_a_layernorm[layer])
-        (q, kv_latent, k_pe) = mla_append(q, kv_latent, k_pe, positions, rotary, kv_cache[layer])
+        # Absorbed: each head's query is its no-rope part through `embed_q` (its key
+        # decompression folded in), then its rope part; the key is the token's latent then its
+        # rope key, one kv head every query head shares, and the values are the key's latent
+        # lanes.
         q_latent = head_matmul(q, self_attn.embed_q[layer])
-        latent = mla_attention(q_latent, q, k_pe, kv_cache[layer], block_table)
+        q_heads = reshape(q, [num_tokens * num_attention_heads, qk_nope_head_dim + qk_rope_head_dim])
+        (q_nope, q_pe) = split(q_heads, [qk_nope_head_dim, qk_rope_head_dim])
+        q_latent_heads = reshape(q_latent, [num_tokens * num_attention_heads, kv_lora_rank])
+        q_heads = concat(q_latent_heads, q_pe)
+        q = reshape(q_heads, [num_tokens, num_attention_heads * (kv_lora_rank + qk_rope_head_dim)])
+        k = concat(kv_latent, k_pe)
+        (q, k, kv_latent) = rope_append_interleaved(q, k, kv_latent, positions, rotary, kv_cache[layer])
+        latent = attention(q, k, kv_latent, kv_cache[layer], block_table)
         attn = head_matmul(latent, self_attn.unembed_out[layer])
         hidden_states = add(gemm(attn, self_attn.o_proj[layer]), hidden_states)
 

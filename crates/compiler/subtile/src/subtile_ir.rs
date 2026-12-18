@@ -39,7 +39,7 @@
 #![allow(dead_code)]
 
 pub use crate::extent::{DimId, Dims, Extent};
-use scratchy_ir::model_facts::{Attention, HeadDim, Mla, QueryHeads};
+use scratchy_ir::model_facts::{Attention, HeadDim, QueryHeads};
 use std::marker::PhantomData;
 
 // ── Identifiers & geometry ─────────────────────────────────────────
@@ -893,9 +893,7 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             SubOp::RopeAppend { layer, .. }
             | SubOp::KvAppend { layer, .. }
             | SubOp::DraftAttention { layer, .. }
-            | SubOp::DraftContextKv { layer, .. }
-            | SubOp::MlaAppend { layer, .. }
-            | SubOp::MlaAttend { layer, .. } => Some(*layer),
+            | SubOp::DraftContextKv { layer, .. } => Some(*layer),
             _ => None,
         }
     }
@@ -980,10 +978,7 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             | L::AttnPackedKv
             | L::KvQuantize { .. }
             | L::SliceCols { .. }
-            | L::MlaRopeQ { .. }
-            | L::MlaAppend { .. }
             | L::HeadMatmul { .. }
-            | L::MlaAttend { .. }
             | L::SampleRowsGather
             | L::SampleRowsScatter
             | L::AllRowsMatmul
@@ -1089,10 +1084,6 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             } => (pad_vocab, table_rows, k).hash(h),
             SubOp::Mamba2 { inner } => inner.hash(h),
             SubOp::SliceCols { offset, cols } => (offset, cols).hash(h),
-            // `layer` is per-layer identity, not class; the geometry is the class.
-            SubOp::MlaRopeQ { mla }
-            | SubOp::MlaAppend { mla, .. }
-            | SubOp::MlaAttend { mla, .. } => mla_class_key(mla, h),
             SubOp::HeadMatmul {
                 heads,
                 k,
@@ -1215,19 +1206,6 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             }
         }
     }
-}
-
-/// A multi-head latent attention op's class: its geometry's numbers.
-fn mla_class_key(mla: &Mla, h: &mut impl std::hash::Hasher) {
-    use std::hash::Hash;
-    (
-        mla.heads().get(),
-        mla.latent().get(),
-        mla.nope().get(),
-        mla.rope().get(),
-        mla.value().get(),
-    )
-        .hash(h);
 }
 
 /// Which stage of a DFlash2 drafter's dynamic convolution a [`SubOp::DraftConv`] runs (Splash
@@ -1646,37 +1624,20 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
     /// Row mean: `out[m, 1] = mean(x, axis = -1)`. `inputs` = `[x]`.
     Mean,
 
-    // ── Column windows (`split`) and multi-head latent attention (`mla_append`, `mla_attention`) ──
+    // ── Column windows (`split`) and per-head matmuls (`head_matmul`) ──
     /// A column window of each row: `out[t] = x[t][offset .. offset + cols]`. `inputs` = `[x]`.
     /// The DSL's `(a, b) = split(x, [wa, wb])` is two of them.
     SliceCols { offset: u32, cols: u32 },
-    /// MLA's query rotation: each of `mla.heads()` query heads rotates its rope part (the
-    /// `mla.rope()` lanes after its `mla.nope()` un-rotated ones) at its row's position, lanes
-    /// `(2i, 2i + 1)` paired. `inputs` = `[q]`; the output is `q`, rotated. The positions are the
-    /// forward's, so there is no host reference.
-    MlaRopeQ { mla: Mla },
-    /// MLA's cache write at `layer`: the shared rope key rotated as [`Self::MlaRopeQ`] rotates a
-    /// head, and the token's row `[latent | rotated key]` written to the layer's paged cache.
-    /// `inputs` = `[latent, k_pe]`; the output is the rotated key. The cache is the layer's own,
-    /// runtime-ambient, so there is no host reference.
-    MlaAppend { mla: Mla, layer: u32 },
     /// A matmul per head: head `h` of `x` (the first `k` of its `x.cols / heads` lanes) times
     /// weight block `h` (`[k, n / heads]`), into head `h`'s `n / heads` output lanes. `inputs` =
-    /// `[x, W]`, `W` the `[heads, k, n / heads]` blocks; `n` is the whole output width. MLA's
-    /// query absorption (`embed_q`) and value decompression (`unembed_out`).
+    /// `[x, W]`, `W` the `[heads, k, n / heads]` blocks; `n` is the whole output width (an
+    /// absorbed attention's query embedding and value unembedding).
     HeadMatmul {
         heads: QueryHeads,
         k: u32,
         n: u32,
         weight: crate::lower::GemmWeight,
     },
-    /// MLA's absorbed attention over `layer`'s cache: each head's latent query and rotated rope
-    /// part scored against every cached row up to its position, scaled by `mla.scale()`, the
-    /// softmax-weighted latents out. `inputs` = `[q_latent, q, k_pe]`: the `[T, heads · latent]`
-    /// latent queries, the rotated query its rope parts are read from, and the cache writer's
-    /// output; the output is `[T, heads · latent]`. The cache is runtime-ambient, so there is no
-    /// host reference.
-    MlaAttend { mla: Mla, layer: u32 },
 
     // ── Collectives: what tensor parallelism weaves in ──────────────
     //
@@ -4239,12 +4200,6 @@ pub fn eval_node<F: RopeForm>(
             }
             out
         }
-        SubOp::MlaRopeQ { .. } | SubOp::MlaAppend { .. } | SubOp::MlaAttend { .. } => panic!(
-            "{} has no host reference: its rotation reads the forward's positions and its cache \
-             is runtime-ambient per layer, so a node's output is not a function of its operands \
-             alone",
-            node.op.name()
-        ),
         SubOp::DraftAttention { .. }
         | SubOp::DraftContextKv { .. }
         | SubOp::DraftWindowStore
@@ -4947,8 +4902,6 @@ pub fn lower_region(
             SubOp::Mamba2 { inner } => SubOp::Mamba2 { inner },
             SubOp::Mean => SubOp::Mean,
             SubOp::SliceCols { offset, cols } => SubOp::SliceCols { offset, cols },
-            SubOp::MlaRopeQ { mla } => SubOp::MlaRopeQ { mla },
-            SubOp::MlaAppend { mla, layer } => SubOp::MlaAppend { mla, layer },
             SubOp::HeadMatmul {
                 heads,
                 k,
@@ -4960,7 +4913,6 @@ pub fn lower_region(
                 n,
                 weight,
             },
-            SubOp::MlaAttend { mla, layer } => SubOp::MlaAttend { mla, layer },
             SubOp::AllReduce => SubOp::AllReduce,
             SubOp::AllGather { cols } => SubOp::AllGather { cols },
             SubOp::ReduceScatter { cols } => SubOp::ReduceScatter { cols },
@@ -7062,7 +7014,6 @@ mod tests {
                 None,
                 Some(scratchy_ir::model_facts::Rope::new(
                     scratchy_ir::model_facts::RopePairing::Standard,
-                    scratchy_ir::model_facts::KvRope::AtWrite,
                     None,
                 )),
             )
@@ -7114,7 +7065,6 @@ mod tests {
                 None,
                 Some(scratchy_ir::model_facts::Rope::new(
                     scratchy_ir::model_facts::RopePairing::Standard,
-                    scratchy_ir::model_facts::KvRope::AtWrite,
                     None,
                 )),
             )

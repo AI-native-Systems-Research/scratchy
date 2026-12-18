@@ -512,20 +512,6 @@ pub enum OpKind {
     /// a call by name: `split(...)` parses to `ast::Expr::Split`, admitted only as a tuple
     /// assignment's whole RHS.
     Split,
-    /// Multi-head latent attention's cache write: rotates each query head's rope part (its last
-    /// `qk_rope_head_dim` lanes, after `qk_nope_head_dim` un-roped ones) and the shared rope key,
-    /// pairing lanes `(2i, 2i + 1)`, and writes the token's latent row `[kv_latent | roped k_pe]`
-    /// to the layer's paged cache. DSL form: `(q, kv_latent, k_pe) = mla_append(q, kv_latent,
-    /// k_pe, positions, rotary, kv_cache[layer])`; `kv_latent` passes through.
-    MlaAppend,
-    /// Absorbed multi-head latent attention over the cache [`OpKind::MlaAppend`] wrote: each
-    /// head's latent query (its no-rope query folded through its key decompression, a
-    /// [`OpKind::HeadMatmul`]) and its rotated rope part scored against every cached latent row
-    /// up to its position, scaled by `1/sqrt(qk_nope_head_dim + qk_rope_head_dim)`; out, each
-    /// head's softmax-weighted latent rows. DSL form: `latent = mla_attention(q_latent, q, k_pe,
-    /// kv_cache[layer], block_table)`, `k_pe` the cache writer's output. Output: `[T,
-    /// num_attention_heads * kv_lora_rank]`.
-    MlaAttention,
     /// A matmul per head: each of the weight's `H` blocks (`[H, K, N]`) times the first `K` lanes
     /// of its head's part of `x` (`x` is `H` equal parts), into that head's `N` output lanes.
     /// MLX's `MultiLinear`; MLA's query absorption (`embed_q`) and value decompression
@@ -680,18 +666,11 @@ impl OpKind {
         matches!(self, Self::SlidingAttention | Self::SinkSlidingAttention)
     }
 
-    /// The op caches its keys rotated, with no rotate-on-read form: its cache's spans cannot be
-    /// relocated and re-roped. Multi-head latent attention's rope key is part of its compressed
-    /// latent row.
-    pub fn ropes_keys_at_write(self) -> bool {
-        matches!(self, Self::MlaAppend)
-    }
-
     /// The op's rope pairs adjacent lanes `(2i, 2i + 1)` rather than the halves of its rot window:
-    /// [`Self::RopeAppendInterleaved`] (Command R's) and [`Self::MlaAppend`]. The one rule both
-    /// the tape's rope ops and the model's facts (`RopePairing`) take their pairing from.
+    /// [`Self::RopeAppendInterleaved`] (Command R's, GLM's). The one rule both the tape's rope ops
+    /// and the model's facts (`RopePairing`) take their pairing from.
     pub fn ropes_adjacent_lanes(self) -> bool {
-        matches!(self, Self::RopeAppendInterleaved | Self::MlaAppend)
+        matches!(self, Self::RopeAppendInterleaved)
     }
 
     /// Map a DSL op-call ident to its `OpKind`. Binary operators
@@ -745,8 +724,6 @@ impl OpKind {
             // `Reshape` is the DSL's `reshape(x, [..])` expression
             // (`ast::Expr::Reshape`) and `Split` its `split(x, [..])` (`ast::Expr::Split`), never
             // calls by name: not listed in `from_name`.
-            "mla_append" => Some(Self::MlaAppend),
-            "mla_attention" => Some(Self::MlaAttention),
             "head_matmul" => Some(Self::HeadMatmul),
             "moe_block" => Some(Self::Moe),
             "gemma_moe" => Some(Self::GemmaMoe),
@@ -805,8 +782,6 @@ impl OpKind {
             Self::Mul => "mul",
             Self::Reshape => "reshape",
             Self::Split => "split",
-            Self::MlaAppend => "mla_append",
-            Self::MlaAttention => "mla_attention",
             Self::HeadMatmul => "head_matmul",
             Self::Moe => "moe_block",
             Self::GemmaMoe => "gemma_moe",

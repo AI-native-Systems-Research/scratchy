@@ -214,24 +214,23 @@ pub enum FoldPattern<K: 'static> {
         writers: &'static [K],
         kernel: K,
     },
-    /// A multi-head latent `attention` over more than [`MlaForm::rows_past`] rows, enough of them
-    /// that it pays ([`Mla::unabsorbing_pays`](scratchy_ir::model_facts::Mla::unabsorbing_pays)),
-    /// attends to the step's own rows un-absorbed: their latent rows (its cache `writer`'s operand
-    /// 0) decompressed per head into keys, through the weight of the query embedding (the `matmul`
-    /// producing its operand 0), and values, through the weight of the output unembedding (the
-    /// `matmul` that alone reads it), and a dense attention over them whose softmax starts from the
-    /// absorbed attention's over the cached prefix alone. Its command reads the latent rows beside
-    /// its operands ([`FusedShape::UnabsorbedMla`]'s `latent`, kept live through it); the writer
-    /// (the producer of its operand 2) stays a step of its own. The unembedding is its epilogue:
-    /// the command unembeds the prefix's attention into the unembedding's buffer, and the dense
-    /// attention finishes there. The query embedding stays its own command: the prefix's attention
-    /// reads its latent queries. Only where the target takes the geometry and both weights
-    /// ([`MlaForm::takes`]).
-    UnabsorbedMla {
+    /// An absorbed `attention` ([`Absorption`]) over more than [`UnabsorbedForm::rows_past`] rows,
+    /// enough of them that it pays ([`Absorption::unabsorbing_pays`]), attends to the step's own
+    /// rows un-absorbed: their key rows' values (its cache `writer`'s V operand) decompressed per
+    /// head into keys, through the weight of the query embedding (the `matmul` its query's leading
+    /// part comes out of), and values, through the weight of the output unembedding (the `matmul`
+    /// that alone reads it), and a dense attention over them whose softmax starts from the absorbed
+    /// attention's over the cached prefix alone. Its command reads those values beside its operands
+    /// ([`FusedShape::Unabsorbed`]'s `values`, kept live through it); the writer stays a step of its
+    /// own. The unembedding is its epilogue: the command unembeds the prefix's attention into the
+    /// unembedding's buffer, and the dense attention finishes there. The query embedding stays its
+    /// own command: the prefix's attention reads its queries. Only where the target takes the
+    /// geometry and both weights ([`UnabsorbedForm::takes`]).
+    Unabsorbed {
         attention: SubOpKind,
         writer: SubOpKind,
         matmul: SubOpKind,
-        form: MlaForm,
+        form: UnabsorbedForm,
         kernel: K,
     },
     /// Up to `max` free `matmul`s reading the same operand 0 — the q, k and v projections off one
@@ -249,24 +248,60 @@ pub enum FoldPattern<K: 'static> {
     },
 }
 
-/// What a target's un-absorbed MLA form ([`FoldPattern::UnabsorbedMla`]) takes: its declared
-/// facts, each its kernels' own.
+/// An absorbed attention's geometry, read off its ops ([`FoldPattern::Unabsorbed`]): `heads` query
+/// heads, each a query embedding (a per-head matmul of its `nope` leading lanes) into the
+/// `values`-wide leading lanes of a key row, then a `rope`-wide rotated part; each key row's
+/// leading `values` lanes are its values, and each head's attended values unembed (a per-head
+/// matmul) to `value` lanes. Un-absorbed, a head's query and key are `nope + rope` lanes and its
+/// value `value`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Absorption {
+    pub heads: scratchy_ir::model_facts::QueryHeads,
+    pub values: scratchy_ir::model_facts::ValueDim,
+    pub nope: scratchy_ir::model_facts::HeadDim,
+    pub rope: scratchy_ir::model_facts::RotDim,
+    pub value: scratchy_ir::model_facts::HeadDim,
+}
+
+impl Absorption {
+    /// One un-absorbed query head's width: its un-rotated then its rotated part.
+    pub const fn q_head(self) -> u32 {
+        self.nope.get() + self.rope.get()
+    }
+    /// Whether attending to `rows` causal rows of one step un-absorbed (their keys and values
+    /// decompressed per head first) takes fewer multiply-adds than attending to them absorbed. A
+    /// (query, key) pair of a head costs `2 * values + rope` absorbed (its score over the key row's
+    /// values and its rotated part, its value over the values) and `nope + rope + value`
+    /// un-absorbed; a key's decompression costs `values * (nope + value)` a head, once. Over the
+    /// step's `rows * (rows + 1) / 2` pairs the saving passes the decompression where
+    /// `(rows + 1) * (2 * values - nope - value) > 2 * values * (nope + value)`.
+    pub const fn unabsorbing_pays(self, rows: u32) -> bool {
+        let (values, split) = (
+            self.values.get() as u64,
+            (self.nope.get() + self.value.get()) as u64,
+        );
+        2 * values > split && (rows as u64 + 1) * (2 * values - split) > 2 * values * split
+    }
+}
+
+/// What a target's un-absorbed form ([`FoldPattern::Unabsorbed`]) takes: its declared facts, each
+/// its kernels' own.
 #[derive(Clone, Copy, Debug)]
-pub struct MlaForm {
+pub struct UnabsorbedForm {
     /// The rows past which the target's kernels take the form.
     pub rows_past: u32,
     /// The head dims the dense attention is instantiated at: a query head (its un-rotated and
     /// rotated parts) as wide as a value head is one of them.
     pub head_dims: &'static [u32],
-    /// The lanes the per-head decompressions tile by: the latent, a head's un-rotated part and a
-    /// value head are whole multiples of them.
+    /// The lanes the per-head decompressions tile by: the key row's values, a head's un-rotated
+    /// part and a value head are whole multiples of them.
     pub lanes: u32,
     /// The rows the per-head decompressions take a weight at, one kernel each.
     pub formats: &'static [Row],
 }
 
-/// A row of one of a target's [`MlaForm`] tables, minted by [`MlaForm::takes`] alone: the target
-/// reads its kernel at the row, with nothing left to look up.
+/// A row of one of a target's [`UnabsorbedForm`] tables, minted by [`UnabsorbedForm::takes`]
+/// alone: the target reads its kernel at the row, with nothing left to look up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableRow(usize);
 
@@ -277,36 +312,41 @@ impl TableRow {
     }
 }
 
-/// What [`MlaForm::takes`] found: the rows of the target's tables the form runs at.
+/// What [`UnabsorbedForm::takes`] found: the rows of the target's tables the form runs at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MlaTaken {
-    /// The query embedding's format: a row of [`MlaForm::formats`].
+pub struct UnabsorbedTaken {
+    /// The query embedding's format: a row of [`UnabsorbedForm::formats`].
     pub keys: TableRow,
-    /// The output unembedding's format: a row of [`MlaForm::formats`].
+    /// The output unembedding's format: a row of [`UnabsorbedForm::formats`].
     pub values: TableRow,
-    /// A query head's width (a value head's too): a row of [`MlaForm::head_dims`].
+    /// A query head's width (a value head's too): a row of [`UnabsorbedForm::head_dims`].
     pub head: TableRow,
 }
 
-impl MlaForm {
-    /// The rows of the form's tables an attention of geometry `mla` runs at, its query embedding
-    /// and output unembedding of `embed` and `unembed`; `None` where the form does not take it.
+impl UnabsorbedForm {
+    /// The rows of the form's tables an attention of geometry `absorption` runs at, its query
+    /// embedding and output unembedding of `embed` and `unembed`; `None` where the form does not
+    /// take it.
     pub fn takes(
         &self,
-        mla: scratchy_ir::model_facts::Mla,
+        absorption: Absorption,
         embed: GemmWeight,
         unembed: GemmWeight,
-    ) -> Option<MlaTaken> {
+    ) -> Option<UnabsorbedTaken> {
         let format = |w: GemmWeight| {
             (self.formats.iter())
                 .position(|row| row.accepts(w.scheme()))
                 .map(TableRow)
         };
-        let widths = [mla.latent().get(), mla.nope().get(), mla.value().get()];
-        let tiles = mla.q_head() == mla.value().get()
+        let widths = [
+            absorption.values.get(),
+            absorption.nope.get(),
+            absorption.value.get(),
+        ];
+        let tiles = absorption.q_head() == absorption.value.get()
             && widths.iter().all(|w| w.is_multiple_of(self.lanes));
-        let head = (self.head_dims.iter()).position(|d| *d == mla.q_head());
-        Some(MlaTaken {
+        let head = (self.head_dims.iter()).position(|d| *d == absorption.q_head());
+        Some(UnabsorbedTaken {
             keys: format(embed)?,
             values: format(unembed)?,
             head: head.filter(|_| tiles).map(TableRow)?,
@@ -414,7 +454,7 @@ impl<K> FoldPattern<K> {
             Self::MatvecEpilogue { anchor, .. } => *anchor,
             Self::RopedAttention { attention, .. } => *attention,
             Self::SiblingMatmuls { matmul, .. } => *matmul,
-            Self::UnabsorbedMla { attention, .. } => *attention,
+            Self::Unabsorbed { attention, .. } => *attention,
         }
     }
 }
@@ -572,15 +612,16 @@ pub enum FusedShape {
     SiblingMatmuls {
         slots: [Option<SlotId>; SIBLING_MATMULS],
     },
-    /// The MLA attention's un-absorbed form: the `latent` rows its command reads beside its
-    /// operands (its cache writer's operand 0), the query `embed`ding whose weight decompresses
-    /// the keys (its own command), the output `unembed`ding whose weight decompresses the values,
-    /// its epilogue, and the rows of the target's tables it runs at.
-    UnabsorbedMla {
-        latent: SlotId,
+    /// An absorbed attention's un-absorbed form: its geometry (`absorption`), the `values` rows its
+    /// command reads beside its operands (its cache writer's V operand), the query `embed`ding
+    /// whose weight decompresses the keys (its own command), the output `unembed`ding whose weight
+    /// decompresses the values, its epilogue, and the rows of the target's tables it runs at.
+    Unabsorbed {
+        absorption: Absorption,
+        values: SlotId,
         embed: SlotId,
         unembed: SlotId,
-        taken: MlaTaken,
+        taken: UnabsorbedTaken,
     },
 }
 
@@ -678,7 +719,7 @@ impl<K> TapeFolds<K> {
                 .collect(),
             reads: (self.fusions())
                 .filter_map(|(d, f)| match f.shape {
-                    FusedShape::UnabsorbedMla { latent, .. } => Some((d, vec![latent])),
+                    FusedShape::Unabsorbed { values, .. } => Some((d, vec![values])),
                     _ => None,
                 })
                 .collect(),
@@ -1088,54 +1129,74 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
                 self.sibling_matmuls(i, (matmul, weights, max), (bands, gated), kernel);
                 Ok(())
             }
-            FoldPattern::UnabsorbedMla {
+            FoldPattern::Unabsorbed {
                 writer,
                 matmul,
                 form,
                 kernel,
                 ..
-            } => self.unabsorbed_mla(i, [writer, matmul], form, kernel),
+            } => self.unabsorbed(i, [writer, matmul], form, kernel),
         }
     }
 
-    /// MLA attention `i` in its un-absorbed form ([`FoldPattern::UnabsorbedMla`]).
-    fn unabsorbed_mla(
+    /// Absorbed attention `i` in its un-absorbed form ([`FoldPattern::Unabsorbed`]): an attention
+    /// whose class's values are its key rows' leading lanes, its query a rotated concat whose
+    /// leading part a per-head `matmul` embeds into those lanes, and whose sole reader is a per-head
+    /// `matmul` unembedding each head's attended values. Its geometry is read off those ops.
+    fn unabsorbed(
         &mut self,
         i: usize,
         [writer, matmul]: [SubOpKind; 2],
-        form: MlaForm,
+        form: UnabsorbedForm,
         kernel: K,
     ) -> Result<(), FoldError> {
-        let SubOp::MlaAttend { mla, .. } = *self.ops.op(i) else {
-            return Ok(());
-        };
-        if self.ops.rows[i] <= form.rows_past || !mla.unabsorbing_pays(self.ops.rows[i]) {
-            return Ok(());
-        }
-        // A per-head matmul of `mla`'s heads, `k` lanes a head into `n` a head, and its weight.
-        let head_matmul = |j: usize, k: u32, n: u32| match *self.ops.op(j) {
-            SubOp::HeadMatmul {
-                heads,
-                k: jk,
-                n: jn,
-                weight,
-            } if self.ops.kind(j) == matmul
-                && heads.get() == mla.heads().get()
-                && jk == k
-                && jn == mla.heads().get() * n =>
-            {
-                Some(weight)
-            }
-            _ => None,
-        };
-        let Some(w) = self
-            .ops
-            .in_op(i, 2)?
-            .filter(|&w| self.ops.kind(w) == writer)
+        let SubOp::AttnDecode {
+            attention, mask, ..
+        } = *self.ops.op(i)
         else {
             return Ok(());
         };
-        let (Some(l), Some(e)) = (self.ops.in_op(w, 0)?, self.ops.in_op(i, 0)?) else {
+        let class = attention.class(mask.class());
+        let scratchy_ir::model_facts::Values::KeyLeading(values) = class.values() else {
+            return Ok(());
+        };
+        let heads = class.q_heads();
+        // A per-head matmul of the attention's heads into `n` lanes a head: its `k` and weight.
+        let head_matmul = |j: usize, n: u32| match *self.ops.op(j) {
+            SubOp::HeadMatmul {
+                heads: jh,
+                k,
+                n: jn,
+                weight,
+            } if self.ops.kind(j) == matmul && jh == heads && jn == heads.get() * n => {
+                Some((k, weight))
+            }
+            _ => None,
+        };
+        // The query: rotated, a concat, its leading part a per-head matmul into the values' lanes.
+        let Some(r) = self.ops.in_op(i, 0)? else {
+            return Ok(());
+        };
+        let SubOp::RopeRotate { .. } = self.ops.op(r) else {
+            return Ok(());
+        };
+        let Some(c) = self.ops.in_op(r, 0)? else {
+            return Ok(());
+        };
+        let SubOp::Concat { .. } = self.ops.op(c) else {
+            return Ok(());
+        };
+        let Some(e) = self.ops.in_op(c, 0)? else {
+            return Ok(());
+        };
+        let Some((nope, embed)) = head_matmul(e, values.get()) else {
+            return Ok(());
+        };
+        // The keys this step appends: its cache writer's.
+        if (self.ops.in_op(i, 3)?).is_none_or(|w| self.ops.kind(w) != writer) {
+            return Ok(());
+        }
+        let Some(l) = self.ops.in_op(i, 4)? else {
             return Ok(());
         };
         let Some(u) = self.sole_reader(i).filter(|&u| {
@@ -1145,17 +1206,34 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
         }) else {
             return Ok(());
         };
-        let (nope, latent, value) = (mla.nope().get(), mla.latent().get(), mla.value().get());
-        let (Some(embed), Some(unembed)) =
-            (head_matmul(e, nope, latent), head_matmul(u, latent, value))
+        let SubOp::HeadMatmul {
+            k: unembed_k,
+            n: unembed_n,
+            weight: unembed,
+            ..
+        } = *self.ops.op(u)
         else {
             return Ok(());
         };
-        let Some(taken) = form.takes(mla, embed, unembed) else {
+        if self.ops.kind(u) != matmul || unembed_k != values.get() {
+            return Ok(());
+        }
+        let absorption = Absorption {
+            heads,
+            values,
+            nope: scratchy_ir::model_facts::HeadDim::new(nope),
+            rope: class.rot().width(),
+            value: scratchy_ir::model_facts::HeadDim::new(unembed_n / heads.get()),
+        };
+        if self.ops.rows[i] <= form.rows_past || !absorption.unabsorbing_pays(self.ops.rows[i]) {
+            return Ok(());
+        }
+        let Some(taken) = form.takes(absorption, embed, unembed) else {
             return Ok(());
         };
-        let shape = FusedShape::UnabsorbedMla {
-            latent: self.ops.slot[l],
+        let shape = FusedShape::Unabsorbed {
+            absorption,
+            values: self.ops.slot[l],
             embed: self.ops.slot[e],
             unembed: self.ops.slot[u],
             taken,

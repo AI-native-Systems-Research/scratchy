@@ -1257,7 +1257,7 @@ pub fn compile_carrier(
             for sm in &solved {
                 let key = sm.mod_name.clone();
                 per_variant.entry(key).or_insert_with(|| {
-                    codegen::fuf_kv_rope(&sm.fuf) == Some(scratchy_ir::model_facts::KvRope::OnRead)
+                    codegen::fuf_uses_rotary(&sm.fuf)
                 });
             }
             if per_variant.values().all(|&v| !v) {

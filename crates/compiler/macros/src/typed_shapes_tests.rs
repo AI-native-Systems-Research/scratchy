@@ -673,13 +673,17 @@ fn a_misdeclared_mamba_norm_fails_the_typed_compile_and_names_the_line() {
     );
 }
 
-/// The rustc errors of a program that must not compile, with what each must name.
+/// The rustc errors of a program that must not compile: two types that should be one
+/// (`E0308`), with what each must name.
 fn refused(typed: Result<crate::shape::Inferred, String>, names: &[&str]) {
+    refused_with(typed, "error[E0308]: mismatched types", names)
+}
+
+/// The rustc errors of a program that must not compile, its error `code` (a mismatch, or a law
+/// the types do not meet), with what each must name.
+fn refused_with(typed: Result<crate::shape::Inferred, String>, code: &str, names: &[&str]) {
     let errors = typed.expect_err("the typed compile refuses it");
-    assert!(
-        errors.contains("error[E0308]: mismatched types"),
-        "{errors}"
-    );
+    assert!(errors.contains(code), "{errors}");
     for name in names {
         assert!(errors.contains(name), "the error names `{name}`:\n{errors}");
     }
@@ -687,8 +691,9 @@ fn refused(typed: Result<crate::shape::Inferred, String>, names: &[&str]) {
 
 /// The types reject a wrong carrier: `q_proj` written where `k_proj` belongs (`llama.py:15`) fails
 /// the typed compile, and rustc names the carrier's line where the two widths meet (the attention,
-/// `llama.py:18`, the first that reads `k`) and both widths. Llama as written compiles through the
-/// same path, so the refusal is the edit's.
+/// `llama.py:18`, the first that reads `k`) and both widths: the keys' kv heads are the query's
+/// count, which the values' row ([`KvHeads`](crate::typed_shapes::KvHeads)) is not. Llama as
+/// written compiles through the same path, so the refusal is the edit's.
 #[test]
 fn a_wrong_dsl_line_fails_the_typed_compile_and_names_the_line() {
     let k_proj = "k = gemm(normed, self_attn.k_proj[layer])";
@@ -696,7 +701,7 @@ fn a_wrong_dsl_line_fails_the_typed_compile_and_names_the_line() {
         typed_llama(str::to_string, |_| {}).is_ok(),
         "llama as written types"
     );
-    refused(
+    refused_with(
         typed_llama(
             |s| {
                 assert!(s.contains(k_proj));
@@ -704,6 +709,8 @@ fn a_wrong_dsl_line_fails_the_typed_compile_and_names_the_line() {
             },
             |_| {},
         ),
+        "error[E0277]: `typed_shapes::Mul<typed_shapes::HeadDim, typed_shapes::NumKeyValueHeads>` \
+         is not a row of `typed_shapes::NumAttentionHeads` kv heads",
         &[
             "crates/models/arch/dsl/llama.py:18: attn = attention(",
             "NumKeyValueHeads",

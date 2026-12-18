@@ -163,8 +163,8 @@ pub const fn sign(e: u32) -> f32 {
 pub enum KvRows {
     /// No KV cache (an encoder, a vision tower).
     None,
-    /// A compressed latent (MLA), not per-head K and V.
-    Latent,
+    /// Key rows whose leading lanes are the values (`Values::KeyLeading`): no V of their own.
+    KeyRowValues,
     /// Per-head K and V: the base class's head width, and the full-context layers' (the same on
     /// a uniform model).
     Heads { head_dim: u32, global_head_dim: u32 },
@@ -174,8 +174,8 @@ pub enum KvRows {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DenseReason {
     NoKvCache,
-    /// The codec rotates head vectors; an MLA latent is not one.
-    LatentKv,
+    /// The codec rotates a key row as one vector, and the values are its leading lanes.
+    KeyRowValues,
     /// A head the target's kernels do not code ([`CodedHeads`]).
     HeadDim {
         head_dim: u32,
@@ -195,7 +195,9 @@ impl std::fmt::Display for DenseReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoKvCache => f.write_str("it has no KV cache"),
-            Self::LatentKv => f.write_str("its KV cache is an MLA latent, not per-head K and V"),
+            Self::KeyRowValues => {
+                f.write_str("its values are its key rows' leading lanes, which the codec rotates")
+            }
             Self::HeadDim { head_dim, coded } => write!(
                 f,
                 "head_dim {head_dim} is not a power of two from {} to {}",
@@ -221,7 +223,7 @@ impl std::fmt::Display for DenseReason {
 pub fn codec_for(rows: KvRows, table: impl HeadTable) -> Result<(), DenseReason> {
     let (head_dim, global_head_dim) = match rows {
         KvRows::None => return Err(DenseReason::NoKvCache),
-        KvRows::Latent => return Err(DenseReason::LatentKv),
+        KvRows::KeyRowValues => return Err(DenseReason::KeyRowValues),
         KvRows::Heads {
             head_dim,
             global_head_dim,
@@ -350,7 +352,7 @@ mod tests {
         assert_eq!(codec_for(g(96), coded), dense(96));
         assert_eq!(codec_for(g(32), coded), dense(32));
         assert_eq!(codec_for(g(1024), coded), dense(1024));
-        assert_eq!(codec_for(KvRows::Latent, coded), Err(DenseReason::LatentKv));
+        assert_eq!(codec_for(KvRows::KeyRowValues, coded), Err(DenseReason::KeyRowValues));
         assert_eq!(codec_for(KvRows::None, coded), Err(DenseReason::NoKvCache));
     }
 
@@ -377,7 +379,7 @@ mod tests {
             ),
             dense(64)
         );
-        assert_eq!(codec_for(KvRows::Latent, heads), Err(DenseReason::LatentKv));
+        assert_eq!(codec_for(KvRows::KeyRowValues, heads), Err(DenseReason::KeyRowValues));
         assert_eq!(codec_for(KvRows::None, heads), Err(DenseReason::NoKvCache));
     }
 }

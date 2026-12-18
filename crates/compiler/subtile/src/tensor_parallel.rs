@@ -2680,7 +2680,7 @@ mod tests {
     fn hybrid_layers_of(global_kv: u32) -> (LoweringInput, [HybridLayer; 2]) {
         use crate::subtile_ir::{AttnMask, EwKind, GainConvention, RopeClass, RopeFormTag};
         use scratchy_ir::model_facts::{
-            Attention, AttnScale, BlockSize, HeadDim, HeadGeometry, KvHeads, KvRope, QueryHeads,
+            Attention, AttnScale, BlockSize, HeadDim, HeadGeometry, KvHeads, QueryHeads,
             Rope, RopePairing, RotDim,
         };
         let (h, q) = (2048u32, 16u32);
@@ -2699,7 +2699,7 @@ mod tests {
             AttnScale::new(0.125),
             None,
             None,
-            Some(Rope::new(RopePairing::Standard, KvRope::AtWrite, None)),
+            Some(Rope::new(RopePairing::Standard, None)),
         );
         fn src(sources: &mut Vec<SourceShape>, rows: u32, cols: u32) -> InputRef {
             sources.push(SourceShape::lit(rows, cols));

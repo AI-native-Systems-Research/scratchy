@@ -83,8 +83,6 @@ pub enum BridgeError {
     /// draft ring op) but the model states no attention facts. Raised ONCE, at the bridge
     /// entry, before the walk — no per-arm presence check exists below it.
     NoAttentionFacts,
-    /// A multi-head latent attention op in a graph whose model facts state no latent KV rows.
-    NoLatentFacts { tile: TileId },
     /// The FUF produced no result op (empty, or the last tile wasn't a
     /// value-producing op).
     NoResult,
@@ -155,12 +153,6 @@ impl std::fmt::Display for BridgeError {
             Self::NoAttentionFacts => write!(
                 f,
                 "the graph has attention ops but the model states no attention facts"
-            ),
-            Self::NoLatentFacts { tile } => write!(
-                f,
-                "tile {}: a multi-head latent attention op, but the model facts state no latent \
-                 KV rows",
-                tile.0
             ),
             Self::NoResult => write!(f, "FUF produced no result op"),
             Self::TwoEmbedRows(e) => write!(f, "{e}"),
@@ -941,8 +933,6 @@ pub fn lower_decode_to_wavefront(
     // A graph that states none (a tower-only canonical) mints no attention
     // op and never asks.
     let attn = || attention.ok_or(BridgeError::NoAttentionFacts);
-    // The latent rows a multi-head latent attention caches its KV as: the facts' own geometry.
-    let latent = attention.and_then(|a| a.latent());
     let mut dims = Dims::default();
     let tokens = dims.extent(Dim::Bound("num_tokens".into()), m);
     let mut bx = Builder {
@@ -1831,74 +1821,26 @@ pub fn lower_decode_to_wavefront(
             // its next `wb`.
             OpKind::Split => {
                 let x = bx.input_at(tile, 0)?;
-                let latent = bx.out_cols(tile, 0, "split first cols")?;
-                let rope = bx.out_cols(tile, 1, "split second cols")?;
+                let first = bx.out_cols(tile, 0, "split first cols")?;
+                let second = bx.out_cols(tile, 1, "split second cols")?;
                 let a = bx.push_own(
                     SubOp::SliceCols {
                         offset: 0,
-                        cols: latent.len(),
+                        cols: first.len(),
                     },
                     vec![x],
-                    latent.dim(),
+                    first.dim(),
                 );
                 let b = bx.push_own(
                     SubOp::SliceCols {
-                        offset: latent.len(),
-                        cols: rope.len(),
+                        offset: first.len(),
+                        cols: second.len(),
                     },
                     vec![x],
-                    rope.dim(),
+                    second.dim(),
                 );
                 bx.produced.insert((tile.0, 0), Producer::Op(a));
                 bx.produced.insert((tile.0, 1), Producer::Op(b));
-            }
-            // mla_append(q, kv_latent, k_pe, positions, rotary, kv_cache[layer]) →
-            // (q', kv_latent, k_pe'): the query's rotation, and the cache writer that rotates the
-            // shared key and writes the token's latent row. The latent passes through, aliasing
-            // its producer, as rope_append's V does.
-            OpKind::MlaAppend => {
-                let mla = latent.ok_or(BridgeError::NoLatentFacts { tile })?;
-                let q = bx.input_at(tile, 0)?;
-                let latent_inp = node.inputs.get(1).ok_or(BridgeError::MalformedOp {
-                    tile,
-                    op: node.op,
-                    detail: "mla_append missing kv_latent input",
-                })?;
-                let latent = bx.resolve(tile, latent_inp)?;
-                let k_pe = bx.input_at(tile, 2)?;
-                let layer = kv_cache_index(node).ok_or(BridgeError::MalformedOp {
-                    tile,
-                    op: node.op,
-                    detail: "mla_append missing kv_cache extern index",
-                })? as u32;
-                let qi = bx.push_op(SubOp::MlaRopeQ { mla }, vec![q]);
-                let ki = bx.push_op(SubOp::MlaAppend { mla, layer }, vec![latent, k_pe]);
-                bx.produced.insert((tile.0, 0), Producer::Op(qi));
-                bx.produced.insert(
-                    (tile.0, 1),
-                    match latent {
-                        InputRef::Op(j) => Producer::Op(j),
-                        InputRef::Ext(e) => Producer::Ext(e),
-                    },
-                );
-                bx.produced.insert((tile.0, 2), Producer::Op(ki));
-            }
-            // mla_attention(q_latent, q', k_pe', kv_cache[layer], block_table): the attention over
-            // the layer's cached latent rows; the block table reaches it through that layer's
-            // cache, not as an operand.
-            OpKind::MlaAttention => {
-                let mla = latent.ok_or(BridgeError::NoLatentFacts { tile })?;
-                let q_latent = bx.input_at(tile, 0)?;
-                let q = bx.input_at(tile, 1)?;
-                let k_pe = bx.input_at(tile, 2)?;
-                let layer = kv_cache_index(node).ok_or(BridgeError::MalformedOp {
-                    tile,
-                    op: node.op,
-                    detail: "mla_attention missing kv_cache extern index",
-                })? as u32;
-                let idx = bx.push_op(SubOp::MlaAttend { mla, layer }, vec![q_latent, q, k_pe]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
-                result = Some(idx);
             }
             // head_matmul(x, w): a matmul per head, each of the weight's `[heads, k, n_head]`
             // blocks times the first `k` lanes of its head's part of `x`.

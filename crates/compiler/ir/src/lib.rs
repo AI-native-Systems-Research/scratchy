@@ -130,10 +130,9 @@ pub trait CanonicalParams {
     /// rotation branch is never taken (parity).
     ///
     /// Not an opt-in: a roped model's own facts state its keys rotated on
-    /// read ([`model_facts::KvRope::OnRead`] in a present
-    /// [`model_facts::Attention::rope`], which the macro states from the
-    /// FUF's rotary inputs), so this is true for every model whose forward
-    /// ropes. A model without rope states no rope at all, and this is false
+    /// read (a present [`model_facts::Attention::rope`], which the macro
+    /// states from the FUF's rotary inputs), so this is true for every model
+    /// whose forward ropes. A model without rope states no rope at all, and this is false
     /// (its lowering omits the rope-on-read constants and buffers). The flag
     /// test's cost on a non-span decode is guarded by the metal target's
     /// `rope_on_read_bench_test`.

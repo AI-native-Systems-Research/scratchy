@@ -53,8 +53,6 @@ positive! {
     PoolKernel(u32),
     /// The input width of a vision tower's patch embedding.
     InFeatures(usize),
-    /// A multi-head latent attention's compressed latent width (`kv_lora_rank`).
-    LatentRank(u32),
     /// The lanes of a head's value.
     ValueDim(u32),
 }
@@ -607,47 +605,28 @@ pub enum RopePairing {
     Standard,
     /// Across the head's halves (Gemma 4's proportional rope).
     Proportional,
-    /// Adjacent lanes `(2i, 2i + 1)` (multi-head latent attention's rope).
+    /// Adjacent lanes `(2i, 2i + 1)` (Command R's, GLM's).
     Interleaved,
 }
 
-/// Where a roped attention's keys are rotated. A model without rope has no [`Rope`] at all
-/// ([`Attention::rope`]), so this is never asked of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum KvRope {
-    /// At the KV write: `rope_append` stores each key rotated to its own position.
-    AtWrite,
-    /// On each read of the cache: span (`Relocatable`) blocks store their keys unrotated, and the
-    /// attention re-ropes them to each reader's position. What every roped model's own facts
-    /// state — rope-on-read is a roped model's KV, not an opt-in (`CanonicalParams::ROPE_ON_READ`).
-    OnRead,
-}
-
-/// How a roped attention's keys and queries are rotated: the global class's lane pairing, where
-/// the keys are rotated, and an MRoPE section when the rows' positions are three-dimensional.
+/// How a roped attention's keys and queries are rotated: the global class's lane pairing and an
+/// MRoPE section when the rows' positions are three-dimensional. Its span (`Relocatable`) blocks
+/// store their keys unrotated, and the attention re-ropes them to each reader's position: rope on
+/// read is a roped model's KV, not an opt-in (`CanonicalParams::ROPE_ON_READ`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rope {
     pairing: RopePairing,
-    kv_rope: KvRope,
     mrope: Option<MropeSection>,
 }
 
 impl Rope {
     /// The rotary facts.
-    pub const fn new(pairing: RopePairing, kv_rope: KvRope, mrope: Option<MropeSection>) -> Self {
-        Self {
-            pairing,
-            kv_rope,
-            mrope,
-        }
+    pub const fn new(pairing: RopePairing, mrope: Option<MropeSection>) -> Self {
+        Self { pairing, mrope }
     }
     /// The global class's lane pairing.
     pub const fn pairing(self) -> RopePairing {
         self.pairing
-    }
-    /// Where the keys are rotated.
-    pub const fn kv_rope(self) -> KvRope {
-        self.kv_rope
     }
     /// The MRoPE section; `None` on a 1-D rope.
     pub const fn mrope(self) -> Option<MropeSection> {
@@ -665,7 +644,6 @@ pub struct Attention {
     softcap: Option<SoftCap>,
     window: Option<AttnWindow>,
     rope: Option<Rope>,
-    latent: Option<Mla>,
 }
 
 impl Attention {
@@ -684,7 +662,7 @@ impl Attention {
     ///     Class<U2, U256, OwnValues<U256>, Rotates<U0, U64>, U16>,
     ///     Class<U2, U256, OwnValues<U256>, Rotates<U0, U64>, U16>,
     ///     Mrope<U11, U11, U10>,
-    /// >(AttnScale::new(0.0625), None, None, Some((RopePairing::Standard, KvRope::AtWrite)));
+    /// >(AttnScale::new(0.0625), None, None, Some(RopePairing::Standard));
     /// assert_eq!(A.mrope().map(MropeSection::pairs), Some(32));
     /// ```
     ///
@@ -699,7 +677,7 @@ impl Attention {
     ///     Class<U8, U256, OwnValues<U256>, Rotates<U0, U256>, U16>,
     ///     Class<U2, U512, OwnValues<U512>, Rotates<U0, U512>, U32>,
     ///     NoMrope,
-    /// >(AttnScale::new(1.0), None, None, Some((RopePairing::Proportional, KvRope::AtWrite)));
+    /// >(AttnScale::new(1.0), None, None, Some(RopePairing::Proportional));
     /// assert_eq!(A.global().page().get(), 32);
     /// ```
     ///
@@ -713,7 +691,7 @@ impl Attention {
     ///     Class<U2, U256, OwnValues<U256>, Rotates<U0, U64>, U16>,
     ///     Class<U2, U256, OwnValues<U256>, Rotates<U0, U64>, U16>,
     ///     Mrope<U16, U24, U24>,
-    /// >(AttnScale::new(0.0625), None, None, Some((RopePairing::Standard, KvRope::AtWrite)));
+    /// >(AttnScale::new(0.0625), None, None, Some(RopePairing::Standard));
     /// ```
     ///
     /// and a global page that holds other than the sliding page's elements shares no pool with it
@@ -727,7 +705,7 @@ impl Attention {
     ///     Class<U8, U256, OwnValues<U256>, Rotates<U0, U256>, U16>,
     ///     Class<U2, U512, OwnValues<U512>, Rotates<U0, U512>, U16>,
     ///     NoMrope,
-    /// >(AttnScale::new(1.0), None, None, Some((RopePairing::Proportional, KvRope::AtWrite)));
+    /// >(AttnScale::new(1.0), None, None, Some(RopePairing::Proportional));
     /// ```
     pub const fn of<
         Q: Dim,
@@ -738,7 +716,7 @@ impl Attention {
         scale: AttnScale,
         softcap: Option<SoftCap>,
         window: Option<AttnWindow>,
-        rope: Option<(RopePairing, KvRope)>,
+        rope: Option<RopePairing>,
     ) -> Self {
         Self::new(
             B::GEOMETRY,
@@ -747,9 +725,7 @@ impl Attention {
             softcap,
             window,
             match rope {
-                Some((pairing, kv_rope)) => {
-                    Some(Rope::new(pairing, kv_rope, <M as MropeOf<B::Rot>>::SECTION))
-                }
+                Some(pairing) => Some(Rope::new(pairing, <M as MropeOf<B::Rot>>::SECTION)),
                 None => None,
             },
         )
@@ -777,21 +753,7 @@ impl Attention {
             softcap,
             window,
             rope,
-            latent: None,
         }
-    }
-    /// This attention, its KV cached as multi-head latent rows: each token's compressed latent
-    /// and rotated shared key, `mla`'s geometry, in place of per-head keys and values. Its
-    /// classes then state its query heads alone.
-    pub const fn with_latent(self, mla: Mla) -> Self {
-        Self {
-            latent: Some(mla),
-            ..self
-        }
-    }
-    /// The latent rows its KV is cached as; `None` for per-head keys and values.
-    pub const fn latent(self) -> Option<Mla> {
-        self.latent
     }
     /// The base class.
     pub const fn base(self) -> HeadGeometry {
@@ -930,111 +892,6 @@ impl Vision {
     /// Its post-encoder pool kernel, for a tower that pools.
     pub const fn pool_kernel(self) -> Option<PoolKernel> {
         self.pool_kernel
-    }
-}
-
-/// A multi-head latent attention's geometry: `heads` query heads, each a `nope`-wide part and a
-/// `rope`-wide rotated part, over one cached row per token of a `latent`-wide compressed latent
-/// then a `rope`-wide shared key; each head's attended latent decompresses to `value` lanes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Mla {
-    heads: QueryHeads,
-    latent: LatentRank,
-    nope: HeadDim,
-    rope: RotDim,
-    value: HeadDim,
-}
-
-/// A law [`Mla::new`] refuses a geometry by, with the numbers that broke it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MlaLaw {
-    /// The rope part has an odd lane count: its rotation pairs lanes.
-    OddRope { rope: u32 },
-}
-
-impl core::fmt::Display for MlaLaw {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match *self {
-            Self::OddRope { rope } => write!(
-                f,
-                "qk_rope_head_dim {rope} is odd, and a rope part pairs its lanes"
-            ),
-        }
-    }
-}
-
-impl Mla {
-    /// The geometry, refused when the rope part has an odd lane (rotation pairs lanes):
-    /// [`MlaLaw`] names the numbers.
-    pub const fn new(
-        heads: QueryHeads,
-        latent: LatentRank,
-        nope: HeadDim,
-        rope: RotDim,
-        value: HeadDim,
-    ) -> Result<Self, MlaLaw> {
-        if !rope.get().is_multiple_of(2) {
-            return Err(MlaLaw::OddRope { rope: rope.get() });
-        }
-        Ok(Self {
-            heads,
-            latent,
-            nope,
-            rope,
-            value,
-        })
-    }
-    /// The query heads.
-    pub const fn heads(self) -> QueryHeads {
-        self.heads
-    }
-    /// The compressed latent's width.
-    pub const fn latent(self) -> LatentRank {
-        self.latent
-    }
-    /// A query head's un-rotated part.
-    pub const fn nope(self) -> HeadDim {
-        self.nope
-    }
-    /// A query head's rotated part, and the shared key's width.
-    pub const fn rope(self) -> RotDim {
-        self.rope
-    }
-    /// A head's value width.
-    pub const fn value(self) -> HeadDim {
-        self.value
-    }
-    /// One query head's width: its un-rotated then its rotated part.
-    pub const fn q_head(self) -> u32 {
-        self.nope.get() + self.rope.get()
-    }
-    /// One cached row's width: the latent then the rotated shared key.
-    pub const fn row(self) -> u32 {
-        self.latent.get() + self.rope.get()
-    }
-    /// Where a cached row's values sit: its leading [`Self::latent`] lanes. The score reads the
-    /// whole row and the value its latent: absorbed attention is grouped attention over this
-    /// one-head row, its values its keys'.
-    pub const fn values(self) -> Values {
-        Values::KeyLeading(ValueDim::new(self.latent.get()))
-    }
-    /// Where a cached row's rotated lanes sit: the shared key's, past the latent.
-    pub const fn rot(self) -> RotWindow {
-        RotWindow::new(RotStart::new(self.latent.get()), self.rope)
-    }
-    /// Whether attending to `rows` causal rows of one step un-absorbed (their keys and values
-    /// decompressed per head first) takes fewer multiply-adds than attending to them absorbed. A
-    /// (query, key) pair of a head costs `2 * latent + rope` absorbed (its score over the latent
-    /// and the rotated key, its value over the latent) and `nope + rope + value` un-absorbed; a
-    /// key's decompression costs `latent * (nope + value)` a head, once. Over the step's
-    /// `rows * (rows + 1) / 2` pairs the saving passes the decompression where
-    /// `(rows + 1) * (2 * latent - nope - value) > 2 * latent * (nope + value)`.
-    pub const fn unabsorbing_pays(self, rows: u32) -> bool {
-        let (latent, split) = (
-            self.latent.get() as u64,
-            (self.nope.get() + self.value.get()) as u64,
-        );
-        2 * latent > split && (rows as u64 + 1) * (2 * latent - split) > 2 * latent * split
     }
 }
 
@@ -1378,15 +1235,12 @@ pub mod raw {
             None => head_dim(f),
         }
     }
-    /// `ROPE_ON_READ`.
+    /// `ROPE_ON_READ`: every roped attention's.
     pub const fn rope_on_read(f: ModelFacts) -> bool {
         matches!(
             f.0.attention,
             Some(Attention {
-                rope: Some(Rope {
-                    kv_rope: KvRope::OnRead,
-                    ..
-                }),
+                rope: Some(_),
                 ..
             })
         )

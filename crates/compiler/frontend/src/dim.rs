@@ -50,14 +50,16 @@ pub fn canonical_add(mut terms: Vec<Dim>) -> Dim {
 }
 
 fn dim_cmp(a: &Dim, b: &Dim) -> std::cmp::Ordering {
-    // Bound < Lit < Mul < Var ordering, breaking ties within each.
+    // Add < Bound < Lit < Mul < the quotients, breaking ties within each. A sum in a product is a
+    // head's packed width (its parts side by side), so it leads, as a head width leads a head
+    // count.
     use std::cmp::Ordering;
     fn rank(d: &Dim) -> u8 {
         match d {
-            Dim::Bound(_) => 0,
-            Dim::Lit(_) => 1,
-            Dim::Mul(_) => 2,
-            Dim::Add(_) => 3,
+            Dim::Add(_) => 0,
+            Dim::Bound(_) => 1,
+            Dim::Lit(_) => 2,
+            Dim::Mul(_) => 3,
             Dim::Div(_, _) => 4,
             Dim::FloorDiv(_, _) => 5,
             Dim::CeilDiv(_, _) => 6,
