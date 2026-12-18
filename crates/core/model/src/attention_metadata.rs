@@ -7,16 +7,15 @@
 //! tensors while all other ops (embedding, projections, norms, MLP, lm_head)
 //! run on the full batched tensor.
 
-use scratchy_core_common::{RaggedRows, RequestId};
+use scratchy_core_common::{Bounded, RaggedRows, RequestId};
 
 /// One request of a batch, as [`AttentionMetadata::push`] lays it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct BatchedRequest<'a> {
     pub req_id: RequestId,
-    /// Its tokens already in the block pool.
-    pub tokens_before: usize,
-    /// Its tokens this step.
-    pub q_len: usize,
+    /// The positions of its tokens this step: those before `start` are already in the block pool,
+    /// and it runs `len()` of them.
+    pub tokens: std::ops::Range<usize>,
     pub is_prefill: bool,
     /// Its full group's blocks.
     pub blocks: &'a [usize],
@@ -78,9 +77,10 @@ impl Default for AttentionMetadata {
 }
 
 impl AttentionMetadata {
-    /// No request yet, with `sliding_groups` sliding groups' tables, each empty — every column named,
-    /// so a column added fails this build until its refill is stated. The room stays.
-    pub fn clear(&mut self, sliding_groups: usize) {
+    /// No request yet, with a table for each of `sliding_groups` — the sliding groups of the
+    /// request that has the most — each empty: every column named, so a column added fails this
+    /// build until its refill is stated. The room stays.
+    pub fn clear(&mut self, sliding_groups: &[Bounded<usize>]) {
         let Self {
             num_reqs,
             total_tokens,
@@ -100,7 +100,7 @@ impl AttentionMetadata {
         q_lens.clear();
         seq_lens.clear();
         block_ids.clear();
-        sliding.resize_with(sliding_groups, RaggedRows::default);
+        sliding.resize_with(sliding_groups.len(), RaggedRows::default);
         sliding.iter_mut().for_each(RaggedRows::clear);
         tokens_before.clear();
         is_prefill.clear();
@@ -110,13 +110,14 @@ impl AttentionMetadata {
     /// Appends `r`, its tokens after the batch's so far. Its sliding groups' rows are the caller's
     /// to append, a row each group.
     pub fn push(&mut self, r: BatchedRequest<'_>) {
+        let q_len = r.tokens.len();
         self.num_reqs += 1;
-        self.total_tokens += r.q_len;
+        self.total_tokens += q_len;
         self.query_start_loc.push(self.total_tokens);
-        self.q_lens.push(r.q_len);
-        self.seq_lens.push(r.tokens_before + r.q_len);
+        self.q_lens.push(q_len);
+        self.seq_lens.push(r.tokens.end);
         self.block_ids.push_row(r.blocks.iter().copied());
-        self.tokens_before.push(r.tokens_before);
+        self.tokens_before.push(r.tokens.start);
         self.is_prefill.push(r.is_prefill);
         self.req_ids.push(r.req_id);
     }
@@ -159,12 +160,11 @@ mod tests {
     /// A batch of `requests`: `(tokens_before, q_len, is_prefill, blocks)` each.
     fn batch(requests: &[(usize, usize, bool, &[usize])]) -> AttentionMetadata {
         let mut meta = AttentionMetadata::default();
-        meta.clear(0);
+        meta.clear(&[]);
         for &(tokens_before, q_len, is_prefill, blocks) in requests {
             meta.push(BatchedRequest {
                 req_id: RequestId::mint(),
-                tokens_before,
-                q_len,
+                tokens: tokens_before..tokens_before + q_len,
                 is_prefill,
                 blocks,
             });
@@ -181,11 +181,10 @@ mod tests {
     #[test]
     fn a_relaid_batch_is_a_fresh_one() {
         let mut meta = sample_metadata();
-        meta.clear(0);
+        meta.clear(&[]);
         meta.push(BatchedRequest {
             req_id: RequestId::mint(),
-            tokens_before: 3,
-            q_len: 2,
+            tokens: 3..5,
             is_prefill: false,
             blocks: &[7],
         });

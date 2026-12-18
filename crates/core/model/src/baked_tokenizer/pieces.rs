@@ -22,6 +22,8 @@
 
 use std::collections::HashMap;
 
+use scratchy_core_common::Bound;
+
 use tokenizers::decoders::DecoderWrapper;
 use tokenizers::normalizers::Replace;
 use tokenizers::{Model, Normalizer, PostProcessor, PreTokenizer, TokenizerImpl};
@@ -396,6 +398,23 @@ pub struct Past {
     stuck: bool,
 }
 
+/// Whether a [`Past`] stream keeps the special tokens or drops them, as `skip_special_tokens`
+/// says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Specials {
+    /// Every token is decoded.
+    Kept,
+    /// The tokens flagged special decode to nothing.
+    Skipped,
+}
+
+impl Specials {
+    /// Whether a token of `flags` decodes to nothing.
+    fn drops(self, flags: u32) -> bool {
+        self == Specials::Skipped && flags & SPECIAL != 0
+    }
+}
+
 /// What a token did to a [`Past`] stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
@@ -412,11 +431,11 @@ pub enum Next {
 impl Joined<'_> {
     /// An idle [`Past`] stream, with room for `room` bytes of a character not yet whole: what
     /// [`Self::resume`] sets going.
-    pub fn past(&self, room: usize) -> Past {
+    pub fn past(&self, room: Bound) -> Past {
         Past {
-            tail: Vec::with_capacity(room),
-            text: String::with_capacity(room),
-            run: Vec::with_capacity(room),
+            tail: Vec::with_capacity(room.get()),
+            text: String::with_capacity(room.get()),
+            run: Vec::with_capacity(room.get()),
             cut: false,
             stuck: false,
         }
@@ -424,7 +443,7 @@ impl Joined<'_> {
 
     /// `past`, set going past the emission of `ids`: the tokens whose render the window last
     /// locked as its prefix, which is not empty and does not end in U+FFFD.
-    pub fn resume(&self, past: &mut Past, ids: &[u32], skip_special: bool) {
+    pub fn resume(&self, past: &mut Past, ids: &[u32], specials: Specials) {
         past.tail.clear();
         past.text.clear();
         past.run.clear();
@@ -433,7 +452,7 @@ impl Joined<'_> {
         if let Join::ByteFallback { .. } = self.join {
             let kept = (ids.iter().rev())
                 .filter_map(|&id| self.pieces.piece(id))
-                .filter(|&(_, flags)| !(skip_special && flags & SPECIAL != 0));
+                .filter(|&(_, flags)| !specials.drops(flags));
             for (bytes, flags) in kept {
                 if flags & BYTE == 0 {
                     break;
@@ -444,13 +463,20 @@ impl Joined<'_> {
         }
     }
 
-    /// Token `id` on a [`Past`] stream: its text, once it ends a whole character, appended to
-    /// `out`, as the window's render past its prefix would be.
-    pub fn next(&self, past: &mut Past, id: u32, skip_special: bool, out: &mut String) -> Next {
-        let Some((bytes, flags)) = self.pieces.piece(id) else {
+    /// The newest of `since`, the stream's tokens since its last emission, on a [`Past`] stream:
+    /// its text, once it ends a whole character, appended to `out`, as the window's render past
+    /// its prefix would be.
+    pub fn next(
+        &self,
+        past: &mut Past,
+        since: &[u32],
+        specials: Specials,
+        out: &mut String,
+    ) -> Next {
+        let Some((bytes, flags)) = since.last().and_then(|&id| self.pieces.piece(id)) else {
             return Next::Held;
         };
-        if past.stuck || (skip_special && flags & SPECIAL != 0) {
+        if past.stuck || specials.drops(flags) {
             return Next::Held;
         }
         let start = out.len();

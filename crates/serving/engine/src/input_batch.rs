@@ -525,11 +525,10 @@ impl InputBatch {
 
         // Sliding KV-cache GROUPS (gemma4 SWA): per group, a row per request in the same row order
         // as the full group's. None on non-SWA models.
-        let num_sliding_groups = rows
-            .iter()
-            .map(|&(slot, _, _)| self.sliding_groups[slot].len())
-            .max()
-            .unwrap_or(0);
+        let widest_sliding = (rows.iter())
+            .map(|&(slot, _, _)| &self.sliding_groups[slot][..])
+            .max_by_key(|groups| groups.len())
+            .unwrap_or_default();
         // The step's inputs, refilled in their home, in the room the steps before it grew.
         let StepInputs {
             req_inputs,
@@ -541,7 +540,7 @@ impl InputBatch {
         req_inputs.clear();
         flat_token_ids.clear();
         flat_positions.clear();
-        attn_meta.clear(num_sliding_groups);
+        attn_meta.clear(widest_sliding);
         pending.clear();
 
         for &(slot, num_computed, num_scheduled) in &rows {
@@ -581,8 +580,7 @@ impl InputBatch {
 
             attn_meta.push(BatchedRequest {
                 req_id,
-                tokens_before: num_computed,
-                q_len: num_scheduled,
+                tokens: num_computed..num_computed + num_scheduled,
                 is_prefill: num_computed < prompt.len(),
                 blocks: &self.block_tables[slot],
             });
@@ -805,9 +803,8 @@ pub struct StepInputs {
 }
 
 impl StepInputs {
-    /// Request `i`'s speculative drafts: the last of its tokens (empty for normal decode/prefill).
-    pub fn drafts(&self, i: usize) -> &[u32] {
-        let r = &self.req_inputs[i];
+    /// Request `r`'s speculative drafts: the last of its tokens (empty for normal decode/prefill).
+    pub fn drafts(&self, r: &ReqSlice) -> &[u32] {
         let end = r.token_start + r.token_count;
         &self.flat_token_ids[end - r.num_drafts..end]
     }
@@ -832,10 +829,17 @@ pub struct ReqSlice {
     /// Number of tokens for this request — its `num_scheduled_tokens`.
     pub token_count: usize,
     /// How many of its tokens are speculative drafts, its last ([`StepInputs::drafts`]).
-    pub num_drafts: usize,
+    num_drafts: usize,
     /// Whether this step samples a token for the request: its chunk reaches the end of its history.
     /// False for a chunk of a longer prefill (or of a resume's re-prefill), whose sample is discarded.
     pub emits_token: bool,
+}
+
+impl ReqSlice {
+    /// Whether any of its tokens are speculative drafts ([`StepInputs::drafts`]).
+    pub fn has_drafts(&self) -> bool {
+        self.num_drafts > 0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1044,7 +1048,7 @@ mod tests {
             } else {
                 Vec::new()
             };
-            b.commit_step(r.req_id, &out, r.token_count, r.num_drafts > 0);
+            b.commit_step(r.req_id, &out, r.token_count, r.has_drafts());
         }
         packed
     }
@@ -1881,7 +1885,7 @@ mod tests {
         let prepared = batch.prepare(&drafted(step(&[(rid("r1"), 1, 3)]), rid("r1"), &[30, 40]));
         // [last_token=20, draft_30, draft_40].
         assert_eq!(prepared.req_inputs[0].token_count, 3);
-        assert_eq!(prepared.drafts(0), [30, 40]);
+        assert_eq!(prepared.drafts(&prepared.req_inputs[0]), [30, 40]);
         assert_eq!(prepared.flat_token_ids, &[20, 30, 40]);
         assert_eq!(prepared.flat_positions, &[1, 2, 3]);
         assert!(prepared.req_inputs[0].emits_token);
