@@ -30,7 +30,7 @@ use super::lowered::{
     Binding, Fence, KernelId, LoweredCommand, PlayedTape, SourceLayer, StepKernel, TapeCommand,
 };
 use super::pipelines::{PipelineLookupError, SpecializedPipelines};
-use super::runtime::RuntimeBindings;
+use super::runtime::{Bound, DraftInputBuffers, RuntimeBindings};
 use crate::sparse_arena::SparseBuffer;
 use crate::tape::ids::SourceSlot;
 use crate::tape::lowered::{PerScratch, ScratchKind};
@@ -336,14 +336,23 @@ impl Hosting {
 /// What a host pool shares with its guest ([`ArenaShare::In`]): the slot each guest rank takes, its
 /// scratch by kind; and its int8 KV scratch, which a guest of the same geometry stages through,
 /// and whole int8 KV store — its codes, scales and scratch — which a guest reading the host's KV
-/// binds (an MTP head with none of its own).
-#[derive(Clone, Default)]
+/// binds (an MTP head with none of its own). Built once, when the host's pool is, and shared by
+/// [`Arc`] — never copied: every guest and every step reads the one the host built.
+#[derive(Default)]
 pub struct HostArena {
     pub arena: ByRank<Activation>,
     pub scratch: PerScratch<Option<Activation>>,
     pub kv_scratch: Option<super::runtime::KvScratch>,
     pub int8: Option<super::runtime::Int8KvBuffers>,
 }
+
+// SAFETY: a `HostArena` is never written after its host's pool builds it — every reader holds
+// it by `Arc` and reads the buffer handles it names. Those are `Retained<ProtocolObject<dyn
+// MTLBuffer>>`s, whose retain/release Metal documents thread-safe; objc2 leaves them without the
+// markers only because the protocol traits carry none, as the pool that owns it says
+// (`MetalWorkerPool`'s `Send`/`Sync`).
+unsafe impl Send for HostArena {}
+unsafe impl Sync for HostArena {}
 
 /// How a pool's arena relates to that of a model whose forwards never overlap its own, and follow
 /// them on its command buffer: an MTP head's, its target's.
@@ -356,16 +365,16 @@ pub enum ArenaShare {
     Hosts(GuestArena),
     /// Its arena and scratch are its host's, rank by rank and kind by kind. The host reads none
     /// of them by pointer: neither its hidden states nor its logits.
-    In(Box<HostArena>),
+    In(Arc<HostArena>),
 }
 
 impl ArenaShare {
     /// A pool's share: holding `guest`'s arena (its model's guest, set before the pool is built),
     /// or in `host`'s (its device's host). A model is a host or a guest, never both.
-    pub fn of(guest: Option<&GuestArena>, host: Option<&HostArena>) -> Self {
+    pub fn of(guest: Option<&GuestArena>, host: Option<&Arc<HostArena>>) -> Self {
         match (guest, host) {
             (Some(guest), None) => Self::Hosts(guest.clone()),
-            (None, Some(host)) => Self::In(Box::new(host.clone())),
+            (None, Some(host)) => Self::In(Arc::clone(host)),
             (None, None) => Self::Own,
             (Some(_), Some(_)) => panic!("a pool both holds a guest's arena and runs in a host's"),
         }
@@ -394,7 +403,7 @@ pub enum ArenaRole {
 /// Dense GEMM (f16 and bf16) is a `Dispatch` step like every other
 /// kernel — `gemm_{f16,bf16}_specialized`, or `gemv_{f16,bf16}_specialized`
 /// at one row; no MPS.
-pub enum BucketStep {
+pub enum BucketStep<K: super::SetRole> {
     Dispatch {
         /// Kernel id of every dispatch in this step. Coalescing
         /// requires same pipeline (same kernel), so one id is
@@ -403,7 +412,7 @@ pub enum BucketStep {
         /// Pipeline state for this step's kernel(s).
         pipeline: ComputePipelineState,
         /// Per-command explicit bindings: (buffer, offset, index).
-        direct_bindings: Vec<Vec<(Buffer, u64, u64)>>,
+        direct_bindings: Vec<Vec<(Bind<K>, u64, u64)>>,
         /// Per-command dispatch shape: (threadgroups, threads_per_tg).
         direct_dispatch: Vec<(MTLSize, MTLSize)>,
         /// Per-sub-dispatch m-axis scaling hint, parallel to
@@ -442,12 +451,12 @@ pub struct BoundBuffer {
 }
 
 /// One bucket's baked artifacts: the execution plan and MTL4 steps.
-pub struct BucketBaking {
+pub struct BucketBaking<K: super::SetRole> {
     pub bucket_m: u32,
     /// MTL4 steps built from the bake-time `BucketStep` plan. `None` iff
     /// a kernel exceeds the 31-binding argument-table cap (such buckets
     /// have no MTL4 execution path).
-    pub mtl4_steps: Option<Vec<super::mtl4::Mtl4Step>>,
+    pub mtl4_steps: Option<Vec<super::mtl4::Mtl4Step<K>>>,
     /// Per dispatch, in dispatch order, the plays short of the whole forward that play it
     /// ([`LoweredMetalTape::live_expanded`]).
     pub live: Vec<crate::tape::lowered::PlayLive>,
@@ -577,7 +586,7 @@ impl std::error::Error for WorkerError {}
 /// One per concurrent forward. Owns its arena + per-bucket bakings;
 /// borrows the model meta + runtime bindings + pipeline cache via
 /// references threaded through `new`.
-pub struct MetalWorker<W: CanonicalParams> {
+pub struct MetalWorker<W: CanonicalParams + BakedBuckets> {
     pub arena: Vec<Buffer>,
     /// The arena slots as allocated, to share with a guest ([`Self::hosted`]).
     arena_activation: Vec<Activation>,
@@ -585,7 +594,7 @@ pub struct MetalWorker<W: CanonicalParams> {
     hosting: ByRank<Slot>,
     /// Residency pins for every buffer the baked dispatches reach by address.
     _pins: Vec<crate::residency::Pinned>,
-    pub bucket_bakings: Vec<BucketBaking>,
+    pub bucket_bakings: Vec<BucketBaking<W::Sets>>,
     /// The scratch buffers the baked dispatches bind by address, by kind (those some tape needs,
     /// see [`Self::new_with_residency`]), held for them.
     scratch: PerScratch<Option<Activation>>,
@@ -660,7 +669,7 @@ impl SparseActivation {
     }
 }
 
-impl<W: CanonicalParams> MetalWorker<W> {
+impl<W: CanonicalParams + BakedBuckets> MetalWorker<W> {
     /// What this worker shares with its guest ([`HostArena`]): the slot each guest rank takes, and
     /// its scratch. A worker hosting no guest shares no slot.
     pub fn hosted(&self) -> HostArena {
@@ -690,7 +699,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         bucket_tapes: &[PlayedTape],
         pipelines: &SpecializedPipelines,
         sources: &SourceTable,
-        runtime: &RuntimeBindings,
+        runtime: &RuntimeBindings<W::Sets>,
     ) -> Result<Self, WorkerError> {
         Self::new_with_residency(
             device,
@@ -723,7 +732,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         bucket_tapes: &[PlayedTape],
         pipelines: &SpecializedPipelines,
         sources: &SourceTable,
-        runtime: &RuntimeBindings,
+        runtime: &RuntimeBindings<W::Sets>,
         residency: Option<&crate::residency::MetalResidencySet>,
         // The most rows a decode or verify step brings (`GpuDevice::max_decode_rows`): the decode
         // split's partials are reserved for at most these.
@@ -941,81 +950,45 @@ impl<W: CanonicalParams> MetalWorker<W> {
             // pinned too, bound by a command or not: the copy lands wherever its
             // stale pages map.
             let RuntimeBindings {
-                input_ids,
-                positions,
-                slot_mappings,
-                cu_seqlens_q,
-                seq_used_k,
-                span_ids,
-                block_tables,
+                // Every step input, a set a ring slot and one the forwards played onto another's
+                // command buffer read: each bound by dispatch-baked gpuAddress, and written by the
+                // host or the device each forward — pinned below, every buffer of every set
+                // ([`InputSet::buffers`](super::runtime::InputSet::buffers) names each once).
+                sets,
                 // Plain `Vec<u32>` metadata, not a GPU buffer — no residency.
                 layer_to_group: _,
                 // Pinned at pool construction by the executor (see below).
                 kv_cache_k: _,
                 kv_cache_v: _,
                 // Spans rope-on-read flags — bound by dispatch-baked address
-                // when W::ROPE_ON_READ, so pinned below like block_tables
+                // when W::ROPE_ON_READ, so pinned below like the block tables
                 // (16-byte placeholder + never bound on non-spans arches).
                 block_unrotated_flags,
-                // The live-row count the MoE sort reads by baked gpuAddress — pinned below.
-                num_tokens_u32,
-                // The sampled rows the gather and its undoing read by baked gpuAddress — pinned
-                // below.
-                num_sample_rows_u32,
-                sample_indices,
                 // GDN persistent state pools and draft lanes — pinned by the GdnStatePool owner.
                 gdn_state_conv: _,
                 gdn_state_ssm: _,
                 gdn_lanes_conv: _,
                 gdn_lanes_ssm: _,
-                gdn_state_indices,
-                gdn_is_fresh,
-                vision_rope_freqs,
-                pixels,
-                vision_pos_embeds,
-                target_hidden,
-                mm_embeds,
-                mm_dst_rows,
-                mrope_cos_sin,
-                vision_cu_seqlens_full,
-                vision_cu_seqlens_window,
-                vision_window_index,
-                vision_reverse_indices,
-                vision_position_ids,
                 // The int8 KV store — its scratch's chunk tables pinned below when Some
                 // (dispatch-bound by baked gpuAddress, same lazy-pager hazard).
                 int8,
                 // A target's captured rows for its drafter: bound by baked gpuAddress (16-byte
                 // placeholder on a model no drafter reads), pinned below.
                 draft_capture,
-                // A drafter's per-forward buffers, pinned below when Some; its ring pools are
-                // pinned by their owner, as the GDN state pools are.
+                // A drafter's retained counts and outputs, and every set's cycle inputs, pinned
+                // below when Some; its ring pools are pinned by their owner, as the GDN state
+                // pools are.
                 draft,
-                // Host bookkeeping of the input buffers' written bytes, not a GPU buffer.
-                written: _,
+                // A size, not a buffer: the bound the onto staging regions are allocated to.
+                onto_staging: _,
             } = runtime;
-            pin(input_ids);
-            pin(positions);
-            pin(cu_seqlens_q);
-            pin(seq_used_k);
-            // Span labels: bound by dispatch-baked address on rope-on-read
-            // arches (slot 8 of the prefill attention), so pin like seq_used_k.
-            pin(span_ids);
-            // The forward's num_tokens: the MoE sort binds it by dispatch-baked address, and every
-            // forward's input writes fill it.
-            pin(num_tokens_u32);
-            // The rows the forward samples: the lm_head slice's gather and the logits compaction
-            // bind them by dispatch-baked address, same lazy-pager hazard as the inputs.
-            pin(num_sample_rows_u32);
-            pin(sample_indices);
-            // Per-KV-cache-group slot_mappings + block tables (vLLM hybrid
-            // layout). One group on uniform models; full + N sliding on gemma4
-            // SWA. Each is bound by dispatch-baked gpuAddress (same lazy-pager
-            // hazard as the inputs), so EVERY group buffer must be pinned.
-            for b in slot_mappings {
-                pin(b);
-            }
-            for b in block_tables {
+            // The step inputs. Each is bound by dispatch-baked gpuAddress, never via an encoder
+            // `setBuffer`, so without an explicit residency entry Apple's lazy pager hands the GPU
+            // stale (zeroed) pages: GDN kernels reading `state_indices` as all-zero route every
+            // sequence's recurrent state to slot 0, vision kernels read garbage rope angles. The
+            // factory allocates every one unconditionally (a placeholder where no command binds
+            // it), so the pin is harmless where none does.
+            for b in sets.iter().flat_map(|set| set.buffers()) {
                 pin(b);
             }
             // Spans rope-on-read per-layer flag mirrors (placeholders on
@@ -1023,43 +996,6 @@ impl<W: CanonicalParams> MetalWorker<W> {
             for b in block_unrotated_flags {
                 pin(b);
             }
-            // Gated-DeltaNet per-forward index buffers (hybrid arches:
-            // Qwen3.5 / Qwen3-Next). Same contract as the inputs above —
-            // the GDN conv1d/scan kernels bind them by baked gpuAddress in
-            // the dispatch, never via an encoder `setBuffer`, so without an
-            // explicit residency entry Apple's lazy pager hands the GPU
-            // stale (zeroed) pages: the kernels then read `state_indices`
-            // as all-zero, routing EVERY sequence's recurrent state to
-            // slot 0 (so only the first sequence in a batch keeps its GDN
-            // state; the rest read/write slot 0 and inherit seq-0's
-            // answer). The factory allocates these unconditionally (a
-            // 16 KiB Shared buffer even for non-hybrid arches), so the
-            // insert is a harmless pin when no GDN command binds them.
-            pin(gdn_state_indices);
-            pin(gdn_is_fresh);
-            // Vision per-forward externs (vision towers: Qwen3.5-VL ViT).
-            // Same baked-gpuAddress / lazy-pager hazard as the GDN
-            // buffers above — the `vision_rope_2d` / `vision_varlen_attn`
-            // / `LoadRows` kernels read `freqs` / `cu_seqlens` / `pixels`
-            // by dispatch-baked address, so an un-pinned buffer is served stale
-            // zero pages (garbage rope angles / all-token-0 pixels). The
-            // factory allocates 16-byte placeholders on non-vision arches,
-            // so the pin is harmless when no vision command binds them.
-            pin(vision_rope_freqs);
-            pin(pixels);
-            pin(vision_pos_embeds);
-            // An MTP head's target hidden rows: read by `LoadRows(TargetHidden)` at a
-            // dispatch-baked address, so the same lazy-pager hazard (16-byte placeholder
-            // elsewhere).
-            pin(target_hidden);
-            pin(mm_embeds);
-            pin(mm_dst_rows);
-            pin(mrope_cos_sin);
-            pin(vision_cu_seqlens_full);
-            pin(vision_cu_seqlens_window);
-            pin(vision_window_index);
-            pin(vision_reverse_indices);
-            pin(vision_position_ids);
             // Int8: the fp16 scratch's chunk tables are read by the staging dispatch commands via
             // baked gpuAddress, so pin them (same lazy-pager hazard); the codes, scales and
             // scratch stores pin themselves, and each step of them as it is mapped
@@ -1070,11 +1006,17 @@ impl<W: CanonicalParams> MetalWorker<W> {
             }
             pin(draft_capture);
             if let Some(d) = draft {
-                for b in [&d.ring_slots, &d.retained, &d.lane_params] {
+                pin(&d.persistent.retained);
+                for b in &d.persistent.outputs {
                     pin(b);
                 }
-                for b in &d.outputs {
-                    pin(b);
+                for DraftInputBuffers {
+                    ring_slots,
+                    lane_params,
+                } in d.inputs.iter()
+                {
+                    pin(ring_slots.buffer());
+                    pin(lane_params.buffer());
                 }
             }
             r.commit();
@@ -1118,20 +1060,21 @@ impl<W: CanonicalParams> MetalWorker<W> {
             gdn_plain_rows: std::sync::atomic::AtomicBool::new(true),
             draft_cycle: std::sync::atomic::AtomicBool::new(false),
             lane_rows: std::sync::atomic::AtomicBool::new(true),
-            kernel_time_heap: if std::env::var_os("SCRATCHY_METAL_KERNEL_TIME").is_some() {
-                Some(super::mtl4::new_registered_kernel_time_heap(&device))
-            } else {
-                None
-            },
+            // `SCRATCHY_METAL_KERNEL_TIME=order` also prints each window's dispatches in order.
+            kernel_time_heap: std::env::var_os("SCRATCHY_METAL_KERNEL_TIME").map(|v| {
+                use super::mtl4::KernelTimePrint;
+                let print = match v == "order" {
+                    true => KernelTimePrint::Order,
+                    false => KernelTimePrint::Timings,
+                };
+                super::mtl4::new_registered_kernel_time_heap(&device, print)
+            }),
             _marker: std::marker::PhantomData,
         })
     }
 
     /// Count total dispatches across all MTL4 steps in this bucket.
-    pub fn count_dispatches(&self, bucket: &W::Bucket) -> usize
-    where
-        W: BakedBuckets,
-    {
+    pub fn count_dispatches(&self, bucket: &W::Bucket) -> usize {
         self.bucket_bakings
             .get(bucket.picked().index())
             .and_then(|b| b.mtl4_steps.as_ref())
@@ -1151,10 +1094,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
     /// it; only the CB boundary does. The pool serializes such buckets
     /// via [`run_dump_segment`]-style chunked commits. Cheap to scan
     /// (handful of steps) and the result gates a once-per-image path.
-    pub fn bucket_has_avg_pool_2d(&self, bucket: &W::Bucket) -> bool
-    where
-        W: BakedBuckets,
-    {
+    pub fn bucket_has_avg_pool_2d(&self, bucket: &W::Bucket) -> bool {
         self.bucket_bakings
             .get(bucket.picked().index())
             .and_then(|b| b.mtl4_steps.as_ref())
@@ -1170,10 +1110,11 @@ impl<W: CanonicalParams> MetalWorker<W> {
     /// bucket's `mtl4_steps` onto a caller-provided MTL4 compute
     /// encoder using pre-baked `MTL4ArgumentTable`s. The caller owns
     /// command-buffer lifecycle (`begin`/`endCommandBuffer`),
-    /// residency wiring (`useResidencySet`), commit, and event-based
+    /// residency (its queue's sets), commit, and event-based
     /// wait. Returns an error if MTL4 was not baked for this bucket
     /// (e.g. a kernel exceeds the 31-binding argument-table cap).
-    /// The token count it plays is the bucket's proof's: at most its rows.
+    /// The token count it plays is the bucket's proof's: at most its rows. It reads the step
+    /// inputs of `set`, which the forward's inputs were written into.
     pub fn run_bucket_mtl4(
         &self,
         bucket: &W::Bucket,
@@ -1181,12 +1122,10 @@ impl<W: CanonicalParams> MetalWorker<W> {
         sampled_rows: crate::tape::ids::SampledRowCount,
         reads: super::ForwardReads,
         enc: &ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
-    ) -> Result<(), WorkerError>
-    where
-        W: BakedBuckets,
-    {
+        set: super::SetIx<W::Sets>,
+    ) -> Result<(), WorkerError> {
         let picked = bucket.picked();
-        self.run_bucket_mtl4_inner(picked, num_seqs, sampled_rows, reads, enc, None)
+        self.run_bucket_mtl4_inner(picked, num_seqs, sampled_rows, reads, enc, set, None)
     }
 
     /// Activation-dump replay segment: encode only the flat dispatch
@@ -1201,17 +1140,16 @@ impl<W: CanonicalParams> MetalWorker<W> {
         num_seqs: u32,
         sampled_rows: crate::tape::ids::SampledRowCount,
         enc: &ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
+        set: super::SetIx<W::Sets>,
         range: std::ops::Range<usize>,
-    ) -> Result<(), WorkerError>
-    where
-        W: BakedBuckets,
-    {
+    ) -> Result<(), WorkerError> {
         self.run_bucket_mtl4_inner(
             bucket.picked(),
             num_seqs,
             sampled_rows,
             super::ForwardReads::Outputs,
             enc,
+            set,
             Some(range),
         )
     }
@@ -1224,6 +1162,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         sampled_rows: crate::tape::ids::SampledRowCount,
         reads: super::ForwardReads,
         enc: &ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
+        set: super::SetIx<W::Sets>,
         range: Option<std::ops::Range<usize>>,
     ) -> Result<(), WorkerError> {
         let (bucket, num_tokens) = (picked.index(), picked.tokens().get());
@@ -1280,9 +1219,8 @@ impl<W: CanonicalParams> MetalWorker<W> {
         let mut carried = Fence::None;
         for step in mtl4_steps {
             enc.setComputePipelineState(&step.pipeline);
-            for ((((table, (tg, tpt)), need_barrier), scaling), gate) in step
-                .tables
-                .iter()
+            for ((((table, (tg, tpt)), need_barrier), scaling), gate) in (step.tables.iter())
+                .map(|t| t.get(set))
                 .zip(step.dispatches.iter())
                 .zip(step.barrier_before.iter())
                 .zip(step.m_scaling.iter())
@@ -1547,7 +1485,7 @@ fn kernel_kind(id: StepKernel) -> KernelKind {
 
 /// Bake one bucket's execution plan.
 #[allow(clippy::too_many_arguments)]
-fn bake_bucket<W: CanonicalParams>(
+fn bake_bucket<W: CanonicalParams + BakedBuckets>(
     bucket_index: usize,
     tape: &PlayedTape,
     arena: &[Buffer],
@@ -1556,9 +1494,9 @@ fn bake_bucket<W: CanonicalParams>(
     roped_k_scratch: Option<&Buffer>,
     pipelines: &SpecializedPipelines,
     sources: &SourceTable,
-    runtime: &RuntimeBindings,
+    runtime: &RuntimeBindings<W::Sets>,
     device: Arc<Device>,
-) -> Result<BucketBaking, WorkerError> {
+) -> Result<BucketBaking<W::Sets>, WorkerError> {
     // The shared arena is sized to the max colored slot count across
     // buckets; this bucket's tape may reference fewer slots (different
     // buckets pick different fusions). Only a tape demanding MORE slots
@@ -1577,7 +1515,7 @@ fn bake_bucket<W: CanonicalParams>(
     let expanded_commands = tape.commands_expanded();
     let expanded_barriers = tape.barriers_expanded();
 
-    let mut steps: Vec<BucketStep> = Vec::new();
+    let mut steps: Vec<BucketStep<W::Sets>> = Vec::new();
 
     for (cmd_idx, gated) in expanded_commands.iter().enumerate() {
         // Each command's pipeline, buffers, grid and row scaling: a GEMM's from its dims, a
@@ -1756,7 +1694,7 @@ pub trait BindSources {
 /// don't have to thread the [`crate::MetalAllocator`]'s arenas-`Mutex` lock
 /// guard through to the encoder.
 #[allow(clippy::too_many_arguments)]
-fn resolve_bindings(
+fn resolve_bindings<K: super::SetRole>(
     bucket_index: usize,
     command_index: usize,
     bindings: impl IntoIterator<Item = Binding<SourceSlot>>,
@@ -1765,9 +1703,9 @@ fn resolve_bindings(
     moe_scratch: Option<&Buffer>,
     roped_k_scratch: Option<&Buffer>,
     sources: &SourceTable,
-    runtime: &RuntimeBindings,
-) -> Result<Vec<(Buffer, u64, u64)>, WorkerError> {
-    let mut out: Vec<(Buffer, u64, u64)> = Vec::new();
+    runtime: &RuntimeBindings<K>,
+) -> Result<Vec<(Bind<K>, u64, u64)>, WorkerError> {
+    let mut out: Vec<(Bind<K>, u64, u64)> = Vec::new();
     for binding in bindings {
         let (buf, off, idx) = match &binding {
             Binding::Source {
@@ -1797,8 +1735,12 @@ fn resolve_bindings(
                 kind,
                 binding_index,
             } => {
-                let buf = runtime.buffer_for(*kind).clone();
-                (buf, 0u64, *binding_index as u64)
+                let bind = match runtime.bound(*kind) {
+                    Bound::Persistent(buf) => Bind::One(buf.clone()),
+                    Bound::PerSet(bufs) => Bind::PerSet(bufs.map(|b| (*b).clone())),
+                };
+                out.push((bind, 0u64, *binding_index as u64));
+                continue;
             }
             Binding::Scratch { binding_index } => {
                 let scratch = splitk_scratch.ok_or(WorkerError::ScratchBufferMissing {
@@ -1829,9 +1771,16 @@ fn resolve_bindings(
                 (buf.clone(), *byte_offset as u64, *binding_index as u64)
             }
         };
-        out.push((buf, off, idx));
+        out.push((Bind::One(buf), off, idx));
     }
     Ok(out)
+}
+
+/// What one of a dispatch's bindings binds: one buffer, or a step input's buffer in each input set
+/// ([`Bound`]) — a dispatch binding one of those is baked once a set.
+pub enum Bind<K: super::SetRole> {
+    One(Buffer),
+    PerSet(super::runtime::PerSet<K, Buffer>),
 }
 
 /// Evaluate a per-dispatch [`RuntimeGate`] against the step being encoded: `true` when the
@@ -2281,6 +2230,28 @@ mod tests {
         );
     }
 
+    /// The test worker's one bucket's arena: the worker tests bake their tapes directly, through
+    /// no door.
+    struct TestArena;
+
+    impl crate::tape::typed::Arena for TestArena {
+        type Rows = scratchy_tensors::typed::typenum::U1;
+        const BYTES: &'static [u64] = &[];
+    }
+
+    crate::baked_buckets! {
+        enum TestBucket {
+            T1 = (scratchy_tensors::typed::typenum::U1, Narrow, TestArena),
+        }
+    }
+
+    /// A model whose forwards commit their own command buffers, through one bucket.
+    impl BakedBuckets for TestWeights {
+        type Bucket = TestBucket;
+        type Sets = super::super::RingSets;
+        const CAPTURED_ROW_BYTES: usize = 0;
+    }
+
     // The synthetic tapes below bind two model sources: the RmsNorm (0) and the linear's
     // weight (1).
     const RMSNORM: SourceIx = SourceIx(0);
@@ -2360,45 +2331,17 @@ mod tests {
             .expect("newBufferWithLength_options returned nil")
     }
 
-    fn empty_runtime(device: &Device, num_layers: usize) -> RuntimeBindings {
-        RuntimeBindings {
-            input_ids: alloc_buffer(device, 16),
-            positions: alloc_buffer(device, 16),
-            slot_mappings: vec![alloc_buffer(device, 16)],
-            cu_seqlens_q: alloc_buffer(device, 16),
-            seq_used_k: alloc_buffer(device, 16),
-            span_ids: alloc_buffer(device, 16),
-            block_tables: vec![alloc_buffer(device, 16)],
-            layer_to_group: Vec::new(),
-            kv_cache_k: (0..num_layers).map(|_| alloc_buffer(device, 16)).collect(),
-            kv_cache_v: (0..num_layers).map(|_| alloc_buffer(device, 16)).collect(),
-            block_unrotated_flags: (0..num_layers).map(|_| alloc_buffer(device, 16)).collect(),
-            int8: None,
-            num_tokens_u32: alloc_buffer(device, 4),
-            num_sample_rows_u32: alloc_buffer(device, 4),
-            sample_indices: alloc_buffer(device, 16),
-            gdn_state_conv: ::std::vec::Vec::new(),
-            gdn_state_ssm: ::std::vec::Vec::new(),
-            gdn_lanes_conv: ::std::vec::Vec::new(),
-            gdn_lanes_ssm: ::std::vec::Vec::new(),
-            gdn_state_indices: alloc_buffer(device, 16),
-            gdn_is_fresh: alloc_buffer(device, 16),
-            vision_rope_freqs: alloc_buffer(device, 16),
-            pixels: alloc_buffer(device, 16),
-            vision_pos_embeds: alloc_buffer(device, 16),
-            target_hidden: alloc_buffer(device, 16),
-            mm_embeds: alloc_buffer(device, 16),
-            mm_dst_rows: alloc_buffer(device, 16),
-            mrope_cos_sin: alloc_buffer(device, 16),
-            vision_cu_seqlens_full: alloc_buffer(device, 16),
-            vision_cu_seqlens_window: alloc_buffer(device, 16),
-            vision_window_index: alloc_buffer(device, 16),
-            vision_reverse_indices: alloc_buffer(device, 16),
-            vision_position_ids: alloc_buffer(device, 16),
-            draft_capture: alloc_buffer(device, 16),
-            draft: None,
-            written: Default::default(),
-        }
+    /// A ring worker's placeholder bindings: its forwards commit their own, staging nothing onto.
+    fn empty_runtime(
+        device: &Device,
+        num_layers: usize,
+    ) -> RuntimeBindings<super::super::RingSets> {
+        RuntimeBindings::placeholder(
+            |bytes| alloc_buffer(device, bytes),
+            num_layers,
+            16,
+            super::super::StagingBound::default(),
+        )
     }
 
     /// The test weights' RMSNorm constants at `bucket_m` rows.
@@ -2503,7 +2446,10 @@ mod tests {
     /// width (one dispatch per coalesced command). Panics if MTL4 was
     /// not baked (a bucket carrying an f16 MPS GEMM has `mtl4_steps ==
     /// None`); the dispatch-only smoke tests below always bake MTL4.
-    fn mtl4_step_dispatch_count(baking: &BucketBaking, step: usize) -> usize {
+    fn mtl4_step_dispatch_count(
+        baking: &BucketBaking<super::super::RingSets>,
+        step: usize,
+    ) -> usize {
         baking
             .mtl4_steps
             .as_ref()
@@ -2729,7 +2675,7 @@ mod tests {
             "the host allocates what its hosting prices"
         );
         assert_eq!(lengths, [128 * K, 16 * K, 8 * K, 4 * K]);
-        let hosted = ArenaShare::In(Box::new(host.hosted()));
+        let hosted = ArenaShare::In(Arc::new(host.hosted()));
         let guest_worker =
             build(&guest_layout, &tapes, &hosted, &guest_ranks).expect("the guest builds");
         let at = |w: &MetalWorker<TestWeights>, slot: usize| w.arena[slot].gpuAddress();

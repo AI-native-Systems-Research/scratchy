@@ -13,8 +13,11 @@
 use objc2_metal::{MTLBuffer as _, MTLSize};
 use scratchy_target_metal::aot::baked_build;
 use scratchy_target_metal::detect_device;
-use scratchy_target_metal::mtl4_dispatch::{Mtl4DispatchBatch, shared_slice, shared_zeroed};
-use scratchy_target_metal::off_tape::VocabSuffix;
+use scratchy_target_metal::kernel_bindings::{ArgmaxSplit, SuffixQmv};
+use scratchy_target_metal::mtl4_dispatch::{
+    Device, Mtl4DispatchBatch, shared_slice, shared_zeroed,
+};
+use scratchy_target_metal::off_tape::{Key, OffTapePipeline, Tabled, VocabSuffix};
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
@@ -70,6 +73,11 @@ fn qmv_key(n: u32, m: u32) -> (PipelineKey, QmvKernel) {
         _ => PackedQmvConstants { k, n: n_dim, codes }.into(),
     };
     (PipelineKey::new("quantized_qmv", name, constants), kernel)
+}
+
+/// `key`'s kernel, baked, a kernel of kind `M` (`N` binding slots), as a pipeline.
+fn off_tape<M: Tabled<N>, const N: usize>(device: &Device, key: &Key<M>) -> OffTapePipeline<N> {
+    OffTapePipeline::new(device, &key.bake()).expect("pipeline")
 }
 
 #[test]
@@ -169,7 +177,7 @@ fn a_wide_pass_whole_vocabulary_vs_prefix_and_suffix() {
                 .chain([&x, &prefix_logits, &picked, &batch_const])
                 .map(|b| res.pin(b.clone()))
                 .collect();
-            let drafts: Vec<_> = (heads.iter())
+            let mut drafts: Vec<_> = (heads.iter())
                 .map(|(w, s, b)| {
                     let part = |buffer: &scratchy_target_metal::mtl4_dispatch::Buffer| LmHeadPart {
                         buffer: buffer.clone(),
@@ -177,6 +185,7 @@ fn a_wide_pass_whole_vocabulary_vs_prefix_and_suffix() {
                     };
                     let logits = res.pin(shared_zeroed(&device, 8 * (V - P) as usize * 2));
                     SuffixDraft::new(
+                        &device,
                         suffix,
                         LmHead {
                             codes: part(w),
@@ -184,9 +193,9 @@ fn a_wide_pass_whole_vocabulary_vs_prefix_and_suffix() {
                             biases: part(b),
                         },
                         (keys.qmv.as_written.iter())
-                            .map(|k| Box::new(build(k)))
+                            .map(|k| off_tape::<SuffixQmv, _>(&device, k))
                             .collect(),
-                        Box::new(build(&keys.argmax)),
+                        off_tape::<ArgmaxSplit, _>(&device, &keys.argmax),
                         logits,
                     )
                     .expect("suffix draft")
@@ -211,7 +220,7 @@ fn a_wide_pass_whole_vocabulary_vs_prefix_and_suffix() {
                     batch: m as usize,
                 };
                 drafts[i % COPIES]
-                    .encode(batch.encoder(), &device, pick)
+                    .encode(batch.encoder(), pick)
                     .expect("encode");
             }
             let t0 = std::time::Instant::now();

@@ -49,12 +49,15 @@ impl Default for NgramProposerConfig {
 #[derive(Debug)]
 pub struct NgramProposer {
     config: NgramProposerConfig,
+    /// The LPS array every proposal writes over: room for `max_ngram_size` entries, taken once.
+    lps: Box<[u32]>,
 }
 
 impl NgramProposer {
     /// Create a new proposer with the given configuration.
     pub fn new(config: NgramProposerConfig) -> Self {
-        Self { config }
+        let lps = vec![0; config.max_ngram_size].into_boxed_slice();
+        Self { config, lps }
     }
 
     /// Propose draft tokens for speculative decoding.
@@ -69,13 +72,14 @@ impl NgramProposer {
     /// 3. Track the longest match and its position in a single O(n) pass
     /// 4. Convert position back and extract k tokens after the match
     ///
-    /// Returns an empty vec if no matching n-gram is found.
-    pub fn propose(&self, all_token_ids: &[u32]) -> Vec<u32> {
+    /// The drafts are the history's own tokens after the match, so they are lent from it, never
+    /// copied; empty if no matching n-gram is found. The LPS array is the proposer's, written over.
+    pub fn propose<'h>(&mut self, all_token_ids: &'h [u32]) -> &'h [u32] {
         let total_token = all_token_ids.len();
         let min_ngram = self.config.min_ngram_size.max(1);
 
         if total_token < min_ngram {
-            return Vec::new();
+            return &[];
         }
 
         // Cap k so total tokens don't exceed max_model_len.
@@ -83,12 +87,12 @@ impl NgramProposer {
         if self.config.max_model_len > 0 {
             let remaining = self.config.max_model_len.saturating_sub(total_token);
             if remaining == 0 {
-                return Vec::new();
+                return &[];
             }
             k = k.min(remaining);
         }
         if k == 0 {
-            return Vec::new();
+            return &[];
         }
 
         let max_ngram = self.config.max_ngram_size.min(total_token);
@@ -98,8 +102,9 @@ impl NgramProposer {
         // tokens[i] in the reversed view = all_token_ids[total_token - 1 - i]
         let rev = |i: usize| -> u32 { all_token_ids[total_token - 1 - i] };
 
-        // LPS array, capped at max_ngram.
-        let mut lps = vec![0u32; max_ngram];
+        // LPS array, capped at max_ngram: zeroed, as an index a mismatch skips is read as 0.
+        let lps = &mut self.lps[..max_ngram];
+        lps.fill(0);
 
         let mut longest_ngram: usize = 0;
         let mut position: usize = 0;
@@ -141,7 +146,7 @@ impl NgramProposer {
         }
 
         if longest_ngram < min_ngram {
-            return Vec::new();
+            return &[];
         }
 
         // Convert reversed position back to original token space.
@@ -152,10 +157,10 @@ impl NgramProposer {
         let start_position = total_token - 1 - position + longest_ngram;
         let actual_k = k.min(total_token - start_position);
         if actual_k == 0 {
-            return Vec::new();
+            return &[];
         }
 
-        all_token_ids[start_position..start_position + actual_k].to_vec()
+        &all_token_ids[start_position..start_position + actual_k]
     }
 
     /// Get the configuration.
@@ -201,19 +206,19 @@ mod tests {
 
     #[test]
     fn test_empty_input() {
-        let p = default_proposer();
+        let mut p = default_proposer();
         assert!(p.propose(&[]).is_empty());
     }
 
     #[test]
     fn test_single_token() {
-        let p = default_proposer();
+        let mut p = default_proposer();
         assert!(p.propose(&[42]).is_empty());
     }
 
     #[test]
     fn test_no_match() {
-        let p = default_proposer();
+        let mut p = default_proposer();
         // All unique tokens — no n-gram repeats.
         let tokens: Vec<u32> = (0..20).collect();
         assert!(p.propose(&tokens).is_empty());
@@ -224,7 +229,7 @@ mod tests {
         // Tokens: [A, B, C, D, A, B]
         // Tail bigram [A, B] matches at position 0.
         // Continuation after position 0+2 = [C, D, A, B] → propose [C, D, A, B].
-        let p = proposer(5, 4, 1);
+        let mut p = proposer(5, 4, 1);
         let tokens = vec![10, 20, 30, 40, 10, 20];
         let drafts = p.propose(&tokens);
         assert_eq!(drafts, vec![30, 40, 10, 20]);
@@ -235,7 +240,7 @@ mod tests {
         // Tokens: [A, B, C, D, E, A, B, C]
         // Tail trigram [A, B, C] matches at position 0.
         // Continuation: [D, E, A, B, C] → capped at 5 → [D, E, A, B, C].
-        let p = proposer(5, 4, 1);
+        let mut p = proposer(5, 4, 1);
         let tokens = vec![10, 20, 30, 40, 50, 10, 20, 30];
         let drafts = p.propose(&tokens);
         assert_eq!(drafts, vec![40, 50, 10, 20, 30]);
@@ -244,7 +249,7 @@ mod tests {
     #[test]
     fn test_max_speculative_tokens_limit() {
         // Many tokens after the match, but limited to 3.
-        let p = proposer(3, 2, 1);
+        let mut p = proposer(3, 2, 1);
         let tokens = vec![10, 20, 30, 40, 50, 60, 10, 20];
         let drafts = p.propose(&tokens);
         assert_eq!(drafts, vec![30, 40, 50]);
@@ -257,7 +262,7 @@ mod tests {
         // in original tokens (latest in reversed). Both matches at pos 0
         // and pos 3 exist. The KMP >= comparison picks the earliest
         // match in original tokens.
-        let p = proposer(5, 2, 1);
+        let mut p = proposer(5, 2, 1);
         let tokens = vec![10, 20, 100, 10, 20, 200, 10, 20];
         let drafts = p.propose(&tokens);
         // KMP picks earliest original position (pos 0): continuation [100, 10, 20, 200, 10]
@@ -269,7 +274,7 @@ mod tests {
     #[test]
     fn test_unigram_fallback() {
         // Tokens: [A, B, C, A] — tail unigram [A] matches at position 0.
-        let p = proposer(5, 3, 1);
+        let mut p = proposer(5, 3, 1);
         let tokens = vec![10, 20, 30, 10];
         let drafts = p.propose(&tokens);
         assert_eq!(drafts, vec![20, 30, 10]);
@@ -278,7 +283,7 @@ mod tests {
     #[test]
     fn test_min_ngram_size_respected() {
         // With min_ngram_size=2, unigram fallback should be disabled.
-        let p = proposer(5, 3, 2);
+        let mut p = proposer(5, 3, 2);
         let tokens = vec![10, 20, 30, 10];
         let drafts = p.propose(&tokens);
         assert!(drafts.is_empty());
@@ -287,7 +292,7 @@ mod tests {
     #[test]
     fn test_repetitive_sequence() {
         // Highly repetitive: [1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2]
-        let p = proposer(5, 3, 1);
+        let mut p = proposer(5, 3, 1);
         let tokens = vec![1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2];
         let drafts = p.propose(&tokens);
         // KMP finds trigram [3, 1, 2] matching at earliest original position (pos 0).
@@ -299,7 +304,7 @@ mod tests {
 
     #[test]
     fn test_match_at_boundary() {
-        let p = proposer(5, 2, 1);
+        let mut p = proposer(5, 2, 1);
         let tokens = vec![10, 20, 30, 10, 20];
         let drafts = p.propose(&tokens);
         assert_eq!(drafts, vec![30, 10, 20]);
@@ -319,7 +324,7 @@ mod tests {
             newline, indent, return_tok,
         ];
 
-        let p = proposer(3, 4, 1);
+        let mut p = proposer(3, 4, 1);
         let drafts = p.propose(&tokens);
         assert_eq!(drafts, vec![zero, newline, def_tok]);
     }
@@ -343,7 +348,7 @@ mod tests {
 
     #[test]
     fn test_two_tokens_input() {
-        let p = proposer(5, 1, 1);
+        let mut p = proposer(5, 1, 1);
         let tokens = vec![42, 42];
         let drafts = p.propose(&tokens);
         assert_eq!(drafts, vec![42]);
@@ -351,7 +356,7 @@ mod tests {
 
     #[test]
     fn test_long_match_but_short_continuation() {
-        let p = proposer(5, 4, 1);
+        let mut p = proposer(5, 4, 1);
         let tokens = vec![1, 2, 3, 4, 5, 1, 2, 3, 4];
         let drafts = p.propose(&tokens);
         assert_eq!(drafts, vec![5, 1, 2, 3, 4]);
@@ -362,7 +367,7 @@ mod tests {
     #[test]
     fn test_max_model_len_capping() {
         // 10 tokens, max_model_len=12, so at most 2 draft tokens.
-        let p = proposer_with_max_len(5, 4, 1, 12);
+        let mut p = proposer_with_max_len(5, 4, 1, 12);
         let tokens = vec![1, 2, 3, 4, 5, 1, 2, 3, 4];
         let drafts = p.propose(&tokens);
         // Would normally propose [5, 1, 2, 3, 4] but capped to 3 (12 - 9 = 3).
@@ -373,7 +378,7 @@ mod tests {
     #[test]
     fn test_max_model_len_at_limit() {
         // Already at max_model_len — no proposals.
-        let p = proposer_with_max_len(5, 4, 1, 5);
+        let mut p = proposer_with_max_len(5, 4, 1, 5);
         let tokens = vec![1, 2, 3, 1, 2];
         let drafts = p.propose(&tokens);
         assert!(drafts.is_empty());
@@ -381,7 +386,7 @@ mod tests {
 
     #[test]
     fn test_max_model_len_zero_means_unlimited() {
-        let p = proposer_with_max_len(5, 4, 1, 0);
+        let mut p = proposer_with_max_len(5, 4, 1, 0);
         let tokens = vec![1, 2, 3, 1, 2];
         let drafts = p.propose(&tokens);
         assert!(!drafts.is_empty());
@@ -393,7 +398,7 @@ mod tests {
         // Tokens: [A, B, C, A, B, C, A, B]
         // The KMP algorithm on reversed tokens finds matches and picks
         // the earliest position in original space.
-        let p = proposer(5, 2, 1);
+        let mut p = proposer(5, 2, 1);
         let tokens = vec![10, 20, 30, 10, 20, 30, 10, 20];
         let drafts = p.propose(&tokens);
         // Valid: must be a continuation after some matching n-gram.
@@ -418,7 +423,7 @@ mod tests {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
 
-        let p = proposer(5, 4, 1);
+        let mut p = proposer(5, 4, 1);
 
         for seed in 0..100u64 {
             let mut h = DefaultHasher::new();

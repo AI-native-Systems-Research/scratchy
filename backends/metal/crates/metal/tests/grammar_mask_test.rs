@@ -15,7 +15,8 @@ use scratchy_target_metal::device::detect_device;
 use scratchy_target_metal::grammar_mask::{
     GRAMMAR_MASK_TG_SIZE, GrammarMaskKernels, push_allow_bitset_row, words_per_row,
 };
-use scratchy_target_metal::specialized_pipeline_cache::PipelineKey;
+use scratchy_target_metal::kernel_bindings::{GrammarMask, sym};
+use scratchy_target_metal::off_tape::Key;
 use scratchy_target_metal::tape::ids::{BitsetWords, LogitsWidth};
 use scratchy_target_metal::tape::kernel_constants::GrammarMaskConstants;
 
@@ -49,18 +50,21 @@ fn run_grammar_mask_mtl4(
     let device = detect_device()
         .expect("Metal 4 GPU present (caller pre-guards)")
         .device;
-    let function = if use_bf16 {
-        "grammar_mask_bf16"
+    let symbol = if use_bf16 {
+        sym::GrammarMask::GRAMMAR_MASK_BF16
     } else {
-        "grammar_mask_f16"
+        sym::GrammarMask::GRAMMAR_MASK_F16
     };
     let constants = GrammarMaskConstants {
         vocab: LogitsWidth(vocab),
         words_per_row: BitsetWords(words_per_row),
     };
-    let key = PipelineKey::new("grammar_mask", function, constants.into());
-    let baked = scratchy_target_metal::aot::baked_kernels(&[key]);
-    let kernels = GrammarMaskKernels::new(&device, &baked[0]).expect("grammar_mask kernels");
+    let key = Key::<GrammarMask> {
+        symbol,
+        constants: constants.into(),
+    };
+    let kernel = key.bake();
+    let kernels = GrammarMaskKernels::new(&device, &kernel).expect("grammar_mask kernels");
     common::dispatch_threadgroups(
         &device,
         &kernels.mask,

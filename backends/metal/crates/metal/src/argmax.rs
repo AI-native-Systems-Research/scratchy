@@ -8,8 +8,9 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions, MTLSize};
 
+use crate::kernel_bindings::{ARGMAX, ARGMAX_DUAL_WRITE};
+use crate::mtl4_dispatch::StepTable;
 use crate::off_tape::{OffTapeKernels, OffTapePipeline};
-use crate::shader_cache::ComputePipelineState;
 use crate::stream::MetalStreamError;
 
 pub type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
@@ -18,14 +19,17 @@ pub type Device = Retained<ProtocolObject<dyn MTLDevice>>;
 pub const ARGMAX_DEFAULT_TG_SIZE: usize = 1024;
 
 pub struct ArgmaxKernels {
-    pub argmax: OffTapePipeline,
+    pub argmax: OffTapePipeline<ARGMAX>,
     /// Phase 6 dual-write variant: writes the argmax to BOTH the
     /// per-iter output buffer (host-visible draft target) AND a
     /// second buffer (the next K-step iter's `runtime.input_ids`).
     /// Encoded into the same MTL4 compute encoder as the forward; the
     /// next iter's embed kernel reads from `next_in` and Metal's
     /// intra-encoder write→read hazard tracking serializes them.
-    pub dual_write: OffTapePipeline,
+    pub dual_write: OffTapePipeline<ARGMAX_DUAL_WRITE>,
+    /// Each kernel's bindings, bound again for each dispatch ([`StepTable`]).
+    argmax_table: StepTable<ARGMAX>,
+    dual_write_table: StepTable<ARGMAX_DUAL_WRITE>,
 }
 
 impl ArgmaxKernels {
@@ -33,6 +37,8 @@ impl ArgmaxKernels {
         Ok(Self {
             argmax: OffTapePipeline::new(device, &kernels.argmax)?,
             dual_write: OffTapePipeline::new(device, &kernels.argmax_dual_write)?,
+            argmax_table: StepTable::new(device).map_err(MetalStreamError::ArgumentTable)?,
+            dual_write_table: StepTable::new(device).map_err(MetalStreamError::ArgumentTable)?,
         })
     }
 }
@@ -46,17 +52,24 @@ impl ArgmaxKernels {
 /// to encode the model forward — append argmax as the tail of the
 /// forward CB so they share one commit and one host wait).
 ///
-/// The argument table must be pre-built with:
+/// `bindings`, in order:
 /// - index 0: logits GPU address
 /// - index 1: output GPU address
 /// - index 2: 4-byte address holding `batch` (u32)
 pub fn encode_argmax_into_mtl4(
-    kernels: &ArgmaxKernels,
+    kernels: &mut ArgmaxKernels,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    arg_table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
+    bindings: &[u64; ARGMAX],
     batch: u32,
 ) -> Result<(), MetalStreamError> {
-    encode_argmax_into_mtl4_inner(&kernels.argmax, encoder, arg_table, batch, "argmax")
+    let groups = argmax_groups(encoder, batch, "argmax")?;
+    let ArgmaxKernels {
+        argmax,
+        argmax_table,
+        ..
+    } = kernels;
+    argmax_table.dispatch(encoder, argmax, bindings, groups, argmax_threads());
+    Ok(())
 }
 
 /// Phase 6 dual-write argmax — writes argmax to TWO buffers in one
@@ -67,33 +80,40 @@ pub fn encode_argmax_into_mtl4(
 ///   index 2: batch       (read const u32)
 ///   index 3: next_in     (write — next iter's input_ids buffer)
 pub fn encode_argmax_dual_write_into_mtl4(
-    kernels: &ArgmaxKernels,
+    kernels: &mut ArgmaxKernels,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    arg_table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
+    bindings: &[u64; ARGMAX_DUAL_WRITE],
     batch: u32,
 ) -> Result<(), MetalStreamError> {
-    encode_argmax_into_mtl4_inner(
-        &kernels.dual_write,
-        encoder,
-        arg_table,
-        batch,
-        "argmax_dual_write",
-    )
+    let groups = argmax_groups(encoder, batch, "argmax_dual_write")?;
+    let ArgmaxKernels {
+        dual_write,
+        dual_write_table,
+        ..
+    } = kernels;
+    dual_write_table.dispatch(encoder, dual_write, bindings, groups, argmax_threads());
+    Ok(())
 }
 
-fn encode_argmax_into_mtl4_inner(
-    pipeline: &ComputePipelineState,
+/// The argmax's threadgroup: one a row.
+fn argmax_threads() -> MTLSize {
+    MTLSize {
+        width: ARGMAX_DEFAULT_TG_SIZE,
+        height: 1,
+        depth: 1,
+    }
+}
+
+/// An argmax's `batch` threadgroups, behind a barrier on everything before it on `encoder`.
+fn argmax_groups(
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    arg_table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
     batch: u32,
     name: &'static str,
-) -> Result<(), MetalStreamError> {
-    use objc2_metal::{
-        MTL4CommandEncoder as _, MTL4ComputeCommandEncoder as _, MTL4VisibilityOptions, MTLStages,
-    };
+) -> Result<MTLSize, MetalStreamError> {
+    use objc2_metal::{MTL4CommandEncoder as _, MTL4VisibilityOptions, MTLStages};
     // `barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions`
     // is on the `MTL4CommandEncoder` super-trait; the `as _`
-    // imports above bring its methods into scope on the
+    // import above brings it into scope on the
     // `&ProtocolObject<dyn MTL4ComputeCommandEncoder>` we received.
     if batch == 0 {
         return Err(MetalStreamError::ShaderCompilationFailed(format!(
@@ -126,20 +146,11 @@ fn encode_argmax_into_mtl4_inner(
         MTLStages::Dispatch,
         MTL4VisibilityOptions::Device,
     );
-    encoder.setComputePipelineState(pipeline);
-    encoder.setArgumentTable(Some(arg_table));
-    let threadgroups = MTLSize {
+    Ok(MTLSize {
         width: batch as usize,
         height: 1,
         depth: 1,
-    };
-    let threads_per_tg = MTLSize {
-        width: ARGMAX_DEFAULT_TG_SIZE,
-        height: 1,
-        depth: 1,
-    };
-    encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
-    Ok(())
+    })
 }
 
 /// Tiny helper: stage `data` into a fresh `StorageModeShared` buffer.
@@ -158,4 +169,57 @@ pub fn upload_shared_buffer<T: Copy>(device: &Device, data: &[T]) -> Buffer {
         }
     }
     buffer
+}
+
+/// One step's greedy argmax: its output, a token per sampled row, and the row count it reads.
+/// Made with room for a step's rows ([`Self::free`]), which hold its sampled rows: a token span of
+/// one ([`crate::select_rows::DeviceSpan::token`]) is minted from nothing else.
+pub struct ArgmaxSlot {
+    out: crate::residency::Pinned,
+    consts: crate::residency::Pinned,
+}
+
+// SAFETY: the markers objc2's buffers lack. The host reads `out` only once the step that writes it
+// is done (`InFlight::wait`), and writes `consts` only while no step reads it.
+unsafe impl Send for ArgmaxSlot {}
+unsafe impl Sync for ArgmaxSlot {}
+
+impl ArgmaxSlot {
+    /// One of `slots` nothing else holds, with room for a token a row of a step of `rows` — grown,
+    /// or added, if none has.
+    pub fn free(
+        slots: &mut Vec<std::sync::Arc<Self>>,
+        device: &crate::mtl4_dispatch::Device,
+        residency: &crate::residency::MetalResidencySet,
+        rows: crate::tape::ids::NumTokens,
+    ) -> std::sync::Arc<Self> {
+        let bytes = (rows.0 as usize).max(1) * size_of::<u32>();
+        let free = slots
+            .iter()
+            .position(|s| std::sync::Arc::strong_count(s) == 1);
+        if let Some(i) = free.filter(|&i| slots[i].out.length() >= bytes) {
+            return std::sync::Arc::clone(&slots[i]);
+        }
+        let pin = |bytes| residency.pin(crate::mtl4_dispatch::shared_zeroed(device, bytes));
+        let slot = std::sync::Arc::new(Self {
+            out: pin(bytes),
+            consts: pin(size_of::<u32>()),
+        });
+        match free {
+            Some(i) => slots[i] = std::sync::Arc::clone(&slot),
+            None => slots.push(std::sync::Arc::clone(&slot)),
+        }
+        residency.commit();
+        slot
+    }
+
+    /// Its output: a token a sampled row.
+    pub fn out(&self) -> &Buffer {
+        &self.out
+    }
+
+    /// The row count its argmax reads.
+    pub fn consts(&self) -> &Buffer {
+        &self.consts
+    }
 }

@@ -142,12 +142,29 @@ pub struct ForwardArgmaxRequest<'a> {
     pub num_tokens: usize,
     /// The rows the forward samples ([`SampledRows::rows`]): Python vLLM's `logits_indices`. The
     /// forward's logits, and the argmax the backend returns, are theirs, in order. `None`: each
-    /// sequence's last row.
+    /// sequence's last row — read only through [`Self::sampled_into`].
     pub sampled_rows: Option<&'a [u32]>,
     /// `[num_tokens, hidden]` row-major, model dtype: the final (post-norm) hidden state each row
     /// of a multi-token-prediction head reads — its target's, or its own from the pass before.
     /// `None` for every other model.
     pub target_hidden: Option<&'a [u8]>,
+}
+
+impl<'a> ForwardArgmaxRequest<'a> {
+    /// The rows the forward samples: the request's, or, where it names none, each sequence's last
+    /// ([`SampledRows::refill_last_rows`]), written into `room`. Refused for a sequence of no rows.
+    pub fn sampled_into<'s>(&self, room: &'s mut SampledRows) -> Result<&'s [u32], EmptySequence>
+    where
+        'a: 's,
+    {
+        match self.sampled_rows {
+            Some(rows) => Ok(rows),
+            None => {
+                room.refill_last_rows(self.cu_seqlens_q)?;
+                Ok(room.rows())
+            }
+        }
+    }
 }
 
 /// Primitive the backend exposes for spec decode.

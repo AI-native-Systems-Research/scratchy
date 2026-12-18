@@ -18,6 +18,6 @@ pub mod tensor;
 pub mod weight;
 
 // Re-export for convenience.
-pub use attention_metadata::AttentionMetadata;
+pub use attention_metadata::{AttentionMetadata, BatchedRequest};
 pub use tensor::error;
 pub use tensor::error::{ModelError, ModelResult};

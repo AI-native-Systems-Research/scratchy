@@ -19,7 +19,7 @@ use scratchy_target_metal::tape::lowered::WeightTensor;
 use scratchy_target_metal::tape::lowered::{
     Activation, Binding, CommandTableBuilder, CommandTableParts, GatedCommand, Gemm, GenClass,
     KvAddressing, LoweredCommand, LoweredMetalTape, LoweringError, MetalDtype, PackedKind,
-    TapeCommand, TapeCommands, baked,
+    RuntimeBindingKind, TapeCommand, TapeCommands, baked,
 };
 use scratchy_target_metal::tape::slots::{RunId, Slots, SourceSlots};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -76,6 +76,9 @@ pub struct CommandPool {
     sources: SourceReads,
     /// Every tensor the tapes of each device class bind ([`SourcesBound`]).
     bound: SourcesBound,
+    /// Every runtime input any tape binds: what its model's step input sets hold room for and
+    /// its forward writes ([`Self::reads`]).
+    runtime: std::collections::HashSet<RuntimeBindingKind>,
 }
 
 /// Every tensor a model's tapes bind, by the device class whose tapes bind it ([`ClassBound`]).
@@ -103,6 +106,12 @@ impl CommandPool {
     /// Every tensor the tapes of each device class bind.
     pub fn bound(&self) -> &SourcesBound {
         &self.bound
+    }
+
+    /// Whether any of the model's tapes binds runtime input `kind`: a kernel of its forward reads
+    /// it.
+    pub fn reads(&self, kind: RuntimeBindingKind) -> bool {
+        self.runtime.contains(&kind)
     }
 
     /// The model's slots, numbered once every tape is played: what the binder binds, and what
@@ -1270,8 +1279,10 @@ pub fn bake_module() -> TokenStream {
             quote::format_ident!("{name}"),
             quote::format_ident!("M{lib}"),
         );
-        let (library, function, entry) = (key.library_name, key.kernel_name, &kernel.entry);
-        let constants = crate::const_tokens::const_tokens(&key.constants.as_slice())
+        let namespace: proc_macro2::TokenStream = (kernel.namespace.path().parse())
+            .expect("a baked namespace's path is a Rust expression");
+        let (library, function) = (key.library_name(), key.kernel_name());
+        let constants = crate::const_tokens::const_tokens(&key.constants())
             .expect("serialize baked kernel constants");
         statics.push(quote! {
             pub(crate) static #id: __tl::BakedKernel = __tl::BakedKernel {
@@ -1279,7 +1290,7 @@ pub fn bake_module() -> TokenStream {
                 function: #function,
                 constants: #constants,
                 metallib: &#metallib,
-                entry: #entry,
+                namespace: #namespace,
             };
         });
     }
@@ -1602,6 +1613,15 @@ pub fn bake_bucket_tapes(
         };
         // Every tensor the rung binds, for the generated binder of its class.
         pool.bound.note(class, &tape);
+        // Every runtime input it binds, which its model's input sets size and its forward writes.
+        pool.runtime.extend(
+            (tape.commands_expanded().iter())
+                .flat_map(|c| c.command.bindings())
+                .filter_map(|b| match b {
+                    Binding::Runtime { kind, .. } => Some(kind),
+                    _ => None,
+                }),
+        );
         // The cap-sized scratch is the variant's; the rest of the tape is the body.
         let roped_k = tape.roped_k_scratch_bytes;
         let body = LoweredMetalTape {

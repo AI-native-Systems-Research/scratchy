@@ -8,7 +8,8 @@
 //! newtypes; the per-arch impl recovers the concrete `&ForwardCtx` / `&mut GpuDevice` from them.
 //! Object-safe (no associated types), so `Box<dyn MetalWeights>` is a plain trait object.
 
-use crate::interpreter::metal::MetalDtype;
+use crate::interpreter::metal::{MetalDtype, Onto};
+use crate::tape::ids::NumTokens;
 use scratchy_forward_compiler::{
     ArchLoad, ArchRegistration, HfFingerprint, KvCodec, ScratchyWeights, TargetRegistration,
 };
@@ -20,10 +21,10 @@ use scratchy_tensors::{
 /// `objc2`/`objc2_metal` dependency.
 pub use objc2::runtime::ProtocolObject;
 pub use objc2_metal::{MTL4ComputeCommandEncoder, MTLBuffer};
-/// The erased handle to the worker's per-forward `RuntimeBindings` (input-id / position /
-/// KV-cache / GDN buffers), which a [`MetalChainBody`] receives: the worker that constructs the
-/// body and the emitted `forward_chain_with_encoder` that invokes it both name the concrete
-/// `RuntimeBindings` and agree on the recovered type. Same object-safety / lifetime story as
+/// The erased handle to the step input set the chain's forwards read (input-id / position /
+/// slot-mapping / block-table buffers), which a [`MetalChainBody`] receives: the worker that
+/// constructs the body and the emitted `forward_chain_with_encoder` that invokes it both name the
+/// concrete `InputSet` and agree on the recovered type. Same object-safety / lifetime story as
 /// `ForwardCtxHandle` (shared borrow).
 #[derive(Clone, Copy)]
 pub struct MetalRuntimeHandle<'a> {
@@ -32,7 +33,7 @@ pub struct MetalRuntimeHandle<'a> {
 }
 
 impl<'a> MetalRuntimeHandle<'a> {
-    /// Wrap a borrow of the concrete `RuntimeBindings` as the handle.
+    /// Wrap a borrow of the concrete `InputSet` as the handle.
     #[inline]
     pub fn new<T>(runtime: &'a T) -> Self {
         Self {
@@ -41,12 +42,12 @@ impl<'a> MetalRuntimeHandle<'a> {
         }
     }
 
-    /// Recover the concrete `RuntimeBindings` reference.
+    /// Recover the concrete `InputSet` reference.
     ///
     /// # Safety
     /// `T` must be the exact concrete type the handle was built from with
     /// [`Self::new`] (the worker's body closure and the emitted chain caller agree on
-    /// `crate::interpreter::metal::RuntimeBindings`).
+    /// `crate::interpreter::metal::InputSet`).
     #[inline]
     pub unsafe fn as_ref<T>(self) -> &'a T {
         unsafe { &*(self.ptr as *const T) }
@@ -110,21 +111,10 @@ pub trait MetalWeights: ScratchyWeights {
     /// tensors for these only and sizes its budget by them. `None`: every layer holds KV.
     fn kv_cache_layers(&self) -> Option<&'static [u32]>;
 
-    /// # Safety
-    /// All tensors in `ctx` must be valid GPU memory; `device`
-    /// must be the live device. Same invariants as each
-    /// per-arch `forward`.
-    unsafe fn forward(
-        &self,
-        ctx: ForwardCtxHandle<'_>,
-        device: ForwardDeviceHandle<'_>,
-        num_tokens: u64,
-    ) -> OwnedTensor;
-
     /// Backbone-only forward (skips lm_head).
     ///
     /// # Safety
-    /// Same as [`Self::forward`] — caller guarantees `ctx`
+    /// Same as [`RingForwards::forward`] — caller guarantees `ctx`
     /// tensors and `device` outlive the returned `OwnedTensor`
     /// and that kernel launches on `device.compute_stream` have
     /// completed before the output is read on another stream.
@@ -145,11 +135,21 @@ pub trait MetalWeights: ScratchyWeights {
     /// before the pool exists — the KV pool's block-table width, the memory budget.
     fn metal_rungs(&self) -> &'static (dyn core::any::Any + Send + Sync);
 
-    /// What the model's resident pool shares with its guest, a
-    /// [`crate::interpreter::metal::HostArena`] typed `Any` (as [`Self::metal_rungs`]): the
-    /// arena slots and scratch a model whose forwards never overlap this one's runs in, which the
-    /// pool was sized to hold. `None` until this model's first forward builds the pool.
-    fn metal_hosted(&self) -> Option<Box<dyn core::any::Any>>;
+    /// The model's step inputs ([`crate::interpreter::metal::InputSetLayout`]) and their rows and
+    /// KV inputs, for a pool whose buckets are capped at `bucket_cap` rows over a KV pool of
+    /// `groups` and `stride` blocks a row, for a batch of at most `decode_rows` sequences:
+    /// what each of its pool's step input sets allocates, which the worker prices before the pool
+    /// exists.
+    fn metal_inputs(
+        &self,
+        bucket_cap: Option<u32>,
+        groups: crate::interpreter::metal::KvGroups,
+        stride: crate::tape::ids::MaxBlocksPerSeq,
+        decode_rows: Option<crate::tape::ids::DecodeRows>,
+    ) -> (
+        &'static crate::interpreter::metal::InputSetLayout,
+        crate::interpreter::metal::InputTables,
+    );
 
     /// Make this model's resident pool hold a guest's arena: `guest` a
     /// [`crate::interpreter::metal::GuestArena`] typed `Any` (as [`Self::metal_rungs`]), what a
@@ -169,14 +169,53 @@ pub trait MetalWeights: ScratchyWeights {
     /// its KV cache without monomorphizing on `W`.
     fn metal_dtype(&self) -> MetalDtype;
 
-    /// Metal forward + caller-supplied follow-on hook chained on
-    /// the forward CB's shared event. Used by the executor to
-    /// fuse argmax onto the forward CB so there's no host-side
-    /// sync between forward and sampling.
+    /// The rotary cos/sin rows a forward at `positions` (one a token) reads in place of a
+    /// position-indexed cache — an MRoPE model's, its positions then each row's own index — as
+    /// their recipe, which the caller fills into room of its own ([`RopeRows::fill`]); `None` for
+    /// a model whose rope reads positions.
     ///
-    /// Default impl falls back to plain `forward` and ignores the
-    /// hook, for arches that haven't been re-emitted with the
-    /// followup glue.
+    /// [`RopeRows::fill`]: crate::interpreter::metal::RopeRows::fill
+    fn metal_rope_rows<'p>(
+        &self,
+        positions: &'p [u32],
+    ) -> Option<crate::interpreter::metal::RopeRows<'p>>;
+
+    /// How the loaded variant's forwards reach the device, its role's ([`SetRole::Forwards`]): its
+    /// entry points, which only a model of its role has — a model of its own's commits, or a head's
+    /// forwards onto its target's command buffer. A worker reads it once, as it loads the model
+    /// ([`Loaded::of`]).
+    ///
+    /// [`SetRole::Forwards`]: crate::interpreter::metal::SetRole::Forwards
+    fn forwards(&self) -> Forwards<'_>;
+}
+
+/// A loaded model's entry points, as its role has them ([`MetalWeights::forwards`]): a model whose
+/// forwards commit command buffers of their own, or a head whose forwards are only played onto its
+/// target's. Each is a trait object of its role's entry points alone, so a forward a model's pool
+/// holds no step input set for is none a caller can write.
+#[derive(Clone, Copy)]
+pub enum Forwards<'a> {
+    Ring(&'a (dyn RingForwards + 'static)),
+    Onto(&'a (dyn OntoForwards + 'static)),
+}
+
+/// The entry points of a model whose forwards commit command buffers of their own
+/// ([`crate::interpreter::metal::RingSets`]): its pool's commits.
+pub trait RingForwards: Sync {
+    /// # Safety
+    /// All tensors in `ctx` must be valid GPU memory; `device`
+    /// must be the live device. Same invariants as each
+    /// per-arch `forward`.
+    unsafe fn forward(
+        &self,
+        ctx: ForwardCtxHandle<'_>,
+        device: ForwardDeviceHandle<'_>,
+        num_tokens: NumTokens,
+    ) -> OwnedTensor;
+
+    /// Metal forward + caller-supplied follow-on hook, run on the forward's encoder after its
+    /// dispatches. Used by the executor to fuse argmax onto the forward CB so there's no host-side
+    /// sync between forward and sampling.
     ///
     /// `Err` only when the forward's command buffer failed on the GPU (an
     /// out-of-memory, say): the executor fails the step and goes on. A
@@ -188,31 +227,9 @@ pub trait MetalWeights: ScratchyWeights {
         &self,
         ctx: ForwardCtxHandle<'_>,
         device: ForwardDeviceHandle<'_>,
-        num_tokens: u64,
-        _followup: Option<MetalForwardFollowup<'_>>,
-    ) -> Result<OwnedTensor, GpuExecutionFailed> {
-        Ok(unsafe { self.forward(ctx, device, num_tokens) })
-    }
-
-    /// The rotary cos/sin rows a forward at `positions` (one a token) reads in place of a
-    /// position-indexed cache — an MRoPE model's, its positions then each row's own index; `None`
-    /// for a model whose rope reads positions.
-    fn metal_rope_rows(&self, positions: &[u32]) -> Option<Vec<u8>>;
-
-    /// Encode a forward onto `encoder` — another model's command buffer, after that model's forward,
-    /// whose outputs the context's device inputs read — rather than into a command buffer of its
-    /// own. The returned forward holds the worker the command buffer reads and writes until it
-    /// drops, which must wait until that command buffer is done.
-    ///
-    /// # Safety
-    /// Same as [`Self::forward`].
-    unsafe fn metal_forward_onto<'w>(
-        &'w self,
-        ctx: ForwardCtxHandle<'_>,
-        device: ForwardDeviceHandle<'_>,
-        num_tokens: u64,
-        encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-    ) -> Result<Box<dyn MetalForwardOnto + 'w>, String>;
+        num_tokens: NumTokens,
+        followup: Option<MetalForwardFollowup<'_>>,
+    ) -> Result<TerminalSlot, GpuExecutionFailed>;
 
     /// Phase 6 spec-decode K-step chain entry point. Opens ONE MTL4
     /// command buffer on the pool's MTL4 queue and invokes `body`
@@ -223,22 +240,131 @@ pub trait MetalWeights: ScratchyWeights {
     /// per-iter argmax + `chain_advance` dispatches between
     /// forwards. One commit, one host wait for the whole chain.
     ///
-    /// Default impl returns `NotImplemented` for arches that
-    /// haven't been re-emitted with the Phase 6 glue.
-    ///
     /// # Safety
     /// Same as [`Self::forward`]; additionally, `body` must not
     /// retain any references to the encoder past its return.
     unsafe fn metal_chain_with_encoder(
         &self,
-        _ctx: ForwardCtxHandle<'_>,
-        _device: ForwardDeviceHandle<'_>,
-        _num_tokens: u64,
-        _body: MetalChainBody<'_>,
-    ) -> Result<(), String> {
-        Err("metal_chain_with_encoder: not implemented for this arch".into())
+        ctx: ForwardCtxHandle<'_>,
+        device: ForwardDeviceHandle<'_>,
+        num_tokens: NumTokens,
+        body: MetalChainBody<'_>,
+    ) -> Result<(), crate::interpreter::metal::ForwardError>;
+}
+
+/// The entry point of a model whose forwards are only played onto another's command buffer
+/// ([`crate::interpreter::metal::OntoSets`]): an MTP head's, a block drafter's.
+pub trait OntoForwards: Sync {
+    /// Encode a forward onto `encoder` — another model's command buffer, committed through its
+    /// pool's ring slot `slot` ([`FollowupOutputs::slot`]), after that model's forward, whose
+    /// outputs the context's device inputs read — rather than into a command buffer of its own
+    /// ([`crate::interpreter::metal::MetalWorkerPool::forward_onto`]). The returned [`Onto`]
+    /// holds the worker the command buffer reads and writes out of the model's pool until it drops,
+    /// which must wait until that command buffer is done; [`Onto::then`] encodes the model's next
+    /// forwards on it and [`Onto::outputs`] reads what the last left, both through its pool.
+    ///
+    /// # Safety
+    /// Same as [`RingForwards::forward`].
+    unsafe fn metal_forward_onto<'w>(
+        &'w self,
+        ctx: &crate::OntoCtx<'_>,
+        device: ForwardDeviceHandle<'_>,
+        num_tokens: NumTokens,
+        encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        slot: RingSlot,
+    ) -> Result<Onto<'w>, crate::interpreter::metal::ForwardError>;
+}
+
+/// The ring slot a command buffer is committed through
+/// ([`crate::interpreter::metal::MetalWorkerPool::commit`]): what a forward played onto it stages
+/// its input writes by ([`OntoForwards::metal_forward_onto`]).
+pub type RingSlot = crate::interpreter::metal::SetIx<crate::interpreter::metal::RingSets>;
+
+/// A loaded model, held by its worker as its role's ([`MetalWeights::forwards`]), read once as it
+/// loads.
+pub enum Loaded {
+    Ring(RingModel),
+    Onto(OntoModel),
+}
+
+impl Loaded {
+    /// `model`, as its role has it.
+    pub fn of(model: Box<dyn MetalWeights>) -> Self {
+        let forwards = match model.forwards() {
+            Forwards::Ring(f) => Ok(std::ptr::NonNull::from(f)),
+            Forwards::Onto(f) => Err(std::ptr::NonNull::from(f)),
+        };
+        match forwards {
+            Ok(forwards) => Self::Ring(RingModel { model, forwards }),
+            Err(forwards) => Self::Onto(OntoModel { model, forwards }),
+        }
     }
 }
+
+/// A loaded model whose forwards commit command buffers of their own, with its entry points
+/// ([`RingForwards`]); everything else of it is its [`MetalWeights`], which it derefs to.
+pub struct RingModel {
+    model: Box<dyn MetalWeights>,
+    /// `model`'s entry points: into the box, which never moves nor is lent mutably while held.
+    forwards: std::ptr::NonNull<dyn RingForwards>,
+}
+
+/// A loaded model whose forwards are only played onto another's command buffer, with its entry
+/// point ([`OntoForwards`]); everything else of it is its [`MetalWeights`], which it derefs to.
+pub struct OntoModel {
+    model: Box<dyn MetalWeights>,
+    /// `model`'s entry point: into the box, which never moves nor is lent mutably while held.
+    forwards: std::ptr::NonNull<dyn OntoForwards>,
+}
+
+impl RingModel {
+    /// Its entry points.
+    pub fn forwards(&self) -> &dyn RingForwards {
+        // SAFETY: a borrow of `*self.model`'s, which lives (unmoved, shared) as long as `self`.
+        unsafe { self.forwards.as_ref() }
+    }
+}
+
+impl OntoModel {
+    /// Its entry point.
+    pub fn forwards(&self) -> &dyn OntoForwards {
+        // SAFETY: a borrow of `*self.model`'s, which lives (unmoved, shared) as long as `self`.
+        unsafe { self.forwards.as_ref() }
+    }
+}
+
+impl std::ops::Deref for RingModel {
+    type Target = dyn MetalWeights;
+    fn deref(&self) -> &(dyn MetalWeights + 'static) {
+        &*self.model
+    }
+}
+
+impl std::ops::Deref for OntoModel {
+    type Target = dyn MetalWeights;
+    fn deref(&self) -> &(dyn MetalWeights + 'static) {
+        &*self.model
+    }
+}
+
+impl AsRef<dyn MetalWeights> for RingModel {
+    fn as_ref(&self) -> &(dyn MetalWeights + 'static) {
+        &*self.model
+    }
+}
+
+impl AsRef<dyn MetalWeights> for OntoModel {
+    fn as_ref(&self) -> &(dyn MetalWeights + 'static) {
+        &*self.model
+    }
+}
+
+// SAFETY: each holds its box — `Send + Sync`, as `MetalWeights: ScratchyWeights` is — and a shared
+// borrow into it, of a `Sync` trait object: sending or sharing it sends or shares those.
+unsafe impl Send for RingModel {}
+unsafe impl Sync for RingModel {}
+unsafe impl Send for OntoModel {}
+unsafe impl Sync for OntoModel {}
 
 /// The row every metal-compiled arch registers its loaders under: the shared
 /// [`ArchRegistration`], over [`MetalWeights`].
@@ -289,22 +415,125 @@ impl std::fmt::Display for GpuExecutionFailed {
 
 impl std::error::Error for GpuExecutionFailed {}
 
-/// Box for a Metal forward-encoder tail hook. Invoked on the same
-/// MTL4 compute encoder used to encode the forward, AFTER the
-/// forward dispatches and BEFORE `endEncoding`. The callee can
-/// append additional dispatches (e.g. argmax sampling, an MTP head's
-/// forward) so they run inside the same command buffer with one
-/// commit and one host wait. Receives the MTL4 compute encoder to append dispatches onto and
-/// what the forward left ([`FollowupOutputs`]).
+/// What a [`MetalForwardFollowup`] runs: appends dispatches onto the MTL4 compute encoder the
+/// forward was encoded on, reading what the forward left ([`FollowupOutputs`]).
+pub type FollowupHook<'a> = dyn FnMut(
+        &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        FollowupOutputs<'_>,
+    ) -> Result<(), FollowupError>
+    + 'a;
+
+/// What a forward's followup ([`MetalForwardFollowup`]) or chain body ([`MetalChainBody`]) failed
+/// at, as its caller says it: the forward fails with it ([`ForwardError::Followup`]).
+///
+/// [`ForwardError::Followup`]: crate::interpreter::metal::ForwardError::Followup
+#[derive(Debug)]
+pub struct FollowupError(String);
+
+impl From<String> for FollowupError {
+    fn from(what: String) -> Self {
+        Self(what)
+    }
+}
+
+impl From<&str> for FollowupError {
+    fn from(what: &str) -> Self {
+        Self(what.to_owned())
+    }
+}
+
+impl std::fmt::Display for FollowupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FollowupError {}
+
+/// A Metal forward-encoder tail hook, borrowed from the caller (nothing boxes it), run at most
+/// once: [`Self::call`] takes it by value, and nothing else reaches the hook it holds. Run on the
+/// same MTL4 compute encoder used to encode the forward, AFTER the forward dispatches and BEFORE
+/// `endEncoding`. The callee can append additional dispatches (e.g. argmax sampling, an MTP head's
+/// forward) so they run inside the same command buffer with one commit and one host wait.
 ///
 /// MTL4 only.
-pub type MetalForwardFollowup<'a> = Box<
-    dyn FnOnce(
-            &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-            FollowupOutputs<'_>,
-        ) -> Result<(), String>
-        + 'a,
->;
+pub struct MetalForwardFollowup<'a>(&'a mut FollowupHook<'a>);
+
+impl<'a> MetalForwardFollowup<'a> {
+    /// The followup that runs `hook`, once.
+    pub fn new(hook: &'a mut FollowupHook<'a>) -> Self {
+        Self(hook)
+    }
+
+    /// Run the hook on `enc`, after the forward that left `outputs` — its one run.
+    pub fn call(
+        self,
+        enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        outputs: FollowupOutputs<'_>,
+    ) -> Result<(), FollowupError> {
+        (self.0)(enc, outputs)
+    }
+}
+
+/// What a forward leaves its caller: the bucket's terminal arena slot — the logits of the rows the
+/// step samples, at its front, `[rows, width]` in `dtype`; a pooling encoder's hidden states —
+/// held by its buffer's reference count, the arena slot the next forward on the worker overwrites.
+pub struct TerminalSlot {
+    pub(crate) buffer: crate::mtl4_dispatch::Buffer,
+    pub(crate) rows: usize,
+    pub(crate) width: usize,
+    pub(crate) dtype: crate::dtype::DType,
+}
+
+impl TerminalSlot {
+    /// A decoder's: in `buffer`, the logits of the `rows` its step samples, `width` wide.
+    pub fn logits(
+        buffer: crate::mtl4_dispatch::Buffer,
+        rows: SampledRowCount,
+        width: crate::tape::ids::LogitsWidth,
+        dtype: crate::dtype::DType,
+    ) -> Self {
+        Self {
+            buffer,
+            rows: rows.get() as usize,
+            width: width.get() as usize,
+            dtype,
+        }
+    }
+
+    /// An encoder's: in `buffer`, its hidden state at each of its `rows` tokens, `width` wide.
+    pub fn hidden(
+        buffer: crate::mtl4_dispatch::Buffer,
+        rows: NumTokens,
+        width: crate::tape::ids::HiddenSize,
+        dtype: crate::dtype::DType,
+    ) -> Self {
+        Self {
+            buffer,
+            rows: rows.get() as usize,
+            width: width.get() as usize,
+            dtype,
+        }
+    }
+
+    /// The slot's bytes as the host reads them; null where the slot is sparse (private), which a
+    /// pool whose owner reads it on the host keeps shared (`TerminalReads::Host`).
+    pub fn host_ptr(&self) -> *mut u8 {
+        crate::sparse_arena::host_ptr(&self.buffer).cast()
+    }
+
+    /// The slot as the neutral [`OwnedTensor`], holding its buffer: what a caller of the shared
+    /// `forward` surface reads.
+    pub fn into_owned(self) -> OwnedTensor {
+        let shape = [self.rows, self.width];
+        let bytes = self.rows * self.width * self.dtype.size_bytes();
+        // SAFETY: the slot's contents (null where it is private, which the host never reads),
+        // `[rows, width]` of `dtype`, held by the buffer the tensor holds.
+        let inner =
+            unsafe { scratchy_tensors::GpuTensor::new(self.host_ptr().cast(), &shape, self.dtype) };
+        crate::owned_metal::owned_from_metal_buffer(inner, self.buffer, bytes)
+    }
+}
 
 /// What a forward leaves its [`MetalForwardFollowup`].
 #[derive(Clone, Copy)]
@@ -313,44 +542,36 @@ pub struct FollowupOutputs<'a> {
     /// in order.
     pub logits: &'a ProtocolObject<dyn MTLBuffer>,
     /// The final (post-norm) hidden states, `[num_tokens, hidden]` (the bucket's backbone slot).
-    pub hidden: &'a ProtocolObject<dyn MTLBuffer>,
+    pub hidden: crate::interpreter::metal::RowsOut<'a>,
     /// The rows a DFlash2 head's target captured, `[num_tokens, slots, hidden]`; `None` for a
     /// model that captures none.
-    pub captured: Option<&'a ProtocolObject<dyn MTLBuffer>>,
+    pub captured: Option<crate::interpreter::metal::RowsOut<'a>>,
+    /// What the forward's pool shares with its guest ([`crate::interpreter::metal::HostArena`]):
+    /// the arena an MTP head's or block drafter's pool is built in, its forwards following this
+    /// one's on its command buffer. The pool that ran the forward built it.
+    pub hosted: &'a std::sync::Arc<crate::interpreter::metal::HostArena>,
     /// The sampled rows: the logits' row count.
     pub rows: u32,
     /// The logits' row width.
     pub vocab: u32,
+    /// The ring slot the forward's command buffer is committed through: what a model played onto
+    /// it stages by ([`OntoForwards::metal_forward_onto`]).
+    pub slot: RingSlot,
 }
 
-/// The forwards [`MetalWeights::metal_forward_onto`] and [`Self::then`] encoded onto another
-/// model's command buffer, on one worker. Their outputs are read once that command buffer is done;
-/// dropping it returns the worker.
-pub trait MetalForwardOnto {
-    /// Encode another forward on the same worker onto `encoder`, after what is on it; the outputs
-    /// below are then its.
-    ///
-    /// # Safety
-    /// Same as [`MetalWeights::forward`].
-    unsafe fn then(
-        &mut self,
-        ctx: ForwardCtxHandle<'_>,
-        num_tokens: u64,
-        encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-    ) -> Result<(), String>;
-
+/// What the last forward an [`Onto`] encoded onto another model's command buffer leaves, in its
+/// worker's buffers: read once that command buffer is done ([`Onto::outputs`]).
+#[derive(Clone, Copy)]
+pub struct OntoOutputs<'a> {
     /// The final (post-norm) hidden states, `[num_tokens, hidden]` (the bucket's backbone slot).
-    fn hidden(&self) -> &ProtocolObject<dyn MTLBuffer>;
-
+    pub hidden: &'a ProtocolObject<dyn MTLBuffer>,
     /// The lm_head output (the bucket's terminal arena slot): the logits of the rows the forward
     /// sampled, at its front, `vocab` wide.
-    fn logits(&self) -> &ProtocolObject<dyn MTLBuffer>;
-
+    pub logits: &'a ProtocolObject<dyn MTLBuffer>,
     /// The logits' row width.
-    fn vocab(&self) -> u32;
-
+    pub vocab: crate::tape::ids::LogitsWidth,
     /// What a DFlash2 drafter's last block draft selected; `None` for any other model.
-    fn draft_selection(&self) -> Option<DraftSelection<'_>>;
+    pub draft_selection: Option<DraftSelection<'a>>,
 }
 
 /// A DFlash2 drafter's selection ([`crate::dflash2::DraftOutput`]): its proposals,
@@ -415,6 +636,6 @@ pub type MetalChainBody<'a> = Box<
             &dyn ChainStepHandle,
             MetalRuntimeHandle<'_>,
             &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-        ) -> Result<(), String>
+        ) -> Result<(), FollowupError>
         + 'a,
 >;

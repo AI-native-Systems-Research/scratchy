@@ -13,7 +13,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use scratchy_core_common::{RequestId, SamplingParams};
-use scratchy_target_metal::interpreter::metal::{GuestArena, HostArena, TerminalReads};
+use scratchy_target_metal::interpreter::metal::Onto;
+use scratchy_target_metal::interpreter::metal::{GuestArena, TerminalReads};
+use scratchy_target_metal::model::FollowupError;
+use scratchy_target_metal::tape::ids::NumTokens;
 // Read only by the metal embeddings path below (it walks a
 // StorageModeShared arena slot via `buf.contents()`), so the import follows
 // that gate rather than being carried on every backend.
@@ -25,16 +28,20 @@ use scratchy_serving_scheduler::scheduler::SnapshotBudget;
 use scratchy_serving_scheduler::scheduler::output::{SchedulerOutput, StateSnapshotOp};
 use tracing::info;
 
+use scratchy_core_common::bounded::{Bound, Bounded};
 use scratchy_serving_engine::worker_factory::VerifySeqs;
 use scratchy_state_decoder_gdn::pool::{DraftLanes, GdnSave, GdnSlot, GdnStatePool};
-use scratchy_state_decoder_gdn::slots::{GdnRow, GdnSlotAllocator};
+use scratchy_state_decoder_gdn::slots::{GdnRow, GdnSlotAllocator, GdnStepRecords};
 use scratchy_target_metal::dtype::DType as GpuDType;
 use scratchy_target_metal::kv_cache::KvCachePool;
 
+use scratchy_core_common::sampled_rows::SampledIx;
 use scratchy_target_metal::OwnedTensor;
+use scratchy_target_metal::argmax::ArgmaxSlot;
 use scratchy_target_metal::interpreter::metal::{
     Deferral, DeviceInput, ForwardError, ForwardReads as Reads, InFlight,
 };
+use scratchy_target_metal::select_rows::{DeviceSpan, SectionBuffer, Sectioned};
 use std::sync::Arc;
 
 // Types used by metal lifecycle bodies. `GpuDevice` carries `device + queue +
@@ -88,22 +95,20 @@ struct GrammarMaskHost {
 }
 
 /// GPU-resident form of [`GrammarMaskHost`]: the uploaded bitset / row
-/// buffers + the MTL4
-/// argument table, captured by the forward followup closure to dispatch
-/// the grammar mask just before argmax. `kernels_addr` is a raw pointer
-/// to the worker's `GrammarMaskKernels` (same `'static` trick the argmax
-/// path uses for `argmax_kernels`); valid for the synchronous duration of
-/// the forward call.
+/// buffers and the worker's mask kernels, lent for the forward, captured by
+/// the forward followup closure to dispatch the grammar mask just before argmax.
 #[cfg(feature = "guided-decoding")]
-struct GrammarMaskGpu {
+struct GrammarMaskGpu<'k> {
     allow_bits: scratchy_target_metal::grammar_mask::Buffer,
     rows: scratchy_target_metal::grammar_mask::Buffer,
-    arg_table: ::objc2::rc::Retained<
-        ::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ArgumentTable>,
-    >,
     num_rows: u32,
-    kernels_addr: usize,
+    kernels: &'k mut scratchy_target_metal::grammar_mask::GrammarMaskKernels,
 }
+
+/// A deferred step's [`Deferral`] and its device inputs, behind one box from the first deferred
+/// step on: the step that sets it, the forward that commits under it and the room it goes back to
+/// pass the box, never the deferral's bytes.
+type StepDeferral = (Deferral, Vec<DeviceInput>);
 
 /// A worker backed by the GPU runtime (metal) for
 /// zero-allocation inference.
@@ -126,10 +131,34 @@ pub struct MetalWorker {
     /// per-step `recurrent_state_indices` / `recurrent_is_fresh` the forward reads.
     gdn_slot_allocator: Option<GdnSlotAllocator>,
     /// Per-step GDN scratch: each batched sequence's state record (`GdnSeqSlots::words`) and step
-    /// code, built in `execute_model` in cu_seqlens order and consumed by the metal
-    /// `forward_argmax_blocking` to populate `ForwardCtx::{recurrent_state_indices,
-    /// recurrent_is_fresh}`. `None` between steps / for non-hybrid arches.
-    gdn_pending: Option<(Vec<i32>, Vec<u32>)>,
+    /// code, refilled in `execute_model` in cu_seqlens order ([`GdnRecords::refill`]) and taken
+    /// by the target forward ([`GdnRecords::take`]) to populate `ForwardCtx::{recurrent_state_indices,
+    /// recurrent_is_fresh}`. Its room, the most sequences a step brings, is taken once the cache
+    /// is (`initialize_cache`).
+    gdn_records: GdnRecords,
+    /// The step's rows as `gdn_step` reads them, and the snapshot slots it saves (at most two a
+    /// sequence), with the same room.
+    gdn_rows: Bounded<GdnRow>,
+    gdn_saved: Bounded<(usize, u64)>,
+    /// The rows an MTP head's or block drafter's forward samples where its request names none
+    /// (each sequence's last), refilled a forward at a time. Its room, the step's, is taken once
+    /// the cache is (`initialize_cache`).
+    head_sampled: ::scratchy_serving_engine::spec_decode::SampledRows,
+    /// The rows a forward of the spec-decode backend samples where its request names none (each
+    /// sequence's last), and a draft model's K-step chain's: room as [`Self::head_sampled`]'s.
+    forward_sampled: ::scratchy_serving_engine::spec_decode::SampledRows,
+    /// A head forward's device inputs — a block drafter's commit's (a captured row run a sequence,
+    /// and the cycle's retained counts), an MTP head's pass 1's (the target's tokens and hidden row
+    /// runs) — refilled a forward at a time in the room taken once the cache is built, grown to
+    /// the widest pass's.
+    head_inputs: Vec<DeviceInput>,
+    /// How the loaded model's KV stores are backed ([`Worker::kv_backing`]), read off the model
+    /// when it loads: a recurrent model's allocated whole at startup, every other's on first use.
+    kv_backing: scratchy_core_common::KvBacking,
+    /// The step's host vectors ([`StepScratch`]), built once the cache is (`initialize_cache`);
+    /// lent to each `execute_model` and handed back on every path out of it — boxed, so the lend
+    /// moves a pointer, not the scratch.
+    step_scratch: Option<Box<StepScratch>>,
     /// How many recurrent-state snapshot slots the prefix cache can address: past the live ones in
     /// every GDN state buffer, all mapped at startup and never remapped. 0 without recurrent state
     /// or prefix caching.
@@ -214,7 +243,7 @@ pub struct MetalWorker {
     /// dispatched through `try_load`. The trait `forward` body
     /// collapses to the per-canonical metal `forward` fn; the worker
     /// calls it through the trait vtable.
-    model: Option<Box<dyn scratchy_target_metal::MetalWeights>>,
+    model: Option<scratchy_target_metal::RingModel>,
     /// Vision tower for multimodal arches (Qwen3.5-VL). Loaded by
     /// `load_model` via `try_load_mm` alongside the text weights; `None`
     /// for text-only models / checkpoints without `visual.*` tensors.
@@ -226,12 +255,11 @@ pub struct MetalWorker {
     /// upcoming TARGET forward: `(mm_embeds [n_img_tokens, hidden],
     /// embed_patches)`. Consumed (`.take()`) in `forward_argmax_blocking`
     /// into `ForwardCtx::{mm_embeds, embed_patches}` to drive the
-    /// `Instruction::Embed` splice. Mirrors the `gdn_pending` hand-off.
+    /// `Instruction::Embed` splice. Mirrors the `gdn_records` hand-off ([`GdnRecords::take`]).
     mm_pending: Option<(OwnedTensor, Vec<scratchy_target_metal::EmbedPatch>)>,
-    /// Draft model for speculative decoding (loaded onto the same
-    /// device + allocator + command queue as the target). Idle until
-    /// the proposer is wired.
-    draft_model: Option<Box<dyn scratchy_target_metal::MetalWeights>>,
+    /// The draft for speculative decoding, fixed when it loads: its weights and how it drafts — a
+    /// head of the target or a model of its own, on the device it runs on ([`DraftState`]).
+    draft: Option<DraftState>,
     /// Compiled greedy-sampling pipeline. Cached once at load_model
     /// to avoid recompiling the MSL kernel each step.
     argmax_kernels: Option<scratchy_target_metal::argmax::ArgmaxKernels>,
@@ -254,11 +282,7 @@ pub struct MetalWorker {
         std::collections::HashMap<RequestId, Vec<scratchy_core_common::LogprobsOutput>>,
     /// A multi-token-prediction head drafting over a prefix of its target's vocabulary: the rest
     /// of the target's lm_head, for the steps that draft over all of it ([`vocab_suffix_draft`]).
-    draft_vocab_suffix: Option<
-        scratchy_target_metal::vocab_suffix::SuffixDraft<
-            scratchy_target_metal::off_tape::OffTapePipeline,
-        >,
-    >,
+    draft_vocab_suffix: Option<scratchy_target_metal::vocab_suffix::SuffixDraft>,
     /// The passes of a multi-token-prediction head (a `draft_model` that reads the target's
     /// hidden states), run at the end of a step the engine planned drafts for.
     mtp_drafter: Option<::scratchy_serving_engine::spec_decode::MtpDrafter>,
@@ -297,23 +321,26 @@ pub struct MetalWorker {
     /// This step's [`Deferral`], set by `execute_model` for
     /// `forward_argmax_blocking` to commit the target forward under, with the
     /// input tokens still on the device; `None` for a step the host waits for.
-    deferral: Option<(Deferral, Vec<DeviceInput>)>,
+    deferral: Option<Box<StepDeferral>>,
+    /// The room of the last deferred step's [`Deferral`] and device inputs, which the next one's
+    /// are refilled in: its selections' tables and list, and its tokens still on the device.
+    deferral_room: Option<Box<StepDeferral>>,
     /// The deferred forward `forward_argmax_blocking` committed, back for
     /// `execute_model`.
     committed: Option<(InFlight, Arc<ArgmaxSlot>)>,
     /// The chain buffer and layout `execute_model` laid this step's head passes out in, and whether
     /// the step is behind a speculative one in flight, for `forward_argmax_then`.
-    pending_chain: Option<(ChainLayout, Arc<ChainBuffer>, bool)>,
+    pending_chain: Option<(ChainLayout, ChainBuffer, bool)>,
     /// When the last blocking forward returned: the host's time from there to the next forward's
     /// start is time the GPU waits on it (logged at debug with each forward's own).
     last_forward_end: Option<std::time::Instant>,
     /// The chain of the deferred step `forward_argmax_then` committed, back for `execute_model`, and
     /// whether that step is behind a speculative one in flight (as `pending_chain` had it).
-    committed_chain: Option<(ChainLayout, Arc<ChainBuffer>, bool)>,
+    committed_chain: Option<(ChainLayout, ChainBuffer, bool)>,
     /// The last speculative step committed without waiting: what a step behind it reads.
     spec_tail: Option<SpecTail>,
     /// Steps committed without waiting for them, oldest first.
-    in_flight: std::collections::VecDeque<InFlightStep>,
+    in_flight: std::collections::VecDeque<::scratchy_serving_engine::executor::Armed<StepRead>>,
     /// The weights being made resident (`make_resident`, then `make_regions_resident`), joined at
     /// shutdown.
     weights_resident: Vec<std::thread::JoinHandle<()>>,
@@ -358,24 +385,11 @@ pub struct MetalWorker {
     /// An MTP head's chain between its passes, and the buffer its inputs and outputs live in
     /// ([`HeadPasses`](::scratchy_serving_engine::spec_decode::HeadPasses)).
     mtp_chain_kernel: Option<scratchy_target_metal::mtp_chain::MtpChainKernel>,
-    /// One a step, free when no step in flight holds it ([`free_chain_buffer`]).
-    mtp_chain_buffers: Vec<Arc<ChainBuffer>>,
-    /// A drafting target's pick of a step's inputs by the step before it, which may still be in
-    /// flight ([`scratchy_target_metal::select_rows`]).
-    select_rows_kernel: Option<scratchy_target_metal::select_rows::SelectRowsKernel>,
-    /// Second `MTLCommandQueue` on the same device, dedicated to the
-    /// draft chain. Metal device-level parallelism: dispatches on
-    /// distinct queues run concurrently on Apple Silicon when they
-    /// don't contend for the same residency set / arena slots.
-    ///
-    /// Used by Phase 8: lockstep prefill submitted here in parallel
-    /// with target verify on the main queue. Lockstep's draft-KV
-    /// writes at target positions don't overlap with target's
-    /// target-KV writes (separate KV pools), so they're safe to run
-    /// concurrently. Allocated when the draft model loads.
-    draft_queue: Option<
-        ::objc2::rc::Retained<::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTLCommandQueue>>,
-    >,
+    /// One a step, free when no step in flight holds it ([`Sectioned::lay`]).
+    mtp_chain_buffers: Vec<Arc<SectionBuffer>>,
+    /// Whether the target drafts: a step's inputs may be picked on the device by the step before
+    /// it, which may still be in flight ([`scratchy_target_metal::select_rows`]).
+    drafts: bool,
     /// The target's weight-store refs, snapshot before the target's load consumed them, when a
     /// draft is configured: a multi-token-prediction head is lent the target's token embedding
     /// and lm_head from them (same mmap, so nothing is uploaded twice).
@@ -403,6 +417,9 @@ pub struct MetalWorker {
     /// gate and `max_chunks` (`kv_full_block_size` is nonzero on uniform too, so
     /// it can't distinguish them). Set in `init_cache`.
     kv_is_hybrid: bool,
+    /// What a step behind a speculative one stages that its models fix ([`BehindShape`]), read
+    /// once they are loaded.
+    behind_shape: BehindShape,
     /// Same as `target_kv_stores` for the draft pool. Required so
     /// the `AttentionViaCache` pipeline's `chunk_table[0]` always points
     /// at the layer base — both target's and draft's pipelines see the
@@ -563,19 +580,28 @@ impl MetalWorker {
 /// any cached row.
 ///
 /// [`UNROTATED_BLOCK_BIT`]: scratchy_target_metal::UNROTATED_BLOCK_BIT
+///
+/// One is built per KV group with the step's room (`tokens`, its most rows) and begun again each
+/// step ([`Self::begin`]): a write past its room is a slice-index panic ([`Bounded`]).
 struct StepSlotMapping {
-    slots: Vec<u32>,
+    slots: Bounded<u32>,
     written: std::collections::HashSet<u32>,
 }
 
 impl StepSlotMapping {
     const SKIP: u32 = u32::MAX;
 
-    fn with_capacity(tokens: usize) -> Self {
+    fn with_room(tokens: Bound) -> Self {
         Self {
-            slots: Vec::with_capacity(tokens),
-            written: std::collections::HashSet::with_capacity(tokens),
+            slots: Bounded::new(tokens),
+            written: std::collections::HashSet::with_capacity(tokens.get()),
         }
+    }
+
+    /// A new step's: no token written yet, the room kept.
+    fn begin(&mut self) {
+        self.slots.clear();
+        self.written.clear();
     }
 
     /// The next token writes its K/V to `slot`, K unrotated if `unrotated`.
@@ -596,8 +622,149 @@ impl StepSlotMapping {
         self.slots.push(Self::SKIP);
     }
 
-    fn into_slots(self) -> Vec<u32> {
-        self.slots
+    /// Each token's slot, in order.
+    fn slots(&self) -> &[u32] {
+        &self.slots
+    }
+}
+
+/// A hybrid arch's GDN step records ([`GdnStepRecords`]) as one value: this step's, not yet read
+/// by its target forward (`Pending`), or no step's (`Idle`) — between steps, after the forward
+/// took them, or for a non-hybrid arch. Their room is kept in either; a reader reaches them only
+/// through `Pending`.
+enum GdnRecords {
+    Idle(GdnStepRecords),
+    Pending(GdnStepRecords),
+}
+
+impl GdnRecords {
+    /// None pending, with room for a step of at most `seqs` sequences.
+    fn with_room(seqs: Bound) -> Self {
+        Self::Idle(GdnStepRecords::with_room(seqs))
+    }
+
+    /// The records, moved into the state `to` makes of them: only their headers move (a store of
+    /// no room, which allocates nothing, stands in during the move).
+    fn moved_to(&mut self, to: fn(GdnStepRecords) -> Self) -> &mut GdnStepRecords {
+        let stand_in = Self::Idle(GdnStepRecords::with_room(Bound::new(0)));
+        let (Self::Idle(records) | Self::Pending(records)) = std::mem::replace(self, stand_in);
+        *self = to(records);
+        let (Self::Idle(records) | Self::Pending(records)) = self;
+        records
+    }
+
+    /// None pending: the step before's, had its forward not taken them, are no step's.
+    fn settle(&mut self) {
+        self.moved_to(Self::Idle);
+    }
+
+    /// This step's records, refilled by `fill`: pending for its forward once `fill` succeeds.
+    fn refill<E>(
+        &mut self,
+        fill: impl FnOnce(&mut GdnStepRecords) -> Result<(), E>,
+    ) -> Result<(), E> {
+        fill(self.moved_to(Self::Idle))?;
+        self.moved_to(Self::Pending);
+        Ok(())
+    }
+
+    /// This step's records, before its forward takes them.
+    fn pending(&self) -> Option<&GdnStepRecords> {
+        match self {
+            Self::Pending(records) => Some(records),
+            Self::Idle(_) => None,
+        }
+    }
+
+    /// This step's records, taken by its target forward: no later reader reads them as pending.
+    fn take(&mut self) -> Option<&GdnStepRecords> {
+        match self {
+            Self::Pending(_) => Some(self.moved_to(Self::Idle)),
+            Self::Idle(_) => None,
+        }
+    }
+}
+
+/// A step's host vectors in `execute_model`, refilled each step in the room taken once the cache
+/// is built (`initialize_cache`): `tokens` the most rows a step brings (the largest prefill
+/// bucket's, which the engine clamps its batched tokens to), `seqs` the most sequences, `stride`
+/// a block-table row. A write past its room is a slice-index panic ([`Bounded`]).
+struct StepScratch {
+    /// The step's flat inputs, prepared in place ([`PreparedInputs`]).
+    inputs: ::scratchy_serving_worker::input_batch::StepInputs,
+    /// The full KV group's slot mapping.
+    slot_mapping: StepSlotMapping,
+    /// Each sliding KV group's (gemma4 SWA) slot mapping and block table.
+    sliding: Vec<(StepSlotMapping, Bounded<u32>)>,
+    /// `[seqs, stride]`, the full group's block table.
+    block_table: Bounded<u32>,
+    /// `[seqs + 1]` cumulative query bounds, `[seqs]` used KV lengths.
+    cu_seqlens: Bounded<u32>,
+    seqused_k: Bounded<u32>,
+    /// Each sequence: scores its prompt this step.
+    scores_prompt: Bounded<bool>,
+    /// The rows the step samples.
+    sampled: ::scratchy_serving_engine::spec_decode::SampledRows,
+    /// The rows a draft model's lockstep forward over the step samples: each sequence's last.
+    draft_sampled: ::scratchy_serving_engine::spec_decode::SampledRows,
+    /// Each sequence: verified drafts this step.
+    was_spec_decode: Bounded<bool>,
+    /// Each sequence's prompt length and its history's (prompt and generated).
+    prompt_lens: Bounded<u32>,
+    history_lens: Bounded<u32>,
+    /// What the step's passes after its target leave ([`HeadOutcome`]).
+    head_outcome: HeadOutcome,
+    /// A block drafter's passes over the step ([`BlockStep`]), built at its first such step.
+    block_step: Option<BlockStep>,
+    /// Each sequence's snapshot saves a block drafter's step plans, a row each.
+    dflash_saves: Vec<Vec<u32>>,
+    /// Each sequence's context as a block drafter's step reads it: empty between steps, its room
+    /// kept ([`recycled`]).
+    dflash_contexts: Vec<::scratchy_serving_engine::spec_decode::block::SequenceContext<'static>>,
+    /// The readbacks of steps committed without waiting ([`StepRead`]), each with room for a row
+    /// of every sequence, re-armed in place a step.
+    readbacks: ::scratchy_serving_engine::executor::Readbacks<StepRead>,
+}
+
+/// `v` emptied, its room kept, for contexts that borrow another step's: an in-place collect of a
+/// vector into one of the same layout keeps its allocation.
+fn recycled<'b>(
+    mut v: Vec<::scratchy_serving_engine::spec_decode::block::SequenceContext<'_>>,
+) -> Vec<::scratchy_serving_engine::spec_decode::block::SequenceContext<'b>> {
+    v.clear();
+    // Nothing of `v` is kept: the collect reuses its room in place (`map_while` over its own
+    // `IntoIter`, stopping at its first), whatever it held.
+    v.into_iter().map_while(|_| None).collect()
+}
+
+impl StepScratch {
+    fn with_room(tokens: Bound, seqs: Bound, stride: usize, sliding_groups: usize) -> Self {
+        let table = Bound::new(seqs.get() * stride);
+        Self {
+            inputs: Default::default(),
+            slot_mapping: StepSlotMapping::with_room(tokens),
+            sliding: (0..sliding_groups)
+                .map(|_| (StepSlotMapping::with_room(tokens), Bounded::new(table)))
+                .collect(),
+            block_table: Bounded::new(table),
+            cu_seqlens: Bounded::new(Bound::new(seqs.get() + 1)),
+            seqused_k: Bounded::new(seqs),
+            scores_prompt: Bounded::new(seqs),
+            sampled: ::scratchy_serving_engine::spec_decode::SampledRows::with_room(tokens, seqs),
+            draft_sampled: ::scratchy_serving_engine::spec_decode::SampledRows::with_room(
+                tokens, seqs,
+            ),
+            was_spec_decode: Bounded::new(seqs),
+            prompt_lens: Bounded::new(seqs),
+            history_lens: Bounded::new(seqs),
+            head_outcome: HeadOutcome::default(),
+            block_step: None,
+            dflash_saves: Vec::new(),
+            dflash_contexts: Vec::with_capacity(seqs.get()),
+            readbacks: ::scratchy_serving_engine::executor::Readbacks::new(|| {
+                StepRead::with_room(seqs)
+            }),
+        }
     }
 }
 
@@ -869,11 +1036,14 @@ struct MetalBucketPrice {
     bucket_m: u32,
     arena: u64,
     scratch: u64,
+    /// The pools' step inputs and the regions their command buffers stage through
+    /// ([`MetalWorker::metal_input_bytes`]).
+    inputs: u64,
 }
 
 impl MetalBucketPrice {
     fn bytes(self) -> u64 {
-        self.arena.saturating_add(self.scratch)
+        (self.arena.saturating_add(self.scratch)).saturating_add(self.inputs)
     }
 }
 
@@ -904,7 +1074,20 @@ impl MetalWorker {
             kv_cache: None,
             gdn_state: None,
             gdn_slot_allocator: None,
-            gdn_pending: None,
+            gdn_records: GdnRecords::with_room(Bound::new(0)),
+            gdn_rows: Bounded::new(Bound::new(0)),
+            gdn_saved: Bounded::new(Bound::new(0)),
+            kv_backing: scratchy_core_common::KvBacking::OnFirstUse,
+            step_scratch: None,
+            head_sampled: ::scratchy_serving_engine::spec_decode::SampledRows::with_room(
+                Bound::new(0),
+                Bound::new(0),
+            ),
+            forward_sampled: ::scratchy_serving_engine::spec_decode::SampledRows::with_room(
+                Bound::new(0),
+                Bound::new(0),
+            ),
+            head_inputs: Vec::new(),
             gdn_snapshot_cap: 0,
             gdn_snapshot_keys: Vec::new(),
             gdn_state_stores: None,
@@ -936,7 +1119,7 @@ impl MetalWorker {
             #[cfg(feature = "vision")]
             mm: None,
             mm_pending: None,
-            draft_model: None,
+            draft: None,
             draft_kv_cache: None,
             argmax_kernels: None,
             draft_argmax_kernels: None,
@@ -955,6 +1138,7 @@ impl MetalWorker {
             pending_sampler: None,
             argmax_slots: Vec::new(),
             deferral: None,
+            deferral_room: None,
             pending_chain: None,
             last_forward_end: None,
             committed_chain: None,
@@ -981,13 +1165,13 @@ impl MetalWorker {
             draft_chain_advance_kernel: None,
             mtp_chain_kernel: None,
             mtp_chain_buffers: Vec::new(),
-            select_rows_kernel: None,
-            draft_queue: None,
+            drafts: false,
             target_kv_stores: None,
             target_tensor_refs: None,
             kv_mapper: None,
             kv_full_block_size: 0,
             kv_is_hybrid: false,
+            behind_shape: BehindShape::default(),
             draft_kv_stores: None,
         }
     }
@@ -1262,9 +1446,12 @@ impl MetalWorker {
             (Some(sel.max_bucket_m), price.arena)
         });
         let rung_scratch = self.metal_rung_scratch(model, dev, max_m, block_cap)?;
-        Ok(usize::try_from(arena.saturating_add(rung_scratch))
-            .unwrap_or(usize::MAX)
-            .saturating_add(64 * 1024 * 1024))
+        let inputs = self.metal_input_bytes(model, dev, max_m, block_cap)?;
+        Ok(
+            usize::try_from(arena.saturating_add(rung_scratch).saturating_add(inputs))
+                .unwrap_or(usize::MAX)
+                .saturating_add(64 * 1024 * 1024),
+        )
     }
 
     /// The prefill bucket the memory `budget` affords with `resident` bytes already allocated: the
@@ -1300,10 +1487,12 @@ impl MetalWorker {
         (self.metal_bucket_costs(target, dev)?.into_iter())
             .map(|(bucket_m, arena)| {
                 let scratch = self.metal_rung_scratch(target, dev, Some(bucket_m), full_cap)?;
+                let inputs = self.metal_input_bytes(target, dev, Some(bucket_m), full_cap)?;
                 Ok(MetalBucketPrice {
                     bucket_m,
                     arena,
                     scratch,
+                    inputs,
                 })
             })
             .collect()
@@ -1313,9 +1502,10 @@ impl MetalWorker {
     /// arena its pool allocates with its ladder pruned to the bucket, the logits held for the most
     /// rows a step samples (`GpuDevice::max_decode_rows`). A draft forward (an MTP head's pass 1,
     /// a draft model's lockstep prefill) runs the target's rows, so it needs the same bucket. A
-    /// draft model's arena is its own, at the smallest of its buckets that holds them, its logits
-    /// at every row (its lockstep device bounds no rows); a head's is the target's, grown to hold
-    /// it (`ArenaShare::Hosts`), so it adds what the target's arena grows by.
+    /// draft model's arena is its own, at its bucket that holds them ([`DraftModelLadder`]), its
+    /// logits at every row (its device bounds no rows, [`DraftState::Model`]); a head's is the
+    /// target's, grown to hold it (`ArenaShare::Hosts`), so it adds what the target's arena grows
+    /// by.
     fn metal_bucket_costs(
         &self,
         target: &dyn scratchy_target_metal::MetalWeights,
@@ -1331,24 +1521,20 @@ impl MetalWorker {
             Ok(rungs.bucket_ms())
         };
         let rows = dev.max_decode_rows;
-        let draft = self.draft_model.as_deref();
-        let draft_buckets = match draft {
-            Some(d) if !d.reads_target_hidden() => buckets(d)?,
-            _ => Vec::new(),
-        };
         (buckets(target)?.into_iter())
             .map(|bucket_m| {
                 let own = layout(target, bucket_m, rows)?;
-                let draft = match draft {
-                    Some(head) if head.reads_target_hidden() => {
+                let draft = match &self.draft {
+                    Some(DraftState::Head { model: head, .. }) => {
                         let pick = |m: Model<'_>| Self::metal_pick(m, dev, Some(bucket_m), 1);
-                        let guest = pick(head)?.guest(rows);
+                        let guest = pick(head.as_ref())?.guest(rows);
                         pick(target)?.hosting_arena_bytes(rows, &guest)
                     }
-                    Some(draft) => {
-                        let holds = (draft_buckets.iter()).find(|&&m| m >= bucket_m);
-                        match holds.or(draft_buckets.last()) {
-                            Some(&m) => layout(draft, m, None)?.iter().sum(),
+                    Some(DraftState::Model { model: draft, .. }) => {
+                        let draft = draft.as_ref();
+                        let ladder = DraftModelLadder::of(draft, Some(bucket_m))?;
+                        match ladder.max_m {
+                            Some(m) => layout(draft, m, ladder.decode_rows)?.iter().sum(),
                             None => 0,
                         }
                     }
@@ -1374,16 +1560,161 @@ impl MetalWorker {
         };
         let target_rung = pick(target)?;
         let rows = dev.max_decode_rows;
-        let draft = self.draft_model.as_deref();
-        let draft_bytes = match draft {
-            Some(head) if head.reads_target_hidden() => {
-                let guest = Self::metal_pick(head, dev, max_m, self.head_block_cap(block_cap))?;
+        let draft_bytes = match &self.draft {
+            Some(DraftState::Head { model: head, .. }) => {
+                let head_cap = self.head_block_cap(block_cap);
+                let guest = Self::metal_pick(head.as_ref(), dev, max_m, head_cap)?;
                 target_rung.hosting_scratch_bytes(rows, &guest.guest(rows))
             }
-            Some(draft) => pick(draft)?.scratch_bytes(rows),
+            Some(DraftState::Model { model: draft, .. }) => {
+                let draft = draft.as_ref();
+                let ladder = DraftModelLadder::of(draft, max_m)?;
+                (Self::metal_pick(draft, dev, ladder.max_m, block_cap)?)
+                    .scratch_bytes(ladder.decode_rows)
+            }
             None => 0,
         };
         Ok(target_rung.scratch_bytes(rows) + draft_bytes)
+    }
+
+    /// The bytes the pools' step input sets hold beside the KV cache at `block_cap` blocks a
+    /// sequence, their ladders pruned to `max_m` rows (`InputSetLayout::sets_bytes`, a set each of
+    /// its role's: a ring slot's for a pool committing its own command buffers, one for a head) —
+    /// the target's; its draft's, a head's over the KV its forwards read, a draft model's over its
+    /// own at its ladder's rows — and the regions their command buffers stage through, as their
+    /// pools hold them: the target's ring slots', each the most a deferred step stages, and a
+    /// head's, each the most every forward a step plays onto its target's command buffer stages
+    /// ([`Self::onto_plays`]).
+    fn metal_input_bytes(
+        &self,
+        target: &dyn scratchy_target_metal::MetalWeights,
+        dev: &scratchy_target_metal::GpuDevice,
+        max_m: Option<u32>,
+        block_cap: usize,
+    ) -> ExecutorResult<u64> {
+        type Model<'m> = &'m dyn scratchy_target_metal::MetalWeights;
+        use scratchy_target_metal::interpreter::metal::{DrafterInputs, HeldBytes, KvGroups};
+        use scratchy_target_metal::tape::ids::MaxBlocksPerSeq;
+        let bs = self.config.block_size;
+        // A KV pool's groups, and its row stride: the KV cap rung it runs on.
+        let groups = |m: Model<'_>| {
+            KvGroups::from(
+                hybrid_kv_layout(m, bs, METAL_KV_ELEM_BYTES).map_or(1, |l| l.num_groups()),
+            )
+        };
+        let stride = |m: Model<'_>, max_m, cap| -> ExecutorResult<MaxBlocksPerSeq> {
+            Ok(Self::metal_pick(m, dev, max_m, cap)?.cap)
+        };
+        let rows = dev.max_decode_rows;
+        let (layout, tables) = target.metal_inputs(
+            max_m,
+            groups(target),
+            stride(target, max_m, block_cap)?,
+            rows,
+        );
+        use scratchy_target_metal::interpreter::metal::{onto_staging_bytes, ring_staging_bytes};
+        let own = layout.sets_bytes(tables, DrafterInputs::None)
+            + ring_staging_bytes(dev.deferred_staging);
+        let draft = match &self.draft {
+            Some(DraftState::Head { model: head, .. }) => {
+                let head = head.as_ref();
+                let (kv, cap) = match self.head_reads_target_kv() || self.dflash2.is_some() {
+                    true => (target, block_cap),
+                    false => (head, self.head_block_cap(block_cap)),
+                };
+                let drafter = match self.dflash2.is_some() {
+                    true => DrafterInputs::Held,
+                    false => DrafterInputs::None,
+                };
+                let (layout, tables) =
+                    head.metal_inputs(max_m, groups(kv), stride(kv, max_m, cap)?, rows);
+                let onto = layout.onto_staging(tables, drafter, self.onto_plays());
+                layout.sets_bytes(tables, drafter) + onto_staging_bytes(onto)
+            }
+            Some(DraftState::Model { model: draft, .. }) => {
+                let draft = draft.as_ref();
+                let ladder = DraftModelLadder::of(draft, max_m)?;
+                let stride = stride(draft, ladder.max_m, block_cap)?;
+                let (layout, tables) =
+                    draft.metal_inputs(ladder.max_m, groups(draft), stride, ladder.decode_rows);
+                layout.sets_bytes(tables, DrafterInputs::None)
+            }
+            None => HeldBytes::default(),
+        };
+        Ok(u64::from(own + draft))
+    }
+
+    /// How a step plays its head's forwards onto its target's command buffer: an MTP head's
+    /// chained passes, a block drafter's rebuilds, commits and block draft; none without a head.
+    fn onto_plays(&self) -> scratchy_target_metal::interpreter::metal::OntoPlays {
+        use scratchy_target_metal::interpreter::metal::OntoPlays;
+        match (&self.mtp_drafter, &self.dflash2) {
+            (_, Some(d)) => OntoPlays::Block {
+                drafts: d.drafter.budget.drafts,
+                window: d.drafter.window,
+                whole_inputs: Dflash2::BLOCK_INPUTS.max(Dflash2::COMMIT_INPUTS),
+            },
+            (Some(mtp), None) => OntoPlays::Chained {
+                drafts: mtp.budget.drafts,
+                whole_inputs: ChainLayout::CHAIN_INPUTS.max(ChainLayout::ONE_INPUTS),
+            },
+            (None, None) => OntoPlays::None,
+        }
+    }
+
+    /// The most one deferred step stages for its command buffer: its sampler's inputs
+    /// (`SamplerArena::deferred_staging`), then its tokens still on the device and — a step behind
+    /// a speculative one in flight — its selections' tables and ops ([`BehindLayout`]) at its
+    /// head's most drafts `k`, a chain of `k` passes.
+    fn deferred_staging(&self) -> scratchy_target_metal::interpreter::metal::StagingBound {
+        use scratchy_target_metal::interpreter::metal::StagingBound;
+        let sampler =
+            (self.sampler_arena.as_ref()).map_or(StagingBound::default(), |a| a.deferred_staging());
+        // Then, a dispatch each, the tokens still on the device — one a sequence — and a step
+        // behind a speculative one's selections.
+        let seqs = self.max_num_seqs_resolved();
+        let one = scratchy_target_metal::select_rows::Words::from(1);
+        let tokens = (sampler.then(StagingBound::device(std::iter::repeat_n(one, seqs))))
+            .then(StagingBound::FLUSH);
+        let Some(mtp) = &self.mtp_drafter else {
+            return tokens;
+        };
+        let k = mtp.budget.drafts;
+        let behind = self.behind_layout(k, Some(k * (k + 1)));
+        tokens.then(StagingBound::select::<{ BehindLayout::DEVICE }>(
+            (behind.tables().chain(behind.uniforms()))
+                .map(scratchy_target_metal::select_rows::Words::from),
+        ))
+    }
+
+    /// The tables a step behind a speculative one of `k` drafts stages ([`BehindLayout`]), a chain
+    /// of `next` next-pass entries a kept count, or none.
+    fn behind_layout(&self, k: usize, next: Option<usize>) -> BehindLayout {
+        let BehindShape {
+            target_rope,
+            head_rope,
+            sliding,
+        } = self.behind_shape;
+        BehindLayout {
+            k,
+            target_rope,
+            head_rope,
+            sliding,
+            next,
+        }
+    }
+
+    /// What the loaded models fix of a step behind a speculative one ([`BehindShape`]).
+    fn read_behind_shape(&self) -> BehindShape {
+        let target = self.model.as_deref();
+        let sliding = (target
+            .and_then(|t| hybrid_kv_layout(t, self.config.block_size, METAL_KV_ELEM_BYTES)))
+        .map_or(0, |l| l.num_groups().saturating_sub(1));
+        BehindShape {
+            target_rope: RopeRead::of(target),
+            head_rope: RopeRead::of(self.draft_model()),
+            sliding,
+        }
     }
 
     /// What the target's pool holds for its MTP head (`ArenaShare::Hosts`): the head's arena and
@@ -1391,10 +1722,7 @@ impl MetalWorker {
     /// target's for a head reading its target's KV. `None` without a head. Handed to the target
     /// model (`MetalWeights::metal_host`) before its pool is built, at its first forward.
     fn metal_head_guest(&self) -> ExecutorResult<Option<GuestArena>> {
-        let (Some(head), Some(dev)) = (
-            self.draft_model.as_deref().filter(|_| self.draft_is_head()),
-            self.gpu_device.as_ref(),
-        ) else {
+        let (Some(head), Some(dev)) = (self.draft_head(), self.gpu_device.as_ref()) else {
             return Ok(None);
         };
         let kv = match self.head_reads_target_kv() || self.dflash2.is_some() {
@@ -1513,17 +1841,15 @@ impl MetalWorker {
             scratchy_target_metal::dflash2::DraftAcceptKernel::new(&gpu_device.device, kernels)
                 .map_err(|e| init(&format!("acceptance compile: {e:?}")))?
                 .ok_or_else(|| init("its bake has no acceptance kernel"))?;
-        let dflash = config.extra.get("dflash_config");
+        let copies =
+            scratchy_target_metal::dflash2::CycleCopyKernel::new(&gpu_device.device, kernels)
+                .map_err(|e| init(&format!("select_rows compile: {e:?}")))?;
         // The ONE read of the window (see `dflash2_window`): its tokens size the rings'
         // slots, its bytes the window a snapshot keeps beside the state.
         let window = dflash2_window(config).ok_or_else(|| {
             init("its config names no dflash_config.swa_window_size or hidden_size")
         })?;
         let window_bytes = window.bytes();
-        let taps = (dflash.and_then(|d| d.get("target_layer_ids")))
-            .and_then(|v| v.as_array())
-            .map(|ids| ids.len())
-            .ok_or_else(|| init("its config names no dflash_config.target_layer_ids"))?;
         let geometry = (config.num_hidden_layers())
             .zip(config.num_kv_heads())
             .zip(config.head_dim());
@@ -1553,6 +1879,16 @@ impl MetalWorker {
             window.window,
             (2 * layers * slots * slot_bytes + slots * window_bytes) >> 20
         );
+        // Every cycle's buffer, at the most lanes a cycle runs: one a sequence holding a ring slot.
+        let cycle_layout = scratchy_target_metal::dflash2::CycleLayout::of(
+            rings.max_lanes(),
+            budget.drafts as u64 + 1,
+        );
+        let cycle_buffer = residency.pin(scratchy_target_metal::mtl4_dispatch::shared_zeroed(
+            device,
+            cycle_layout.total as usize,
+        ));
+        residency.commit();
         let target_kernels =
             scratchy_target_metal::off_tape::OffTapeKernels::of(target.metal_off_tape())
                 .map_err(|e| init(&format!("its target's off-tape kernels: {e}")))?;
@@ -1569,12 +1905,13 @@ impl MetalWorker {
                 window: window.window as usize,
             },
             accept,
+            copies,
             sampling,
             rings,
             slots: RingSlots::new(slots as u32),
-            cycles: HashMap::new(),
-            captured_row_bytes: taps * target.hidden_size() as usize * elem_bytes,
-            cycle_buffer: None,
+            cycles: vec![None; slots],
+            cycle_buffer,
+            cycle_layout,
             cost,
             window,
             contexts: HashMap::new(),
@@ -1582,19 +1919,25 @@ impl MetalWorker {
         })
     }
 
-    fn draft_is_head(&self) -> bool {
-        (self.draft_model.as_ref()).is_some_and(|m| m.reads_target_hidden())
+    /// The draft's weights, whichever way it drafts ([`DraftState`]).
+    fn draft_model(&self) -> Option<&dyn scratchy_target_metal::MetalWeights> {
+        (self.draft.as_ref()).map(|d| d.model())
+    }
+
+    /// The draft's weights when it is a head of the target ([`DraftState::Head`]).
+    fn draft_head(&self) -> Option<&dyn scratchy_target_metal::MetalWeights> {
+        match &self.draft {
+            Some(DraftState::Head { model, .. }) => Some(model.as_ref()),
+            _ => None,
+        }
     }
 
     /// Where the draft's int8 KV stages ([`DraftScratch`]): a head whose KV geometry is its
     /// int8 target's stages through the target's scratch, as `build_int8_provision` places it.
     fn draft_scratch(&self) -> DraftScratch {
-        let lends = match (self.model.as_deref(), self.draft_model.as_deref()) {
-            (Some(target), Some(draft)) => {
-                self.draft_is_head()
-                    && int8_kv(target)
-                    && int8_kv(draft)
-                    && target.kv_row() == draft.kv_row()
+        let lends = match (self.model.as_deref(), self.draft_head()) {
+            (Some(target), Some(head)) => {
+                int8_kv(target) && int8_kv(head) && target.kv_row() == head.kv_row()
             }
             _ => false,
         };
@@ -1603,34 +1946,6 @@ impl MetalWorker {
         } else {
             DraftScratch::Own
         }
-    }
-
-    /// The device a draft forward runs on: the target's device and allocator, on the draft queue
-    /// when there is one (a draft model runs beside the target). A head runs after the target, on
-    /// its command buffer, so its pool runs in the target's arena, which the target's pool sized to
-    /// hold it ([`Self::metal_head_guest`]).
-    fn draft_device(
-        &self,
-    ) -> Result<GpuDevice, ::scratchy_serving_engine::spec_decode::BackendError> {
-        use ::scratchy_serving_engine::spec_decode::BackendError;
-        let main = (self.gpu_device.as_ref())
-            .ok_or_else(|| BackendError::Backend("gpu_device not initialized".into()))?;
-        // A draft model's arena is its own.
-        let host = match self.model.as_deref() {
-            Some(target) if self.draft_is_head() => Some(Box::new(hosted_by(target)?)),
-            _ => None,
-        };
-        Ok(GpuDevice {
-            device: main.device.clone(),
-            queue: (self.draft_queue.clone()).unwrap_or_else(|| main.queue.clone()),
-            allocator: main.allocator.clone(),
-            metal_bucket_max_m: main.metal_bucket_max_m,
-            kv_addressing: main.kv_addressing,
-            max_decode_rows: main.max_decode_rows,
-            host,
-            // Its argmax runs on the GPU, on the forward's own command buffer.
-            terminal_reads: TerminalReads::Gpu,
-        })
     }
 
     /// Run the vision tower for every MM-bearing request at its first
@@ -1995,33 +2310,20 @@ impl MetalWorker {
             let drafter = (budget, &*draft_model);
             self.dflash2 = Some(self.load_dflash2(drafter, draft_off_tape, &draft_hf_config)?);
         }
-        self.draft_model = Some(draft_model);
         // Spec-decode runs the chunked-addressing tape rung: the direct (BPC=0) path has an
         // unresolved interaction with the draft K-step chain on 3B-class+ models (out-of-vocab
-        // draft tokens). Every pool picks its rung by this device field.
-        if let Some(dev) = self.gpu_device.as_mut() {
-            dev.kv_addressing = scratchy_target_metal::tape::lowered::KvAddressing::Chunked;
-        }
-
-        // Phase 8 foundation: dedicated MTLCommandQueue for the draft
-        // chain. Two queues on the same device run concurrently on
-        // Apple Silicon; this enables lockstep prefill to overlap
-        // with target verify (separate KV pools → no contention). A
-        // multi-token-prediction head reads the target's output, so
-        // nothing of it can overlap the target: it runs on the main queue.
-        if self.draft_queue.is_none() && !self.draft_is_head() {
-            let device = self
-                .gpu_device
-                .as_ref()
-                .expect("gpu_device must be initialized before draft model loads");
-            self.draft_queue = Some(
-                device
-                    .device
-                    .newCommandQueue()
-                    .expect("newCommandQueue for draft_queue returned nil"),
-            );
-            info!("ScratchyWorker(metal): allocated dedicated draft MTLCommandQueue");
-        }
+        // draft tokens). Every pool picks its rung by this device field — the draft's too, built
+        // below from the target's.
+        let target_device = (self.gpu_device.as_mut()).ok_or_else(|| {
+            ExecutorError::WorkerInit("gpu_device not initialized before the draft".into())
+        })?;
+        target_device.kv_addressing = scratchy_target_metal::tape::lowered::KvAddressing::Chunked;
+        // Phase 8 foundation: a draft model of its own gets a dedicated MTLCommandQueue. Two
+        // queues on the same device run concurrently on Apple Silicon; this lets the lockstep
+        // prefill overlap the target's verify (separate KV pools → no contention). A
+        // multi-token-prediction head reads the target's output, so nothing of it can overlap the
+        // target: it runs on the main queue.
+        self.draft = Some(DraftState::new(draft_model, target_device)?);
         Ok(())
     }
 
@@ -2055,7 +2357,7 @@ impl MetalWorker {
                     // read back.
                     && match self.mtp_drafter {
                         Some(_) => sched.draft_req_ids.is_empty() || sched.primes_only,
-                        None => self.draft_model.is_none(),
+                        None => self.draft.is_none(),
                     }
                     && sched.num_scheduled_tokens.keys().all(|req_id| {
                         !self
@@ -2078,7 +2380,7 @@ impl MetalWorker {
     fn read_logprobs(
         &mut self,
         req_ids: &[RequestId],
-        sampled_token_ids: &[Vec<u32>],
+        sampled_token_ids: &::scratchy_serving_engine::executor::StepTokens,
     ) -> ExecutorResult<Option<Vec<Option<Vec<scratchy_core_common::LogprobsOutput>>>>> {
         use scratchy_core_common::{LogprobsOutput, TokenLogprob};
         let (Some(step), Some(buffer)) = (self.logprobs_step.take(), self.logprobs_buffer.as_ref())
@@ -2132,9 +2434,7 @@ impl MetalWorker {
         req_ids: &[RequestId],
         block_table_stride: usize,
     ) -> ExecutorResult<()> {
-        use ::scratchy_serving_engine::spec_decode::{
-            ForwardArgmaxRequest, KvPoolHandle, ModelHandle,
-        };
+        use ::scratchy_serving_engine::spec_decode::{ForwardArgmaxRequest, KvPoolHandle};
         use scratchy_target_metal::interpreter::metal::PROMPT_SCORING_ROWS;
         if rows.is_empty() {
             return Ok(());
@@ -2194,12 +2494,14 @@ impl MetalWorker {
                 step: &step,
                 rows: bytes,
             };
+            // A prompt-scoring tile runs no passes after it: nothing in its outcome.
+            let mut none = HeadOutcome::default();
             self.forward_argmax_then(
-                ModelHandle::TARGET,
+                Forward::Target(Some(then)),
                 KvPoolHandle::TARGET,
                 &req,
                 &[],
-                Some(then),
+                &mut none,
             )
             .map_err(|e| ExecutorError::WorkerExecution(format!("prompt logprobs: {e}")))?;
             self.read_prompt_logprobs(req_ids, &step)?;
@@ -2255,25 +2557,26 @@ impl MetalWorker {
     /// sampled to its requests' histories.
     fn resolve_oldest(&mut self) -> ExecutorResult<()> {
         let step = self.in_flight.pop_front().expect("a step in flight");
-        if let Some(spec) = &step.spec {
-            let (tokens, _) = (spec.read(&step.done, &step.argmax))
-                .map_err(|e| ExecutorError::WorkerExecution(format!("deferred forward: {e}")))?;
-            self.input_batch
-                .resolve_rows(spec.req_id, &tokens, spec.rows);
-            if let Some(alloc) = self.gdn_slot_allocator.as_mut() {
-                alloc.verified(spec.req_id, tokens.len() - 1, spec.rows - 1);
+        let failed = |e: &dyn std::fmt::Display| {
+            ExecutorError::WorkerExecution(format!("deferred forward: {e}"))
+        };
+        let armed = step.step();
+        match &armed.kind {
+            ReadKind::Spec(spec) => {
+                let (tokens, _) =
+                    (spec.read(&armed.done, &armed.argmax)).map_err(|e| failed(&e))?;
+                self.input_batch
+                    .resolve_rows(spec.req_id, tokens, spec.rows);
+                if let Some(alloc) = self.gdn_slot_allocator.as_mut() {
+                    alloc.verified(spec.req_id, tokens.len() - 1, spec.rows - 1);
+                }
             }
-            return Ok(());
-        }
-        let tokens = sampled(
-            &step.done,
-            step.lead.as_deref(),
-            &step.argmax,
-            step.rows.iter().map(|&(_, row)| row),
-        )
-        .map_err(|e| ExecutorError::WorkerExecution(format!("deferred forward: {e}")))?;
-        for (&(req_id, _), token) in step.rows.iter().zip(tokens) {
-            self.input_batch.resolve(req_id, token);
+            ReadKind::Plain { lead } => {
+                let words = (armed.sampled(lead.as_deref())).map_err(|e| failed(&e))?;
+                for &(req_id, row) in step.room().rows.iter() {
+                    self.input_batch.resolve(req_id, words[usize::from(row)]);
+                }
+            }
         }
         Ok(())
     }
@@ -2284,36 +2587,34 @@ impl MetalWorker {
         &mut self,
         passes: &::scratchy_serving_engine::spec_decode::HeadPasses,
         behind: bool,
-    ) -> ExecutorResult<Option<(ChainLayout, Arc<ChainBuffer>, bool)>> {
+    ) -> ExecutorResult<Option<(ChainLayout, ChainBuffer, bool)>> {
         let Some(drafting) = &passes.drafting else {
             return Ok(None);
         };
         let fail = |what: &str| ExecutorError::WorkerExecution(format!("MTP chain: {what}"));
-        let model = (self.draft_model.as_deref()).ok_or_else(|| fail("no head"))?;
         let device = (self.gpu_device.as_ref()).ok_or_else(|| fail("no device"))?;
-        let rope_bytes = model.metal_rope_rows(&[0]).map_or(0, |row| row.len());
         // A head's hidden rows, read and exported, are its target's width.
         let target = (self.model.as_deref()).ok_or_else(|| fail("no target"))?;
-        let layout = ChainLayout::of(Some(drafting), target.hidden_size() as usize, rope_bytes);
-        let buffer = free_chain_buffer(
+        let width = target.hidden_size() as usize;
+        let layout = ChainLayout::of(Some(drafting), width, self.behind_shape.head_rope);
+        let buffer = Sectioned::lay(
             &mut self.mtp_chain_buffers,
+            layout.sizes,
             &device.device,
             device.allocator.residency(),
-            layout.bytes,
         );
-        layout.write(&drafting.chain, &buffer.0, |positions| {
-            model.metal_rope_rows(positions)
-        });
+        layout.write(&drafting.chain, &buffer);
         Ok(Some((layout, buffer, behind)))
     }
 
     /// A step behind the speculative step before it (`spec_tail`), which is still in flight: the
     /// selections that pick, by how many of its `k` drafts that step keeps (`a`), what depends on
-    /// it. The step's one sequence is laid out as if every draft were kept — its first row's
-    /// token placeholders, the rest its drafts' — so for each `a` its rows sit `k - a` positions
-    /// earlier: their slots, used KV length and rope rows (or positions), its Gated-DeltaNet start
-    /// (the checkpoint after row `a`), and its head's pass 1 inputs and chain tables. Its first
-    /// token is that step's target token at row `a`, its drafts that step's.
+    /// it, into `out`, each table written once, in place. The step's one sequence is laid out as if
+    /// every draft were kept — its first row's token placeholders, the rest its drafts' — so for
+    /// each `a` its rows sit `k - a` positions earlier: their slots, used KV length and rope rows
+    /// (or positions), its Gated-DeltaNet start (the checkpoint after row `a`), and its head's
+    /// pass 1 inputs and chain tables. Its first token is that step's target token at row `a`,
+    /// its drafts that step's.
     fn behind_selections(
         &self,
         positions: &[u32],
@@ -2321,7 +2622,8 @@ impl MetalWorker {
         blocks: StepBlocks<'_>,
         passes: Option<&::scratchy_serving_engine::spec_decode::HeadPasses>,
         req_ids: &[RequestId],
-    ) -> ExecutorResult<Vec<scratchy_target_metal::select_rows::Selection>> {
+        out: &mut scratchy_target_metal::select_rows::Selections,
+    ) -> ExecutorResult<()> {
         let StepBlocks {
             full: block_ids,
             full_block_size: block_size,
@@ -2329,7 +2631,7 @@ impl MetalWorker {
             sliding_block_size,
         } = blocks;
         use scratchy_target_metal::interpreter::metal::DeviceInputInto as Into;
-        use scratchy_target_metal::select_rows::{SelectFrom, SelectInto, Selection};
+        use scratchy_target_metal::select_rows::{Pick, SelectInto};
         let fail = |what: &str| {
             ExecutorError::WorkerExecution(format!("a step behind a speculative one: {what}"))
         };
@@ -2339,206 +2641,201 @@ impl MetalWorker {
             [one] if *one == tail.req_id && used.len() == 1 => {}
             _ => return Err(fail("not the one request the step before it ran")),
         }
-        let (rows, first) = (positions.len(), 0usize);
-        let k = rows - 1;
-        let selector = || ((*tail.chain.0).clone(), tail.accepted_at);
-        // The selector is how many of its `k` drafts the step before kept: `0..=k`.
-        let kept_counts = k + 1;
-        let table =
-            |words: Vec<u32>, stride: usize, len: usize, to: SelectInto, at: usize| Selection {
-                source: SelectFrom::Table(words),
-                stride,
-                len,
-                selector: selector(),
-                variants: kept_counts,
-                to,
-                at,
-            };
-        // Per kept count `a`, in order, what `f` makes of the rows `k - a` positions earlier.
-        let variants = |f: &dyn Fn(u32) -> Vec<u32>| -> Vec<u32> {
-            (0..=k).flat_map(|a| f((k - a) as u32)).collect()
-        };
-        let slot = |p: u32| -> u32 {
-            let (p, bs) = (p as usize, block_size);
-            (block_ids[0].get(p / bs)).map_or(u32::MAX, |&b| (b * bs + p % bs) as u32)
-        };
-        let slots = variants(&|d| positions.iter().map(|&p| slot(p - d)).collect());
-        // Each sliding KV group's slots (gemma4 SWA), in its own blocks at the sliding block size.
-        let sliding_slots: Vec<Vec<u32>> = (sliding.iter())
-            .map(|group| {
-                let bs = sliding_block_size;
-                let slot = |p: u32| -> u32 {
-                    let p = p as usize;
-                    (group[0].get(p / bs)).map_or(u32::MAX, |&b| (b * bs + p % bs) as u32)
-                };
-                variants(&|d| positions.iter().map(|&p| slot(p - d)).collect())
-            })
-            .collect();
-        let useds = variants(&|d| vec![used[0] - d]);
-        let shifted = variants(&|d| positions.iter().map(|&p| p - d).collect());
-        // Rope rows over the window `k` positions before the first row's through its last: kept
-        // count `a` reads `k + 1` rows from row `a`.
-        let window: Vec<u32> = (0..=2 * k as u32)
-            .map(|j| positions[first] - k as u32 + j)
-            .collect();
-        let words = |bytes: &[u8]| -> Vec<u32> {
-            (bytes.as_chunks::<4>().0.iter())
-                .map(|w| u32::from_ne_bytes(*w))
-                .collect()
-        };
-        let rope = |rows: Option<Vec<u8>>| {
-            rows.map(|bytes| {
-                let words = words(&bytes);
-                let row = words.len() / window.len();
-                (words, row)
-            })
-        };
-        let model = (self.model.as_deref()).ok_or_else(|| fail("no target"))?;
-        let mut out = vec![
-            Selection {
-                source: SelectFrom::Device((*tail.argmax.out).clone(), tail.first * 4),
-                stride: 1,
-                len: 1,
-                selector: selector(),
-                variants: kept_counts,
-                to: SelectInto::Input(Into::InputIds),
-                at: first * 4,
-            },
-            Selection {
-                source: SelectFrom::Device((*tail.chain.0).clone(), tail.drafts_at),
-                stride: 0,
-                len: k,
-                selector: selector(),
-                variants: kept_counts,
-                to: SelectInto::Input(Into::InputIds),
-                at: (first + 1) * 4,
-            },
-            table(
-                slots.clone(),
-                rows,
-                rows,
-                SelectInto::Input(Into::SlotMapping),
-                first * 4,
-            ),
-            table(useds.clone(), 1, 1, SelectInto::Input(Into::SeqUsedK), 0),
-        ];
-        for (n, slots) in sliding_slots.into_iter().enumerate() {
-            let n = u8::try_from(n).map_err(|_| fail("more sliding KV groups than fit a u8"))?;
-            let into = SelectInto::Input(Into::SlidingSlotMapping(n));
-            out.push(table(slots, rows, rows, into, first * 4));
-        }
-        out.push(match rope(model.metal_rope_rows(&window)) {
-            Some((words, row)) => table(
-                words,
-                row,
-                rows * row,
-                SelectInto::Input(Into::RopeRows),
-                first * row * 4,
-            ),
-            None => table(
-                shifted.clone(),
-                rows,
-                rows,
-                SelectInto::Input(Into::Positions),
-                first * 4,
-            ),
-        });
-        if let Some((_, codes)) = &self.gdn_pending {
-            // The step starts from the checkpoint after row `a` of the step before it.
-            let code = codes[0] & !0xff;
-            let starts = variants(&|d| vec![code | (2 + k as u32 - d)]);
-            out.push(table(starts, 1, 1, SelectInto::Input(Into::GdnSteps), 0));
-        }
-        let (Some((layout, buffer, _)), Some(chain)) = (
+        let first = 0usize;
+        let k = positions.len() - 1;
+        let chain = match (
             &self.pending_chain,
-            passes.and_then(|p| p.drafting.as_ref()).map(|d| &d.chain),
-        ) else {
-            return Ok(out);
+            passes.and_then(|p| p.drafting.as_ref()),
+        ) {
+            (Some((layout, buffer, _)), Some(drafting)) => Some((layout, buffer, &drafting.chain)),
+            _ => None,
         };
-        let head = (self.draft_model.as_deref()).ok_or_else(|| fail("no head"))?;
-        let to = || SelectInto::Buffer((*buffer.0).clone());
-        let at = |section: usize| layout.at[section];
-        out.push(Selection {
-            source: SelectFrom::Device((*tail.chain.0).clone(), tail.drafts_at),
-            stride: 0,
-            len: k,
-            selector: selector(),
-            variants: kept_counts,
-            to: to(),
-            at: at(ChainLayout::DRAFTED) + first * 4,
-        });
+        // Its tables' lengths: a chain's next-pass entries are its passes' `[position, slot, used]`.
+        let entries = |c: &::scratchy_serving_engine::spec_decode::Chain| {
+            c.next.iter().map(Vec::len).sum::<usize>() / 3
+        };
+        let behind = self.behind_layout(k, chain.map(|(_, _, c)| entries(c)));
+        let rows = behind.rows();
+        // The selector is how many of its `k` drafts the step before kept: `0..=k`.
+        let selector = chain_span::<{ ChainLayout::ACCEPTED }>(&tail.chain);
+        let kept_counts = behind.variants();
+        let pick = |stride: usize, len: usize, to: SelectInto, at: usize| Pick {
+            stride: stride.into(),
+            len: len.into(),
+            selector: selector.clone(),
+            variants: kept_counts.into(),
+            to,
+            at: at.into(),
+        };
+        let slot_in = |group: &[usize], bs: usize, p: u32| -> u32 {
+            let p = p as usize;
+            (group.get(p / bs)).map_or(u32::MAX, |&b| (b * bs + p % bs) as u32)
+        };
+        let slot = |p: u32| slot_in(&block_ids[0], block_size, p);
+        let slots = |d: u32, w: &mut [u32]| {
+            for (w, &p) in w.iter_mut().zip(positions) {
+                *w = slot(p - d);
+            }
+        };
+        let useds = |d: u32, w: &mut [u32]| w[0] = used[0] - d;
+        let shifted = |lift: u32| {
+            move |d: u32, w: &mut [u32]| {
+                for (w, &p) in w.iter_mut().zip(positions) {
+                    *w = p - d + lift;
+                }
+            }
+        };
+        // Rope rows over the window `k` positions before the first row's through its last, each
+        // `lift` past: kept count `a` reads `k + 1` rows from row `a`.
+        let window_from = |lift: u32| positions[first] - k as u32 + lift;
+        let input = SelectInto::Input;
+        // Its target's token at its first row, the first it sampled.
+        out.device(
+            DeviceSpan::token(&tail.argmax, SampledIx::FIRST),
+            pick(1, 1, input(Into::InputIds), first * 4),
+        );
+        let drafts = || chain_span::<{ ChainLayout::DRAFTS }>(&tail.chain);
+        out.device(drafts(), pick(0, k, input(Into::InputIds), (first + 1) * 4));
+        out.table(
+            kept_variants(k, rows, &slots),
+            pick(rows, rows, input(Into::SlotMapping), first * 4),
+        );
+        out.table(
+            kept_variants(k, 1, &useds),
+            pick(1, 1, input(Into::SeqUsedK), 0),
+        );
+        // Each sliding KV group's slots (gemma4 SWA), in its own blocks at the sliding block size.
+        for (n, group) in sliding.iter().enumerate() {
+            let n = u8::try_from(n).map_err(|_| fail("more sliding KV groups than fit a u8"))?;
+            let slots = |d: u32, w: &mut [u32]| {
+                for (w, &p) in w.iter_mut().zip(positions) {
+                    *w = slot_in(&group[0], sliding_block_size, p - d);
+                }
+            };
+            out.table(
+                kept_variants(k, rows, &slots),
+                pick(rows, rows, input(Into::SlidingSlotMapping(n)), first * 4),
+            );
+        }
+        let (stride, len) = behind.rope(behind.target_rope);
+        match behind.target_rope {
+            RopeRead::AtPositions => out.table(
+                kept_variants(k, rows, &shifted(0)),
+                pick(stride, len, input(Into::Positions), first * 4),
+            ),
+            RopeRead::Rows(table) => out.table(
+                rope_window(table, window_from(0), stride),
+                pick(stride, len, input(Into::RopeRows), first * stride * 4),
+            ),
+        }
+        if let Some(records) = self.gdn_records.pending() {
+            // The step starts from the checkpoint after row `a` of the step before it.
+            let code = records.codes()[0] & !0xff;
+            let starts = |d: u32, w: &mut [u32]| w[0] = code | (2 + k as u32 - d);
+            out.table(
+                kept_variants(k, 1, &starts),
+                pick(1, 1, input(Into::GdnSteps), 0),
+            );
+        }
+        let Some((_, buffer, chain)) = chain else {
+            return Ok(());
+        };
+        let to = SelectInto::Span;
+        let drafted = pick(
+            0,
+            k,
+            to(chain_span::<{ ChainLayout::DRAFTED }>(buffer)),
+            first * 4,
+        );
+        out.device(drafts(), drafted);
         // A head reading its target's KV writes none, its query one past the row it reads.
         let target_kv = self.head_reads_target_kv();
-        let (slots, shifted) = match target_kv {
-            true => (
-                vec![u32::MAX; slots.len()],
-                shifted.iter().map(|p| p + 1).collect(),
+        let lift = u32::from(target_kv);
+        let head_slots = |d: u32, w: &mut [u32]| match target_kv {
+            true => w.fill(u32::MAX),
+            false => slots(d, w),
+        };
+        out.table(
+            kept_variants(k, rows, &head_slots),
+            pick(
+                rows,
+                rows,
+                to(chain_span::<{ ChainLayout::ONE_SLOTS }>(buffer)),
+                0,
             ),
-            false => (slots, shifted),
-        };
-        let head_window: Vec<u32> = window.iter().map(|p| p + u32::from(target_kv)).collect();
-        out.push(table(slots, rows, rows, to(), at(ChainLayout::ONE_SLOTS)));
-        out.push(table(useds, 1, 1, to(), at(ChainLayout::ONE_USED)));
-        out.push(match rope(head.metal_rope_rows(&head_window)) {
-            Some((words, row)) => table(words, row, rows * row, to(), at(ChainLayout::ONE_ROPE)),
-            None => table(shifted, rows, rows, to(), at(ChainLayout::ONE_POSITIONS)),
-        });
-        let next_slot = |p: u32| if target_kv { u32::MAX } else { slot(p) };
-        // The chain's next-pass tables: each pass's `[position, slot, used]` per kept count of this
-        // step, the step `k - a` positions earlier (the last pass's zeros stay).
-        let next = |d: u32| -> Vec<Vec<u32>> {
-            (chain.next.iter())
-                .map(|pass| {
-                    (pass.as_chunks::<3>().0.iter())
-                        .flat_map(|&e| match e {
-                            [0, 0, 0] => [0; 3],
-                            [p, _, u] => [p - d, next_slot(p - d), u - d],
-                        })
-                        .collect()
-                })
-                .collect()
-        };
-        let next_len = chain.next.iter().map(Vec::len).sum();
-        out.push(table(
-            variants(&|d| next(d).concat()),
-            next_len,
-            next_len,
-            to(),
-            at(ChainLayout::NEXT),
-        ));
-        if layout.rope_bytes > 0 {
-            let rope_rows = |d: u32| -> Vec<u32> {
-                (next(d).iter())
-                    .flat_map(|pass| {
-                        let positions: Vec<u32> =
-                            pass.as_chunks::<3>().0.iter().map(|e| e[0]).collect();
-                        words(&head.metal_rope_rows(&positions).unwrap_or_default())
-                    })
-                    .collect()
-            };
-            let len = rope_rows(0).len();
-            out.push(table(
-                variants(&rope_rows),
-                len,
-                len,
-                to(),
-                at(ChainLayout::ROPE),
-            ));
+        );
+        out.table(
+            kept_variants(k, 1, &useds),
+            pick(1, 1, to(chain_span::<{ ChainLayout::ONE_USED }>(buffer)), 0),
+        );
+        let (stride, len) = behind.rope(behind.head_rope);
+        match behind.head_rope {
+            RopeRead::AtPositions => out.table(
+                kept_variants(k, rows, &shifted(lift)),
+                pick(
+                    stride,
+                    len,
+                    to(chain_span::<{ ChainLayout::ONE_POSITIONS }>(buffer)),
+                    0,
+                ),
+            ),
+            RopeRead::Rows(table) => out.table(
+                rope_window(table, window_from(lift), stride),
+                pick(
+                    stride,
+                    len,
+                    to(chain_span::<{ ChainLayout::ONE_ROPE }>(buffer)),
+                    0,
+                ),
+            ),
         }
-        Ok(out)
+        let next_slot = |p: u32| if target_kv { u32::MAX } else { slot(p) };
+        // The chain's next-pass entries per kept count of this step, the step `k - a` positions
+        // earlier: each pass's `[position, slot, used]` (the last pass's zeros stay).
+        let entry = |d: u32, e: [u32; 3]| match e {
+            [0, 0, 0] => [0; 3],
+            [p, _, u] => [p - d, next_slot(p - d), u - d],
+        };
+        let entries =
+            || (chain.next.iter()).flat_map(|pass| pass.as_chunks::<3>().0.iter().copied());
+        let next = |d: u32, w: &mut [u32]| {
+            for (w, e) in w.as_chunks_mut::<3>().0.iter_mut().zip(entries()) {
+                *w = entry(d, e);
+            }
+        };
+        let len = behind.next_words();
+        out.table(
+            kept_variants(k, len, &next),
+            pick(len, len, to(chain_span::<{ ChainLayout::NEXT }>(buffer)), 0),
+        );
+        if let RopeRead::Rows(table) = behind.head_rope {
+            let row = behind.head_rope.row_words();
+            let rope = |d: u32, w: &mut [u32]| {
+                for (w, e) in w.chunks_exact_mut(row).zip(entries()) {
+                    rope_row(table, entry(d, e)[0], words_as_bytes_mut(w));
+                }
+            };
+            let len = behind.next_rope_words();
+            out.table(
+                kept_variants(k, len, &rope),
+                pick(len, len, to(chain_span::<{ ChainLayout::ROPE }>(buffer)), 0),
+            );
+        }
+        Ok(())
     }
 
     /// A step behind a speculative one in flight: each sampled row's uniform, picked on the device
-    /// by how many of its `k` drafts that step keeps (`a`). An unseeded row's seed follows its
-    /// position — the request's tokens before it — which counts that step's as if it kept every
-    /// draft, `k - a` more than it does. (A seeded request's draws are its own stream's, in step
-    /// order: nothing to pick.)
+    /// by how many of its `k` drafts that step keeps (`a`), into `out`. An unseeded row's seed
+    /// follows its position — the request's tokens before it — which counts that step's as if it
+    /// kept every draft, `k - a` more than it does. (A seeded request's draws are its own stream's,
+    /// in step order: nothing to pick.)
     fn behind_uniforms(
         &self,
         jobs: &[(usize, u32)],
         req_ids: &[RequestId],
-    ) -> ExecutorResult<Vec<scratchy_target_metal::select_rows::Selection>> {
-        use scratchy_target_metal::select_rows::{SelectFrom, SelectInto, Selection};
+        out: &mut scratchy_target_metal::select_rows::Selections,
+    ) -> ExecutorResult<()> {
+        use scratchy_target_metal::select_rows::{Pick, SelectInto};
         let fail = |what: &str| {
             ExecutorError::WorkerExecution(format!(
                 "a sampled step behind a speculative one: {what}"
@@ -2546,7 +2843,7 @@ impl MetalWorker {
         };
         let tail = (self.spec_tail.as_ref()).ok_or_else(|| fail("no step before it"))?;
         let arena = (self.sampler_arena.as_ref()).ok_or_else(|| fail("no sampler"))?;
-        let mut out = Vec::new();
+        let selector = chain_span::<{ ChainLayout::ACCEPTED }>(&tail.chain);
         for (n, &(i, _)) in jobs.iter().enumerate() {
             let req_id = req_ids[i];
             if self.seeded_rngs.contains_key(&req_id) {
@@ -2556,26 +2853,26 @@ impl MetalWorker {
             let k = (self.input_batch.num_in_flight(req_id).checked_sub(1))
                 .ok_or_else(|| fail("nothing of it in flight"))?;
             let laid = self.input_batch.num_generated(req_id) + ahead;
-            let table: Vec<u32> = (0..=k)
-                .map(|a| {
+            let uniform = arena.uniform_slot(n);
+            let uniforms = |words: &mut [u32]| {
+                for (a, w) in words.iter_mut().enumerate() {
                     let position = (laid - (k - a)) as u32;
                     let seed = scratchy_core_common::fnv_seed(req_id, position);
-                    scratchy_core_common::seed_to_uniform(seed).to_bits()
-                })
-                .collect();
-            let (buffer, at) = arena.uniform_slot(n);
-            out.push(Selection {
-                source: SelectFrom::Table(table),
-                stride: 1,
-                len: 1,
-                selector: ((*tail.chain.0).clone(), tail.accepted_at),
+                    *w = scratchy_core_common::seed_to_uniform(seed).to_bits();
+                }
+            };
+            let pick = Pick {
+                stride: 1.into(),
+                len: 1.into(),
+                selector: selector.clone(),
                 // One uniform per kept count `0..=k`.
-                variants: k + 1,
-                to: SelectInto::Buffer(buffer),
-                at,
-            });
+                variants: (k + 1).into(),
+                to: SelectInto::Span(uniform),
+                at: 0.into(),
+            };
+            out.table(uniforms, pick);
         }
-        Ok(out)
+        Ok(())
     }
 
     /// A speculative step the engine pipelined, committed without waiting: its one request's rows
@@ -2602,13 +2899,15 @@ impl MetalWorker {
 
     fn commit_speculative(
         &mut self,
-        done: InFlight,
-        argmax: Arc<ArgmaxSlot>,
+        // The step's command buffer and the argmax it writes, as `committed` holds them.
+        (done, argmax): (InFlight, Arc<ArgmaxSlot>),
         // Its chain, and whether the step is behind the speculative one before it (`spec_tail`).
-        (layout, chain, behind): (ChainLayout, Arc<ChainBuffer>, bool),
+        (layout, chain, behind): (ChainLayout, ChainBuffer, bool),
         req_ids: &[RequestId],
         q_lens: &[usize],
-    ) -> ExecutorResult<ModelRunnerOutput> {
+        readbacks: &mut ::scratchy_serving_engine::executor::Readbacks<StepRead>,
+        out: &mut ModelRunnerOutput,
+    ) -> ExecutorResult<()> {
         let (&[req_id], [rows]) = (req_ids, q_lens) else {
             return Err(ExecutorError::WorkerExecution(format!(
                 "a pipelined speculative step of {} requests",
@@ -2623,44 +2922,30 @@ impl MetalWorker {
             rows: *rows,
             k: layout.k,
             chain,
-            accepted_at: layout.at[ChainLayout::ACCEPTED],
-            drafts_at: layout.at[ChainLayout::DRAFTS],
             lead,
         };
         self.input_batch.commit_in_flight_rows(req_id, *rows, *rows);
         self.spec_tail = Some(SpecTail {
             req_id,
-            first: spec.first,
             argmax: Arc::clone(&argmax),
-            chain: Arc::clone(&spec.chain),
-            accepted_at: spec.accepted_at,
-            drafts_at: spec.drafts_at,
+            chain: spec.chain.clone(),
             done: Arc::clone(&done),
         });
-        let resolver: ::scratchy_serving_engine::executor::SpecResolver = {
-            let (done, argmax, spec) = (Arc::clone(&done), Arc::clone(&argmax), spec.clone());
-            Box::new(move || {
-                let (tokens, drafts) = spec.read(&done, &argmax).map_err(|e| e.to_string())?;
-                let drafts = std::collections::HashMap::from([(spec.req_id, drafts)]);
-                Ok((vec![tokens], drafts))
-            })
-        };
-        self.in_flight.push_back(InFlightStep {
-            done,
-            argmax,
-            rows: Vec::new(),
-            spec: Some(spec),
-            // Its lead, if any, is the speculative read's (`SpecFlight::lead`).
-            lead: None,
+        let read = readbacks.open(|read| {
+            read.rows.clear();
+            ArmedRead {
+                done,
+                argmax,
+                kind: ReadKind::Spec(spec),
+            }
         });
-        Ok(ModelRunnerOutput::deferred_speculative(
-            vec![req_id],
-            resolver,
-        ))
+        self.in_flight.push_back(read.clone());
+        out.rearm_readback([req_id], read);
+        Ok(())
     }
 
     /// This step's GDN state records (`GdnSeqSlots::words`, flattened) and step codes, in batch
-    /// order ([`GdnSlotAllocator::step`]): each sequence's live slot, the snapshot a prefix-cache
+    /// order, into `gdn_records` ([`GdnSlotAllocator::step_into`]): each sequence's live slot, the snapshot a prefix-cache
     /// hit's scan starts from, and the snapshots its scan stores as it passes their rows — checked
     /// against its chunk and the slots' keys, and mapped before the forward reads them. A row in
     /// a refused step does no snapshot work: its output is dropped.
@@ -2668,7 +2953,7 @@ impl MetalWorker {
         &mut self,
         scheduler_output: &SchedulerOutput,
         prepared: &scratchy_serving_worker::input_batch::PreparedInputs,
-    ) -> ExecutorResult<(Vec<i32>, Vec<u32>)> {
+    ) -> ExecutorResult<()> {
         let ops = &scheduler_output.recurrent_state;
         let attn = &prepared.attn_meta;
         let snapshots_from = self.gdn_snapshots_from;
@@ -2681,11 +2966,12 @@ impl MetalWorker {
                 op.req_id, op.slot
             ))),
         };
-        let mut rows = Vec::with_capacity(attn.num_reqs);
-        let mut saved: Vec<(usize, u64)> = Vec::new();
+        let (rows, saved) = (&mut self.gdn_rows, &mut self.gdn_saved);
+        rows.clear();
+        saved.clear();
         for (i, (&req_id, input)) in attn.req_ids.iter().zip(&prepared.req_inputs).enumerate() {
             let (before, q_len) = (attn.tokens_before[i] as u32, attn.q_lens[i] as u32);
-            let drafts = input.spec_token_ids.len();
+            let drafts = prepared.drafts(input).len();
             let mut row = GdnRow {
                 refused: self.input_batch.refused(req_id),
                 ..GdnRow::new(req_id, drafts, before)
@@ -2734,12 +3020,15 @@ impl MetalWorker {
             rows.push(row);
         }
         let alloc = (self.gdn_slot_allocator.as_mut()).expect("a recurrent model's allocator");
-        let (entries, codes) =
-            (alloc.step(rows)).map_err(|e| ExecutorError::WorkerExecution(e.to_string()))?;
-        for (s, key) in saved {
+        let rows = self.gdn_rows.iter().copied();
+        (self
+            .gdn_records
+            .refill(|records| alloc.step_into(rows, records)))
+        .map_err(|e| ExecutorError::WorkerExecution(e.to_string()))?;
+        for &(s, key) in self.gdn_saved.iter() {
             self.gdn_snapshot_keys[s] = Some(key);
         }
-        Ok((entries.iter().flat_map(|e| e.words()).collect(), codes))
+        Ok(())
     }
 
     /// ⭐ MOVE SNAPSHOTS OUT OF THEIR SLOTS TO THE DISK TIER (`SnapshotDiskOps::spills`), `(slot,
@@ -2821,7 +3110,9 @@ impl MetalWorker {
         }
         Ok(Fills {
             moves,
-            ahead: self.in_flight.iter().map(|s| Arc::clone(&s.done)).collect(),
+            ahead: (self.in_flight.iter())
+                .map(|s| Arc::clone(&s.step().done))
+                .collect(),
         })
     }
 
@@ -2829,22 +3120,22 @@ impl MetalWorker {
     /// committed and before its output goes back, so the device runs that forward meanwhile: the
     /// request a fill restores runs in a later step, and the step's forward reads no slot a fill
     /// rewrites. A fill rewrites its slot only once the steps that were in flight as the step began
-    /// are done, since one of them may still read it. Returns `output` with the slots that could
-    /// not be read back.
+    /// are done, since one of them may still read it. Writes the slots that could not be read back
+    /// into `output`.
     ///
     /// ⛔ A FILL THAT FAILS FAILS NO STEP. Its slot is left keyed to nothing, and goes back to the
     /// engine (`ModelRunnerOutput::failed_fills`), which forgets it: the request waiting for it
     /// resumes cold.
-    fn finish_fills(&mut self, fills: Fills, mut output: ModelRunnerOutput) -> ModelRunnerOutput {
+    fn finish_fills(&mut self, fills: Fills, output: &mut ModelRunnerOutput) {
         let Fills { moves, ahead } = fills;
-        let mut failed = Vec::new();
+        let failed = &mut output.failed_fills;
         let (Some(disk), Some(stores), Some(gpu)) = (
             self.gdn_snapshot_disk.as_mut(),
             self.gdn_state_stores.as_ref(),
             self.gpu_device.as_ref(),
         ) else {
-            output.failed_fills = moves.iter().map(|f| f.slot).collect();
-            return output;
+            failed.extend(moves.iter().map(|f| f.slot));
+            return;
         };
         let (t, count) = (std::time::Instant::now(), moves.len());
         let mut ahead = Some(&ahead).filter(|a| !a.is_empty());
@@ -2906,8 +3197,6 @@ impl MetalWorker {
                 (total.saturating_sub(reading + waited)).as_secs_f64() * 1e3,
             );
         }
-        output.failed_fills = failed;
-        output
     }
 
     /// Allocate the draft model's KV pool. Mirrors `initialize_cache`'s
@@ -3077,11 +3366,12 @@ impl MetalWorker {
         if !self.draft_keeps_kv() {
             return Ok(());
         }
-        let model = self.draft_model.as_ref().ok_or_else(|| {
+        let draft = self.draft.as_ref().ok_or_else(|| {
             ExecutorError::WorkerInit(
-                "initialize_draft_cache_metal called before draft_model load".into(),
+                "initialize_draft_cache_metal called before the draft load".into(),
             )
         })?;
+        let model = draft.model();
         // The lockstep proposer needs a
         // 1:1 mirror — every target block has a sibling draft block at the
         // same index. `determine_available_memory` already carved off
@@ -3091,12 +3381,20 @@ impl MetalWorker {
         let draft_blocks = num_gpu_blocks;
         // The draft pool's block-table width: the draft model's KV cap rung for the target's
         // max_model_len, capped at the draft block count.
-        let draft_dev = self
+        let target_dev = self
             .gpu_device
             .as_ref()
             .ok_or_else(|| ExecutorError::WorkerInit("gpu_device not initialized".into()))?;
-        let (draft_block_cap, _) =
-            self.metal_rung(model.as_ref(), self.kv_block_cap(draft_blocks), draft_dev)?;
+        // Picked on the device its pool runs on, at its cap: a head's, its target's; a draft
+        // model's, its own ([`DraftState`]).
+        let draft_dev = match draft {
+            DraftState::Head { .. } => target_dev,
+            DraftState::Model { device, .. } => &**device,
+        };
+        let max_m = draft_dev.metal_bucket_max_m;
+        let draft_rung =
+            Self::metal_pick(model, draft_dev, max_m, self.kv_block_cap(draft_blocks))?;
+        let draft_block_cap = draft_rung.cap.get() as usize;
 
         let cache_dtype = match model.metal_dtype() {
             scratchy_target_metal::interpreter::metal::MetalDtype::Bf16 => GpuDType::BF16,
@@ -3111,13 +3409,13 @@ impl MetalWorker {
         let num_layers_draft = model.num_hidden_layers() as usize;
         // One tensor per layer that holds KV ([`kv_pool_tensors`]; the draft
         // pool has no group sharing).
-        let (num_tensors_draft, layer_to_tensor_draft) = kv_pool_tensors(model.as_ref(), None);
+        let (num_tensors_draft, layer_to_tensor_draft) = kv_pool_tensors(model, None);
         let num_chunks_total_draft = draft_blocks.div_ceil(blocks_per_chunk);
-        let block_draft = store_block(model.as_ref(), self.config.block_size.get());
+        let block_draft = store_block(model, self.config.block_size.get());
 
         // A int8 draft's dense rows are never read (its KV binds the int8 scratch), so
         // its pool is a one-chunk seed, as the target's (`initialize_cache`).
-        let draft_chunks = if int8_kv(model.as_ref()) {
+        let draft_chunks = if int8_kv(model) {
             1
         } else {
             num_chunks_total_draft
@@ -3196,32 +3494,6 @@ impl MetalWorker {
         Ok(())
     }
 
-    /// Allocate a `StorageModeShared` u32 buffer and memcpy `data` into it.
-    /// Shared between the verify path (via the `SpecDecodeBackend` trait
-    /// impl) and the K-step draft chain inlined in `execute_model`.
-    fn alloc_shared_u32_buf(
-        device: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTLDevice>,
-        data: &[u32],
-    ) -> ::objc2::rc::Retained<::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTLBuffer>> {
-        let bytes = (data.len().max(1)) * 4;
-        let buf = device
-            .newBufferWithLength_options(
-                bytes,
-                ::objc2_metal::MTLResourceOptions::StorageModeShared,
-            )
-            .expect("newBufferWithLength_options returned nil");
-        if !data.is_empty() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    buf.contents().as_ptr() as *mut u32,
-                    data.len(),
-                );
-            }
-        }
-        buf
-    }
-
     /// Run the on-GPU token sampler for a set of non-greedy decode rows and
     /// return one sampled token per job (in job order).
     ///
@@ -3256,21 +3528,39 @@ impl MetalWorker {
             .as_ref()
             .ok_or_else(|| ExecutorError::WorkerExecution("gpu sampler: arena not built".into()))?;
 
-        // Assemble this step's sampler inputs (metal's `GpuSampleParams` layout)
-        // and hand them to the metal sampler. The per-request seed inside comes
-        // from the shared `scratchy_core_common::fnv_seed`;
-        // the format-assembly + all MTL4 detail live in `scratchy_target_metal`.
-        let params = scratchy_target_metal::sampling::gather_gpu_sample_params(
-            jobs,
-            req_ids,
-            &self.sampling_params_map,
-            &mut self.seeded_rngs,
-            |id| self.input_batch.history(id),
-            |id| self.input_batch.num_generated(id),
-            vocab,
-        );
-        let record = self.deferral.as_mut().map(|(d, _)| &mut d.host_writes);
-        Ok(arena.prepare_step(&params, jobs.len() as u32, record))
+        // Assemble this step's sampler inputs (metal's layout) and hand them to the metal
+        // sampler. The per-request seed inside comes from the shared
+        // `scratchy_core_common::fnv_seed`; the format-assembly + all MTL4 detail live in
+        // `scratchy_target_metal`. A step the host does not wait for reads no history
+        // (`Self::deferrable`): its rows' policy alone, written on the device.
+        let (input_batch, njobs) = (&self.input_batch, jobs.len() as u32);
+        let generated = |id| input_batch.num_generated(id);
+        match self.deferral.as_deref_mut() {
+            Some((deferral, _)) => {
+                let rows = scratchy_target_metal::sampling::gather_row_policy(
+                    jobs,
+                    req_ids,
+                    &self.sampling_params_map,
+                    &mut self.seeded_rngs,
+                    generated,
+                );
+                let (pending, params) = arena.defer_step(rows);
+                deferral.params = Some(params);
+                Ok(pending)
+            }
+            None => {
+                let params = scratchy_target_metal::sampling::gather_gpu_sample_params(
+                    jobs,
+                    req_ids,
+                    &self.sampling_params_map,
+                    &mut self.seeded_rngs,
+                    |id| input_batch.history(id),
+                    generated,
+                    vocab,
+                );
+                Ok(arena.prepare_step(params, njobs))
+            }
+        }
     }
 }
 
@@ -3280,26 +3570,29 @@ impl MetalWorker {
 /// target verify) can call it too without `&self` access. Caller
 /// supplies the model + KV cache + GpuDevice + kernel refs.
 ///
-/// Allocates K argmax_dual_write argument tables + per-iter argmax
-/// output buffers + one stable chain_advance arg table + a packed
-/// 16-byte consts buffer, then drives K forwards on one MTL4 CB via
+/// Writes the K steps' argmax and the chain's constants into its device's
+/// scratch ([`ChainScratch`](scratchy_target_metal::chain_advance::ChainScratch)),
+/// then drives K forwards on one MTL4 CB via
 /// `model.metal_chain_with_encoder`. After CB completion, host-reads
-/// the K argmax buffers and returns iter-major `[k][num_reqs]`
+/// the K steps' argmax and returns iter-major `[k][num_reqs]`
 /// argmax IDs.
 fn metal_chain_dispatch(
-    model_ref: &dyn scratchy_target_metal::MetalWeights,
+    model_ref: &dyn scratchy_target_metal::RingForwards,
     kv_cache_ref: &KvCachePool,
     device_mut: &mut GpuDevice,
-    argmax_kernels: &scratchy_target_metal::argmax::ArgmaxKernels,
-    chain_kernel: &scratchy_target_metal::chain_advance::ChainAdvanceKernel,
+    (argmax_kernels, chain_kernel): (
+        &mut scratchy_target_metal::argmax::ArgmaxKernels,
+        &mut scratchy_target_metal::chain_advance::ChainAdvanceKernel,
+    ),
     req: &::scratchy_serving_engine::spec_decode::ForwardArgmaxRequest<'_>,
     k: usize,
+    sampled: &mut ::scratchy_serving_engine::spec_decode::SampledRows,
 ) -> Result<Vec<Vec<u32>>, String> {
-    use ::objc2_metal::{MTL4ArgumentTable, MTLBuffer};
+    use ::objc2_metal::MTLBuffer;
 
-    if k == 0 {
+    let Some(steps) = std::num::NonZeroUsize::new(k) else {
         return Ok(Vec::new());
-    }
+    };
     let num_reqs = req.cu_seqlens_q.len().saturating_sub(1);
     if num_reqs == 0 || num_reqs != req.num_tokens {
         return Err(format!(
@@ -3309,123 +3602,54 @@ fn metal_chain_dispatch(
         ));
     }
 
-    let mtl_device = device_mut.device.clone();
-
-    // ── 1. Upload iter-0 inputs ─────────────────────────────────
-    let buf_input_ids = MetalWorker::alloc_shared_u32_buf(&mtl_device, req.input_ids);
-    let buf_positions = MetalWorker::alloc_shared_u32_buf(&mtl_device, req.positions);
-    let buf_slot_mapping = MetalWorker::alloc_shared_u32_buf(&mtl_device, req.slot_mapping);
-    let buf_cu_seqlens = MetalWorker::alloc_shared_u32_buf(&mtl_device, req.cu_seqlens_q);
-    let buf_seqused_k = MetalWorker::alloc_shared_u32_buf(&mtl_device, req.seqused_k);
-    let buf_block_table = MetalWorker::alloc_shared_u32_buf(&mtl_device, req.block_table);
-
-    let dtype_u32 = scratchy_target_metal::dtype::DType::U32;
-    let view_input_ids = unsafe {
-        TensorView::from_raw(GpuTensor::new(
-            buf_input_ids.contents().as_ptr() as *mut u8,
-            &[req.num_tokens.max(1)],
-            dtype_u32,
-        ))
-    };
-    let view_positions = unsafe {
-        TensorView::from_raw(GpuTensor::new(
-            buf_positions.contents().as_ptr() as *mut u8,
-            &[req.num_tokens.max(1)],
-            dtype_u32,
-        ))
-    };
-    let view_slot_mapping = unsafe {
-        TensorView::from_raw(GpuTensor::new(
-            buf_slot_mapping.contents().as_ptr() as *mut u8,
-            &[req.num_tokens.max(1)],
-            dtype_u32,
-        ))
-    };
-    let view_cu_seqlens = unsafe {
-        TensorView::from_raw(GpuTensor::new(
-            buf_cu_seqlens.contents().as_ptr() as *mut u8,
-            &[req.cu_seqlens_q.len().max(1)],
-            dtype_u32,
-        ))
-    };
-    let view_seqused_k = unsafe {
-        TensorView::from_raw(GpuTensor::new(
-            buf_seqused_k.contents().as_ptr() as *mut u8,
-            &[req.seqused_k.len().max(1)],
-            dtype_u32,
-        ))
-    };
-    let view_block_table = unsafe {
-        TensorView::from_raw(GpuTensor::new(
-            buf_block_table.contents().as_ptr() as *mut u8,
-            &[num_reqs.max(1), req.block_table_stride.max(1)],
-            dtype_u32,
-        ))
-    };
-
-    // ── 2. Allocate K argmax output buffers (host-visible) ──────
-    // Pinned for the duration of this call, like the constants below.
+    // ── 2. The chain's argmax outputs and constants: its device's scratch ──
+    // A `u32` a row for each of the K steps (step `i` at `i * rows`), and the constants the
+    // kernels read; made by the device's first chain, replaced only by a chain that needs more.
+    let rows = req.num_tokens.max(1);
+    let row_bytes = (rows * size_of::<u32>()) as u64;
     let residency = device_mut.allocator.residency().clone();
-    let pin_zeroed = |bytes| {
-        residency.pin(scratchy_target_metal::mtl4_dispatch::shared_zeroed(
-            &mtl_device,
-            bytes,
-        ))
-    };
-    let argmax_bytes = (req.num_tokens.max(1)) * 4;
-    let pinned_argmax: Vec<_> = (0..k).map(|_| pin_zeroed(argmax_bytes)).collect();
-    let argmax_bufs: Vec<scratchy_target_metal::mtl4_dispatch::Buffer> =
-        pinned_argmax.iter().map(|b| (**b).clone()).collect();
+    let scratch = scratchy_target_metal::chain_advance::ChainScratch::reserve(
+        &mut device_mut.chain,
+        &device_mut.device,
+        &residency,
+        steps,
+        NumTokens::from(rows as u32),
+    );
+    let (out_buf, consts_buf) = ((*scratch.out).clone(), (*scratch.consts).clone());
 
     // ── 3. Pack constants ───────────────────────────────────────
-    let pinned_consts = pin_zeroed(8);
-    residency.commit();
-    let consts_buf = (*pinned_consts).clone();
+    // SAFETY: the chain before this one is done (a chain is one blocking command buffer), so no
+    // command buffer reads the constants while the host writes them.
     unsafe {
         let p = consts_buf.contents().as_ptr() as *mut u32;
         *p.add(0) = req.num_tokens as u32;
         *p.add(1) = req.block_table_stride as u32;
     }
 
-    // ── 4. Build K argmax_dual_write argument tables ────────────
-    let argmax_arg_tables: Vec<_> = (0..k)
-        .map(|_| {
-            use ::objc2_metal::MTL4ArgumentTableDescriptor;
-            let desc = MTL4ArgumentTableDescriptor::new();
-            desc.setMaxBufferBindCount(4);
-            mtl_device
-                .newArgumentTableWithDescriptor_error(&desc)
-                .expect("argmax dual_write arg_table alloc returned nil")
-        })
-        .collect();
-
-    // ── 5. Build chain_advance argument table ───────────────────
-    let chain_arg_table = {
-        use ::objc2_metal::MTL4ArgumentTableDescriptor;
-        let desc = MTL4ArgumentTableDescriptor::new();
-        desc.setMaxBufferBindCount(6);
-        mtl_device
-            .newArgumentTableWithDescriptor_error(&desc)
-            .expect("chain_advance arg_table alloc returned nil")
-    };
-
     // ── 6. ForwardCtx ───────────────────────────────────────────
     // Draft K-step chain: every forward step decodes 1 token per seq
     // (num_tokens == num_reqs), so it samples every row: its default
     // sampled rows (each sequence's last) are all of them, and the lm_head
     // runs over every row with no slice to gate.
-    // Draft K-step chain is single-group (no SWA ring) — null sliding views.
+    // Draft K-step chain is single-group (no SWA ring) — no sliding groups.
+    // Its iter-0 inputs are the request's host slices, one position a token.
+    (sampled.refill_last_rows(req.cu_seqlens_q)).map_err(|e| e.to_string())?;
     let ctx = scratchy_target_metal::ForwardCtx {
-        input_ids: view_input_ids,
-        positions: view_positions,
-        slot_mapping: view_slot_mapping,
-        cu_seqlens_q: view_cu_seqlens,
-        seqused_k: view_seqused_k,
+        step: scratchy_target_metal::StepInputs::Tokens(scratchy_target_metal::StepTokens {
+            num_tokens: NumTokens(req.num_tokens as u32),
+            input_ids: req.input_ids,
+            positions: scratchy_target_metal::Positions::Flat(req.positions),
+            cu_seqlens_q: req.cu_seqlens_q,
+            kv: scratchy_target_metal::KvSlots {
+                slot_mapping: req.slot_mapping,
+                seqused_k: req.seqused_k,
+                block_table: req.block_table,
+                // This path (non-paged / draft warmup) has no sliding groups.
+                sliding_slot_mappings: &[],
+                sliding_block_tables: &[],
+            },
+        }),
         span_ids: None,
-        block_table: view_block_table,
-        // This path (non-paged / draft warmup) has no sliding groups.
-        sliding_slot_mappings: Vec::new(),
-        sliding_block_tables: Vec::new(),
         max_seqlen_q: req.max_seqlen_q,
         max_seqlen_k: req.max_seqlen_k,
         kv_cache: kv_cache_ref,
@@ -3439,7 +3663,6 @@ fn metal_chain_dispatch(
         pos_embeds: None,
         target_hidden: None,
         hidden_out: None,
-        vision_cu_seqlens_full: None,
         vision_cu_seqlens_window: None,
         vision_max_seqlen_full: None,
         vision_max_seqlen_window: None,
@@ -3451,113 +3674,86 @@ fn metal_chain_dispatch(
         recurrent_is_fresh: None,
         draft_ring: None,
         draft: None,
-        sampled_rows: None,
+        sampled_rows: sampled.rows(),
         device_inputs: &[],
         deferred: None,
         reads: Reads::Outputs,
         backbone_rows: None,
     };
 
-    // SAFETY: kernel refs survive the synchronous call below.
-    let argmax_kernels_addr: usize =
-        argmax_kernels as *const scratchy_target_metal::argmax::ArgmaxKernels as usize;
-    let chain_kernel_addr: usize =
-        chain_kernel as *const scratchy_target_metal::chain_advance::ChainAdvanceKernel as usize;
-
-    let argmax_bufs_for_closure = argmax_bufs.clone();
+    let out_buf_for_closure = out_buf.clone();
     let consts_buf_for_closure = consts_buf.clone();
-    let argmax_arg_tables_for_closure = argmax_arg_tables.clone();
-    let chain_arg_table_for_closure = chain_arg_table.clone();
 
     let num_reqs_u32 = num_reqs as u32;
     let k_usize = k;
 
-    let body: scratchy_target_metal::model::MetalChainBody<'_> = Box::new(
-        move |handle, runtime, enc| -> Result<(), String> {
-            // `MetalChainBody` hands the per-forward bindings through the
-            // neutral `MetalRuntimeHandle` (the compiler's chain-body type
-            // names no metal-target struct); recover the concrete metal
-            // `RuntimeBindings` the closure reads buffer addresses off.
-            let runtime: &scratchy_target_metal::interpreter::metal::RuntimeBindings =
+    let body: scratchy_target_metal::model::MetalChainBody<'_> =
+        Box::new(move |handle, runtime, enc| -> Result<(), FollowupError> {
+            // `MetalChainBody` hands the step input set iter 0's inputs were written into through
+            // the neutral `MetalRuntimeHandle` (the compiler's chain-body type names no
+            // metal-target struct); recover the concrete metal `InputSet` the closure reads buffer
+            // addresses off.
+            let runtime: &scratchy_target_metal::interpreter::metal::InputSet =
                 unsafe { runtime.as_ref() };
-            let argmax_kernels_ref: &scratchy_target_metal::argmax::ArgmaxKernels = unsafe {
-                &*(argmax_kernels_addr as *const scratchy_target_metal::argmax::ArgmaxKernels)
-            };
-            let chain_kernel_ref: &scratchy_target_metal::chain_advance::ChainAdvanceKernel = unsafe {
-                &*(chain_kernel_addr
-                    as *const scratchy_target_metal::chain_advance::ChainAdvanceKernel)
-            };
 
             let logits_buf = handle.logits_buf();
             let logits_addr = logits_buf.gpuAddress();
             let consts_addr = consts_buf_for_closure.gpuAddress();
-            let next_in_addr = runtime.input_ids.gpuAddress();
-
-            unsafe {
-                chain_arg_table_for_closure.setAddress_atIndex(runtime.positions.gpuAddress(), 0);
+            let next_in_addr = runtime.input_ids.buffer().gpuAddress();
+            let chain_bindings = [
+                runtime.positions.buffer().gpuAddress(),
                 // Spec-9 chain is single-group → KV-cache group 0.
-                chain_arg_table_for_closure
-                    .setAddress_atIndex(runtime.slot_mappings[0].gpuAddress(), 1);
-                chain_arg_table_for_closure.setAddress_atIndex(runtime.seq_used_k.gpuAddress(), 2);
-                chain_arg_table_for_closure
-                    .setAddress_atIndex(runtime.block_tables[0].gpuAddress(), 3);
-                chain_arg_table_for_closure.setAddress_atIndex(consts_addr + 4, 4);
-                chain_arg_table_for_closure.setAddress_atIndex(consts_addr, 5);
-            }
+                runtime.slot_mappings[0].buffer().gpuAddress(),
+                runtime.seq_used_k.buffer().gpuAddress(),
+                runtime.block_tables[0].buffer().gpuAddress(),
+                consts_addr + 4,
+                consts_addr,
+            ];
 
             for iter in 0..k_usize {
                 // A K-step decode samples each sequence's one row.
                 let sampled = ::scratchy_target_metal::model::SampledRowCount(num_reqs_u32);
                 handle.run_forward_step(enc, num_reqs_u32, sampled)?;
 
-                let table = &argmax_arg_tables_for_closure[iter];
-                let out_addr = argmax_bufs_for_closure[iter].gpuAddress();
-                unsafe {
-                    table.setAddress_atIndex(logits_addr, 0);
-                    table.setAddress_atIndex(out_addr, 1);
-                    table.setAddress_atIndex(consts_addr, 2);
-                    table.setAddress_atIndex(next_in_addr, 3);
-                }
+                let out_addr = out_buf_for_closure.gpuAddress() + iter as u64 * row_bytes;
                 scratchy_target_metal::argmax::encode_argmax_dual_write_into_mtl4(
-                    argmax_kernels_ref,
+                    argmax_kernels,
                     enc,
-                    table,
+                    &[logits_addr, out_addr, consts_addr, next_in_addr],
                     num_reqs_u32,
                 )
                 .map_err(|e| format!("encode argmax_dual_write: {e:?}"))?;
 
                 if iter + 1 < k_usize {
                     scratchy_target_metal::chain_advance::encode_chain_advance_into_mtl4(
-                        chain_kernel_ref,
+                        chain_kernel,
                         enc,
-                        &chain_arg_table_for_closure,
+                        &chain_bindings,
                         num_reqs_u32,
                     )
                     .map_err(|e| format!("encode chain_advance: {e:?}"))?;
                 }
             }
             Ok(())
-        },
-    );
+        });
 
     unsafe {
         model_ref.metal_chain_with_encoder(
             scratchy_target_metal::ForwardCtxHandle::new(&ctx),
             scratchy_target_metal::ForwardDeviceHandle::new(device_mut),
-            req.num_tokens as u64,
+            NumTokens::from(req.num_tokens as u32),
             body,
-        )?
-    };
-
-    let mut out: Vec<Vec<u32>> = Vec::with_capacity(k);
-    for buf in argmax_bufs.iter() {
-        let slice: &[u32] = unsafe {
-            std::slice::from_raw_parts(buf.contents().as_ptr() as *const u32, num_reqs.max(1))
-        };
-        out.push(slice[..num_reqs.max(1)].to_vec());
+        )
     }
+    .map_err(|e| e.to_string())?;
 
-    Ok(out)
+    // SAFETY: the chain's command buffer, which wrote the K steps' rows, is done.
+    let all: &[u32] =
+        unsafe { std::slice::from_raw_parts(out_buf.contents().as_ptr() as *const u32, k * rows) };
+    Ok(all
+        .chunks(rows)
+        .map(|step| step[..num_reqs.max(1)].to_vec())
+        .collect())
 }
 
 impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
@@ -3578,8 +3774,21 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
         req: &::scratchy_serving_engine::spec_decode::ForwardArgmaxRequest<'_>,
         hidden_rows: &[u32],
     ) -> Result<(Vec<u32>, Vec<u8>), ::scratchy_serving_engine::spec_decode::BackendError> {
-        let out = self.forward_argmax_then(model, kv_pool, req, hidden_rows, None)?;
-        Ok((out.tokens, out.hidden))
+        use ::scratchy_serving_engine::spec_decode::{BackendError, ModelHandle};
+        let forward = match model {
+            ModelHandle::TARGET => Forward::Target(None),
+            ModelHandle(1) => Forward::Draft,
+            _ => return Err(BackendError::UnknownHandle("ModelHandle")),
+        };
+        // Neither forward runs passes after it: nothing in its outcome.
+        let out = self.forward_argmax_then(
+            forward,
+            kv_pool,
+            req,
+            hidden_rows,
+            &mut HeadOutcome::default(),
+        )?;
+        Ok((out.tokens().to_vec(), out.hidden))
     }
 
     /// Phase 6: K-step draft chain in ONE MTL4 command buffer. Forward,
@@ -3608,18 +3817,26 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
             return Ok(Vec::new());
         }
 
-        // Resolve target model + KV pool (handle 1 = draft, 0 = target).
-        let model_ref: &dyn scratchy_target_metal::MetalWeights = match model {
-            ModelHandle::TARGET => self
-                .model
-                .as_deref()
-                .ok_or_else(|| BackendError::Backend("target model not loaded".into()))?,
-            ModelHandle(1) => self
-                .draft_model
-                .as_deref()
-                .ok_or_else(|| BackendError::Backend("draft model not loaded".into()))?,
-            _ => return Err(BackendError::UnknownHandle("ModelHandle")),
-        };
+        // Resolve the model, the device it runs on and its KV pool (handle 1 = draft, 0 =
+        // target). Phase 8 routing: a draft chain runs on the draft model's own device, on its own
+        // queue ([`DraftState::Model`]), so target verify and draft chain stay disjoint. A head
+        // drafts on its target's command buffer, never as a chain of its own.
+        let (model_ref, device_mut): (&dyn scratchy_target_metal::RingForwards, &mut GpuDevice) =
+            match model {
+                ModelHandle::TARGET => (
+                    (self.model.as_ref())
+                        .ok_or_else(|| BackendError::Backend("target model not loaded".into()))?
+                        .forwards(),
+                    (self.gpu_device.as_mut()).ok_or_else(|| {
+                        BackendError::Backend("gpu_device not initialized".into())
+                    })?,
+                ),
+                ModelHandle(1) => match &mut self.draft {
+                    Some(DraftState::Model { model, device }) => (model.forwards(), &mut **device),
+                    _ => return Err(BackendError::UnknownHandle("ModelHandle: no draft model")),
+                },
+                _ => return Err(BackendError::UnknownHandle("ModelHandle")),
+            };
         let kv_cache_ref: &KvCachePool =
             match kv_pool {
                 KvPoolHandle::TARGET => self.kv_cache.as_ref().ok_or_else(|| {
@@ -3632,41 +3849,26 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
             };
 
         let argmax_kernels = match model {
-            ModelHandle::TARGET => &self.argmax_kernels,
-            _ => &self.draft_argmax_kernels,
+            ModelHandle::TARGET => &mut self.argmax_kernels,
+            _ => &mut self.draft_argmax_kernels,
         }
-        .as_ref()
+        .as_mut()
         .ok_or_else(|| BackendError::Backend("argmax_kernels not built".into()))?;
         let chain_kernel = match model {
-            ModelHandle::TARGET => &self.chain_advance_kernel,
-            _ => &self.draft_chain_advance_kernel,
+            ModelHandle::TARGET => &mut self.chain_advance_kernel,
+            _ => &mut self.draft_chain_advance_kernel,
         }
-        .as_ref()
+        .as_mut()
         .ok_or_else(|| BackendError::Backend("chain_advance_kernel not built".into()))?;
-
-        // Phase 8 routing: a draft chain runs on the draft's shadow
-        // device (`draft_device`), so target verify and draft chain stay
-        // disjoint when there is a draft queue.
-        let mut shadow_draft_device: Option<GpuDevice> = match model {
-            ModelHandle(1) => Some(self.draft_device()?),
-            _ => None,
-        };
-        let device_mut: &mut GpuDevice = if let Some(ref mut shadow) = shadow_draft_device {
-            shadow
-        } else {
-            self.gpu_device
-                .as_mut()
-                .ok_or_else(|| BackendError::Backend("gpu_device not initialized".into()))?
-        };
 
         metal_chain_dispatch(
             model_ref,
             kv_cache_ref,
             device_mut,
-            argmax_kernels,
-            chain_kernel,
+            (argmax_kernels, chain_kernel),
             req,
             k,
+            &mut self.forward_sampled,
         )
         .map_err(BackendError::Backend)
     }
@@ -3739,7 +3941,7 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
                 })?
             }
             ::scratchy_serving_engine::spec_decode::ModelHandle(1) => {
-                self.draft_model.as_deref().ok_or_else(|| {
+                self.draft_model().ok_or_else(|| {
                     ::scratchy_serving_engine::spec_decode::BackendError::Backend(
                         "draft model not loaded".into(),
                     )
@@ -3760,31 +3962,57 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
 impl MetalWorker {
     /// The forward behind `SpecDecodeBackend::forward_argmax_blocking`; `hidden_rows` empty copies
     /// no hidden rows out. `then`: an MTP head's passes over the step, run in this forward's
-    /// command buffer after it, and the drafts they picked, `k` a drafting sequence (none without
-    /// a chain).
+    /// command buffer after it, and what they left into `outcome` — the drafts they picked, `k` a
+    /// drafting sequence (none without a chain).
     fn forward_argmax_then(
         &mut self,
-        model: ::scratchy_serving_engine::spec_decode::ModelHandle,
+        forward: Forward<'_>,
         kv_pool: ::scratchy_serving_engine::spec_decode::KvPoolHandle,
         req: &::scratchy_serving_engine::spec_decode::ForwardArgmaxRequest<'_>,
         hidden_rows: &[u32],
-        then: Option<Then<'_>>,
+        outcome: &mut HeadOutcome,
     ) -> Result<Forwarded, ::scratchy_serving_engine::spec_decode::BackendError> {
-        use ::scratchy_serving_engine::spec_decode::{BackendError, KvPoolHandle, ModelHandle};
+        use ::scratchy_serving_engine::spec_decode::{BackendError, KvPoolHandle};
 
-        // Resolve handles. 0 → target, 1 → draft; everything else is
-        // an unknown handle.
-        let model_ref: &dyn scratchy_target_metal::MetalWeights = match model {
-            ModelHandle::TARGET => self
-                .model
-                .as_deref()
-                .ok_or_else(|| BackendError::Backend("target model not loaded".into()))?,
-            ModelHandle(1) => self
-                .draft_model
-                .as_deref()
-                .ok_or_else(|| BackendError::Backend("draft model not loaded".into()))?,
-            _ => return Err(BackendError::UnknownHandle("ModelHandle")),
-        };
+        // Whose forward it is decides, in one match, its argmax kernels and what follows it — and
+        // what only the target's forward reads: the GDN recurrent state of a hybrid arch (the
+        // pool's per-linear-layer conv/ssm buffers, and the per-sequence slot ids / fresh flags
+        // `execute_model` left pending in `self.gdn_records`), the vision-encoder output `execute_model`
+        // staged (driving the baked `Instruction::Embed` splice; taken so it fires once, on the
+        // target prefill) and a step `execute_model` defers (the target forward is committed
+        // without waiting for it). The draft is a separate, text-only, non-GDN model, never
+        // deferred: its arm cannot name them. Its weights and device are matched below, together.
+        // An MTP head's argmax kernels are the draft's: the forward its passes follow lends them.
+        let (argmax_kernels, head_argmax, then, gdn_state_ref, gdn_pending, mm_pending, room) =
+            match forward {
+                Forward::Target(then) => {
+                    let gdn_state_ref = self.gdn_state.as_ref();
+                    let gdn_pending = gdn_state_ref.and(self.gdn_records.take());
+                    (
+                        &mut self.argmax_kernels,
+                        match then {
+                            Some(Then::Mtp(_)) => self.draft_argmax_kernels.as_mut(),
+                            _ => None,
+                        },
+                        then,
+                        gdn_state_ref,
+                        gdn_pending,
+                        self.mm_pending.take(),
+                        self.deferral.take(),
+                    )
+                }
+                Forward::Draft => (
+                    &mut self.draft_argmax_kernels,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            };
+        let argmax_kernels = (argmax_kernels.as_mut())
+            .ok_or_else(|| BackendError::Backend("argmax_kernels not built".into()))?;
         let kv_cache_ref: &KvCachePool =
             match kv_pool {
                 KvPoolHandle::TARGET => self.kv_cache.as_ref().ok_or_else(|| {
@@ -3796,35 +4024,6 @@ impl MetalWorker {
                 _ => return Err(BackendError::UnknownHandle("KvPoolHandle")),
             };
 
-        // GDN recurrent state for hybrid arches — TARGET model only (the
-        // speculative draft is a separate, non-GDN model). The pool's
-        // per-linear-layer conv/ssm buffers reach the metal runtime
-        // through `ForwardCtx::gdn_state`; the per-sequence slot ids /
-        // fresh flags were built this step in `execute_model` and parked
-        // in `self.gdn_pending` (consumed here). `None` for non-hybrid
-        // arches / the draft → unchanged behavior.
-        let gdn_state_ref = if matches!(model, ModelHandle::TARGET) {
-            self.gdn_state.as_ref()
-        } else {
-            None
-        };
-        let gdn_pending = if gdn_state_ref.is_some() {
-            self.gdn_pending.take()
-        } else {
-            None
-        };
-
-        // Vision-encoder output staged this step in `execute_model`.
-        // TARGET model only (the speculative draft is text-only). Threads
-        // into `ForwardCtx::{mm_embeds, embed_patches}` below to drive the
-        // baked `Instruction::Embed` splice. `.take()` so it fires exactly
-        // once (the upcoming target prefill), not on draft-chain calls.
-        let mm_pending = if matches!(model, ModelHandle::TARGET) {
-            self.mm_pending.take()
-        } else {
-            None
-        };
-
         let device_buf = self
             .gpu_device
             .as_ref()
@@ -3835,202 +4034,53 @@ impl MetalWorker {
         // buffers can be pinned without extending `device_buf`'s borrow.
         let residency = device_buf.allocator.residency().clone();
 
-        let argmax_kernels = match model {
-            ModelHandle::TARGET => &self.argmax_kernels,
-            _ => &self.draft_argmax_kernels,
-        }
-        .as_ref()
-        .ok_or_else(|| BackendError::Backend("argmax_kernels not built".into()))?;
-
-        // ── 1. Upload host slices to fresh shared-storage MTLBuffers ─────
-        let buf_input_ids = Self::alloc_shared_u32_buf(&mtl_device, req.input_ids);
-        let buf_positions = Self::alloc_shared_u32_buf(&mtl_device, req.positions);
-        let buf_slot_mapping = Self::alloc_shared_u32_buf(&mtl_device, req.slot_mapping);
-        let buf_cu_seqlens = Self::alloc_shared_u32_buf(&mtl_device, req.cu_seqlens_q);
-        let buf_seqused_k = Self::alloc_shared_u32_buf(&mtl_device, req.seqused_k);
-        let buf_block_table = Self::alloc_shared_u32_buf(&mtl_device, req.block_table);
-        // Stage the rows the forward samples. The closure inside macro-generated
-        // `forward` reads them via `ctx.sampled_rows.as_raw()` and converts to a
-        // `&[u32]` that drives the index-driven gather/scatter kernels.
-        let buf_sampled_rows = req
-            .sampled_rows
-            .map(|s| Self::alloc_shared_u32_buf(&mtl_device, s));
-        // ── 2. Wrap MTLBuffers in TensorViews. Dtype is purely
-        //       descriptive; the macro-emitted forward only reads
-        //       `as_raw().raw_ptr()` and `numel()`.
-        let dtype_u32 = scratchy_target_metal::dtype::DType::U32;
-        let num_reqs = req.cu_seqlens_q.len().saturating_sub(1);
-        let view_input_ids = unsafe {
-            TensorView::from_raw(GpuTensor::new(
-                buf_input_ids.contents().as_ptr() as *mut u8,
-                &[req.num_tokens.max(1)],
-                dtype_u32,
-            ))
-        };
-        // Sized from the actual slice length, not `num_tokens`: MRoPE
-        // batches pass `[3, n]` positions (len = 3·num_tokens), and the
-        // macro forward reads this numel to detect the band-split layout.
-        // For 1D positions `req.positions.len() == num_tokens`, so this is
-        // unchanged for every non-MRoPE forward.
-        let view_positions = unsafe {
-            TensorView::from_raw(GpuTensor::new(
-                buf_positions.contents().as_ptr() as *mut u8,
-                &[req.positions.len().max(1)],
-                dtype_u32,
-            ))
-        };
-        let view_slot_mapping = unsafe {
-            TensorView::from_raw(GpuTensor::new(
-                buf_slot_mapping.contents().as_ptr() as *mut u8,
-                &[req.num_tokens.max(1)],
-                dtype_u32,
-            ))
-        };
-        let view_cu_seqlens = unsafe {
-            TensorView::from_raw(GpuTensor::new(
-                buf_cu_seqlens.contents().as_ptr() as *mut u8,
-                &[req.cu_seqlens_q.len().max(1)],
-                dtype_u32,
-            ))
-        };
-        let view_seqused_k = unsafe {
-            TensorView::from_raw(GpuTensor::new(
-                buf_seqused_k.contents().as_ptr() as *mut u8,
-                &[req.seqused_k.len().max(1)],
-                dtype_u32,
-            ))
-        };
-        let view_block_table = unsafe {
-            TensorView::from_raw(GpuTensor::new(
-                buf_block_table.contents().as_ptr() as *mut u8,
-                &[num_reqs.max(1), req.block_table_stride.max(1)],
-                dtype_u32,
-            ))
-        };
-        // `None`: each sequence's last row.
-        let view_sampled_rows = req.sampled_rows.map(|s| unsafe {
-            TensorView::from_raw(GpuTensor::new(
-                buf_sampled_rows.as_ref().unwrap().contents().as_ptr() as *mut u8,
-                &[s.len().max(1)],
-                dtype_u32,
-            ))
-        });
-
-        // ── 3. Build ForwardCtx + run forward ────────────────────────────
+        // ── 1. Build ForwardCtx + run forward ────────────────────────────
         // Disjoint borrows: `model_ref`/`kv_cache_ref`/`argmax_kernels`
         // are immutable references into `self`; `device_mut` is a
-        // mutable borrow of `self.gpu_device`. NLL accepts the split.
+        // mutable borrow of `self.gpu_device` or of the draft's device. NLL accepts the split.
         //
-        // Phase 8 routing: a draft forward (ModelHandle(1)) runs on a
-        // shadow `GpuDevice` (`draft_device`): the same `MTLDevice` +
-        // allocator, on the draft queue when one exists — so a draft
-        // model's pool attaches its residency set to that queue and its
-        // work runs concurrently with the target's — and, for an MTP
-        // head, the target's buffers to place its pool's in. The shadow
-        // device is local to this call; the worker's `gpu_device` is
-        // untouched.
-        let mut shadow_draft_device: Option<GpuDevice> = match model {
-            ModelHandle(1) => Some(self.draft_device()?),
-            _ => None,
-        };
-        // An MTP head's passes, on a device of their own like any head forward — taken while the
-        // target's worker is still in its pool, to share the target's arena with the head.
-        let head_device = then.map(|_| self.draft_device()).transpose()?;
-        let device_mut: &mut GpuDevice = if let Some(ref mut shadow) = shadow_draft_device {
-            shadow
-        } else {
-            self.gpu_device
-                .as_mut()
-                .ok_or_else(|| BackendError::Backend("gpu_device not initialized".into()))?
-        };
-
-        // Upload the per-step GDN slot ids / fresh flags into shared
-        // (host-readable) buffers. The macro-emitted metal forward reads
-        // them back off `ctx.recurrent_state_indices` / `recurrent_is_fresh` as host
-        // slices for `ForwardInputs`, then `write_runtime_inputs` copies
-        // them into the runtime buffers the kernels bind. i32 and u32
-        // share the 4-byte layout `alloc_shared_u32_buf` writes. The
-        // `buf_*` locals must outlive the forward call below — the views
-        // hold raw pointers into their `contents()`.
-        let gdn_pending_views = gdn_pending.as_ref().filter(|_| gdn_state_ref.is_some());
-        let buf_gdn_indices = gdn_pending_views.map(|(idx, _)| {
-            let idx_u32: &[u32] =
-                unsafe { std::slice::from_raw_parts(idx.as_ptr() as *const u32, idx.len()) };
-            MetalWorker::alloc_shared_u32_buf(&mtl_device, idx_u32)
-        });
-        let buf_gdn_is_fresh = gdn_pending_views
-            .map(|(_, fresh)| MetalWorker::alloc_shared_u32_buf(&mtl_device, fresh));
-        let view_gdn_indices =
-            buf_gdn_indices
-                .as_ref()
-                .zip(gdn_pending_views)
-                .map(|(b, (idx, _))| unsafe {
-                    TensorView::from_raw(GpuTensor::new(
-                        b.contents().as_ptr() as *mut u8,
-                        &[idx.len().max(1)],
-                        scratchy_target_metal::dtype::DType::I32,
-                    ))
-                });
-        let view_gdn_is_fresh =
-            buf_gdn_is_fresh
-                .as_ref()
-                .zip(gdn_pending_views)
-                .map(|(b, (_, fresh))| unsafe {
-                    TensorView::from_raw(GpuTensor::new(
-                        b.contents().as_ptr() as *mut u8,
-                        &[fresh.len().max(1)],
-                        scratchy_target_metal::dtype::DType::U32,
-                    ))
-                });
-
-        // Sliding KV-cache group (gemma4 SWA): wrap the ring's slot_mapping +
-        // block table. Empty request slices (non-SWA models / draft) → null
-        // views → the macro reads `None` → the sliding runtime buffers stay
-        // unbound. The `buf_*` locals must outlive the forward (the views hold
-        // raw pointers into their `contents()`).
-        // Per sliding GROUP (vLLM group-shared): one Shared buffer + view each.
-        let bufs_sliding_sm: Vec<_> = req
-            .sliding_slot_mappings
-            .iter()
-            .map(|s| MetalWorker::alloc_shared_u32_buf(&mtl_device, s))
-            .collect();
-        let bufs_sliding_bt: Vec<_> = req
-            .sliding_block_tables
-            .iter()
-            .map(|s| MetalWorker::alloc_shared_u32_buf(&mtl_device, s))
-            .collect();
-        let view_sliding_slot_mappings: Vec<TensorView> = bufs_sliding_sm
-            .iter()
-            .map(|b| unsafe {
-                TensorView::from_raw(GpuTensor::new(
-                    b.contents().as_ptr() as *mut u8,
-                    &[req.num_tokens.max(1)],
-                    dtype_u32,
-                ))
-            })
-            .collect();
-        let view_sliding_block_tables: Vec<TensorView> = bufs_sliding_bt
-            .iter()
-            .map(|b| unsafe {
-                TensorView::from_raw(GpuTensor::new(
-                    b.contents().as_ptr() as *mut u8,
-                    &[num_reqs.max(1), req.block_table_stride.max(1)],
-                    dtype_u32,
-                ))
-            })
-            .collect();
-
-        // A step `execute_model` defers: the target forward is committed
-        // without waiting for it.
-        let (mut deferral, device_inputs) = match self.deferral.take() {
-            Some((deferral, inputs)) if matches!(model, ModelHandle::TARGET) => {
-                (Some(deferral), inputs)
-            }
-            taken => {
-                self.deferral = taken;
-                (None, Vec::new())
+        // Phase 8 routing: a draft forward is a draft model's ([`DraftState::Model`]), on its own
+        // device: the same `MTLDevice` + allocator, on its own queue — so its pool attaches its
+        // residency set to that queue and its work runs concurrently with the target's. The
+        // worker's `gpu_device` is the target's.
+        //
+        // An MTP head's or block drafter's passes follow the target's forward on its command
+        // buffer, on the head's device ([`DraftState::Head`]), in the arena of the target's pool.
+        type Head<'w> = &'w scratchy_target_metal::OntoModel;
+        let (model_ref, device_mut, head): (
+            &scratchy_target_metal::RingModel,
+            &mut GpuDevice,
+            Option<(Head<'_>, _)>,
+        ) = match forward {
+            Forward::Draft => match &mut self.draft {
+                Some(DraftState::Model { model, device }) => (&*model, &mut **device, None),
+                _ => return Err(BackendError::UnknownHandle("ModelHandle: no draft model")),
+            },
+            Forward::Target(then) => {
+                let head = match then {
+                    Some(Then::Mtp(_) | Then::Block(_)) => match &mut self.draft {
+                        Some(DraftState::Head { model, device }) => Some((&*model, device)),
+                        _ => {
+                            return Err(BackendError::Backend("head passes without a head".into()));
+                        }
+                    },
+                    Some(Then::ScorePrompt { .. }) | None => None,
+                };
+                (
+                    (self.model.as_ref())
+                        .ok_or_else(|| BackendError::Backend("target model not loaded".into()))?,
+                    (self.gpu_device.as_mut()).ok_or_else(|| {
+                        BackendError::Backend("gpu_device not initialized".into())
+                    })?,
+                    head,
+                )
             }
         };
+
+        // The per-step GDN slot ids / fresh flags, read on the host as the step's other inputs.
+        let gdn_inputs = gdn_pending;
+        let deferral = room.as_deref().map(|(deferral, _)| deferral);
+        let device_inputs = room.as_deref().map_or(&[][..], |(_, inputs)| &inputs[..]);
         // An MTP head's input hidden rows (host bytes; the forward copies them into its runtime
         // buffer) and the rows of this forward's own final hidden states the caller wants back.
         let view_target_hidden = req.target_hidden.map(|bytes| unsafe {
@@ -4041,16 +4091,29 @@ impl MetalWorker {
             ))
         });
         let hidden_capture = std::cell::RefCell::new(Vec::new());
+        // The step's sampled rows: the request's, or, where it names none, each sequence's last.
+        let sampled_rows = (req.sampled_into(&mut self.forward_sampled))
+            .map_err(|e| BackendError::Backend(e.to_string()))?;
+        // The step's inputs are the request's host slices: its own positions (MRoPE's `[3, n]`
+        // on an image-bearing step) and every KV-cache group's tables.
         let ctx = scratchy_target_metal::ForwardCtx {
-            input_ids: view_input_ids,
-            positions: view_positions,
-            slot_mapping: view_slot_mapping,
-            cu_seqlens_q: view_cu_seqlens,
-            seqused_k: view_seqused_k,
-            span_ids: req.span_ids.map(|s| s.to_vec()),
-            block_table: view_block_table,
-            sliding_slot_mappings: view_sliding_slot_mappings,
-            sliding_block_tables: view_sliding_block_tables,
+            step: scratchy_target_metal::StepInputs::Tokens(scratchy_target_metal::StepTokens {
+                num_tokens: NumTokens(req.num_tokens as u32),
+                input_ids: req.input_ids,
+                positions: scratchy_target_metal::Positions::of_step(
+                    req.positions,
+                    NumTokens(req.num_tokens as u32),
+                ),
+                cu_seqlens_q: req.cu_seqlens_q,
+                kv: scratchy_target_metal::KvSlots {
+                    slot_mapping: req.slot_mapping,
+                    seqused_k: req.seqused_k,
+                    block_table: req.block_table,
+                    sliding_slot_mappings: req.sliding_slot_mappings,
+                    sliding_block_tables: req.sliding_block_tables,
+                },
+            }),
+            span_ids: req.span_ids,
             max_seqlen_q: req.max_seqlen_q,
             max_seqlen_k: req.max_seqlen_k,
             kv_cache: kv_cache_ref,
@@ -4072,7 +4135,6 @@ impl MetalWorker {
                 rows: hidden_rows,
                 out: &hidden_capture,
             }),
-            vision_cu_seqlens_full: None,
             vision_cu_seqlens_window: None,
             vision_max_seqlen_full: None,
             vision_max_seqlen_window: None,
@@ -4080,13 +4142,13 @@ impl MetalWorker {
             vision_reverse_indices: None,
             vision_position_ids: None,
             recurrent_state: gdn_state_ref,
-            recurrent_state_indices: view_gdn_indices,
-            recurrent_is_fresh: view_gdn_is_fresh,
+            recurrent_state_indices: gdn_inputs.map(GdnStepRecords::words),
+            recurrent_is_fresh: gdn_inputs.map(GdnStepRecords::codes),
             draft_ring: None,
             draft: None,
-            sampled_rows: view_sampled_rows,
-            device_inputs: &device_inputs,
-            deferred: deferral.as_ref(),
+            sampled_rows,
+            device_inputs,
+            deferred: deferral,
             // A prompt-scoring tile plays its lm_head over the final hidden states it is handed.
             reads: match then {
                 Some(Then::ScorePrompt { .. }) => Reads::LmHead,
@@ -4104,69 +4166,58 @@ impl MetalWorker {
         // one host wait. Pre-6a took the unfused path (separate dispatch
         // + commit + wait + readback) for 5.2a simplicity; this re-folds
         // it. Per call: 2 commit+waits → 1.
-        let argmax = free_argmax_slot(
+        let argmax = ArgmaxSlot::free(
             &mut self.argmax_slots,
             &mtl_device,
             &residency,
-            req.num_tokens,
+            NumTokens::from(req.num_tokens as u32),
         );
-        let argmax_out = (*argmax.out).clone();
-        let consts_buf = (*argmax.consts).clone();
+        let argmax_out = argmax.out().clone();
+        let consts_buf = argmax.consts().clone();
         // This step's logprobs: the target's, scored in its command buffer — not a prompt-scoring
         // tile's, whose step's tokens were scored by the step itself.
-        let scores_prompt = matches!(then, Some(Then::ScorePrompt { .. }));
-        let logprobs = match model {
-            ModelHandle::TARGET if !scores_prompt => logprobs_pass(
-                self.logprobs_step.as_ref(),
-                self.logprobs_kernels.as_ref(),
-                &mut self.logprobs_buffer,
-                &mtl_device,
-                &residency,
-            ),
-            _ => None,
-        };
         // A prompt-scoring tile's prompt logprobs: its rows at the prompt tokens after them.
-        let prompt_logprobs = match (model, then) {
-            (ModelHandle::TARGET, Some(Then::ScorePrompt { step, .. })) => prompt_logprobs_pass(
-                Some(step),
-                self.logprobs_kernels.as_ref(),
-                &mut self.prompt_logprobs_buffer,
-                &mtl_device,
-                &residency,
+        let (logprobs, mut prompt_logprobs) = match forward {
+            Forward::Target(Some(Then::ScorePrompt { step, .. })) => (
+                None,
+                prompt_logprobs_pass(
+                    Some(step),
+                    self.logprobs_kernels.as_mut(),
+                    &mut self.prompt_logprobs_buffer,
+                    &mtl_device,
+                    &residency,
+                ),
             ),
-            _ => None,
+            Forward::Target(None | Some(Then::Mtp(_) | Then::Block(_))) => (
+                logprobs_pass(
+                    self.logprobs_step.as_ref(),
+                    self.logprobs_kernels.as_mut(),
+                    &mut self.logprobs_buffer,
+                    &mtl_device,
+                    &residency,
+                ),
+                None,
+            ),
+            Forward::Draft => (None, None),
         };
-        // A block drafter's cycle buffer, for the step's lanes.
-        if let (Some(Then::Block(step)), Some(d)) = (then, self.dflash2.as_mut()) {
-            let rows = d.drafter.budget.drafts as u64 + 1;
-            let lanes = step.verify.len().max(1) as u64;
-            let bytes = scratchy_target_metal::dflash2::CycleLayout::of(lanes, rows).total;
-            if reserve_pinned(&mut d.cycle_buffer, &mtl_device, &residency, bytes as usize) {
-                residency.commit();
-            }
-        }
-        let head = match (then, head_device) {
-            (Some(Then::Block(step)), Some(device)) => {
+        let head = match (then, head) {
+            (Some(Then::Block(step)), Some((model, device))) => {
                 Some(HeadEncoder::Block(BlockPassesEncoder {
                     step,
-                    model: (self.draft_model.as_deref()).ok_or_else(|| {
-                        BackendError::Backend("DFlash2 drafter not loaded".into())
-                    })?,
-                    target: (self.model.as_deref())
-                        .ok_or_else(|| BackendError::Backend("target not loaded".into()))?,
+                    sampled: &mut self.head_sampled,
+                    inputs: &mut self.head_inputs,
+                    model,
                     kv_cache: (self.kv_cache.as_ref())
                         .ok_or_else(|| BackendError::Backend("target kv_cache missing".into()))?,
-                    dflash2: (self.dflash2.as_ref()).ok_or_else(|| {
+                    dflash2: (self.dflash2.as_mut()).ok_or_else(|| {
                         BackendError::Backend("DFlash2 drafter not loaded".into())
                     })?,
                     device,
+                    onto: None,
+                    lanes: None,
                 }))
             }
-            (Some(Then::Mtp(passes)), Some(device)) => {
-                let model = (self.draft_model.as_deref())
-                    .ok_or_else(|| BackendError::Backend("MTP head not loaded".into()))?;
-                // An MRoPE head reads a rotary cos/sin row a token in place of its position.
-                let rope_bytes = model.metal_rope_rows(&[0]).map_or(0, |row| row.len());
+            (Some(Then::Mtp(passes)), Some((model, device))) => {
                 let (layout, buffer, behind) = match self.pending_chain.take() {
                     Some((layout, buffer, behind)) => (layout, Some(buffer), behind),
                     None => {
@@ -4174,7 +4225,10 @@ impl MetalWorker {
                             .ok_or_else(|| BackendError::Backend("target not loaded".into()))?;
                         let width = target.hidden_size() as usize;
                         let drafting = passes.drafting.as_ref();
-                        (ChainLayout::of(drafting, width, rope_bytes), None, false)
+                        // An MRoPE head reads a rotary cos/sin row a token in place of its
+                        // position.
+                        let rope = self.behind_shape.head_rope;
+                        (ChainLayout::of(drafting, width, rope), None, false)
                     }
                 };
                 // A head reading its target's KV runs on the target's pool, reading each layer's
@@ -4186,60 +4240,41 @@ impl MetalWorker {
                     false => (self.draft_kv_cache.as_ref(), StepTables::default()),
                 };
                 Some(HeadEncoder::Mtp(Box::new(HeadPassesEncoder {
+                    sampled: &mut self.head_sampled,
+                    inputs: &mut self.head_inputs,
                     passes,
                     model,
-                    target: (self.model.as_deref())
-                        .ok_or_else(|| BackendError::Backend("target not loaded".into()))?,
                     kv_cache: kv_cache
                         .ok_or_else(|| BackendError::Backend("MTP head kv_cache missing".into()))?,
                     sliding,
-                    argmax_kernels: (self.draft_argmax_kernels.as_ref()).ok_or_else(|| {
+                    argmax_kernels: head_argmax.ok_or_else(|| {
                         BackendError::Backend("draft argmax_kernels not built".into())
                     })?,
-                    suffix: self.draft_vocab_suffix.as_ref(),
-                    chain_kernel: self.mtp_chain_kernel.as_ref(),
+                    suffix: self.draft_vocab_suffix.as_mut(),
+                    chain_kernel: self.mtp_chain_kernel.as_mut(),
                     buffer,
                     layout,
                     device,
                     behind,
+                    onto: None,
                 })))
             }
             _ => None,
         };
         let head = std::cell::RefCell::new(head);
-        let head_onto: std::cell::RefCell<
-            Option<Box<dyn scratchy_target_metal::model::MetalForwardOnto + '_>>,
-        > = std::cell::RefCell::new(None);
-        let arg_table = {
-            use ::objc2_metal::MTL4ArgumentTableDescriptor;
-            let desc = MTL4ArgumentTableDescriptor::new();
-            desc.setMaxBufferBindCount(3);
-            mtl_device
-                .newArgumentTableWithDescriptor_error(&desc)
-                .expect("argmax arg_table alloc returned nil")
-        };
-        let argmax_out_for_closure = argmax_out.clone();
-        let consts_for_closure = consts_buf.clone();
-        let arg_table_for_closure = arg_table.clone();
-        // SAFETY: `argmax_kernels` is borrowed from `&self.argmax_kernels`;
-        // the closure runs synchronously inside `model_ref.forward_*` while
-        // that borrow is live. Cast to a raw pointer to keep the closure
-        // 'static + Send-safe per `MetalForwardFollowup`'s bound.
-        let argmax_kernels_ptr: *const scratchy_target_metal::argmax::ArgmaxKernels =
-            argmax_kernels;
-        let argmax_kernels_addr = argmax_kernels_ptr as usize;
+        let argmax_out_for_closure = &argmax_out;
+        let argmax_for_closure = &*argmax;
+        let consts_for_closure = &consts_buf;
         // Stage this step's grammar mask (constrained / guided decoding) into
         // its pinned buffers. The closure binds these by gpuAddress and runs
         // the mask on the forward encoder before argmax.
         #[cfg(feature = "guided-decoding")]
         let grammar_pending = self.grammar_pending.take();
         #[cfg(feature = "guided-decoding")]
-        let grammar_mask_ctx: Option<GrammarMaskGpu> = if let (Some(h), Some(kernels)) =
-            (grammar_pending, self.grammar_mask_kernels.as_ref())
+        let mut grammar_mask_ctx: Option<GrammarMaskGpu> = if let (Some(h), Some(kernels)) =
+            (grammar_pending, self.grammar_mask_kernels.as_mut())
         {
-            use ::objc2_metal::{MTLBuffer, MTLDevice};
-            let kernels_addr =
-                kernels as *const scratchy_target_metal::grammar_mask::GrammarMaskKernels as usize;
+            use ::objc2_metal::MTLBuffer;
             let grew = reserve_pinned(
                 &mut self.grammar_buf_allow,
                 &mtl_device,
@@ -4268,20 +4303,11 @@ impl MetalWorker {
                     h.rows.len(),
                 );
             }
-            let arg_table = {
-                use ::objc2_metal::MTL4ArgumentTableDescriptor;
-                let desc = MTL4ArgumentTableDescriptor::new();
-                desc.setMaxBufferBindCount(3);
-                mtl_device
-                    .newArgumentTableWithDescriptor_error(&desc)
-                    .expect("grammar_mask arg_table alloc returned nil")
-            };
             Some(GrammarMaskGpu {
                 allow_bits: (**allow).clone(),
                 rows: (**rows).clone(),
-                arg_table,
                 num_rows: h.rows.len() as u32,
-                kernels_addr,
+                kernels,
             })
         } else {
             None
@@ -4290,15 +4316,15 @@ impl MetalWorker {
         // on-GPU sampler. The followup receives the arena's lm_head-output
         // MTLBuffer (the same one argmax reads); the sampler needs it (resident,
         // by gpuAddress) to gather sampling requests' logits rows AFTER this
-        // blocking forward completes. `Rc<RefCell>` because the followup is a
-        // synchronous, single-threaded `FnOnce` invoked during the forward.
-        let logits_capture: std::rc::Rc<
-            std::cell::RefCell<Option<(scratchy_target_metal::mtl4_dispatch::Buffer, u32)>>,
-        > = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let logits_capture_cl = logits_capture.clone();
+        // blocking forward completes. A `RefCell` the followup — a synchronous, single-threaded
+        // hook invoked once during the forward — borrows.
+        let logits_capture: std::cell::RefCell<
+            Option<(scratchy_target_metal::mtl4_dispatch::Buffer, u32)>,
+        > = std::cell::RefCell::new(None);
+        let logits_capture_cl = &logits_capture;
         // The rows the argmax runs over: the forward's sampled rows, as its followup sees them.
-        let argmax_rows = std::rc::Rc::new(std::cell::Cell::new(0u32));
-        let argmax_rows_cl = argmax_rows.clone();
+        let argmax_rows = std::cell::Cell::new(0u32);
+        let argmax_rows_cl = &argmax_rows;
         // ── Fused on-GPU sampler (peak path) ─────────────────────────────
         // If `execute_model` prepared this step's non-greedy rows, encode the
         // sampler (cast → [penalties] → sample) onto THIS forward's command
@@ -4310,26 +4336,22 @@ impl MetalWorker {
         let sampler = pending_sampler.as_ref();
         #[cfg(feature = "sampler-telemetry")]
         let sampler_telem = sampler.and_then(|p| p.telemetry_output());
-        let sampler_kernels_addr = self
-            .sampler_kernels
-            .as_ref()
-            .map(|k| k as *const scratchy_target_metal::sampling::SamplerKernels as usize);
-        let (head_cell, head_onto_cell) = (&head, &head_onto);
+        let mut sampler_kernels = self.sampler_kernels.as_mut();
+        let head_cell = &head;
         // A grammar mask overwrites the logits in place: the step's logprobs score the raw rows,
         // set aside before it.
         #[cfg(feature = "guided-decoding")]
         let masked = grammar_mask_ctx.is_some();
         #[cfg(not(feature = "guided-decoding"))]
         let masked = false;
-        let logprobs = match logprobs {
+        let mut logprobs = match logprobs {
             Some(pass) if masked => {
                 Some(pass.with_raw(&mut self.logprobs_raw, &mtl_device, &residency))
             }
             pass => pass,
         };
-        let logprobs_device = mtl_device.clone();
-        let followup: scratchy_target_metal::model::MetalForwardFollowup<'_> = Box::new(
-            move |enc, outputs| -> Result<(), String> {
+        let hook: &mut scratchy_target_metal::model::FollowupHook<'_> =
+            &mut move |enc, outputs| -> Result<(), FollowupError> {
                 let scratchy_target_metal::model::FollowupOutputs {
                     logits: logits_buf,
                     rows: total_n_actual,
@@ -4345,15 +4367,10 @@ impl MetalWorker {
                     *consts_ptr = total_n_actual;
                 }
                 argmax_rows_cl.set(total_n_actual);
-                use ::objc2_metal::{MTL4ArgumentTable, MTLBuffer};
+                use ::objc2_metal::MTLBuffer;
                 let logits_addr = logits_buf.gpuAddress();
                 let out_addr = argmax_out_for_closure.gpuAddress();
                 let consts_addr = consts_for_closure.gpuAddress();
-                unsafe {
-                    arg_table_for_closure.setAddress_atIndex(logits_addr, 0);
-                    arg_table_for_closure.setAddress_atIndex(out_addr, 1);
-                    arg_table_for_closure.setAddress_atIndex(consts_addr, 2);
-                }
                 // ── Grammar mask (constrained / guided decoding) ─────────
                 // Runs on THIS encoder before argmax: forces every token
                 // disallowed by a request's grammar FSM to -inf so the greedy
@@ -4362,80 +4379,66 @@ impl MetalWorker {
                 // pre-barrier then orders mask-write -> argmax-read.
                 // The prompt rows' logprobs, at the prompt tokens after them: off the logits as the
                 // forward left them, before anything below writes a row.
-                if let Some((pass, tokens)) = &prompt_logprobs {
-                    pass.encode(&logprobs_device, enc, logits_addr, *tokens)?;
+                if let Some((pass, tokens)) = prompt_logprobs.as_mut() {
+                    pass.encode(enc, logits_addr, *tokens);
                 }
                 if let Some(pass) = &logprobs {
                     pass.set_aside(enc, logits_buf);
                 }
                 #[cfg(feature = "guided-decoding")]
-                if let Some(ref gm) = grammar_mask_ctx {
+                if let Some(gm) = grammar_mask_ctx.as_mut() {
                     // Mask the FULL logits width. The shader treats any slot
                     // beyond the bitset (the lm_head's vocab padding past the
                     // tokenizer vocab) as disallowed, so padded tokens can never
                     // be sampled and the bits[] read stays in bounds.
-                    unsafe {
-                        gm.arg_table.setAddress_atIndex(logits_addr, 0);
-                        gm.arg_table
-                            .setAddress_atIndex(gm.allow_bits.gpuAddress(), 1);
-                        gm.arg_table.setAddress_atIndex(gm.rows.gpuAddress(), 2);
-                    }
-                    let gm_kernels: &scratchy_target_metal::grammar_mask::GrammarMaskKernels = unsafe {
-                        &*(gm.kernels_addr
-                            as *const scratchy_target_metal::grammar_mask::GrammarMaskKernels)
-                    };
                     scratchy_target_metal::grammar_mask::encode_grammar_mask_into_mtl4(
-                        gm_kernels,
+                        &mut *gm.kernels,
                         enc,
-                        &gm.arg_table,
+                        &[
+                            logits_addr,
+                            gm.allow_bits.gpuAddress(),
+                            gm.rows.gpuAddress(),
+                        ],
                         gm.num_rows,
                     )
                     .map_err(|e| format!("encode_grammar_mask: {e:?}"))?;
                 }
-                let argmax_kernels_ref: &scratchy_target_metal::argmax::ArgmaxKernels = unsafe {
-                    &*(argmax_kernels_addr as *const scratchy_target_metal::argmax::ArgmaxKernels)
-                };
                 scratchy_target_metal::argmax::encode_argmax_into_mtl4(
-                    argmax_kernels_ref,
+                    argmax_kernels,
                     enc,
-                    &arg_table_for_closure,
+                    &[logits_addr, out_addr, consts_addr],
                     total_n_actual,
                 )
                 .map_err(|e| format!("encode_argmax: {e:?}"))?;
                 // Fused sampler: encode cast → [penalties] → sample onto THIS
                 // encoder, after argmax, reading the (grammar-masked) logits;
                 // each sampled token overwrites its row's argmax.
-                if let Some(ps) = sampler
-                    && let Some(addr) = sampler_kernels_addr
-                {
-                    let kernels_ref = unsafe {
-                        &*(addr as *const scratchy_target_metal::sampling::SamplerKernels)
-                    };
-                    ps.encode_into(enc, logits_addr, &argmax_out_for_closure, kernels_ref);
+                if let (Some(ps), Some(kernels)) = (sampler, sampler_kernels.as_deref_mut()) {
+                    ps.encode_into(enc, logits_addr, argmax_out_for_closure, kernels);
                 }
                 // The step's logprobs, of the tokens the sampler left.
-                if let Some(pass) = &logprobs {
-                    pass.encode(&logprobs_device, enc, logits_addr, out_addr)?;
+                if let Some(pass) = logprobs.as_mut() {
+                    pass.encode(enc, logits_addr, out_addr);
                 }
                 // The head's passes, reading the tokens just picked and what the target left.
                 if let Some(h) = head_cell.borrow_mut().as_mut() {
-                    let onto = h.encode(enc, &argmax_out_for_closure, outputs)?;
-                    *head_onto_cell.borrow_mut() = Some(onto);
+                    h.encode(enc, argmax_for_closure, outputs)?;
                 }
                 Ok(())
-            },
-        );
+            };
         let forward_start = std::time::Instant::now();
-        let logits = unsafe {
-            model_ref.forward_with_metal_followup(
+        // Its terminal slot is the logits the followup bound; argmax_out is what we read.
+        unsafe {
+            model_ref.forwards().forward_with_metal_followup(
                 scratchy_target_metal::ForwardCtxHandle::new(&ctx),
                 scratchy_target_metal::ForwardDeviceHandle::new(device_mut),
-                req.num_tokens as u64,
-                Some(followup),
+                NumTokens::from(req.num_tokens as u32),
+                Some(scratchy_target_metal::model::MetalForwardFollowup::new(
+                    hook,
+                )),
             )
         }
         .map_err(|e| BackendError::Backend(e.0))?;
-        let _ = logits; // argmax_out is what we read
         // A blocking forward's time (its encoding and the GPU's run), and the host's since the last
         // one returned, which the GPU spent waiting.
         if deferral.is_none() {
@@ -4454,29 +4457,30 @@ impl MetalWorker {
                 host.unwrap_or(f64::NAN),
             );
         }
-        if let Some(deferral) = deferral.as_mut() {
-            let in_flight = deferral.take_in_flight().ok_or_else(|| {
+        if let Some(mut room) = room {
+            let in_flight = room.0.take_in_flight().ok_or_else(|| {
                 BackendError::Backend("a deferred forward returned uncommitted".into())
             })?;
             self.committed = Some((in_flight, argmax));
-            // The head's worker goes back now: its staging slot outlives this step (`Onto`).
+            // The head's worker goes back now, as `head` drops: its staging slot outlives this step.
             self.committed_chain = match head.borrow().as_ref() {
                 Some(HeadEncoder::Mtp(h)) => {
                     (h.buffer.clone()).map(|b| (h.layout.clone(), b, h.behind))
                 }
                 _ => None,
             };
+            // Its room is the next deferred step's.
+            room.0.recycle();
+            self.deferral_room = Some(room);
             return Ok(Forwarded::default());
         }
 
-        // ── 5. Read host-visible argmax buffer + return: a token a sampled row. ─
-        let out: Vec<u32> = unsafe {
-            std::slice::from_raw_parts(
-                argmax_out.contents().as_ptr() as *const u32,
-                argmax_rows.get() as usize,
-            )
-        }
-        .to_vec();
+        // ── 5. Hand back the host-visible argmax buffer: a token a sampled row. ─
+        let out = Forwarded {
+            argmax: Some(argmax),
+            rows: argmax_rows.get() as usize,
+            hidden: Vec::new(),
+        };
         // Hand the captured logits slot to `execute_model`'s sample block. Only
         // the TARGET forward's logits are used for sampling; a draft/verify
         // forward's capture is harmless (never read for a sampling request).
@@ -4507,7 +4511,7 @@ impl MetalWorker {
             }
             let sampled_token_id = sampler
                 .and_then(|p| p.rows().first())
-                .map(|&row| out[row as usize])
+                .map(|&row| out.tokens()[row as usize])
                 .unwrap_or_else(|| top_k.first().map(|c| c.token_id).unwrap_or(0));
             SamplerTelemetry::global().publish(SamplerRecord {
                 sampled_token_id,
@@ -4518,25 +4522,44 @@ impl MetalWorker {
             });
         }
         self.sampler_logits = logits_capture.borrow_mut().take();
-        // What the passes left, once the command buffer is done; then the head's worker goes back.
-        let onto = head_onto.into_inner();
-        let head = (head.into_inner()).map(|h| h.outcome(onto.as_deref()));
-        drop(onto);
+        // What the passes left, once the command buffer is done; then the head's worker goes back
+        // (its `Onto` drops).
+        if let Some(h) = head.into_inner() {
+            h.outcome_into(outcome);
+        }
         Ok(Forwarded {
-            tokens: out,
             hidden: hidden_capture.into_inner(),
-            head: head.unwrap_or_default(),
+            ..out
         })
     }
 }
 
-/// What [`MetalWorker::forward_argmax_then`] hands back: each row's token, the final hidden rows
-/// asked for, and an MTP head's drafts, `k` a drafting sequence.
+/// What [`MetalWorker::forward_argmax_then`] hands back: each row's token, read in place, and the
+/// final hidden rows asked for.
 #[derive(Default)]
 struct Forwarded {
-    tokens: Vec<u32>,
+    /// The argmax slot the forward wrote its tokens into, done: held, no step takes it until this
+    /// drops ([`ArgmaxSlot::free`]). `None` for a deferred forward, whose tokens are still on the
+    /// device.
+    argmax: Option<Arc<ArgmaxSlot>>,
+    /// Its tokens: a sampled row each.
+    rows: usize,
     hidden: Vec<u8>,
-    head: HeadOutcome,
+}
+
+impl Forwarded {
+    /// Each sampled row's token.
+    fn tokens(&self) -> &[u32] {
+        use ::objc2_metal::MTLBuffer as _;
+        match &self.argmax {
+            // SAFETY: the forward that wrote them is done, and the slot is this one's until it
+            // drops; it holds a token a row.
+            Some(slot) => unsafe {
+                std::slice::from_raw_parts(slot.out().contents().as_ptr().cast::<u32>(), self.rows)
+            },
+            None => &[],
+        }
+    }
 }
 
 /// A buffer an encoder hook was handed, kept past the hook.
@@ -4553,8 +4576,145 @@ fn retained(
     .expect("retain a live buffer")
 }
 
+/// What a [`BehindLayout`] takes of its worker's models, the same every step: how the target's
+/// and its head's forwards read their rope, and the target's sliding KV groups (gemma4 SWA).
+#[derive(Clone, Copy, Debug, Default)]
+struct BehindShape {
+    target_rope: RopeRead,
+    head_rope: RopeRead,
+    sliding: usize,
+}
+
+/// How a model's forward reads its rope, read once off the model ([`Self::of`]): at its
+/// positions, or — an MRoPE model's — a cos/sin row a token, filled off its rotary table in place
+/// of the position.
+#[derive(Clone, Copy, Debug, Default)]
+enum RopeRead {
+    #[default]
+    AtPositions,
+    Rows(&'static scratchy_target_metal::interpreter::metal::MropeTable),
+}
+
+impl RopeRead {
+    fn of(model: Option<&dyn scratchy_target_metal::MetalWeights>) -> Self {
+        match model.and_then(|m| m.metal_rope_rows(&[0])) {
+            Some(rows) => Self::Rows(rows.table),
+            None => Self::AtPositions,
+        }
+    }
+
+    /// A position's rope row in bytes: none for a forward reading positions.
+    fn row_bytes(self) -> usize {
+        match self {
+            Self::AtPositions => 0,
+            // `[rot_dim]` 2-byte elements ([`scratchy_target_metal::interpreter::metal::RopeRows`]).
+            Self::Rows(table) => table.rot_dim.get() as usize * 2,
+        }
+    }
+
+    /// A position's rope row in words.
+    fn row_words(self) -> usize {
+        self.row_bytes() / 4
+    }
+}
+
+/// What a step behind a speculative one in flight stages, table by table — the lengths
+/// [`MetalWorker::behind_selections`] builds its tables at and
+/// [`MetalWorker::deferred_staging`] bounds a deferred step by. A table holds a variant per
+/// kept count `0..=k` of the step before it, each its `k + 1` rows', except a rope rows table:
+/// one row a position of the window `k` before the first row through the last, a variant
+/// reading `k + 1` rows from its own.
+#[derive(Clone, Copy)]
+struct BehindLayout {
+    /// The step before's drafts.
+    k: usize,
+    /// How the target's and its head's forwards read their rope.
+    target_rope: RopeRead,
+    head_rope: RopeRead,
+    /// The target's sliding KV groups (gemma4 SWA), a slot table each.
+    sliding: usize,
+    /// A kept count's next-pass entries of the head's chain, `[position, slot, used]` each;
+    /// `None` without a chain.
+    next: Option<usize>,
+}
+
+impl BehindLayout {
+    /// The selections copying an earlier command buffer's output: the target token, its drafts,
+    /// and the head's.
+    const DEVICE: usize = 3;
+
+    /// The kept counts `0..=k`, a table's variants.
+    fn variants(&self) -> usize {
+        self.k + 1
+    }
+
+    /// The step's rows: its token's and its drafts'.
+    fn rows(&self) -> usize {
+        self.k + 1
+    }
+
+    /// The positions a rope rows table holds a row of.
+    fn window(&self) -> usize {
+        2 * self.k + 1
+    }
+
+    /// A rope or positions table's variant, by how its forward reads its rope: its stride and
+    /// length.
+    fn rope(&self, rope: RopeRead) -> (usize, usize) {
+        match rope {
+            RopeRead::AtPositions => (self.rows(), self.rows()),
+            RopeRead::Rows(_) => (rope.row_words(), self.rows() * rope.row_words()),
+        }
+    }
+
+    /// A rope or positions table's words, by how its forward reads its rope.
+    fn rope_words(&self, rope: RopeRead) -> usize {
+        match rope {
+            RopeRead::AtPositions => self.variants() * self.rows(),
+            RopeRead::Rows(_) => self.window() * rope.row_words(),
+        }
+    }
+
+    /// A variant of the chain's next-pass tables, in words.
+    fn next_words(&self) -> usize {
+        3 * self.next.unwrap_or(0)
+    }
+
+    /// A variant of the chain's next-pass rope rows, in words.
+    fn next_rope_words(&self) -> usize {
+        self.head_rope.row_words() * self.next.unwrap_or(0)
+    }
+
+    /// Each table's words: the target's slots, used length, rope rows or positions,
+    /// Gated-DeltaNet start (a step has it or not), each sliding group's slots; then the head's
+    /// chain: its pass 1 slots, used length, rope rows or positions, and the next-pass tables and
+    /// their rope rows.
+    fn tables(&self) -> impl Iterator<Item = usize> {
+        let (v, rows) = (self.variants(), self.rows());
+        let chain = self.next.map(|_| {
+            [
+                v * rows,
+                v,
+                self.rope_words(self.head_rope),
+                v * self.next_words(),
+                v * self.next_rope_words(),
+            ]
+        });
+        [v * rows, v, self.rope_words(self.target_rope), v]
+            .into_iter()
+            .chain(std::iter::repeat_n(v * rows, self.sliding))
+            .chain(chain.into_iter().flatten())
+    }
+
+    /// Each sampled row's uniforms ([`MetalWorker::behind_uniforms`]): one a kept count.
+    fn uniforms(&self) -> impl Iterator<Item = usize> {
+        std::iter::repeat_n(self.variants(), self.rows())
+    }
+}
+
 /// Where an MTP head's chain ([`Chain`](::scratchy_serving_engine::spec_decode::Chain)) keeps
-/// what it reads and writes, in one pinned buffer: the host's tables, then the device's.
+/// what it reads and writes, in one pinned buffer: the host's tables, then the device's — each a
+/// section the buffer's [`Sectioned`] lays out, sized here.
 #[derive(Clone)]
 struct ChainLayout {
     /// Drafting sequences.
@@ -4564,17 +4724,26 @@ struct ChainLayout {
     /// Head passes: the drafts each gets.
     passes: usize,
     hidden_bytes: usize,
-    /// An MRoPE head's rotary cos/sin row (0: its rope reads positions).
-    rope_bytes: usize,
+    /// How the head's forward reads its rope: an MRoPE head's rotary cos/sin row a token.
+    rope: RopeRead,
     /// Pass 1's rows its argmax runs: its first token row through its last.
     window: std::ops::Range<u32>,
-    /// Byte offsets: `[seqs, drafted, next, consts, picked, accepted, ids, positions, slots,
-    /// used, hidden, drafts, rope, next_rope, one_positions, one_slots, one_used, one_rope]`.
-    at: [usize; 18],
-    bytes: usize,
+    /// Each section's bytes: `[seqs, drafted, next, consts, picked, accepted, ids, positions,
+    /// slots, used, hidden, drafts, rope, next_rope, one_positions, one_slots, one_used,
+    /// one_rope]`.
+    sizes: [usize; ChainLayout::SECTIONS],
+}
+
+/// A step's chain buffer, laid out in its [`ChainLayout`]'s sections.
+type ChainBuffer = Sectioned<{ ChainLayout::SECTIONS }>;
+
+/// Section `S` of a step's chain buffer, whole.
+fn chain_span<const S: usize>(buffer: &ChainBuffer) -> DeviceSpan {
+    DeviceSpan::section::<S, { ChainLayout::SECTIONS }>(buffer)
 }
 
 impl ChainLayout {
+    const SECTIONS: usize = 18;
     const SEQS: usize = 0;
     const DRAFTED: usize = 1;
     const NEXT: usize = 2;
@@ -4597,12 +4766,23 @@ impl ChainLayout {
     const ONE_SLOTS: usize = 15;
     const ONE_USED: usize = 16;
     const ONE_ROPE: usize = 17;
+    /// The whole inputs a chain pass copies from the device: its ids, positions (or rope rows),
+    /// slots, used lengths and hidden rows — the length of the array it builds them in. With
+    /// [`Self::ONE_INPUTS`], what bounds its onto staging ([`OntoPlays::Chained`]).
+    ///
+    /// [`OntoPlays::Chained`]: scratchy_target_metal::interpreter::metal::OntoPlays::Chained
+    const CHAIN_INPUTS: usize = 5;
+    /// The whole inputs pass 1 copies from the device behind a speculative step in flight besides
+    /// its tokens and hidden row runs: its positions (or rope rows), slots and used KV lengths —
+    /// the length of the array it builds them in.
+    const ONE_INPUTS: usize = 3;
 
     fn of(
         drafting: Option<&::scratchy_serving_engine::spec_decode::Drafting>,
         hidden: usize,
-        rope_bytes: usize,
+        rope: RopeRead,
     ) -> Self {
+        let rope_bytes = rope.row_bytes();
         let token_rows = drafting.map_or(&[][..], |d| &d.one.token_rows);
         let rows = token_rows.iter().map(|&(row, _)| row);
         let window = rows.clone().min().unwrap_or(0)..rows.max().map_or(0, |r| r + 1);
@@ -4634,100 +4814,223 @@ impl ChainLayout {
             u32s(seqs),
             rows * rope_bytes,
         ];
-        let mut at = [0; 18];
-        let mut bytes = 0;
-        for (at, size) in at.iter_mut().zip(sizes) {
-            *at = bytes;
-            bytes = (bytes + size).next_multiple_of(256);
-        }
         Self {
             n,
             k,
             passes,
             hidden_bytes,
-            rope_bytes,
+            rope,
             window,
-            at,
-            bytes,
+            sizes,
         }
     }
 
-    /// The host's tables: the chain's sequences, drafted tokens and next-pass tables — with an
-    /// MRoPE head's rope rows at each next pass's positions (`rope_rows`) — and the constants each
-    /// dispatch reads.
-    fn write(
-        &self,
-        chain: &::scratchy_serving_engine::spec_decode::Chain,
-        buffer: &scratchy_target_metal::mtl4_dispatch::Buffer,
-        rope_rows: impl Fn(&[u32]) -> Option<Vec<u8>>,
-    ) {
-        let put_bytes = |at: usize, bytes: &[u8]| {
-            // SAFETY: the buffer holds `self.bytes`, every section sized for what it holds; no
-            // command buffer reads it: the last that did was waited for.
-            unsafe {
-                let dst = buffer.contents().as_ptr().cast::<u8>().add(at);
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+    /// The host's tables, into `buffer` (laid out by this): the chain's sequences, drafted tokens
+    /// and next-pass tables — with an MRoPE head's rope rows at each next pass's positions — and
+    /// the constants each dispatch reads.
+    fn write(&self, chain: &::scratchy_serving_engine::spec_decode::Chain, buffer: &ChainBuffer) {
+        let put = |out: &mut [u8], words: &[u32]| {
+            for (out, w) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                *out = w.to_ne_bytes();
             }
         };
-        let put = |section: usize, words: &[u32]| {
-            let bytes = words
-                .iter()
-                .flat_map(|w| w.to_ne_bytes())
-                .collect::<Vec<u8>>();
-            put_bytes(self.at[section], &bytes);
-        };
-        put(Self::SEQS, chain.seqs.as_flattened());
-        put(Self::DRAFTED, &chain.drafted);
-        put(Self::NEXT, &chain.next.concat());
-        if self.rope_bytes > 0 {
-            let table = self.n * (self.k + 1) * self.rope_bytes;
-            for (d, next) in chain.next.iter().enumerate() {
-                let positions: Vec<u32> = next.chunks(3).map(|c| c[0]).collect();
-                let rows = rope_rows(&positions).expect("an MRoPE head's rope rows");
-                put_bytes(self.at[Self::ROPE] + d * table, &rows);
-            }
-        }
+        let next = chain.next.concat();
         let batches = std::iter::once(self.window.len() as u32)
             .chain((1..self.passes).map(|_| self.n as u32));
         let depths = 1..=self.passes as u32;
         let consts: Vec<u32> = batches.chain(depths).chain([self.window.start]).collect();
-        put(Self::CONSTS, &consts);
+        // SAFETY: no command buffer reads the buffer: the last that did was waited for.
+        unsafe {
+            buffer.write::<{ Self::SEQS }>(|out| put(out, chain.seqs.as_flattened()));
+            buffer.write::<{ Self::DRAFTED }>(|out| put(out, &chain.drafted));
+            buffer.write::<{ Self::NEXT }>(|out| put(out, &next));
+            buffer.write::<{ Self::CONSTS }>(|out| put(out, &consts));
+        }
+        if let RopeRead::Rows(rotary) = self.rope {
+            let rope_bytes = self.rope.row_bytes();
+            let table = self.n * (self.k + 1) * rope_bytes;
+            let rope = |out: &mut [u8]| {
+                for (d, next) in chain.next.iter().enumerate() {
+                    for (j, entry) in next.chunks(3).enumerate() {
+                        let at = d * table + j * rope_bytes;
+                        rope_row(rotary, entry[0], &mut out[at..at + rope_bytes]);
+                    }
+                }
+            };
+            // SAFETY: as the tables'.
+            unsafe { buffer.write::<{ Self::ROPE }>(rope) };
+        }
     }
 
-    fn address(
-        &self,
-        buffer: &scratchy_target_metal::mtl4_dispatch::Buffer,
-        section: usize,
-    ) -> u64 {
-        buffer.gpuAddress() + self.at[section] as u64
-    }
-
-    /// Bytes `section`'s first `len` hold, as a pass's device input to the head of `into`.
-    fn input(
-        &self,
-        buffer: &scratchy_target_metal::mtl4_dispatch::Buffer,
-        section: usize,
-        len: usize,
+    /// Section `S` whole — as `buffer` (laid out by this) holds it — as a pass's device input to
+    /// the head of `into`.
+    fn input<const S: usize>(
+        buffer: &ChainBuffer,
         into: scratchy_target_metal::interpreter::metal::DeviceInputInto,
     ) -> DeviceInput {
-        DeviceInput::head(buffer.clone(), self.at[section], len, into)
+        DeviceInput::head(chain_span::<S>(buffer), into)
     }
 }
 
-/// What `target`'s pool shares with its MTP head, which runs in it: nothing until the target's
-/// first forward builds that pool.
-fn hosted_by(
-    target: &dyn scratchy_target_metal::MetalWeights,
-) -> Result<HostArena, ::scratchy_serving_engine::spec_decode::BackendError> {
-    let hosted = (target.metal_hosted())
-        .map(|h| h.downcast::<HostArena>())
-        .transpose()
-        .map_err(|_| {
-            ::scratchy_serving_engine::spec_decode::BackendError::Backend(
-                "target hosted no HostArena".into(),
-            )
-        })?;
-    Ok(hosted.map(|h| *h).unwrap_or_default())
+/// The worker's draft, fixed when it loads ([`MetalWorker::load_draft_model_metal`]): its weights
+/// as their role has them ([`scratchy_target_metal::Loaded`]) — which is how it drafts — with the
+/// device its forwards run on. Every draft path matches on it; none asks the weights again whether
+/// they are a head.
+enum DraftState {
+    /// An MTP head or block drafter, whose forwards are only played onto its target's command
+    /// buffer: they follow the target's on it, on the target's queue, in the arena the target's
+    /// pool shares ([`HeadDevice`]). Its argmax runs on the GPU, on that command buffer.
+    Head {
+        model: scratchy_target_metal::OntoModel,
+        device: HeadDevice,
+    },
+    /// A draft model of its own, on its own queue beside the target (the lockstep prefill overlaps
+    /// the target's verify). Its arena is its own, priced by the target's budget
+    /// ([`MetalWorker::metal_bucket_costs`]) at its ladder ([`DraftModelLadder`]), its logits held
+    /// at every row: its verify seed is an argmax the host runs over them. Boxed: the lockstep
+    /// thread is lent it while the target's verify holds the worker.
+    Model {
+        model: scratchy_target_metal::RingModel,
+        device: Box<GpuDevice>,
+    },
+}
+
+impl DraftState {
+    /// `model` beside the target, which runs on `target`, as its role has it: a head when its
+    /// forwards are only played onto its target's command buffer, a model of its own on a queue of
+    /// its own otherwise, at the target's bucket cap as it stands (the budget stores the one it
+    /// picks, [`Self::cap_at`]).
+    fn new(
+        model: Box<dyn scratchy_target_metal::MetalWeights>,
+        target: &GpuDevice,
+    ) -> ExecutorResult<Self> {
+        let fail = |what: String| ExecutorError::WorkerInit(format!("draft: {what}"));
+        Ok(match scratchy_target_metal::Loaded::of(model) {
+            scratchy_target_metal::Loaded::Onto(model) => Self::Head {
+                model,
+                device: HeadDevice::of(target),
+            },
+            scratchy_target_metal::Loaded::Ring(model) => {
+                let ladder = DraftModelLadder::of(&*model, target.metal_bucket_max_m)
+                    .map_err(|e| fail(e.to_string()))?;
+                let queue = (target.device.newCommandQueue()).ok_or_else(|| {
+                    fail("newCommandQueue for the draft model returned nil".into())
+                })?;
+                info!("ScratchyWorker(metal): allocated dedicated draft MTLCommandQueue");
+                let device = Box::new(GpuDevice {
+                    device: target.device.clone(),
+                    queue,
+                    allocator: target.allocator.clone(),
+                    metal_bucket_max_m: ladder.max_m,
+                    kv_addressing: target.kv_addressing,
+                    max_decode_rows: ladder.decode_rows,
+                    host: None,
+                    chain: None,
+                    terminal_reads: TerminalReads::Host,
+                    // Its steps are all waited for.
+                    deferred_staging: Default::default(),
+                    // Its forwards commit command buffers of their own.
+                    onto_plays: Default::default(),
+                });
+                Self::Model { model, device }
+            }
+        })
+    }
+
+    /// The draft's weights, whichever way it drafts.
+    fn model(&self) -> &dyn scratchy_target_metal::MetalWeights {
+        match self {
+            Self::Head { model, .. } => &**model,
+            Self::Model { model, .. } => &**model,
+        }
+    }
+
+    /// Store the target's prefill bucket cap, `target_m`, on the draft's device: a head's is the
+    /// target's; a draft model's, its bucket that holds the target's rows ([`DraftModelLadder`]).
+    fn cap_at(&mut self, target_m: u32) -> ExecutorResult<()> {
+        match self {
+            Self::Head { device, .. } => device.0.metal_bucket_max_m = Some(target_m),
+            Self::Model { model, device } => {
+                device.metal_bucket_max_m = (DraftModelLadder::of(&**model, Some(target_m)))
+                    .map_err(|e| ExecutorError::WorkerInit(format!("draft: {e}")))?
+                    .max_m;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An MTP head's or block drafter's device: its target's device, queue, bucket cap and decode
+/// rows. Its pool is built in the arena its target's pool shares with it, which exists once the
+/// target's first forward has built that pool — so the device is reached for a forward only with
+/// that arena in hand ([`Self::in_arena`]), from the target forward the head's follows
+/// ([`FollowupOutputs::hosted`](scratchy_target_metal::model::FollowupOutputs::hosted)): a head's
+/// pool is never built in an arena of its own, which the budget never priced.
+struct HeadDevice(GpuDevice);
+
+impl HeadDevice {
+    fn of(target: &GpuDevice) -> Self {
+        Self(GpuDevice {
+            device: target.device.clone(),
+            queue: target.queue.clone(),
+            allocator: target.allocator.clone(),
+            metal_bucket_max_m: target.metal_bucket_max_m,
+            kv_addressing: target.kv_addressing,
+            max_decode_rows: target.max_decode_rows,
+            host: None,
+            chain: None,
+            terminal_reads: TerminalReads::Gpu,
+            // Its forwards follow its target's on that one's command buffer, never deferred.
+            deferred_staging: Default::default(),
+            // Set once its drafter is known (`onto_plays`).
+            onto_plays: Default::default(),
+        })
+    }
+
+    /// The device, its pool in `hosted`: the arena of the target's pool, whose forward the head's
+    /// follows. The head's pool is built in it once; every later forward follows that pool.
+    fn in_arena(
+        &mut self,
+        hosted: &Arc<scratchy_target_metal::interpreter::metal::HostArena>,
+    ) -> &mut GpuDevice {
+        self.0.host.get_or_insert_with(|| Arc::clone(hosted));
+        &mut self.0
+    }
+}
+
+/// The ladder a draft model's own pool runs: its arena is its own, so its prefill bucket is the
+/// smallest of its buckets that holds the target's rows — its lockstep prefill runs them — or its
+/// largest when none does, and its logits are held at every row (it bounds no decode rows). The
+/// one rule the target's budget prices it by ([`MetalWorker::metal_bucket_costs`],
+/// [`MetalWorker::metal_rung_scratch`]) and its device ([`DraftState::Model`]) is built and capped at.
+#[derive(Clone, Copy)]
+struct DraftModelLadder {
+    /// The prefill bucket cap (`GpuDevice::metal_bucket_max_m`); `None`: every bucket.
+    max_m: Option<u32>,
+    /// The decode rows its partials and logits are held for (`GpuDevice::max_decode_rows`).
+    decode_rows: Option<scratchy_target_metal::tape::ids::DecodeRows>,
+}
+
+impl DraftModelLadder {
+    /// `draft`'s ladder beside a target whose ladder is capped at `target_m` rows (`None`: the
+    /// target keeps every bucket, and so does the draft).
+    fn of(
+        draft: &dyn scratchy_target_metal::MetalWeights,
+        target_m: Option<u32>,
+    ) -> ExecutorResult<Self> {
+        let rungs = scratchy_target_metal::interpreter::metal::MetalRungs::of(draft.metal_rungs())
+            .map_err(|e| ExecutorError::WorkerInit(format!("draft model's ladder: {e}")))?;
+        let buckets = rungs.bucket_ms();
+        let max_m = target_m.and_then(|target_m| {
+            (buckets.iter().find(|&&m| m >= target_m))
+                .or(buckets.last())
+                .copied()
+        });
+        Ok(Self {
+            max_m,
+            decode_rows: None,
+        })
+    }
 }
 
 /// The rest of `target`'s lm_head past the vocabulary prefix its multi-token-prediction head
@@ -4740,15 +5043,9 @@ fn vocab_suffix_draft(
     refs: &scratchy_target_metal::weights::TensorRefs,
     weights: &mut GpuWeights,
     kernels: &scratchy_target_metal::off_tape::SuffixKernels<
-        scratchy_target_metal::tape::lowered::BakedKernel,
-        &'static [scratchy_target_metal::tape::lowered::BakedKernel],
+        scratchy_target_metal::off_tape::Binary,
     >,
-) -> Result<
-    scratchy_target_metal::vocab_suffix::SuffixDraft<
-        scratchy_target_metal::off_tape::OffTapePipeline,
-    >,
-    String,
-> {
+) -> Result<scratchy_target_metal::vocab_suffix::SuffixDraft, String> {
     use scratchy_target_metal::off_tape::OffTapePipeline;
     use scratchy_target_metal::vocab_suffix::{LmHead, LmHeadPart, SuffixDraft};
     type Placed = GpuTensor<scratchy_target_metal::MetalHome>;
@@ -4804,9 +5101,9 @@ fn vocab_suffix_draft(
         biases: part(biases),
     };
     let device: &scratchy_target_metal::mtl4_dispatch::Device = &gpu_device.device;
-    let pipeline = |k| OffTapePipeline::new(device, k).map_err(|e| format!("{e:?}"));
+    let fail = |e| format!("{e:?}");
     let qmv = (kernels.qmv.get(codes_read).iter())
-        .map(pipeline)
+        .map(|k| OffTapePipeline::new(device, k).map_err(fail))
         .collect::<Result<Vec<_>, String>>()?;
     let residency = allocator.residency();
     let logits = residency.pin(scratchy_target_metal::mtl4_dispatch::shared_zeroed(
@@ -4814,47 +5111,94 @@ fn vocab_suffix_draft(
         (suffix.verify_rows * suffix.rows) as usize * size_of::<u16>(),
     ));
     residency.commit();
-    SuffixDraft::new(suffix, lm_head, qmv, pipeline(&kernels.argmax)?, logits)
+    SuffixDraft::new(
+        device,
+        suffix,
+        lm_head,
+        qmv,
+        OffTapePipeline::new(device, &kernels.argmax).map_err(fail)?,
+        logits,
+    )
+}
+
+/// What the target's forward left an MTP head's passes: the tokens it picked (one `u32` a sampled
+/// row), its final hidden states, the arena of the pool it ran in, which the head's pool shares
+/// ([`HeadDevice::in_arena`]), and the ring slot of its command buffer.
+#[derive(Clone, Copy)]
+struct TargetLeft<'t> {
+    tokens: &'t ArgmaxSlot,
+    hidden: scratchy_target_metal::interpreter::metal::RowsOut<'t>,
+    hosted: &'t Arc<scratchy_target_metal::interpreter::metal::HostArena>,
+    /// The ring slot the target's command buffer is committed through, which the head's forwards
+    /// played onto it stage by.
+    slot: scratchy_target_metal::model::RingSlot,
+}
+
+/// Where the last forward a model encoded onto another's command buffer leaves its outputs
+/// ([`Onto::outputs`]): its final hidden states' and logits' device addresses, and the logits'
+/// row width.
+#[derive(Clone, Copy)]
+struct OntoLeft {
+    hidden: u64,
+    logits: u64,
+    vocab: u32,
+}
+
+impl OntoLeft {
+    /// What `onto`'s last forward left.
+    fn of(onto: &Onto<'_>) -> Self {
+        use ::objc2_metal::MTLBuffer as _;
+        let o = onto.outputs();
+        Self {
+            hidden: o.hidden.gpuAddress(),
+            logits: o.logits.gpuAddress(),
+            vocab: o.vocab.get(),
+        }
+    }
 }
 
 /// An MTP head's passes over a step ([`HeadPasses`](::scratchy_serving_engine::spec_decode::HeadPasses)),
 /// encoded in its target's command buffer after the target's forward and argmax: pass 1, then each
 /// chained pass behind the device's pick of its inputs.
 struct HeadPassesEncoder<'a> {
+    /// The rows each pass samples where its request names none: the worker's, lent for the step.
+    sampled: &'a mut ::scratchy_serving_engine::spec_decode::SampledRows,
+    /// A pass 1's device inputs, refilled a pass at a time: the worker's, lent for the step.
+    inputs: &'a mut Vec<DeviceInput>,
     passes: &'a ::scratchy_serving_engine::spec_decode::HeadPasses,
-    model: &'a dyn scratchy_target_metal::MetalWeights,
-    /// The target whose command buffer the passes ride, whose buffers the head's pool is built in.
-    target: &'a dyn scratchy_target_metal::MetalWeights,
+    model: &'a scratchy_target_metal::OntoModel,
     kv_cache: &'a KvCachePool,
     /// The step's sliding KV groups' tables, when the head reads its target's KV.
     sliding: StepTables,
-    argmax_kernels: &'a scratchy_target_metal::argmax::ArgmaxKernels,
+    argmax_kernels: &'a mut scratchy_target_metal::argmax::ArgmaxKernels,
     /// The rest of the vocabulary, for a step whose reply lies past the head's draft prefix.
-    suffix: Option<
-        &'a scratchy_target_metal::vocab_suffix::SuffixDraft<
-            scratchy_target_metal::off_tape::OffTapePipeline,
-        >,
-    >,
-    chain_kernel: Option<&'a scratchy_target_metal::mtp_chain::MtpChainKernel>,
+    suffix: Option<&'a mut scratchy_target_metal::vocab_suffix::SuffixDraft>,
+    chain_kernel: Option<&'a mut scratchy_target_metal::mtp_chain::MtpChainKernel>,
     /// The buffer the chain's [`ChainLayout`] lays out; `None` without a chain.
-    buffer: Option<Arc<ChainBuffer>>,
+    buffer: Option<ChainBuffer>,
     layout: ChainLayout,
-    device: GpuDevice,
+    /// The head's device ([`HeadDevice`]), lent for the step: reached for a forward in the arena
+    /// of the target's pool, which its forward hands the passes.
+    device: &'a mut HeadDevice,
     /// The step is behind a speculative one in flight: pass 1 reads its positions, slots and used
     /// KV lengths from the chain buffer, where the device picked them.
     behind: bool,
+    /// The passes' forwards on their worker, from the first's: its pool holds the worker until this
+    /// drops — once they are encoded, on every path out of the step, an error's too: they stage by
+    /// the ring slot of the command buffer they are played onto ([`Onto`]).
+    onto: Option<Onto<'a>>,
 }
 
 impl<'a> HeadPassesEncoder<'a> {
-    /// Encode the passes onto `enc` after the target's forward, which picked its tokens into
-    /// `tokens` (one `u32` a sampled row) and left its final hidden states in `hidden`.
+    /// Encode the passes onto `enc` after the target's forward, from what it left them
+    /// ([`TargetLeft`]).
     fn encode(
         &mut self,
         enc: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
-        tokens: &scratchy_target_metal::mtl4_dispatch::Buffer,
-        hidden: &scratchy_target_metal::mtl4_dispatch::Buffer,
-    ) -> Result<Box<dyn scratchy_target_metal::model::MetalForwardOnto + 'a>, String> {
+        left: TargetLeft<'_>,
+    ) -> Result<(), String> {
         use scratchy_target_metal::interpreter::metal::DeviceInputInto as Into;
+        let tokens = left.tokens;
         let passes = self.passes;
         // Pass 1 over the rows no draft reads, for their KV alone; then over the rows a draft can
         // read, whole — on the same worker, after the KV the first wrote.
@@ -4862,20 +5206,20 @@ impl<'a> HeadPassesEncoder<'a> {
             (passes.prime.as_ref()).map(|prime| (prime, Reads::CacheWrites)),
             (passes.drafting.as_ref()).map(|d| (&d.one, Reads::Outputs)),
         ];
-        let mut onto = None;
         for (pass, reads) in runs.into_iter().flatten() {
-            onto = Some(self.encode_pass(enc, onto, pass, reads, tokens, hidden)?);
+            self.encode_pass(enc, pass, reads, left)?;
         }
-        let mut onto = onto.ok_or("MTP head passes with no row")?;
+        let Some(onto) = self.onto.as_mut() else {
+            return Err("MTP head passes with no row".into());
+        };
         let (Some(drafting), Some(buffer)) = (&passes.drafting, self.buffer.clone()) else {
-            return Ok(onto);
+            return Ok(());
         };
         let chain = &drafting.chain;
         let row_bytes = self.layout.hidden_bytes;
-        let buffer = &buffer.0;
-        let kernel = self
-            .chain_kernel
-            .ok_or("an MTP head without its chain kernel")?;
+        let buffer = &buffer;
+        let kernel =
+            (self.chain_kernel.as_deref_mut()).ok_or("an MTP head without its chain kernel")?;
         let layout = &self.layout;
         let mut creq = chain.request();
         let (ctables, cslots) = self.sliding.rows(chain.steps(), creq.num_tokens);
@@ -4884,45 +5228,42 @@ impl<'a> HeadPassesEncoder<'a> {
         creq.sliding_slot_mappings = &cslot_refs;
         let n = layout.n;
         // An MRoPE head reads its rope rows in place of positions, which index them.
-        let position = match layout.rope_bytes {
-            0 => layout.input(buffer, ChainLayout::POSITIONS, n * 4, Into::Positions),
-            rope => layout.input(buffer, ChainLayout::NEXT_ROPE, n * rope, Into::RopeRows),
+        // Each a section whole: `n` rows of it.
+        let position = match layout.rope {
+            RopeRead::AtPositions => {
+                ChainLayout::input::<{ ChainLayout::POSITIONS }>(buffer, Into::Positions)
+            }
+            RopeRead::Rows(_) => {
+                ChainLayout::input::<{ ChainLayout::NEXT_ROPE }>(buffer, Into::RopeRows)
+            }
         };
-        let inputs = [
-            layout.input(buffer, ChainLayout::IDS, n * 4, Into::InputIds),
+        let inputs: [DeviceInput; ChainLayout::CHAIN_INPUTS] = [
+            ChainLayout::input::<{ ChainLayout::IDS }>(buffer, Into::InputIds),
             position,
-            layout.input(buffer, ChainLayout::SLOTS, n * 4, Into::SlotMapping),
-            layout.input(buffer, ChainLayout::USED, n * 4, Into::SeqUsedK),
-            layout.input(
-                buffer,
-                ChainLayout::HIDDEN,
-                n * row_bytes,
-                Into::TargetHidden,
-            ),
+            ChainLayout::input::<{ ChainLayout::SLOTS }>(buffer, Into::SlotMapping),
+            ChainLayout::input::<{ ChainLayout::USED }>(buffer, Into::SeqUsedK),
+            ChainLayout::input::<{ ChainLayout::HIDDEN }>(buffer, Into::TargetHidden),
         ];
+        let at = buffer.addresses();
         for depth in 1..=layout.passes {
             if depth > 1 {
-                let ctx = head_ctx(self.kv_cache, &creq, &inputs, Reads::Outputs);
+                let rows = (creq.sampled_into(self.sampled)).map_err(|e| e.to_string())?;
+                let ctx = head_ctx(self.kv_cache, &creq, &inputs, Reads::Outputs, rows);
                 // SAFETY: as pass 1's.
-                unsafe {
-                    onto.then(
-                        scratchy_target_metal::ForwardCtxHandle::new(&ctx),
-                        n as u64,
-                        enc,
-                    )
-                }?;
+                unsafe { onto.then(&ctx, NumTokens::from(n as u32), enc) }
+                    .map_err(|e| format!("Onto::then: {e}"))?;
             }
+            let left = OntoLeft::of(onto);
             // The pass's argmax: pass 1's over its window of rows, a later one's over its rows.
             let first = if depth == 1 { layout.window.start } else { 0 };
-            let logits =
-                onto.logits().gpuAddress() + u64::from(first) * u64::from(onto.vocab()) * 2;
+            let logits = left.logits + u64::from(first) * u64::from(left.vocab) * 2;
             let batch = if depth == 1 { layout.window.len() } else { n };
-            let consts = |i: usize| layout.address(buffer, ChainLayout::CONSTS) + (i * 4) as u64;
-            let picked = layout.address(buffer, ChainLayout::PICKED);
-            match self.suffix.filter(|_| drafting.wide) {
+            let consts = |i: usize| at[ChainLayout::CONSTS] + (i * 4) as u64;
+            let picked = at[ChainLayout::PICKED];
+            match self.suffix.as_deref_mut().filter(|_| drafting.wide) {
                 // The reply lies past the prefix: draft over the whole vocabulary.
                 Some(suffix) => {
-                    let hidden = onto.hidden().gpuAddress() + (first as usize * row_bytes) as u64;
+                    let hidden = left.hidden + (first as usize * row_bytes) as u64;
                     let pick = scratchy_target_metal::vocab_suffix::PassPick {
                         hidden,
                         prefix_logits: logits,
@@ -4930,28 +5271,26 @@ impl<'a> HeadPassesEncoder<'a> {
                         batch_const: consts(depth - 1),
                         batch,
                     };
-                    suffix.encode(enc, &self.device.device, pick)?;
+                    suffix.encode(enc, pick)?;
                 }
                 None => {
-                    let argmax_table =
-                        argument_table(&self.device, &[logits, picked, consts(depth - 1)])?;
                     scratchy_target_metal::argmax::encode_argmax_into_mtl4(
-                        self.argmax_kernels,
+                        &mut *self.argmax_kernels,
                         enc,
-                        &argmax_table,
+                        &[logits, picked, consts(depth - 1)],
                         batch as u32,
                     )
                     .map_err(|e| format!("encode head argmax: {e:?}"))?;
                 }
             }
-            let at = |section| layout.address(buffer, section);
+            let at = |section: usize| at[section];
             let table = (depth - 1) * n * (layout.k + 1);
             let next = at(ChainLayout::NEXT) + (table * 3 * 4) as u64;
-            let rope = at(ChainLayout::ROPE) + (table * layout.rope_bytes) as u64;
+            let rope = at(ChainLayout::ROPE) + (table * layout.rope.row_bytes()) as u64;
             let bindings = [
                 picked,
-                onto.hidden().gpuAddress(),
-                tokens.gpuAddress(),
+                left.hidden,
+                tokens.out().gpuAddress(),
                 at(ChainLayout::DRAFTED),
                 at(ChainLayout::SEQS),
                 at(ChainLayout::ACCEPTED),
@@ -4967,116 +5306,116 @@ impl<'a> HeadPassesEncoder<'a> {
                 rope,
                 at(ChainLayout::NEXT_ROPE),
             ];
-            let chain_table = argument_table(&self.device, &bindings)?;
             let n = n as u32;
             scratchy_target_metal::mtp_chain::encode_mtp_chain_into_mtl4(
-                kernel,
+                &mut *kernel,
                 enc,
-                &chain_table,
+                &bindings,
                 n,
             );
         }
-        Ok(onto)
+        Ok(())
     }
 
     /// A pass-1 forward over `pass`'s rows onto `enc`, reading the target's tokens and final hidden
-    /// states where `pass` names them: the head's first (`onto` `None`), or after the ones before
+    /// states where `pass` names them: the head's first (no `onto` yet), or after the ones before
     /// it on their worker. A drafting pass behind a speculative step in flight reads its positions,
     /// slots and used KV lengths from the chain buffer, where the device picked them.
     fn encode_pass(
         &mut self,
         enc: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
-        onto: Option<Box<dyn scratchy_target_metal::model::MetalForwardOnto + 'a>>,
         pass: &::scratchy_serving_engine::spec_decode::PassOne,
         reads: Reads,
-        tokens: &scratchy_target_metal::mtl4_dispatch::Buffer,
-        hidden: &scratchy_target_metal::mtl4_dispatch::Buffer,
-    ) -> Result<Box<dyn scratchy_target_metal::model::MetalForwardOnto + 'a>, String> {
+        left: TargetLeft<'_>,
+    ) -> Result<(), String> {
         use scratchy_target_metal::interpreter::metal::DeviceInputInto as Into;
-        let row_bytes = self.layout.hidden_bytes;
+        let TargetLeft {
+            tokens,
+            hidden,
+            hosted,
+            slot,
+        } = left;
+        let device_inputs = &mut *self.inputs;
+        device_inputs.clear();
         // The target's token at a sampled row: `tokens` holds one a sampled row, in order.
-        let token_inputs = (pass.token_rows.iter()).map(|&(row, sampled)| {
-            DeviceInput::token(
-                tokens.clone(),
-                sampled as usize * size_of::<u32>(),
-                row as usize,
-            )
-        });
-        let hidden_inputs = (pass.hidden_rows.iter()).map(|&(row, step_row, rows)| {
-            let (row, step_row, rows) = (row as usize, step_row as usize, rows as usize);
-            DeviceInput::hidden_rows(hidden.clone(), step_row, row, rows, row_bytes)
-        });
+        device_inputs.extend((pass.token_rows.iter()).map(|&(row, sampled)| {
+            DeviceInput::token(DeviceSpan::token(tokens, sampled), row as usize)
+        }));
+        device_inputs.extend(
+            (pass.hidden_rows.iter())
+                .map(|&(row, run)| DeviceInput::hidden_rows(&hidden, run, row)),
+        );
         let behind = self.behind && reads == Reads::Outputs;
-        let picked = (self.buffer.as_ref()).filter(|_| behind).map(|b| {
-            let (l, rows, seqs) = (&self.layout, pass.positions.len(), pass.seqused_k.len());
-            let position = match l.rope_bytes {
-                0 => l.input(&b.0, ChainLayout::ONE_POSITIONS, rows * 4, Into::Positions),
-                rope => l.input(&b.0, ChainLayout::ONE_ROPE, rows * rope, Into::RopeRows),
-            };
-            [
-                position,
-                l.input(&b.0, ChainLayout::ONE_SLOTS, rows * 4, Into::SlotMapping),
-                l.input(&b.0, ChainLayout::ONE_USED, seqs * 4, Into::SeqUsedK),
-            ]
-        });
-        let device_inputs: Vec<DeviceInput> = (token_inputs.chain(hidden_inputs))
-            .chain(picked.into_iter().flatten())
-            .collect();
+        // Each a section whole: the drafting pass's rows (or sequences) of it.
+        let picked = (self.buffer.as_ref()).filter(|_| behind).map(
+            |b| -> [DeviceInput; ChainLayout::ONE_INPUTS] {
+                let position = match self.layout.rope {
+                    RopeRead::AtPositions => {
+                        ChainLayout::input::<{ ChainLayout::ONE_POSITIONS }>(b, Into::Positions)
+                    }
+                    RopeRead::Rows(_) => {
+                        ChainLayout::input::<{ ChainLayout::ONE_ROPE }>(b, Into::RopeRows)
+                    }
+                };
+                [
+                    position,
+                    ChainLayout::input::<{ ChainLayout::ONE_SLOTS }>(b, Into::SlotMapping),
+                    ChainLayout::input::<{ ChainLayout::ONE_USED }>(b, Into::SeqUsedK),
+                ]
+            },
+        );
+        device_inputs.extend(picked.into_iter().flatten());
         let mut req = pass.request();
         let (tables, slots) = self.sliding.rows(&pass.steps, req.num_tokens);
         let (table_refs, slot_refs) = (refs(&tables), refs(&slots));
         req.sliding_block_tables = &table_refs;
         req.sliding_slot_mappings = &slot_refs;
-        let ctx = head_ctx(self.kv_cache, &req, &device_inputs, reads);
-        let (ctx, n) = (
-            scratchy_target_metal::ForwardCtxHandle::new(&ctx),
-            req.num_tokens,
-        );
-        if let Some(mut onto) = onto {
+        let rows = (req.sampled_into(self.sampled)).map_err(|e| e.to_string())?;
+        let ctx = head_ctx(self.kv_cache, &req, device_inputs, reads, rows);
+        let n = req.num_tokens;
+        if let Some(onto) = self.onto.as_mut() {
             // SAFETY: as the first's.
-            unsafe { onto.then(ctx, n as u64, enc) }?;
-            return Ok(onto);
+            return unsafe { onto.then(&ctx, NumTokens::from(n as u32), enc) }
+                .map_err(|e| format!("Onto::then: {e}"));
         }
-        // The head's pool is built at its first forward, in the target's arena: the target's own
-        // pool exists by now — its forward, which this rides, built it — where at the step's start
-        // it may not have.
-        let hosted = hosted_by(self.target).map_err(|e| e.to_string())?;
-        self.device.host = Some(Box::new(hosted));
+        // The head's pool is built at its first forward, in the arena of the target's pool, whose
+        // forward this rides.
+        let device = self.device.in_arena(hosted);
         // SAFETY: every view points at the passes' vectors, alive for the call; the forward is
         // encoded onto `enc`, which the target's command buffer outlives.
-        unsafe {
-            self.model.metal_forward_onto(
-                ctx,
-                scratchy_target_metal::ForwardDeviceHandle::new(&mut self.device),
-                n as u64,
-                enc,
-            )
-        }
+        self.onto = Some(
+            unsafe {
+                self.model.forwards().metal_forward_onto(
+                    &ctx,
+                    scratchy_target_metal::ForwardDeviceHandle::new(device),
+                    NumTokens::from(n as u32),
+                    enc,
+                    slot,
+                )
+            }
+            .map_err(|e| e.to_string())?,
+        );
+        Ok(())
     }
 
-    /// The drafts the passes picked, `k` a drafting sequence, once the command buffer they ran in
-    /// is done.
-    fn drafts(&self) -> Vec<u32> {
+    /// The drafts the passes picked, `k` a drafting sequence, into `out`, once the command buffer
+    /// they ran in is done.
+    fn drafts_into(&self, out: &mut Vec<u32>) {
         let Some(buffer) = &self.buffer else {
-            return Vec::new();
+            return;
         };
-        let buffer = &buffer.0;
-        let (at, len) = (
-            self.layout.at[ChainLayout::DRAFTS],
-            self.layout.n * self.layout.k,
-        );
-        // SAFETY: the drafts section holds `n * k` words, and the command buffer that wrote them
-        // is done.
-        unsafe {
-            let words = buffer
-                .contents()
-                .as_ptr()
-                .cast::<u8>()
-                .add(at)
-                .cast::<u32>();
-            std::slice::from_raw_parts(words, len).to_vec()
-        }
+        // SAFETY: the command buffer that wrote the drafts section, `n * k` words, is done.
+        out.extend_from_slice(unsafe { buffer.words::<{ ChainLayout::DRAFTS }>() });
     }
+}
+
+/// Whose forward [`MetalWorker::forward_argmax_then`] runs: the target's, with what follows it on
+/// its command buffer ([`Then`]), or the draft model's, which nothing follows — so a head's passes
+/// and the draft forward never want the worker's one draft device at once.
+#[derive(Clone, Copy)]
+enum Forward<'a> {
+    Target(Option<Then<'a>>),
+    Draft,
 }
 
 /// What a step runs after its target in its command buffer: an MTP head's passes, or a block
@@ -5097,6 +5436,8 @@ enum Then<'a> {
 /// A block drafter's passes over a step ([`BlockPasses`](::scratchy_serving_engine::spec_decode::BlockPasses)),
 /// with what the worker knows of the step's requests: each sequence's ring slot, each lane's
 /// verify — its policy and its last block's selection — and its next block's policy.
+///
+/// A step's is refilled in the room the steps before it grew ([`StepScratch`]).
 struct BlockStep {
     passes: ::scratchy_serving_engine::spec_decode::BlockPasses,
     /// The rebuild's forwards, each at most the drafter's widest affordable bucket, with the ring
@@ -5115,21 +5456,28 @@ struct BlockStep {
     saved_after: Vec<Vec<WindowSave>>,
     /// The ring slot of each lane of the block.
     block_slots: Vec<u32>,
-    /// Each lane's verify of the block it drafted last ([`Cycle`]): its policy, and that block's
-    /// candidates and their probabilities.
+    /// Each lane's verify of the block it drafted last: its policy. That block's candidates and
+    /// their probabilities are its ring slot's cycle's, on the device ([`Dflash2::cycles`]).
     verify: Vec<scratchy_target_metal::dflash2::VerifyLane>,
-    candidates: Vec<u32>,
-    q_probs: Vec<f32>,
     /// Each lane's policy for its next block's selection.
     lane_params: Vec<scratchy_target_metal::dflash2::DraftLaneParams>,
 }
 
-/// A lane's cycle between the step that drafts its block and the one that verifies it (Splash's
-/// one command a cycle, split across two steps here): the block's candidates and their
-/// probabilities, what a sampled lane's acceptance and correction read.
-struct Cycle {
-    candidates: Vec<u32>,
-    q_probs: Vec<f32>,
+impl BlockStep {
+    /// No passes yet, no room.
+    fn empty() -> Self {
+        Self {
+            passes: ::scratchy_serving_engine::spec_decode::BlockPasses::default(),
+            rebuilds: Vec::new(),
+            restores: Vec::new(),
+            saves: Vec::new(),
+            commit_slots: Vec::new(),
+            saved_after: Vec::new(),
+            block_slots: Vec::new(),
+            verify: Vec::new(),
+            lane_params: Vec::new(),
+        }
+    }
 }
 
 /// A ring slot a request (Splash's `DFlashDraftRing` a lane): taken at its first step, given back
@@ -5170,16 +5518,25 @@ impl RingSlots {
 struct Dflash2 {
     drafter: ::scratchy_serving_engine::spec_decode::BlockDrafter,
     accept: scratchy_target_metal::dflash2::DraftAcceptKernel,
+    /// The device copies of each cycle's blocks into and out of their ring slots.
+    copies: scratchy_target_metal::dflash2::CycleCopyKernel,
     sampling: scratchy_target_metal::dflash2::TargetSamplingKernels,
     rings: scratchy_target_metal::dflash2::DraftRingPool,
     slots: RingSlots,
-    /// Each request's cycle: drafted by one step, verified by the next.
-    cycles: HashMap<RequestId, Cycle>,
-    /// A captured row's bytes: the target's hidden state at each layer the drafter reads.
-    captured_row_bytes: usize,
-    /// The cycle's buffer ([`CycleLayout`](scratchy_target_metal::dflash2::CycleLayout)), grown to
-    /// the widest step.
-    cycle_buffer: Option<scratchy_target_metal::residency::Pinned>,
+    /// Each ring slot's cycle's request, `None` when it holds none: a lane's cycle between the
+    /// step that drafts its block and the one that verifies it (Splash's one command a cycle, split
+    /// across two steps here). The block's candidates and their probabilities, what a sampled
+    /// lane's acceptance and correction read, stay on the device: kept in the slot's section of
+    /// the cycle buffer by the step that drafts them ([`CycleLayout::keep`]), copied to the lane
+    /// verifying them by the next ([`CycleLayout::verified`]).
+    ///
+    /// [`CycleLayout::keep`]: scratchy_target_metal::dflash2::CycleLayout::keep
+    /// [`CycleLayout::verified`]: scratchy_target_metal::dflash2::CycleLayout::verified
+    cycles: Vec<Option<RequestId>>,
+    /// Every cycle's buffer, laid out by `cycle_layout` at the worker's most lanes when the drafter
+    /// loads: its sections at one address for every step.
+    cycle_buffer: scratchy_target_metal::residency::Pinned,
+    cycle_layout: scratchy_target_metal::dflash2::CycleLayout,
     /// What a cycle costs by the rows it verifies, which its verify budget prices rows by.
     cost: scratchy_target_metal::dflash2::VerifyLine,
     /// A ring slot's context window.
@@ -5217,6 +5574,16 @@ struct WindowSave {
 }
 
 impl Dflash2 {
+    /// The whole inputs a cycle's commit copies from the device besides its hidden row runs: its
+    /// retained counts — the length of the array it builds them in.
+    const COMMIT_INPUTS: usize = 1;
+    /// The whole inputs its block draft copies from the device: its tokens and positions — the
+    /// length of the array it builds them in. With [`Self::COMMIT_INPUTS`], what bounds its onto
+    /// staging ([`OntoPlays::Block`]); a rebuild copies none.
+    ///
+    /// [`OntoPlays::Block`]: scratchy_target_metal::interpreter::metal::OntoPlays::Block
+    const BLOCK_INPUTS: usize = 2;
+
     /// The seed request `req_id`'s kernels draw its uniforms from (`dflash2::draft_uniform`): the
     /// request's own (Splash's `SamplingConfig::seed`), or one of its id when it sets none.
     fn seed(
@@ -5230,8 +5597,10 @@ impl Dflash2 {
 
     /// What `req_id` holds of the worker's: its ring slot and its cycle.
     fn release(&mut self, req_id: RequestId) {
+        if let Some(&slot) = self.slots.by_request.get(&req_id) {
+            self.cycles[slot as usize] = None;
+        }
         self.slots.release(req_id);
-        self.cycles.remove(&req_id);
         self.contexts.remove(&req_id);
     }
 }
@@ -5241,29 +5610,32 @@ impl Dflash2 {
 /// acceptance, the commit, then the block draft.
 struct BlockPassesEncoder<'a> {
     step: &'a BlockStep,
-    model: &'a dyn scratchy_target_metal::MetalWeights,
-    /// The target whose command buffer the passes ride, whose arena the drafter's pool is built in.
-    target: &'a dyn scratchy_target_metal::MetalWeights,
+    /// The rows each forward samples where its request names none: the worker's, lent for the
+    /// step.
+    sampled: &'a mut ::scratchy_serving_engine::spec_decode::SampledRows,
+    /// A commit's device inputs, refilled a commit at a time: the worker's, lent for the step.
+    inputs: &'a mut Vec<DeviceInput>,
+    model: &'a scratchy_target_metal::OntoModel,
     /// The target's KV cache: the drafter's forwards read none (its rings are its KV).
     kv_cache: &'a KvCachePool,
-    dflash2: &'a Dflash2,
-    device: GpuDevice,
+    dflash2: &'a mut Dflash2,
+    /// The drafter's device ([`HeadDevice`]), lent for the step: reached for a forward in the
+    /// arena of the target's pool, which its forward hands the passes.
+    device: &'a mut HeadDevice,
+    /// The drafter's forwards on their worker, from the step's first ([`HeadPassesEncoder::onto`]).
+    onto: Option<Onto<'a>>,
+    /// The step's cycle lanes, once its inputs are written into the cycle buffer: none for a step
+    /// without a block.
+    lanes: Option<scratchy_target_metal::dflash2::Lanes>,
 }
 
 impl<'a> BlockPassesEncoder<'a> {
-    fn rows(&self) -> usize {
-        self.dflash2.drafter.budget.drafts + 1
-    }
-
     fn layout(&self) -> scratchy_target_metal::dflash2::CycleLayout {
-        let lanes = self.step.verify.len().max(1) as u64;
-        scratchy_target_metal::dflash2::CycleLayout::of(lanes, self.rows() as u64)
+        self.dflash2.cycle_layout
     }
 
-    fn buffer(&self) -> Result<scratchy_target_metal::mtl4_dispatch::Buffer, String> {
-        let pinned = (self.dflash2.cycle_buffer.as_ref())
-            .ok_or("a DFlash2 step without its cycle buffer")?;
-        Ok((**pinned).clone())
+    fn buffer(&self) -> &scratchy_target_metal::mtl4_dispatch::Buffer {
+        &self.dflash2.cycle_buffer
     }
 
     /// Encode the passes onto `enc` after the target's forward, which picked its tokens into
@@ -5271,58 +5643,44 @@ impl<'a> BlockPassesEncoder<'a> {
     fn encode(
         &mut self,
         enc: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
-        tokens: &scratchy_target_metal::mtl4_dispatch::Buffer,
+        tokens: &ArgmaxSlot,
         outputs: scratchy_target_metal::model::FollowupOutputs<'_>,
-    ) -> Result<Box<dyn scratchy_target_metal::model::MetalForwardOnto + 'a>, String> {
+    ) -> Result<(), String> {
         use ::objc2_metal::MTLBuffer as _;
-        use scratchy_target_metal::interpreter::metal::{DeviceInputInto as Into, DraftInputs};
+        use scratchy_target_metal::interpreter::metal::DraftInputs;
         let step = self.step;
         let captured = (outputs.captured).ok_or("a DFlash2 drafter's target captured no rows")?;
-        let captured = retained(captured);
-        let buffer = self.buffer()?;
-        let block = step.passes.block.as_ref();
-        let lanes = step.verify.len();
-        let rows = self.rows();
+        let buffer = self.buffer().clone();
+        let block = step.passes.block();
         let layout = self.layout();
         let base = buffer.gpuAddress();
         // 1. The target's policy over the sampled lanes' verify rows, then the acceptance: their
-        // inputs written by the host first.
-        if let Some(block) = block {
-            // SAFETY: the buffer holds `layout.total` bytes for the widest step's lanes, and no
-            // command buffer reads it (the step before this one is done).
-            unsafe {
-                let at = |section: u64| {
-                    buffer
-                        .contents()
-                        .as_ptr()
-                        .cast::<u8>()
-                        .add(section as usize)
-                };
-                let write = |section: u64, bytes: &[u8]| {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), at(section), bytes.len())
-                };
-                write(layout.lanes, as_bytes(&step.verify));
-                write(layout.drafted, as_bytes(&block.drafted));
-                write(layout.draft_ids, as_bytes(&step.candidates));
-                write(layout.draft_probs, as_bytes(&step.q_probs));
-            }
+        // inputs written by the host first, which mints the step's lanes, and each verifying lane's
+        // candidates and their probabilities copied from its ring slot's cycle.
+        self.lanes = block.map(|block| {
+            let inputs = scratchy_target_metal::dflash2::CycleInputs {
+                verify: &step.verify,
+                drafted: &block.drafted,
+            };
+            // SAFETY: the buffer is the one laid out by `layout`, and no command buffer reads it
+            // (the step before this one is done).
+            unsafe { layout.write(&buffer, inputs) }
+        });
+        if let Some(lanes) = self.lanes {
+            let verifying = (step.verify.iter().zip(&step.block_slots).enumerate())
+                .filter(|(_, (l, _))| l.drafts > 0)
+                .map(|(lane, (_, &slot))| (lane, slot));
+            // SAFETY: as the write's.
+            let verified = unsafe { layout.verified(&buffer, verifying) };
+            (self.dflash2.copies).encode(enc, &buffer, verified);
             if (step.verify.iter()).any(|l| l.sampling != 0 && l.drafts > 0) {
                 let logits = outputs.logits.gpuAddress();
-                let [mass, search, draw] = layout.sampling(base, logits, tokens.gpuAddress());
-                let tables = [
-                    argument_table(&self.device, &mass)?,
-                    argument_table(&self.device, &search)?,
-                    argument_table(&self.device, &draw)?,
-                ];
-                let tables = [&*tables[0], &*tables[1], &*tables[2]];
-                self.dflash2
-                    .sampling
-                    .encode(enc, tables, (lanes * rows) as u32);
+                let bindings = layout.sampling(base, logits, tokens.out().gpuAddress());
+                (self.dflash2.sampling).encode(enc, &bindings, lanes);
             }
-            let table = argument_table(&self.device, &layout.accept(base, tokens.gpuAddress()))?;
-            self.dflash2.accept.encode(enc, &table, lanes as u32);
+            let accept = layout.accept(base, tokens.out().gpuAddress());
+            (self.dflash2.accept).encode(enc, &accept, lanes);
         }
-        let mut onto: Option<Box<dyn scratchy_target_metal::model::MetalForwardOnto + 'a>> = None;
         // 2. The rings a restore gives back: each window from its snapshot, then the rings rebuilt
         // from it (Splash `addDraftRebuild`, Runtime.cpp:1556-1564, ahead of the command's rows).
         let window = self.dflash2.window;
@@ -5363,12 +5721,21 @@ impl<'a> BlockPassesEncoder<'a> {
                 lane_params: &[],
                 cycle: false,
             };
-            let mut ctx = head_ctx(self.kv_cache, &req, &[], Reads::Rebuild);
-            ctx.draft_ring = Some(&self.dflash2.rings);
-            ctx.draft = Some(draft);
+            let rows = (req.sampled_into(self.sampled)).map_err(|e| e.to_string())?;
+            let ctx = head_ctx(self.kv_cache, &req, &[], Reads::Rebuild, rows)
+                .with_draft(&self.dflash2.rings, draft);
             // SAFETY: every view points at the step's vectors, alive for the call; the forward is
             // encoded onto `enc`, which the target's command buffer outlives.
-            unsafe { self.play(&mut onto, &ctx, req.num_tokens as u64, enc) }?;
+            unsafe {
+                Self::play(
+                    (self.model, &mut *self.device),
+                    &mut self.onto,
+                    &ctx,
+                    NumTokens::from(req.num_tokens as u32),
+                    enc,
+                    &outputs,
+                )
+            }?;
         }
         // 3. The snapshots the step saves take their sequences' windows as the step finds them.
         if !step.saves.is_empty() {
@@ -5376,27 +5743,22 @@ impl<'a> BlockPassesEncoder<'a> {
         }
         // 4. The commits over the step's rows: the target's captured rows, and a cycle's retained
         // counts. After each, the snapshots whose window its rows complete take those rows.
-        let row_bytes = self.dflash2.captured_row_bytes;
-        for ((commit, slots), saved) in (step.passes.commits.iter())
+        for ((commit, slots), saved) in (step.passes.commits().iter())
             .zip(&step.commit_slots)
             .zip(&step.saved_after)
         {
             if !commit.steps.is_empty() {
-                let mut inputs: Vec<DeviceInput> = (commit.hidden_rows.iter())
-                    .map(|&(row, step_row, n)| {
-                        let (row, step_row, n) = (row as usize, step_row as usize, n as usize);
-                        DeviceInput::hidden_rows(captured.clone(), step_row, row, n, row_bytes)
-                    })
-                    .collect();
+                let inputs = &mut *self.inputs;
+                inputs.clear();
+                inputs.extend(
+                    (commit.hidden_rows.iter())
+                        .map(|&(row, run)| DeviceInput::hidden_rows(&captured, run, row)),
+                );
                 if commit.cycle {
-                    let retained_bytes = lanes * size_of::<u32>();
-                    let at = layout.retained as usize;
-                    inputs.push(DeviceInput::head(
-                        buffer.clone(),
-                        at,
-                        retained_bytes,
-                        Into::DraftRetained,
-                    ));
+                    let lanes = self.lanes.ok_or("a cycle's commit without its block")?;
+                    let retained: [DeviceInput; Dflash2::COMMIT_INPUTS] =
+                        [layout.retained_input(&buffer, lanes)];
+                    inputs.extend(retained);
                 }
                 let req = commit.request();
                 let draft = DraftInputs {
@@ -5404,11 +5766,20 @@ impl<'a> BlockPassesEncoder<'a> {
                     lane_params: &[],
                     cycle: commit.cycle,
                 };
-                let mut ctx = head_ctx(self.kv_cache, &req, &inputs, Reads::CacheWrites);
-                ctx.draft_ring = Some(&self.dflash2.rings);
-                ctx.draft = Some(draft);
+                let rows = (req.sampled_into(self.sampled)).map_err(|e| e.to_string())?;
+                let ctx = head_ctx(self.kv_cache, &req, inputs, Reads::CacheWrites, rows)
+                    .with_draft(&self.dflash2.rings, draft);
                 // SAFETY: as the rebuild's.
-                unsafe { self.play(&mut onto, &ctx, req.num_tokens as u64, enc) }?;
+                unsafe {
+                    Self::play(
+                        (self.model, &mut *self.device),
+                        &mut self.onto,
+                        &ctx,
+                        NumTokens::from(req.num_tokens as u32),
+                        enc,
+                        &outputs,
+                    )
+                }?;
             }
             let snapshots = snapshots.ok_or("a DFlash2 snapshot without snapshot windows");
             let rows: Vec<_> = (saved.iter())
@@ -5437,143 +5808,218 @@ impl<'a> BlockPassesEncoder<'a> {
                 scratchy_target_metal::dflash2::encode_window_copies(enc, &copies);
             }
         }
-        // 5. The block draft over each lane's next block, its tokens and positions the device's.
-        if let Some(block) = block.filter(|b| b.drafts) {
-            let bytes = lanes * rows * size_of::<u32>();
-            let at = |section: u64| section as usize;
-            let inputs = [
-                DeviceInput::head(buffer.clone(), at(layout.block_ids), bytes, Into::InputIds),
-                DeviceInput::head(
-                    buffer.clone(),
-                    at(layout.block_positions),
-                    bytes,
-                    Into::Positions,
-                ),
-            ];
+        // 5. The block draft over each lane's next block, its tokens and positions the device's;
+        // then each lane's selection kept in its ring slot's cycle for the step that verifies it.
+        if let (Some(block), Some(lanes)) = (block.filter(|b| b.drafts), self.lanes) {
+            let inputs: [DeviceInput; Dflash2::BLOCK_INPUTS] = layout.block_inputs(&buffer, lanes);
             let req = block.request();
             let draft = DraftInputs {
                 ring_slots: &step.block_slots,
                 lane_params: &step.lane_params,
                 cycle: false,
             };
-            let mut ctx = head_ctx(self.kv_cache, &req, &inputs, Reads::Result);
-            ctx.draft_ring = Some(&self.dflash2.rings);
-            ctx.draft = Some(draft);
+            let rows = (req.sampled_into(self.sampled)).map_err(|e| e.to_string())?;
+            let ctx = head_ctx(self.kv_cache, &req, &inputs, Reads::Result, rows)
+                .with_draft(&self.dflash2.rings, draft);
             // SAFETY: as the rebuild's.
-            unsafe { self.play(&mut onto, &ctx, req.num_tokens as u64, enc) }?;
+            unsafe {
+                Self::play(
+                    (self.model, &mut *self.device),
+                    &mut self.onto,
+                    &ctx,
+                    NumTokens::from(req.num_tokens as u32),
+                    enc,
+                    &outputs,
+                )
+            }?;
+            let selection = (self.onto.as_ref())
+                .and_then(|o| o.outputs().draft_selection)
+                .ok_or("a DFlash2 block draft selected nothing")?;
+            let blocks = (step.block_slots.iter().enumerate()).map(|(lane, &slot)| (lane, slot));
+            // SAFETY: as the write's: this step's command buffer, which reads it, is not committed.
+            let kept = unsafe { layout.keep(&buffer, &selection, blocks) };
+            (self.dflash2.copies).encode(enc, &buffer, kept);
         }
-        onto.ok_or_else(|| "a DFlash2 step that plays no drafter forward".into())
+        match self.onto {
+            Some(_) => Ok(()),
+            None => Err("a DFlash2 step that plays no drafter forward".into()),
+        }
     }
 
-    /// Encode a drafter forward of `num_tokens` rows by `ctx` onto `enc`: the step's first builds
-    /// the drafter's pool in its target's arena; the rest follow it on the same worker.
+    /// Encode a drafter forward of `num_tokens` rows by `ctx` onto `enc`, the command buffer of
+    /// the target's forward that left `target`: the step's first builds the drafter's pool in its
+    /// target's arena; the rest follow it on the same worker.
     ///
     /// # Safety
-    /// Same as [`scratchy_target_metal::MetalWeights::metal_forward_onto`].
+    /// Same as [`scratchy_target_metal::OntoForwards::metal_forward_onto`].
     unsafe fn play(
-        &mut self,
-        onto: &mut Option<Box<dyn scratchy_target_metal::model::MetalForwardOnto + 'a>>,
-        ctx: &scratchy_target_metal::ForwardCtx<'_>,
-        num_tokens: u64,
+        (model, device): (&'a scratchy_target_metal::OntoModel, &mut HeadDevice),
+        onto: &mut Option<Onto<'a>>,
+        ctx: &scratchy_target_metal::OntoCtx<'_>,
+        num_tokens: NumTokens,
         enc: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
+        target: &scratchy_target_metal::model::FollowupOutputs<'_>,
     ) -> Result<(), String> {
-        let handle = scratchy_target_metal::ForwardCtxHandle::new(ctx);
-        match onto {
+        if let Some(onto) = onto {
             // SAFETY: the caller's.
-            Some(onto) => unsafe { onto.then(handle, num_tokens, enc) },
-            None => {
-                // The drafter's pool is built at its first forward, in the target's arena.
-                let hosted = hosted_by(self.target).map_err(|e| e.to_string())?;
-                self.device.host = Some(Box::new(hosted));
-                // SAFETY: the caller's.
-                *onto = Some(unsafe {
-                    self.model.metal_forward_onto(
-                        handle,
-                        scratchy_target_metal::ForwardDeviceHandle::new(&mut self.device),
-                        num_tokens,
-                        enc,
-                    )
-                }?);
-                Ok(())
-            }
+            return unsafe { onto.then(ctx, num_tokens, enc) }
+                .map_err(|e| format!("Onto::then: {e}"));
         }
+        // The drafter's pool is built at its first forward, in the arena of the target's pool,
+        // whose forward this rides; its forwards stage by that forward's ring slot.
+        let device = device.in_arena(target.hosted);
+        // SAFETY: the caller's.
+        *onto = Some(
+            unsafe {
+                model.forwards().metal_forward_onto(
+                    ctx,
+                    scratchy_target_metal::ForwardDeviceHandle::new(device),
+                    num_tokens,
+                    enc,
+                    target.slot,
+                )
+            }
+            .map_err(|e| e.to_string())?,
+        );
+        Ok(())
     }
 
-    /// Each lane's retained rows and accepted drafts, once the command buffer is done.
-    fn verified(&self) -> Vec<(u32, u32)> {
-        use ::objc2_metal::MTLBuffer as _;
-        let (Some(_), Ok(buffer)) = (self.step.passes.block.as_ref(), self.buffer()) else {
-            return Vec::new();
+    /// Each lane's retained rows and accepted drafts, into `out`, once the command buffer is done.
+    fn verified_into(&self, out: &mut Vec<(u32, u32)>) {
+        let (Some(lanes), buffer) = (self.lanes, self.buffer()) else {
+            return;
         };
-        let layout = self.layout();
-        let lanes = self.step.verify.len();
-        // SAFETY: the buffer holds the retained and accepted counts of `lanes` lanes, written by
-        // the command buffer that is done.
-        let read = |section: u64| unsafe {
-            let at = buffer
-                .contents()
-                .as_ptr()
-                .cast::<u8>()
-                .add(section as usize);
-            std::slice::from_raw_parts(at.cast::<u32>(), lanes).to_vec()
-        };
-        (read(layout.retained).into_iter())
-            .zip(read(layout.accepted))
-            .collect()
+        // SAFETY: the command buffer that wrote them is done (the caller's).
+        unsafe { self.layout().verified_into(buffer, lanes, out) }
     }
 
-    /// The block draft's selection, a lane's proposals, candidates and candidate probabilities
-    /// (`budget drafts` proposals a lane) and the rows of its block its next verify checks, once
-    /// the command buffer it ran in is done.
+    /// The block draft's selection the host reads ([`BlockSelection`]), once the command buffer it
+    /// ran in is done. Its candidates and their probabilities stay on the device
+    /// ([`Dflash2::cycles`]).
     fn selection(
         &self,
-        onto: &dyn scratchy_target_metal::model::MetalForwardOnto,
-    ) -> Option<Selection> {
-        use ::objc2_metal::MTLBuffer as _;
-        let block = (self.step.passes.block.as_ref()).filter(|b| b.drafts)?;
-        let selection = onto.draft_selection()?;
-        let proposals = block.lanes.len() * self.dflash2.drafter.budget.drafts;
-        let candidates = proposals * scratchy_target_metal::dflash2::CANDIDATES as usize;
-        // SAFETY: the drafter's outputs hold its bucket's lanes' selection, and the command buffer
-        // that wrote them is done.
-        let read = |buffer: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTLBuffer>,
-                    len: usize| unsafe {
-            std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u32>(), len).to_vec()
+        left: scratchy_target_metal::model::OntoOutputs<'_>,
+    ) -> Option<BlockSelection> {
+        let block = (self.step.passes.block()).filter(|b| b.drafts)?;
+        let left = left.draft_selection?;
+        let selection = BlockSelection {
+            tokens: retained(left.tokens),
+            verify_rows: retained(left.verify_rows),
+            proposals: block.lanes.len() * self.dflash2.drafter.budget.drafts,
+            lanes: block.lanes.len(),
         };
-        let q_probs = read(selection.q_probs, candidates)
-            .into_iter()
-            .map(f32::from_bits);
-        let verify_rows = read(selection.verify_rows, block.lanes.len());
         if tracing::enabled!(tracing::Level::DEBUG) {
-            let confidence = read(selection.confidence, proposals)
-                .into_iter()
-                .map(f32::from_bits);
-            tracing::debug!("DFlash2 confidence {:?}", confidence.collect::<Vec<f32>>());
+            // SAFETY: the drafter's outputs hold its bucket's lanes' selection, and the command
+            // buffer that wrote them is done.
+            let confidence = unsafe { BlockSelection::read(left.confidence, selection.proposals) };
+            let confidence = confidence
+                .iter()
+                .map(|&c| f32::from_bits(c))
+                .collect::<Vec<f32>>();
+            tracing::debug!("DFlash2 confidence {confidence:?}");
         }
-        Some(Selection {
-            drafts: read(selection.tokens, proposals),
-            candidates: read(selection.candidates, candidates),
-            q_probs: q_probs.collect(),
-            verify_rows,
-        })
+        Some(selection)
     }
 }
 
-/// A block draft's selection read back ([`BlockPassesEncoder::selection`]).
-#[derive(Default)]
-struct Selection {
-    drafts: Vec<u32>,
-    candidates: Vec<u32>,
-    q_probs: Vec<f32>,
-    verify_rows: Vec<u32>,
+/// A block draft's selection the host reads, where the drafter left it — each lane's proposals
+/// (`budget drafts` a lane) and the rows of its block its next verify checks — read in place,
+/// never copied out: the drafter's outputs, written by the step's command buffer, which is done,
+/// and written again only by a later step's, which a step's [`HeadOutcome`] (cleared at its
+/// start) never outlives.
+struct BlockSelection {
+    tokens: scratchy_target_metal::mtl4_dispatch::Buffer,
+    verify_rows: scratchy_target_metal::mtl4_dispatch::Buffer,
+    proposals: usize,
+    lanes: usize,
 }
 
-/// `values`' bytes.
-fn as_bytes<T: Copy>(values: &[T]) -> &[u8] {
-    // SAFETY: `T: Copy` plain data, read as the bytes it occupies.
-    unsafe {
-        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+impl BlockSelection {
+    /// `len` words at the front of `buffer`.
+    ///
+    /// # Safety
+    /// `buffer` holds `len` words, written by a command buffer that is done, and none writes it
+    /// while the slice lives.
+    unsafe fn read(
+        buffer: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTLBuffer>,
+        len: usize,
+    ) -> &[u32] {
+        use ::objc2_metal::MTLBuffer as _;
+        // SAFETY: the caller's.
+        unsafe { std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u32>(), len) }
     }
+
+    /// Each lane's proposals, `budget drafts` a lane.
+    fn tokens(&self) -> &[u32] {
+        // SAFETY: the drafter's outputs hold its lanes' proposals, written by the step's command
+        // buffer, which is done; no later step's runs while this step's outcome is read.
+        unsafe { Self::read(&self.tokens, self.proposals) }
+    }
+
+    /// The rows of each lane's block its next verify checks.
+    fn verify_rows(&self) -> &[u32] {
+        // SAFETY: as `Self::tokens`'.
+        unsafe { Self::read(&self.verify_rows, self.lanes) }
+    }
+}
+
+/// The rotary cos/sin rows `table` holds at `positions`, one a position, as their recipe.
+fn rope_rows<'p>(
+    table: &'static scratchy_target_metal::interpreter::metal::MropeTable,
+    positions: &'p [u32],
+) -> scratchy_target_metal::interpreter::metal::RopeRows<'p> {
+    use scratchy_target_metal::interpreter::metal::{Positions, RopeRows};
+    RopeRows {
+        positions: Positions::Flat(positions),
+        table,
+    }
+}
+
+/// Write `table`'s rotary cos/sin row at `position` — an MRoPE model's, which reads it in place of
+/// its position — over `out`, the row's bytes.
+fn rope_row(
+    table: &'static scratchy_target_metal::interpreter::metal::MropeTable,
+    position: u32,
+    out: &mut [u8],
+) {
+    rope_rows(table, std::slice::from_ref(&position)).fill(out);
+}
+
+/// A step behind a speculative one's table, per kept count `a` (`0..=k`), in order: a variant of
+/// `row` words, what `f` writes of the rows `d = k - a` positions earlier.
+fn kept_variants(
+    k: usize,
+    row: usize,
+    f: &dyn Fn(u32, &mut [u32]),
+) -> impl FnOnce(&mut [u32]) + '_ {
+    move |words: &mut [u32]| {
+        if row == 0 {
+            return;
+        }
+        for (a, variant) in words.chunks_exact_mut(row).enumerate() {
+            f((k - a) as u32, variant);
+        }
+    }
+}
+
+/// `table`'s rope rows of `row` words, one a position from `from` on, filling the table.
+fn rope_window(
+    table: &'static scratchy_target_metal::interpreter::metal::MropeTable,
+    from: u32,
+    row: usize,
+) -> impl FnOnce(&mut [u32]) {
+    move |words: &mut [u32]| {
+        for (j, w) in words.chunks_exact_mut(row).enumerate() {
+            rope_row(table, from + j as u32, words_as_bytes_mut(w));
+        }
+    }
+}
+
+/// `words`' bytes, written in place.
+fn words_as_bytes_mut(words: &mut [u32]) -> &mut [u8] {
+    // SAFETY: `u32` has no padding and every byte pattern is one; the slice covers exactly the
+    // words' bytes, borrowed mutably for as long.
+    unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), size_of_val(words)) }
 }
 
 /// The passes a step runs after its target, as encoded in its command buffer.
@@ -5583,55 +6029,55 @@ enum HeadEncoder<'a> {
 }
 
 /// What a step's passes after its target leave for the host: an MTP head's drafts, or a block
-/// drafter's selection and each lane's retained rows and accepted drafts.
+/// drafter's selection and each lane's retained rows and accepted drafts. A step's
+/// ([`StepScratch`]) is cleared and refilled in place, its room grown to the widest step's.
 #[derive(Default)]
 struct HeadOutcome {
     drafts: Vec<u32>,
-    candidates: Vec<u32>,
-    q_probs: Vec<f32>,
-    verify_rows: Vec<u32>,
+    selection: Option<BlockSelection>,
     verified: Vec<(u32, u32)>,
+}
+
+impl HeadOutcome {
+    /// None yet, the room kept.
+    fn clear(&mut self) {
+        self.drafts.clear();
+        self.selection = None;
+        self.verified.clear();
+    }
 }
 
 impl<'a> HeadEncoder<'a> {
     fn encode(
         &mut self,
         enc: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
-        tokens: &scratchy_target_metal::mtl4_dispatch::Buffer,
+        tokens: &ArgmaxSlot,
         outputs: scratchy_target_metal::model::FollowupOutputs<'_>,
-    ) -> Result<Box<dyn scratchy_target_metal::model::MetalForwardOnto + 'a>, String> {
+    ) -> Result<(), String> {
         match self {
-            Self::Mtp(h) => h.encode(enc, tokens, &retained(outputs.hidden)),
+            Self::Mtp(h) => {
+                let left = TargetLeft {
+                    tokens,
+                    hidden: outputs.hidden,
+                    hosted: outputs.hosted,
+                    slot: outputs.slot,
+                };
+                h.encode(enc, left)
+            }
             Self::Block(b) => b.encode(enc, tokens, outputs),
         }
     }
 
-    /// What the passes left, once the command buffer they ran in is done: an MTP head's drafts
-    /// from its chain buffer, a block drafter's from `onto`'s outputs and its cycle buffer.
-    fn outcome(
-        &self,
-        onto: Option<&dyn scratchy_target_metal::model::MetalForwardOnto>,
-    ) -> HeadOutcome {
+    /// What the passes left, into `out` (cleared), once the command buffer they ran in is done:
+    /// an MTP head's drafts from its chain buffer, a block drafter's from its last forward's
+    /// outputs and its cycle buffer.
+    fn outcome_into(&self, out: &mut HeadOutcome) {
+        out.clear();
         match self {
-            Self::Mtp(h) => HeadOutcome {
-                drafts: h.drafts(),
-                ..HeadOutcome::default()
-            },
+            Self::Mtp(h) => h.drafts_into(&mut out.drafts),
             Self::Block(b) => {
-                let selection = onto.and_then(|onto| b.selection(onto));
-                let Selection {
-                    drafts,
-                    candidates,
-                    q_probs,
-                    verify_rows,
-                } = selection.unwrap_or_default();
-                HeadOutcome {
-                    drafts,
-                    candidates,
-                    q_probs,
-                    verify_rows,
-                    verified: b.verified(),
-                }
+                out.selection = (b.onto.as_ref()).and_then(|onto| b.selection(onto.outputs()));
+                b.verified_into(&mut out.verified);
             }
         }
     }
@@ -5643,9 +6089,9 @@ impl<'a> HeadEncoder<'a> {
 /// sliding group's (gemma4 SWA) at the sliding one.
 #[derive(Clone, Copy)]
 struct StepBlocks<'a> {
-    full: &'a [Vec<usize>],
+    full: &'a scratchy_core_common::RaggedRows<usize>,
     full_block_size: usize,
-    sliding: &'a [Vec<Vec<usize>>],
+    sliding: &'a [scratchy_core_common::RaggedRows<usize>],
     sliding_block_size: usize,
 }
 
@@ -5690,65 +6136,36 @@ fn refs(v: &[Vec<u32>]) -> Vec<&[u32]> {
     v.iter().map(Vec::as_slice).collect()
 }
 
+/// A pass's forward of `req`, sampling `sampled_rows` ([`scratchy_serving_engine::spec_decode::ForwardArgmaxRequest::sampled_into`]).
 fn head_ctx<'c>(
     kv_cache: &'c KvCachePool,
     req: &'c ::scratchy_serving_engine::spec_decode::ForwardArgmaxRequest<'c>,
     device_inputs: &'c [DeviceInput],
     reads: scratchy_target_metal::ForwardReads,
-) -> scratchy_target_metal::ForwardCtx<'c> {
-    let view = |s: &[u32], shape: &[usize]| unsafe {
-        TensorView::from_raw(GpuTensor::new(
-            s.as_ptr() as *mut u8,
-            shape,
-            scratchy_target_metal::dtype::DType::U32,
-        ))
-    };
-    let (n, num_seqs) = (req.num_tokens, req.seqused_k.len());
-    scratchy_target_metal::ForwardCtx {
-        input_ids: view(req.input_ids, &[n]),
-        positions: view(req.positions, &[n]),
-        slot_mapping: view(req.slot_mapping, &[n]),
-        cu_seqlens_q: view(req.cu_seqlens_q, &[num_seqs + 1]),
-        seqused_k: view(req.seqused_k, &[num_seqs]),
-        span_ids: None,
-        block_table: view(req.block_table, &[num_seqs, req.block_table_stride]),
-        // A head reading its target's KV reads each layer's group's table (gemma4 SWA).
-        sliding_slot_mappings: (req.sliding_slot_mappings.iter())
-            .map(|s| view(s, &[n]))
-            .collect(),
-        sliding_block_tables: (req.sliding_block_tables.iter())
-            .map(|t| view(t, &[num_seqs, req.block_table_stride]))
-            .collect(),
-        max_seqlen_q: req.max_seqlen_q,
-        max_seqlen_k: req.max_seqlen_k,
+    sampled_rows: &'c [u32],
+) -> scratchy_target_metal::OntoCtx<'c> {
+    // The request's host slices, one position a token.
+    scratchy_target_metal::OntoCtx::new(
+        scratchy_target_metal::StepTokens {
+            num_tokens: NumTokens(req.num_tokens as u32),
+            input_ids: req.input_ids,
+            positions: scratchy_target_metal::Positions::Flat(req.positions),
+            cu_seqlens_q: req.cu_seqlens_q,
+            kv: scratchy_target_metal::KvSlots {
+                slot_mapping: req.slot_mapping,
+                seqused_k: req.seqused_k,
+                block_table: req.block_table,
+                // A head reading its target's KV reads each layer's group's table (gemma4 SWA).
+                sliding_slot_mappings: req.sliding_slot_mappings,
+                sliding_block_tables: req.sliding_block_tables,
+            },
+        },
+        (req.max_seqlen_q, req.max_seqlen_k),
         kv_cache,
-        mm_embeds: None,
-        embed_patches: &[],
-        vision_rope_cos: None,
-        vision_rope_sin: None,
-        vision_rope_freqs: None,
-        pixels: None,
-        pos_embeds: None,
-        target_hidden: None,
-        hidden_out: None,
-        vision_cu_seqlens_full: None,
-        vision_cu_seqlens_window: None,
-        vision_max_seqlen_full: None,
-        vision_max_seqlen_window: None,
-        vision_window_index: None,
-        vision_reverse_indices: None,
-        vision_position_ids: None,
-        recurrent_state: None,
-        recurrent_state_indices: None,
-        recurrent_is_fresh: None,
-        draft_ring: None,
-        draft: None,
-        sampled_rows: req.sampled_rows.map(|r| view(r, &[r.len()])),
+        sampled_rows,
         device_inputs,
-        deferred: None,
         reads,
-        backbone_rows: None,
-    }
+    )
 }
 
 /// A step's logprobs entries ([`scratchy_target_metal::logprobs`]): the emitting rows of each
@@ -5760,17 +6177,16 @@ struct LogprobsStep {
 
 /// The step's logprobs pass (`step`'s entries' rows written into `buffer`, grown to hold them);
 /// `None` when no request of the step asks for logprobs.
-fn logprobs_pass(
+fn logprobs_pass<'k>(
     step: Option<&LogprobsStep>,
-    kernels: Option<&scratchy_target_metal::logprobs::LogprobsKernels>,
+    kernels: Option<&'k mut scratchy_target_metal::logprobs::LogprobsKernels>,
     buffer: &mut Option<scratchy_target_metal::residency::Pinned>,
     device: &scratchy_target_metal::mtl4_dispatch::Device,
     residency: &scratchy_target_metal::residency::MetalResidencySet,
-) -> Option<LogprobsPass> {
+) -> Option<LogprobsPass<'k>> {
     let step = step?;
     let kernels = kernels?;
     let row_bytes = kernels.row_bytes();
-    let kernels = kernels as *const scratchy_target_metal::logprobs::LogprobsKernels as usize;
     if reserve_pinned(buffer, device, residency, step.layout.total as usize) {
         residency.commit();
     }
@@ -5836,18 +6252,17 @@ impl PromptLogprobsStep {
 /// The step's prompt logprobs pass: `step`'s rows and, at each, the prompt token it is scored at,
 /// written into `buffer` (grown to hold them), and the token table's address. `None` when the step
 /// scores no prompt rows.
-fn prompt_logprobs_pass(
+fn prompt_logprobs_pass<'k>(
     step: Option<&PromptLogprobsStep>,
-    kernels: Option<&scratchy_target_metal::logprobs::LogprobsKernels>,
+    kernels: Option<&'k mut scratchy_target_metal::logprobs::LogprobsKernels>,
     buffer: &mut Option<scratchy_target_metal::residency::Pinned>,
     device: &scratchy_target_metal::mtl4_dispatch::Device,
     residency: &scratchy_target_metal::residency::MetalResidencySet,
-) -> Option<(LogprobsPass, u64)> {
+) -> Option<(LogprobsPass<'k>, u64)> {
     use ::objc2_metal::MTLBuffer as _;
     let step = step?;
     let kernels = kernels?;
     let row_bytes = kernels.row_bytes();
-    let kernels = kernels as *const scratchy_target_metal::logprobs::LogprobsKernels as usize;
     if reserve_pinned(buffer, device, residency, step.total() as usize) {
         residency.commit();
     }
@@ -5881,10 +6296,9 @@ fn prompt_logprobs_pass(
 
 /// The logprobs pass of a target's command buffer: scores its entries once the step's tokens are
 /// final, after the sampler.
-#[derive(Clone)]
-struct LogprobsPass {
-    /// The worker's `LogprobsKernels`, alive for the forward (as the argmax kernels' address).
-    kernels: usize,
+struct LogprobsPass<'k> {
+    /// The worker's `LogprobsKernels`, lent for the forward.
+    kernels: &'k mut scratchy_target_metal::logprobs::LogprobsKernels,
     buffer: scratchy_target_metal::mtl4_dispatch::Buffer,
     layout: scratchy_target_metal::logprobs::LogprobsLayout,
     /// The logits rows it scores, and their width.
@@ -5895,7 +6309,7 @@ struct LogprobsPass {
     raw: Option<scratchy_target_metal::mtl4_dispatch::Buffer>,
 }
 
-impl LogprobsPass {
+impl LogprobsPass<'_> {
     /// This pass scoring its rows' raw logits, set aside in `raw` (grown to hold them).
     fn with_raw(
         mut self,
@@ -5931,55 +6345,18 @@ impl LogprobsPass {
 
     /// Encode the scoring of the logits rows at `logits` and the tokens at `tokens` (one a row).
     fn encode(
-        &self,
-        device: &scratchy_target_metal::mtl4_dispatch::Device,
+        &mut self,
         enc: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
         logits: u64,
         tokens: u64,
-    ) -> Result<(), String> {
+    ) {
         use ::objc2_metal::MTLBuffer as _;
         let base = self.buffer.gpuAddress();
         let logits = self.raw.as_ref().map_or(logits, |raw| raw.gpuAddress());
-        let table = argument_table_on(device, &self.layout.addresses(base, logits, tokens))?;
-        // SAFETY: `kernels` is the worker's `LogprobsKernels`, borrowed for the forward that runs
-        // this pass.
-        let kernels =
-            unsafe { &*(self.kernels as *const scratchy_target_metal::logprobs::LogprobsKernels) };
-        scratchy_target_metal::logprobs::encode(kernels, enc, &table, self.layout.entries);
-        Ok(())
+        let addresses = self.layout.addresses(base, logits, tokens);
+        let entries = self.layout.entries;
+        scratchy_target_metal::logprobs::encode(self.kernels, enc, &addresses, entries);
     }
-}
-
-/// An argument table binding `addresses`, in order.
-fn argument_table(
-    device: &GpuDevice,
-    addresses: &[u64],
-) -> Result<
-    ::objc2::rc::Retained<::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ArgumentTable>>,
-    String,
-> {
-    argument_table_on(&device.device, addresses)
-}
-
-/// [`argument_table`] on `device`.
-fn argument_table_on(
-    device: &scratchy_target_metal::mtl4_dispatch::Device,
-    addresses: &[u64],
-) -> Result<
-    ::objc2::rc::Retained<::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ArgumentTable>>,
-    String,
-> {
-    use ::objc2_metal::{MTL4ArgumentTable, MTL4ArgumentTableDescriptor};
-    let desc = MTL4ArgumentTableDescriptor::new();
-    desc.setMaxBufferBindCount(addresses.len());
-    let table = device
-        .newArgumentTableWithDescriptor_error(&desc)
-        .map_err(|e| format!("argument table: {e:?}"))?;
-    for (i, &address) in addresses.iter().enumerate() {
-        // SAFETY: each address is inside a resident buffer the command buffer outlives.
-        unsafe { table.setAddress_atIndex(address, i) };
-    }
-    Ok(table)
 }
 
 /// Guarantee the one-time aligned-sidecar build survives process exit
@@ -5995,57 +6372,18 @@ fn argument_table_on(
 /// uses, so the wired memory is released deterministically instead. On a normal
 /// return `thread::panicking()` is false, so it's a no-op.
 struct ResidencyPanicGuard {
-    sets: Vec<scratchy_target_metal::residency::MetalResidencySet>,
+    /// The allocator's residency set and its weights' set; `None` before the device is built.
+    sets: Option<[scratchy_target_metal::residency::MetalResidencySet; 2]>,
 }
 
 impl Drop for ResidencyPanicGuard {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            for set in &self.sets {
+            for set in self.sets.iter().flatten() {
                 set.shutdown();
             }
         }
     }
-}
-
-/// One step's greedy argmax: its output, a token per row, and the row count it reads.
-struct ArgmaxSlot {
-    out: scratchy_target_metal::residency::Pinned,
-    consts: scratchy_target_metal::residency::Pinned,
-}
-
-// SAFETY: as for `MetalWorker`, the markers objc2's buffers lack. The host reads `out` only once the
-// step that writes it is done (`InFlight::wait`), and writes `consts` only while no step reads it.
-unsafe impl Send for ArgmaxSlot {}
-unsafe impl Sync for ArgmaxSlot {}
-
-/// One of `slots` nothing else holds, with room for `rows` tokens — grown, or added, if none has.
-fn free_argmax_slot(
-    slots: &mut Vec<Arc<ArgmaxSlot>>,
-    device: &scratchy_target_metal::mtl4_dispatch::Device,
-    residency: &scratchy_target_metal::residency::MetalResidencySet,
-    rows: usize,
-) -> Arc<ArgmaxSlot> {
-    let bytes = rows.max(1) * size_of::<u32>();
-    let free = slots.iter().position(|s| Arc::strong_count(s) == 1);
-    if let Some(i) = free.filter(|&i| slots[i].out.length() >= bytes) {
-        return Arc::clone(&slots[i]);
-    }
-    let pin = |bytes| {
-        residency.pin(scratchy_target_metal::mtl4_dispatch::shared_zeroed(
-            device, bytes,
-        ))
-    };
-    let slot = Arc::new(ArgmaxSlot {
-        out: pin(bytes),
-        consts: pin(size_of::<u32>()),
-    });
-    match free {
-        Some(i) => slots[i] = Arc::clone(&slot),
-        None => slots.push(Arc::clone(&slot)),
-    }
-    residency.commit();
-    slot
 }
 
 /// The snapshots a step reads back from disk, put into their slots once its forward is committed
@@ -6067,18 +6405,91 @@ struct Fill {
     behind: Option<Result<crate::snapshot_disk::Reading, String>>,
 }
 
-/// A step committed without waiting for it: the tokens its rows sampled are on the device until it is
-/// resolved.
-struct InFlightStep {
+/// ⭐ A STEP COMMITTED WITHOUT WAITING FOR IT: the tokens its rows sampled are on the device until it
+/// is read — by the worker ([`MetalWorker::resolve_oldest`]) and by the engine resolving its output
+/// ([`StepReadback`]). The room of one of the worker's ring ([`StepScratch::readbacks`]), its rows
+/// taken once and rewritten a step; every holder holds it armed with its step ([`ArmedRead`],
+/// `Armed`), which the ring lets go when it re-arms the readback.
+struct StepRead {
+    /// `(request, argmax row)` of each row a plain step samples a token at ([`ReadKind::Plain`]).
+    rows: Bounded<(RequestId, SampledIx)>,
+}
+
+/// What a [`StepRead`] reads, while it is held: its step's command buffer, the argmax it wrote,
+/// and how its tokens lie there.
+struct ArmedRead {
     done: Arc<InFlight>,
     argmax: Arc<ArgmaxSlot>,
-    /// `(request, argmax row)` of each row that samples a token.
-    rows: Vec<(RequestId, usize)>,
-    /// A speculative step's: its tokens are the drafts it keeps and the target's next.
-    spec: Option<SpecFlight>,
-    /// A step's behind a speculative one without a chain of its own: waited on before its tokens
-    /// are read ([`MetalWorker::lead_of`]).
-    lead: Option<Arc<InFlight>>,
+    kind: ReadKind,
+}
+
+/// How a read step's tokens lie in its argmax.
+enum ReadKind {
+    /// One at each of its read's rows. `lead`: the step it is behind, a speculative one, when it
+    /// has no chain of its own — waited on before its tokens are read ([`MetalWorker::lead_of`]).
+    Plain { lead: Option<Arc<InFlight>> },
+    /// A speculative step's: the drafts it keeps and the target's next ([`SpecFlight`]), its lead
+    /// its own.
+    Spec(SpecFlight),
+}
+
+impl StepRead {
+    /// Room for a row of each of `seqs` sequences.
+    fn with_room(seqs: Bound) -> Self {
+        Self {
+            rows: Bounded::new(seqs),
+        }
+    }
+}
+
+impl ArmedRead {
+    /// A plain step's argmax, whole, once its command buffer is done — and its `lead`'s, whose
+    /// words its first row was read from on the device.
+    fn sampled(&self, lead: Option<&InFlight>) -> Result<&[u32], ForwardError> {
+        if let Some(lead) = lead {
+            lead.wait()?;
+        }
+        self.done.wait()?;
+        Ok(argmax_words(&self.argmax))
+    }
+}
+
+impl ::scratchy_serving_engine::executor::StepReadback for StepRead {
+    type Step = ArmedRead;
+    fn read_into(
+        &self,
+        armed: &ArmedRead,
+        rows: &mut ::scratchy_serving_engine::executor::StepTokens,
+        drafts: &mut ::scratchy_serving_engine::executor::DraftRows,
+    ) -> Result<(), ::scratchy_serving_engine::executor::StepReadFailed> {
+        use ::scratchy_serving_engine::executor::StepReadFailed;
+        match &armed.kind {
+            ReadKind::Spec(spec) => {
+                let (tokens, d) = (spec.read(&armed.done, &armed.argmax))
+                    .map_err(|e| StepReadFailed::new(e.to_string()))?;
+                rows.rows_mut()[0].extend_from_slice(tokens);
+                drafts.put(spec.req_id, d);
+            }
+            ReadKind::Plain { lead } => {
+                let words = (armed.sampled(lead.as_deref())).map_err(StepReadFailed::new)?;
+                let tokens = self.rows.iter().map(|&(_, row)| words[usize::from(row)]);
+                ::scratchy_serving_engine::executor::push_one_per_row(rows, tokens);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The words of `argmax`'s buffer, read in place.
+fn argmax_words(argmax: &ArgmaxSlot) -> &[u32] {
+    // SAFETY: the buffer is shared storage of `length()` bytes; the caller reads it once the step
+    // that wrote it is done.
+    unsafe {
+        std::slice::from_raw_parts(
+            argmax.out().contents().as_ptr().cast::<u32>(),
+            argmax.out().length() / size_of::<u32>(),
+        )
+    }
 }
 
 /// A speculative step committed without waiting ([`SpecPipeline`]): its one request's rows, from
@@ -6089,9 +6500,7 @@ struct SpecFlight {
     first: usize,
     rows: usize,
     k: usize,
-    chain: Arc<ChainBuffer>,
-    accepted_at: usize,
-    drafts_at: usize,
+    chain: ChainBuffer,
     /// The step this one is behind ([`SpecTail`]), whose chain its rows were selected by.
     lead: Option<Arc<InFlight>>,
 }
@@ -6099,45 +6508,37 @@ struct SpecFlight {
 impl SpecFlight {
     /// Once its command buffer is done: its tokens (the target's at its rows up to the last kept
     /// draft's, and the next), and the drafts its head made.
-    fn read(
-        &self,
+    fn read<'a>(
+        &'a self,
         done: &InFlight,
-        argmax: &ArgmaxSlot,
-    ) -> Result<(Vec<u32>, Vec<u32>), SpecReadError> {
+        argmax: &'a ArgmaxSlot,
+    ) -> Result<(&'a [u32], &'a [u32]), SpecReadError> {
         // A step behind another selected its rows on the device by that one's chain: if that
         // one failed, so does this one, its rows picked by words the failed step never wrote.
         if let Some(lead) = &self.lead {
             lead.wait()?;
         }
         done.wait()?;
-        let words = |at: usize, len: usize| -> Vec<u32> {
-            // SAFETY: `at..at + 4 len` lies in the chain's sections, which the done command buffer
-            // wrote.
-            unsafe {
-                let base = self
-                    .chain
-                    .0
-                    .contents()
-                    .as_ptr()
-                    .cast::<u8>()
-                    .add(at)
-                    .cast::<u32>();
-                std::slice::from_raw_parts(base, len).to_vec()
-            }
+        // SAFETY: the done command buffer wrote them, and no step holds the chain again while this
+        // one does.
+        let (accepted, drafts) = unsafe {
+            (
+                self.chain.words::<{ ChainLayout::ACCEPTED }>(),
+                self.chain.words::<{ ChainLayout::DRAFTS }>(),
+            )
         };
         // The count of drafts kept is the GPU's own word, and sizes an unchecked host read of the
         // argmax buffer, which holds this step's `rows`: the read through `first + kept + 1` must
         // stay within them (the bound the chain kernel keeps, and `resolve_oldest`'s draft count).
-        let kept = words(self.accepted_at, 1)[0] as usize;
+        let kept = accepted[0] as usize;
         if self.first + kept + 1 > self.rows {
             return Err(SpecReadError::KeptPastRows {
                 kept,
                 rows: self.rows,
             });
         }
-        let out: Vec<u32> =
-            scratchy_target_metal::mtl4_dispatch::read_slice(&argmax.out, self.first + kept + 1);
-        Ok((out[self.first..].to_vec(), words(self.drafts_at, self.k)))
+        let out = &argmax_words(argmax)[..self.first + kept + 1];
+        Ok((&out[self.first..], &drafts[..self.k]))
     }
 }
 
@@ -6172,64 +6573,10 @@ impl std::fmt::Display for SpecReadError {
 /// a row (`argmax`), the drafts its head made and how many of its own it kept (`chain`).
 struct SpecTail {
     req_id: RequestId,
-    first: usize,
     argmax: Arc<ArgmaxSlot>,
-    chain: Arc<ChainBuffer>,
-    accepted_at: usize,
-    drafts_at: usize,
+    chain: ChainBuffer,
     /// Its command buffer, which a step behind it waits on before it reads its own.
     done: Arc<InFlight>,
-}
-
-/// A step's [`ChainLayout`] buffer.
-struct ChainBuffer(scratchy_target_metal::residency::Pinned);
-
-// SAFETY: as for `ArgmaxSlot`: the host writes a chain buffer only while no step holds it, and reads
-// it only once the step that wrote it is done.
-unsafe impl Send for ChainBuffer {}
-unsafe impl Sync for ChainBuffer {}
-
-/// A chain buffer of at least `bytes` no step holds: one of `slots`, or a new one replacing a free
-/// smaller one (or added).
-fn free_chain_buffer(
-    slots: &mut Vec<Arc<ChainBuffer>>,
-    device: &scratchy_target_metal::mtl4_dispatch::Device,
-    residency: &scratchy_target_metal::residency::MetalResidencySet,
-    bytes: usize,
-) -> Arc<ChainBuffer> {
-    use ::objc2_metal::MTLBuffer;
-    let free = slots.iter().position(|s| Arc::strong_count(s) == 1);
-    if let Some(i) = free.filter(|&i| slots[i].0.length() >= bytes) {
-        return Arc::clone(&slots[i]);
-    }
-    let buffer = Arc::new(ChainBuffer(residency.pin(
-        scratchy_target_metal::mtl4_dispatch::shared_zeroed(device, bytes.max(1)),
-    )));
-    match free {
-        Some(i) => slots[i] = Arc::clone(&buffer),
-        None => slots.push(Arc::clone(&buffer)),
-    }
-    residency.commit();
-    buffer
-}
-
-/// The tokens at `rows` of a step's argmax, once its command buffer is done, and the lead's it is
-/// behind, whose words its first row was read from on the device.
-fn sampled(
-    done: &InFlight,
-    lead: Option<&InFlight>,
-    argmax: &ArgmaxSlot,
-    rows: impl Iterator<Item = usize>,
-) -> Result<Vec<u32>, ForwardError> {
-    if let Some(lead) = lead {
-        lead.wait()?;
-    }
-    done.wait()?;
-    let out: Vec<u32> = scratchy_target_metal::mtl4_dispatch::read_slice(
-        &argmax.out,
-        argmax.out.length() / size_of::<u32>(),
-    );
-    Ok(rows.map(|row| out[row]).collect())
 }
 
 /// Grow `slot` to a pinned, zeroed buffer of at least `bytes`, replacing (and
@@ -6481,6 +6828,17 @@ impl Worker for MetalWorker {
                 return Err(ExecutorError::ArchNotSupported(arch.clone()));
             }
         };
+        // The model a worker serves commits its own command buffers: a head's forwards are only
+        // played onto its target's, beside which alone it loads ([`DraftState::Head`]).
+        let model = match scratchy_target_metal::Loaded::of(model) {
+            scratchy_target_metal::Loaded::Ring(model) => model,
+            scratchy_target_metal::Loaded::Onto(_) => {
+                return Err(ExecutorError::WorkerInit(format!(
+                    "{arch} is a head: its forwards are only played onto its target's command \
+                     buffers, beside which alone it loads"
+                )));
+            }
+        };
 
         info!(
             "ScratchyWorker(metal): try_load in {:?} ({} via scratchy-forward-compiler, {})",
@@ -6669,12 +7027,17 @@ impl Worker for MetalWorker {
             );
             self.grammar_mask_kernels = Some(grammar_mask);
         }
-        self.select_rows_kernel =
-            scratchy_target_metal::select_rows::SelectRowsKernel::new(&gpu_device.device, off_tape)
-                .map_err(|e| ExecutorError::WorkerInit(format!("select_rows compile: {e:?}")))?;
+        self.drafts = off_tape.drafts;
 
         self.gpu_device = Some(gpu_device);
         self.model = Some(model);
+        // A recurrent model's KV is allocated whole at startup, even when prefix caching is off
+        // (pool empty) — mapping while serving is what this backend never does for them. The
+        // recurrent-state fact, not the snapshot count; the model's, so read once, here.
+        self.kv_backing = match self.recurrent_slot_bytes(None) {
+            Some(_) => scratchy_core_common::KvBacking::Allocated,
+            None => scratchy_core_common::KvBacking::OnFirstUse,
+        };
         #[cfg(feature = "vision")]
         {
             self.mm = mm;
@@ -6698,6 +7061,18 @@ impl Worker for MetalWorker {
         // allocated separately in `initialize_cache`.
         if let Some(draft) = draft {
             self.load_draft_model_metal(draft)?;
+        }
+        // What its models fix of a step behind a speculative one, then the most one deferred step
+        // stages, which the target's pool sizes its ring slot regions by when it is built.
+        self.behind_shape = self.read_behind_shape();
+        let deferred = self.deferred_staging();
+        if let Some(dev) = self.gpu_device.as_mut() {
+            dev.deferred_staging = deferred;
+        }
+        // How its head plays onto it, which the head's pool sizes its staging regions by.
+        let plays = self.onto_plays();
+        if let Some(DraftState::Head { device: head, .. }) = self.draft.as_mut() {
+            head.0.onto_plays = plays;
         }
 
         Ok(())
@@ -7116,7 +7491,7 @@ impl Worker for MetalWorker {
         // Allocate the draft model's
         // KV pool alongside the target's, sized to fit inside the same
         // shared `recommendedMaxWorkingSetSize` budget.
-        if self.draft_model.is_some() {
+        if self.draft.is_some() {
             self.initialize_draft_cache_metal(num_gpu_blocks)?;
         }
         // The target's pool, built at its first forward, holds its MTP head's arena: the head's
@@ -7127,6 +7502,27 @@ impl Worker for MetalWorker {
                 .map_err(|e| ExecutorError::WorkerInit(format!("MTP head: {e}")))?;
         }
 
+        // Every step's host vectors, their room taken here once: the most rows a step brings (the
+        // engine clamps its batched tokens to the largest prefill bucket's), the most sequences,
+        // and the KV pool's block-table row.
+        let tokens = Bound::new(
+            (self.config.max_num_batched_tokens)
+                .max(self.metal_prefill_bucket_max_m.map_or(0, |m| m as usize)),
+        );
+        let seqs = Bound::new(self.max_num_seqs_resolved());
+        let stride = (self.kv_cache.as_ref()).map_or(1, |p| p.max_blocks_per_seq.max(1));
+        self.step_scratch = Some(Box::new(StepScratch::with_room(tokens, seqs, stride, 0)));
+        self.gdn_records = GdnRecords::with_room(seqs);
+        self.gdn_rows = Bounded::new(seqs);
+        self.gdn_saved = Bounded::new(Bound::new(2 * seqs.get()));
+        // A head's or drafter's forward samples a row a sequence, and has no more sequences than
+        // rows.
+        self.head_sampled =
+            ::scratchy_serving_engine::spec_decode::SampledRows::with_room(tokens, tokens);
+        self.forward_sampled =
+            ::scratchy_serving_engine::spec_decode::SampledRows::with_room(tokens, tokens);
+        // A commit's inputs: a captured row run a sequence, and the cycle's retained counts.
+        self.head_inputs = Vec::with_capacity(seqs.get() + 1);
         Ok(())
     }
 
@@ -7280,19 +7676,24 @@ impl Worker for MetalWorker {
         if let Some((sel, price)) = selection {
             tracing::info!(
                 "ScratchyWorker(metal): target-reactive prefill bucket = {} \
-                 (arena {:.1} MiB + rung scratch {:.1} MiB at the longest context, KV ~{:.1} \
-                 MiB; pruned to fit {:.2} GiB budget)",
+                 (arena {:.1} MiB + rung scratch {:.1} MiB + step inputs {:.1} MiB at the \
+                 longest context, KV ~{:.1} MiB; pruned to fit {:.2} GiB budget)",
                 sel.max_bucket_m,
                 price.arena as f64 / 1_048_576.0,
                 price.scratch as f64 / 1_048_576.0,
+                price.inputs as f64 / 1_048_576.0,
                 sel.kv_bytes as f64 / 1_048_576.0,
                 total as f64 / 1_073_741_824.0,
             );
             // Stash the cap on the metal `gpu_device` (the GpuDevice every
-            // metal forward path runs through). Whichever forward triggers the one-shot lazy
-            // pool init reads it and prunes the ladder.
+            // metal forward path runs through), and the draft's at the ladder it was priced at.
+            // Whichever forward triggers the one-shot lazy pool init reads it and prunes the
+            // ladder.
             if let Some(dev) = self.gpu_device.as_mut() {
                 dev.metal_bucket_max_m = Some(sel.max_bucket_m);
+            }
+            if let Some(draft) = self.draft.as_mut() {
+                draft.cap_at(sel.max_bucket_m)?;
             }
             self.metal_prefill_bucket_max_m = Some(sel.max_bucket_m);
         }
@@ -7303,14 +7704,14 @@ impl Worker for MetalWorker {
         };
         // The selected bucket's price already counts the draft's arena. Without one, take the
         // placeholder for the draft too.
-        let arena_peak_pair = match (selection.is_some(), self.draft_model.is_some()) {
+        let arena_peak_pair = match (selection.is_some(), self.draft.is_some()) {
             (false, true) => arena_peak.saturating_mul(2),
             _ => arena_peak,
         };
         // A uniform int8 pool still reserves one fp16 chunk per layer
         // (`initialize_cache`, `initialize_draft_cache_metal`), whatever its block count. A head
         // reading its target's KV builds no pool.
-        let draft_pool = (self.draft_model.as_deref()).filter(|_| self.draft_keeps_kv());
+        let draft_pool = (self.draft_model()).filter(|_| self.draft_keeps_kv());
         let int8_seed = [self.model.as_deref(), draft_pool]
             .into_iter()
             .flatten()
@@ -7335,7 +7736,7 @@ impl Worker for MetalWorker {
         let bs = self.config.block_size;
         let reach = match self.model.as_deref() {
             Some(target) if hybrid_kv_layout(target, bs, METAL_KV_ELEM_BYTES).is_none() => {
-                let draft = self.draft_model.as_deref();
+                let draft = self.draft_model();
                 let draft_pb = (draft.filter(|_| self.draft_keeps_kv()))
                     .map_or(0, |d| draft_block_bytes(d, bs.get(), self.draft_scratch()));
                 let pair = target_block_bytes(target, bs) + draft_pb;
@@ -7389,14 +7790,13 @@ impl Worker for MetalWorker {
         // (`kv_block_bytes`, or its dense row) to land on num_gpu_blocks,
         // the same count of draft blocks fits inside the remaining
         // `draft / (target + draft)` slice.
-        let (available_reported, draft_reservation) = if let Some(draft) = self.draft_model.as_ref()
-        {
+        let (available_reported, draft_reservation) = if let Some(draft) = self.draft_model() {
             let target = self.model.as_ref().expect("model loaded before draft");
             let bs = self.config.block_size;
             let t_pb = target_block_bytes(target.as_ref(), bs);
             let d_pb = match self.draft_keeps_kv() {
                 false => 0,
-                true => draft_block_bytes(draft.as_ref(), bs.get(), self.draft_scratch()),
+                true => draft_block_bytes(draft, bs.get(), self.draft_scratch()),
             };
             let denom = t_pb.saturating_add(d_pb).max(1);
             // available * t_pb / (t_pb + d_pb), in u128 to dodge overflow.
@@ -7511,744 +7911,783 @@ impl Worker for MetalWorker {
     fn execute_model(
         &mut self,
         scheduler_output: &SchedulerOutput,
-    ) -> ExecutorResult<ModelRunnerOutput> {
-        // The engine is ready and the GPU has nothing to run but this forward, which needs the
-        // weights resident: finish making them so, a region at a time, in parallel.
-        if std::mem::take(&mut self.regions_resident_pending)
-            && let Some(allocator) = self.gpu_device.as_ref().map(|d| d.allocator.clone())
-        {
-            self.weights_resident.extend(
-                std::thread::Builder::new()
-                    .name("weights-regions-resident".into())
-                    .spawn(move || allocator.make_regions_resident())
-                    .ok(),
-            );
-        }
-        // Release wired GPU residency if the forward panics: a worker-thread
-        // panic raises no signal under `panic = "unwind"`, so it bypasses the
-        // graceful teardown and would otherwise leave the process pinning the
-        // wired KV/weight/scratch pages (see `ResidencyPanicGuard`). Capture the
-        // same sets `shutdown()` releases; no-op on normal return.
-        let _residency_panic_guard = ResidencyPanicGuard {
-            sets: self
-                .gpu_device
-                .as_ref()
-                .map(|dev| {
-                    vec![
+        out: &mut ModelRunnerOutput,
+    ) -> ExecutorResult<()> {
+        // The step's host vectors, lent to it and handed back on every path out of it.
+        let mut scratch =
+            (self.step_scratch.take()).expect("the cache is built before a step runs");
+        let mut step = |scratch: &mut StepScratch| -> ExecutorResult<()> {
+            // The engine is ready and the GPU has nothing to run but this forward, which needs the
+            // weights resident: finish making them so, a region at a time, in parallel.
+            if std::mem::take(&mut self.regions_resident_pending)
+                && let Some(allocator) = self.gpu_device.as_ref().map(|d| d.allocator.clone())
+            {
+                self.weights_resident.extend(
+                    std::thread::Builder::new()
+                        .name("weights-regions-resident".into())
+                        .spawn(move || allocator.make_regions_resident())
+                        .ok(),
+                );
+            }
+            // Release wired GPU residency if the forward panics: a worker-thread
+            // panic raises no signal under `panic = "unwind"`, so it bypasses the
+            // graceful teardown and would otherwise leave the process pinning the
+            // wired KV/weight/scratch pages (see `ResidencyPanicGuard`). Capture the
+            // same sets `shutdown()` releases; no-op on normal return.
+            let _residency_panic_guard = ResidencyPanicGuard {
+                sets: self.gpu_device.as_ref().map(|dev| {
+                    [
                         dev.allocator.residency().clone(),
                         dev.allocator.weights_residency().clone(),
                     ]
-                })
-                .unwrap_or_default(),
-        };
+                }),
+            };
 
-        // ── 1. Lifecycle: drop finished requests ──────────────────
-        for &req_id in &scheduler_output.finished_req_ids {
-            self.prompt_logprobs_acc.remove(&req_id);
-            self.annotation_buffers.remove(&req_id);
-            self.reused_block_buffers.remove(&req_id);
-            self.kv_cached_through.remove(&req_id);
-            self.mm_data_buffers.remove(&req_id);
-            self.sampling_params_map.remove(&req_id);
-            self.seeded_rngs.remove(&req_id);
-            #[cfg(feature = "guided-decoding")]
-            self.grammar_states.remove(&req_id);
-            // Recycle the request's GDN recurrent-state slot (hybrid
-            // arches only). The slot's state is now stale; the next
-            // request to claim it is flagged fresh so it zero-inits
-            // rather than continuing from a finished sequence's state.
-            if let Some(alloc) = self.gdn_slot_allocator.as_mut() {
-                alloc.release(req_id);
-            }
-            // Its DFlash2 ring slot, which the next request to take it overwrites from its first
-            // position on.
-            if let Some(d) = self.dflash2.as_mut() {
-                d.release(req_id);
-            }
-        }
-        // A preempted request resumes by recomputing from the scheduler's cursor, so its recurrent
-        // state must restart from zero like a new request's.
-        if let (Some(alloc), Some(preempted)) = (
-            self.gdn_slot_allocator.as_mut(),
-            &scheduler_output.preempted_req_ids,
-        ) {
-            for &req_id in preempted {
-                alloc.release(req_id);
+            // ── 1. Lifecycle: drop finished requests ──────────────────
+            for &req_id in &scheduler_output.finished_req_ids {
+                self.prompt_logprobs_acc.remove(&req_id);
+                self.annotation_buffers.remove(&req_id);
+                self.reused_block_buffers.remove(&req_id);
                 self.kv_cached_through.remove(&req_id);
-            }
-        }
-        // So does its drafter's: it gives back its ring slot and its cycle in flight (the scheduler
-        // dropped its drafts). Its re-admission plans its replay, whose commits, from the snapshot
-        // it resumes at, rebuild the rings it had. Held instead, a ring slot a preempted request
-        // waits on is one a full batch's next request finds taken.
-        if let (Some(d), Some(preempted)) =
-            (self.dflash2.as_mut(), &scheduler_output.preempted_req_ids)
-        {
-            for &req_id in preempted {
-                d.release(req_id);
-            }
-        }
-        self.input_batch.update_states(scheduler_output);
-        // A recompute over cached KV, from the request's (re)admission on.
-        for op in &scheduler_output.recurrent_state.cached_kv {
-            (self.kv_cached_through).insert(op.req_id, op.through as usize);
-        }
-
-        // ── 2. Lifecycle: the per-request state beside the batch ──
-        for new_req in &scheduler_output.scheduled_new_reqs {
-            let num_tokens = scheduler_output
-                .num_scheduled_tokens
-                .get(&new_req.req_id)
-                .copied()
-                .unwrap_or(0);
-            if num_tokens == 0 {
-                continue;
-            }
-            if let Some(ref params) = new_req.sampling_params {
-                self.sampling_params_map
-                    .insert(new_req.req_id, params.clone());
-                // Seeded sampling: a request with an explicit RNG seed gets a
-                // per-request StdRng so its `uniform_random` draws are
-                // reproducible across steps (unseeded requests derive the
-                // uniform deterministically from a req_id+step hash in the
-                // sample block).
-                if let Some(seed) = params.seed {
-                    use rand::SeedableRng;
-                    self.seeded_rngs
-                        .insert(new_req.req_id, rand::rngs::StdRng::seed_from_u64(seed));
-                }
-                // Constrained / guided decoding: build this request's grammar
-                // FSM up front so the very first sampled token is masked. The
-                // parser factory is built lazily on first use. On any failure
-                // the request is left unconstrained (logged) rather than failed.
+                self.mm_data_buffers.remove(&req_id);
+                self.sampling_params_map.remove(&req_id);
+                self.seeded_rngs.remove(&req_id);
                 #[cfg(feature = "guided-decoding")]
-                if let Some(ref grammar) = params.guided_grammar {
-                    self.ensure_grammar_factory();
-                    if let Some(ref factory) = self.grammar_factory {
-                        match scratchy_serving_engine::grammar::GrammarGuide::for_request(
-                            grammar,
-                            params.think_first,
-                            factory,
-                        ) {
-                            Ok(guide) => {
-                                self.grammar_states.insert(new_req.req_id, guide);
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "guided-decoding: build grammar for req {}: {e}; \
-                                     decoding unconstrained",
-                                    new_req.req_id
-                                );
+                self.grammar_states.remove(&req_id);
+                // Recycle the request's GDN recurrent-state slot (hybrid
+                // arches only). The slot's state is now stale; the next
+                // request to claim it is flagged fresh so it zero-inits
+                // rather than continuing from a finished sequence's state.
+                if let Some(alloc) = self.gdn_slot_allocator.as_mut() {
+                    alloc.release(req_id);
+                }
+                // Its DFlash2 ring slot, which the next request to take it overwrites from its first
+                // position on.
+                if let Some(d) = self.dflash2.as_mut() {
+                    d.release(req_id);
+                }
+            }
+            // A preempted request resumes by recomputing from the scheduler's cursor, so its recurrent
+            // state must restart from zero like a new request's.
+            if let (Some(alloc), Some(preempted)) = (
+                self.gdn_slot_allocator.as_mut(),
+                &scheduler_output.preempted_req_ids,
+            ) {
+                for &req_id in preempted {
+                    alloc.release(req_id);
+                    self.kv_cached_through.remove(&req_id);
+                }
+            }
+            // So does its drafter's: it gives back its ring slot and its cycle in flight (the scheduler
+            // dropped its drafts). Its re-admission plans its replay, whose commits, from the snapshot
+            // it resumes at, rebuild the rings it had. Held instead, a ring slot a preempted request
+            // waits on is one a full batch's next request finds taken.
+            if let (Some(d), Some(preempted)) =
+                (self.dflash2.as_mut(), &scheduler_output.preempted_req_ids)
+            {
+                for &req_id in preempted {
+                    d.release(req_id);
+                }
+            }
+            self.input_batch.update_states(scheduler_output);
+            // A recompute over cached KV, from the request's (re)admission on.
+            for op in &scheduler_output.recurrent_state.cached_kv {
+                (self.kv_cached_through).insert(op.req_id, op.through as usize);
+            }
+
+            // ── 2. Lifecycle: the per-request state beside the batch ──
+            for new_req in &scheduler_output.scheduled_new_reqs {
+                let num_tokens = scheduler_output
+                    .num_scheduled_tokens
+                    .get(&new_req.req_id)
+                    .copied()
+                    .unwrap_or(0);
+                if num_tokens == 0 {
+                    continue;
+                }
+                if let Some(ref params) = new_req.sampling_params {
+                    self.sampling_params_map
+                        .insert(new_req.req_id, params.clone());
+                    // Seeded sampling: a request with an explicit RNG seed gets a
+                    // per-request StdRng so its `uniform_random` draws are
+                    // reproducible across steps (unseeded requests derive the
+                    // uniform deterministically from a req_id+step hash in the
+                    // sample block).
+                    if let Some(seed) = params.seed {
+                        use rand::SeedableRng;
+                        self.seeded_rngs
+                            .insert(new_req.req_id, rand::rngs::StdRng::seed_from_u64(seed));
+                    }
+                    // Constrained / guided decoding: build this request's grammar
+                    // FSM up front so the very first sampled token is masked. The
+                    // parser factory is built lazily on first use. On any failure
+                    // the request is left unconstrained (logged) rather than failed.
+                    #[cfg(feature = "guided-decoding")]
+                    if let Some(ref grammar) = params.guided_grammar {
+                        self.ensure_grammar_factory();
+                        if let Some(ref factory) = self.grammar_factory {
+                            match scratchy_serving_engine::grammar::GrammarGuide::for_request(
+                                grammar,
+                                params.think_first,
+                                factory,
+                            ) {
+                                Ok(guide) => {
+                                    self.grammar_states.insert(new_req.req_id, guide);
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "guided-decoding: build grammar for req {}: {e}; \
+                                         decoding unconstrained",
+                                        new_req.req_id
+                                    );
+                                }
                             }
                         }
                     }
                 }
-            }
-            // Stash multimodal pixel data (first scheduling only) so the
-            // vision tower runs on this request's first prefill step.
-            if let Some(ref mm) = new_req.mm_data {
-                self.mm_data_buffers.insert(new_req.req_id, mm.clone());
-            }
-            // Spans (rope-on-read): stash the per-block relocatable
-            // annotations so execute_model can OR bit 31 into the
-            // block_table / slot_mapping for span blocks. Only when the
-            // loaded model's kernels mask bit 31 (W::ROPE_ON_READ) — else
-            // a stray bit 31 would corrupt the physical block id.
-            if self.rope_on_read_active() {
-                if let Some(ref ann) = new_req.block_annotations {
-                    // Spans rope-on-read + int8 compose: dequant runs first
-                    // (codes → K_unrotated), THEN rope-on-read rotates to the reuse
-                    // position. Rotating the dequantized K (vs quantizing the
-                    // rotated K) only adds quant noise of the same magnitude
-                    // int8 already accepts — and on a REUSE there is no
-                    // rotate-on-write twin being recomputed, so there is nothing to
-                    // "diverge" from; the reused block IS the source of truth.
-                    // (Coherence validated end-to-end.) The earlier structural
-                    // refusal here was over-conservative.
-                    self.annotation_buffers.insert(new_req.req_id, ann.clone());
+                // Stash multimodal pixel data (first scheduling only) so the
+                // vision tower runs on this request's first prefill step.
+                if let Some(ref mm) = new_req.mm_data {
+                    self.mm_data_buffers.insert(new_req.req_id, mm.clone());
                 }
-                // Phase 2: reused-hit blocks whose KV the worker should NOT
-                // rewrite (the shared cached block already holds valid K).
-                if let Some(ref reused) = new_req.reused_block_idxs {
-                    self.reused_block_buffers
-                        .insert(new_req.req_id, reused.iter().copied().collect());
+                // Spans (rope-on-read): stash the per-block relocatable
+                // annotations so execute_model can OR bit 31 into the
+                // block_table / slot_mapping for span blocks. Only when the
+                // loaded model's kernels mask bit 31 (W::ROPE_ON_READ) — else
+                // a stray bit 31 would corrupt the physical block id.
+                if self.rope_on_read_active() {
+                    if let Some(ref ann) = new_req.block_annotations {
+                        // Spans rope-on-read + int8 compose: dequant runs first
+                        // (codes → K_unrotated), THEN rope-on-read rotates to the reuse
+                        // position. Rotating the dequantized K (vs quantizing the
+                        // rotated K) only adds quant noise of the same magnitude
+                        // int8 already accepts — and on a REUSE there is no
+                        // rotate-on-write twin being recomputed, so there is nothing to
+                        // "diverge" from; the reused block IS the source of truth.
+                        // (Coherence validated end-to-end.) The earlier structural
+                        // refusal here was over-conservative.
+                        self.annotation_buffers.insert(new_req.req_id, ann.clone());
+                    }
+                    // Phase 2: reused-hit blocks whose KV the worker should NOT
+                    // rewrite (the shared cached block already holds valid K).
+                    if let Some(ref reused) = new_req.reused_block_idxs {
+                        self.reused_block_buffers
+                            .insert(new_req.req_id, reused.iter().copied().collect());
+                    }
                 }
             }
-        }
 
-        // ── 3. Steps still on the device ──────────────────────────
-        // Opened before anything below can fail: a step that fails leaves its requests open, so a
-        // step the engine queued behind it fails here instead of building on tokens never produced.
-        self.input_batch
-            .open_step(scheduler_output)
-            .map_err(|e| ExecutorError::WorkerExecution(e.to_string()))?;
-        // A step that reads the newest one's tokens on the device leaves that
-        // one in flight; any other step — and an idle batch, whose KV may
-        // shrink — needs every token on the host first.
-        let deferrable = self.deferrable(scheduler_output);
-        while self.in_flight.len() > usize::from(deferrable) {
-            self.resolve_oldest()?;
-        }
+            // ── 3. Steps still on the device ──────────────────────────
+            // Opened before anything below can fail: a step that fails leaves its requests open, so a
+            // step the engine queued behind it fails here instead of building on tokens never produced.
+            self.input_batch
+                .open_step(scheduler_output)
+                .map_err(|e| ExecutorError::WorkerExecution(e.to_string()))?;
+            // A step that reads the newest one's tokens on the device leaves that
+            // one in flight; any other step — and an idle batch, whose KV may
+            // shrink — needs every token on the host first.
+            let deferrable = self.deferrable(scheduler_output);
+            while self.in_flight.len() > usize::from(deferrable) {
+                self.resolve_oldest()?;
+            }
 
-        // The snapshots leaving for disk this step go first, out of slots the step releases or
-        // rewrites, then those coming back, into their slots (`SnapshotDiskOps`), read while the
-        // step runs.
-        let disk = &scheduler_output.recurrent_state.disk;
-        self.spill_snapshots(disk.spills.iter().map(|m| (m.slot, m.disk, m.key)))?;
-        let fills = self.begin_fills(
-            disk.fills.iter().map(|f| (f.slot, f.disk, f.key)),
-            scheduler_output.total_num_scheduled_tokens > 0,
-        )?;
-        // Nothing scheduled — an idle batch, or every live request skipped, preempted or finished
-        // this step: nothing runs.
-        if scheduler_output.total_num_scheduled_tokens == 0 {
-            return Ok(self.finish_fills(fills, ModelRunnerOutput::empty()));
-        }
+            // The snapshots leaving for disk this step go first, out of slots the step releases or
+            // rewrites, then those coming back, into their slots (`SnapshotDiskOps`), read while the
+            // step runs.
+            let disk = &scheduler_output.recurrent_state.disk;
+            self.spill_snapshots(disk.spills.iter().map(|m| (m.slot, m.disk, m.key)))?;
+            let fills = self.begin_fills(
+                disk.fills.iter().map(|f| (f.slot, f.disk, f.key)),
+                scheduler_output.total_num_scheduled_tokens > 0,
+            )?;
+            // Nothing scheduled — an idle batch, or every live request skipped, preempted or finished
+            // this step: nothing runs.
+            if scheduler_output.total_num_scheduled_tokens == 0 {
+                out.lay([]);
+                self.finish_fills(fills, out);
+                return Ok(());
+            }
 
-        // ── 4. Prepare flat batch inputs ─────────────────────────
-        // Built from the schedule: exactly the scheduled requests, each its
-        // scheduled chunk (a verify row is `[last_token, draft_0..K-1]`), so
-        // `num_tokens` IS `total_num_scheduled_tokens` — within the budget the
-        // engine sized to the largest resident bucket.
-        let mut prepared = self.input_batch.prepare_inputs(scheduler_output);
-        // A deferred step reads each token still on the device from the step
-        // that samples it, the newest one in flight; a step behind a speculative one picks its
-        // own by that step's outcome ([`Self::behind_selections`]).
-        let behind = scheduler_output.spec_pipeline.behind;
-        self.deferral = deferrable.then(|| {
-            let inputs = (prepared.pending.iter())
-                .filter(|_| !behind)
-                .map(|input| {
-                    let step = self
-                        .in_flight
-                        .back()
-                        .expect("an in-flight token has a step");
-                    let (_, row) = step
-                        .rows
-                        .iter()
-                        .find(|(req_id, _)| *req_id == input.req_id)
-                        .expect("an in-flight token is its request's row in the newest step");
-                    let src = (*step.argmax.out).clone();
-                    DeviceInput::token(src, row * size_of::<u32>(), input.flat_index)
-                })
-                .collect();
-            (Deferral::default(), inputs)
-        });
-        assert!(
-            deferrable || prepared.pending.is_empty(),
-            "a step the host waits for has every token on the host"
-        );
-        let attn = &prepared.attn_meta;
-        let num_tokens = attn.total_tokens;
-        let num_reqs = attn.num_reqs;
-        let block_size = self.config.block_size;
-        // The FULL KV-cache group (group 0) uses the page-unified block size
-        // (gemma4: 32) so its slot_mapping matches the kernel's baked
-        // GLOBAL_BLOCK_SIZE; equals `block_size` on uniform models. The sliding
-        // groups below keep the base `block_size`.
-        let full_block_size = if self.kv_full_block_size > 0 {
-            self.kv_full_block_size
-        } else {
-            block_size.get()
-        };
-
-        // Reactive KV (2b): grow the chunked pool to back every block
-        // this step touches (max over all per-seq block tables) before
-        // the forward dereferences the chunk-address table bindlessly.
-        // On metal-chunked pools this allocates chunks on demand; no-op
-        // on single-buffer pools. Compute the max into a local so no
-        // borrow of `attn` is held across the `&mut self` grow call.
-        {
-            // Cover every block ID the shared pool is addressed with: the
-            // sliding groups', and the full group's unless its KV lives in a
-            // store of its own (`hybrid_kv_stores`). An ungrown chunk has a
-            // stale address-table entry and would fault on the write.
-            let max_full_block = attn.block_ids.iter().flatten().copied().max();
-            let max_sliding_block = attn
-                .sliding_groups
-                .iter()
-                .flatten()
-                .flatten()
-                .copied()
-                .max();
-            let max_block = match self.hybrid_kv_stores() {
-                scratchy_core_common::HybridKvStores::Shared => {
-                    max_sliding_block.max(max_full_block)
+            // ── 4. Prepare flat batch inputs ─────────────────────────
+            // Built from the schedule: exactly the scheduled requests, each its
+            // scheduled chunk (a verify row is `[last_token, draft_0..K-1]`), so
+            // `num_tokens` IS `total_num_scheduled_tokens` — within the budget the
+            // engine sized to the largest resident bucket.
+            let prepared = (self.input_batch).prepare_inputs(scheduler_output, &mut scratch.inputs);
+            // A deferred step reads each token still on the device from the step
+            // that samples it, the newest one in flight; a step behind a speculative one picks its
+            // own by that step's outcome ([`Self::behind_selections`]).
+            let behind = scheduler_output.spec_pipeline.behind;
+            // Refilled in the room the deferred steps before it left ([`Self::deferral_room`]).
+            self.deferral = match deferrable {
+                true => {
+                    let mut room = self.deferral_room.take().unwrap_or_default();
+                    let inputs = &mut room.1;
+                    inputs.clear();
+                    inputs.extend((prepared.pending.iter()).filter(|_| !behind).map(|input| {
+                        let step = (self.in_flight.back())
+                            .expect("an in-flight token has its step in flight");
+                        let (_, row) = step
+                            .room()
+                            .rows
+                            .iter()
+                            .find(|(req_id, _)| *req_id == input.req_id)
+                            .expect("an in-flight token is its request's row in the newest step");
+                        let token = DeviceSpan::token(&step.step().argmax, *row);
+                        DeviceInput::token(token, input.flat_index)
+                    }));
+                    Some(room)
                 }
-                scratchy_core_common::HybridKvStores::GlobalApart => max_sliding_block,
+                false => None,
             };
-            self.grow_metal_kv_to_cover(max_block.unwrap_or(0), max_full_block.unwrap_or(0))?;
-        }
-
-        // slot_mapping[t] = block_ids[abs_pos / bs] * bs + (abs_pos % bs)
-        // u32 under metal — the macro-emitted forward reads this as
-        // `&[u32]`. Rope kernel checks `slot_mapping[i] != u32::MAX`.
-        let mut slot_mapping = StepSlotMapping::with_capacity(num_tokens);
-        // Spans (rope-on-read): only set bit 31 when the loaded model's
-        // kernels mask it (W::ROPE_ON_READ). False for non-spans models →
-        // `ann` stays None → byte-identical slot_mapping.
-        let span_ror = self.rope_on_read_active();
-        for i in 0..num_reqs {
-            let tokens_before = attn.tokens_before[i];
-            let q_len = attn.q_lens[i];
-            let block_ids = &attn.block_ids[i];
-            let ann = if span_ror {
-                self.annotation_buffers.get(&attn.req_ids[i])
+            assert!(
+                deferrable || prepared.pending.is_empty(),
+                "a step the host waits for has every token on the host"
+            );
+            let attn = &prepared.attn_meta;
+            let num_tokens = attn.total_tokens;
+            let num_reqs = attn.num_reqs;
+            let block_size = self.config.block_size;
+            // The FULL KV-cache group (group 0) uses the page-unified block size
+            // (gemma4: 32) so its slot_mapping matches the kernel's baked
+            // GLOBAL_BLOCK_SIZE; equals `block_size` on uniform models. The sliding
+            // groups below keep the base `block_size`.
+            let full_block_size = if self.kv_full_block_size > 0 {
+                self.kv_full_block_size
             } else {
-                None
+                block_size.get()
             };
-            // Phase 2: reused cache-hit blocks whose KV must NOT be rewritten.
-            let reused = if span_ror {
-                self.reused_block_buffers.get(&attn.req_ids[i])
-            } else {
-                None
-            };
-            let cached_through = self.kv_cached_through.get(&attn.req_ids[i]);
-            let cached_through = cached_through.copied().unwrap_or(0);
-            for t in 0..q_len {
-                let abs_pos = tokens_before + t;
-                let block_idx = abs_pos / full_block_size;
-                let offset = abs_pos % full_block_size;
-                if block_idx >= block_ids.len() {
-                    slot_mapping.skip();
-                    continue;
-                }
-                // A recurrent request resumed short of its KV hit runs these positions for its
-                // state alone: the cached block keeps the KV every request sharing it reads.
-                if abs_pos < cached_through {
-                    slot_mapping.skip();
-                    continue;
-                }
-                // Phase 2: a reused cache-hit block already holds valid
-                // (position-independent) K from the request that computed it —
-                // skip rewriting its KV (u32::MAX = the kernels' write-skip
-                // sentinel). Attention still READS it via block_table (bit 31).
-                if reused.is_some_and(|r| r.contains(&block_idx)) {
-                    slot_mapping.skip();
-                    continue;
-                }
-                let slot = block_ids[block_idx] * full_block_size + offset;
-                // ⚠️ SPANS BIT-31 CONTRACT (authoritative definition).
-                // Bit 31 of a slot_mapping / block_table entry = "this block is
-                // stored UNROTATED" (rope_append skips K-rotation; attention
-                // re-ropes on read). EVERY Metal kernel that consumes these
-                // tables AS AN INDEX must strip bit 31 (`& 0x7FFFFFFFu`, like
-                // attention's ATTN_BT_MASK) BEFORE dividing/indexing — an
-                // unmasked read indexes ~2^31 elements OOB and silently corrupts
-                // the KV cache, but ONLY when spans are active, so it slips
-                // normal testing (this exact bug hit the int8 + fused-QKV
-                // V kernels). Consumers: attention.metal, rope.metal,
-                // fused_qkv_rope_cache, fused_affine_qkv_rope_cache,
-                // kv_int8.h. Enforced by
-                // backends/metal/crates/metal/tests/kv_index_bit31_mask_test.rs.
-                let unrotated = ann.is_some_and(|a| {
-                    a.get(&block_idx)
-                        .is_some_and(scratchy_core_common::BlockKind::is_relocatable)
-                });
-                slot_mapping.write(slot, unrotated);
-            }
-        }
-        let slot_mapping_u32 = slot_mapping.into_slots();
 
-        // block_table padded to [num_reqs, max_blocks_per_seq] u32.
-        //
-        // Row stride MUST match the scratchy-target-metal kernel's
-        // `ATTN_PAGED_MAX_BLOCKS_PER_SEQ` function constant (slot 5,
-        // baked from `W::MAX_BLOCKS_PER_SEQ` — default 128 in
-        // `instr.rs::CanonicalParams`). The kernel reads
-        // `block_table + seq_idx * MAX_BLOCKS_PER_SEQ`; if the host
-        // writes with a smaller `runtime_max_blocks` stride, every
-        // `seq_idx > 0` reads from the wrong row offset and pulls
-        // garbage K/V. Symptom: concurrent / batched-decode
-        // requests other than seq_idx=0 produce incoherent output;
-        // single-seq runs are unaffected because only row 0 is read.
-        //
-        // The stride is the RUNTIME per-sequence block capacity the KV pool was
-        // built with (`KvCachePool::max_blocks_per_seq` =
-        // `min(ceil(max_model_len/block_size), num_blocks).max(1)`), NOT the
-        // compile-time `W::MAX_BLOCKS_PER_SEQ` (default 128 ≈ 2k tokens, which
-        // silently truncated long context). Reading the pool field directly
-        // GUARANTEES this equals the kernel function constant: the macro bakes
-        // slot 5 from `ctx.kv_cache.max_blocks_per_seq`, which is this same pool,
-        // so host stride == kernel stride by construction. Fall back to the
-        // formula only if the pool isn't up yet (never, at execute time).
-        let kernel_block_table_stride: usize = self
-            .kv_cache
-            .as_ref()
-            .map(|p| p.max_blocks_per_seq)
-            .unwrap_or_else(|| self.kv_block_cap(usize::MAX));
-        let runtime_max_blocks = attn.block_ids.iter().map(|b| b.len()).max().unwrap_or(0);
-        // `.max(runtime_max_blocks)` is a defensive floor only: the scheduler
-        // caps admission at max_model_len so a sequence never holds more than
-        // `kernel_block_table_stride` blocks — but if it ever did, growing the
-        // stride keeps the host write self-consistent (the kernel would still
-        // read its baked stride; this never under-runs the host buffer).
-        let max_blocks_eff = kernel_block_table_stride.max(runtime_max_blocks).max(1);
-        let mut block_table_u32: Vec<u32> = vec![0u32; num_reqs * max_blocks_eff];
-        if runtime_max_blocks > 0 {
-            for (i, blocks) in attn.block_ids.iter().enumerate() {
-                // Spans: relocatable logical blocks get bit 31 so attention
-                // re-ropes them on read (the kernel masks it for addressing).
+            // Reactive KV (2b): grow the chunked pool to back every block
+            // this step touches (max over all per-seq block tables) before
+            // the forward dereferences the chunk-address table bindlessly.
+            // On metal-chunked pools this allocates chunks on demand; no-op
+            // on single-buffer pools. Compute the max into a local so no
+            // borrow of `attn` is held across the `&mut self` grow call.
+            {
+                // Cover every block ID the shared pool is addressed with: the
+                // sliding groups', and the full group's unless its KV lives in a
+                // store of its own (`hybrid_kv_stores`). An ungrown chunk has a
+                // stale address-table entry and would fault on the write.
+                let max_full_block = attn.block_ids.iter().flatten().copied().max();
+                let max_sliding_block = (attn.sliding_groups.iter())
+                    .flat_map(|g| g.iter().flatten())
+                    .copied()
+                    .max();
+                let max_block = match self.hybrid_kv_stores() {
+                    scratchy_core_common::HybridKvStores::Shared => {
+                        max_sliding_block.max(max_full_block)
+                    }
+                    scratchy_core_common::HybridKvStores::GlobalApart => max_sliding_block,
+                };
+                self.grow_metal_kv_to_cover(max_block.unwrap_or(0), max_full_block.unwrap_or(0))?;
+            }
+
+            // slot_mapping[t] = block_ids[abs_pos / bs] * bs + (abs_pos % bs)
+            // u32 under metal — the macro-emitted forward reads this as
+            // `&[u32]`. Rope kernel checks `slot_mapping[i] != u32::MAX`.
+            let StepScratch {
+                // Lent to `prepared` above.
+                inputs: _,
+                slot_mapping,
+                sliding: sliding_scratch,
+                block_table: block_table_u32,
+                cu_seqlens: cu_seqlens_u32,
+                seqused_k: seqused_k_u32,
+                scores_prompt,
+                sampled: sampled_rows,
+                draft_sampled,
+                was_spec_decode,
+                prompt_lens,
+                history_lens,
+                head_outcome,
+                block_step: block_scratch,
+                dflash_saves,
+                dflash_contexts,
+                readbacks,
+            } = scratch;
+            slot_mapping.begin();
+            // Spans (rope-on-read): only set bit 31 when the loaded model's
+            // kernels mask it (W::ROPE_ON_READ). False for non-spans models →
+            // `ann` stays None → byte-identical slot_mapping.
+            let span_ror = self.rope_on_read_active();
+            for i in 0..num_reqs {
+                let tokens_before = attn.tokens_before[i];
+                let q_len = attn.q_lens[i];
+                let block_ids = &attn.block_ids[i];
                 let ann = if span_ror {
                     self.annotation_buffers.get(&attn.req_ids[i])
                 } else {
                     None
                 };
-                for (j, &bid) in blocks.iter().enumerate() {
-                    let mut entry = bid as u32;
-                    if ann.is_some_and(|a| {
-                        a.get(&j)
-                            .is_some_and(scratchy_core_common::BlockKind::is_relocatable)
-                    }) {
-                        entry |= scratchy_target_metal::UNROTATED_BLOCK_BIT;
-                    }
-                    block_table_u32[i * max_blocks_eff + j] = entry;
-                }
-            }
-        }
-
-        // Per-block span labels for block-diagonal span attention: label each
-        // block by its Relocatable span (the span's first block + 1; 0 = the
-        // shared prefix / query). Zero-padded to the block_table stride so the
-        // kernel indexes it identically to block_table. Only populated when the
-        // request carries spans; otherwise the kernel's span bound is inert
-        // (full causal, byte-identical).
-        let span_ids_u32: Option<Vec<u32>> = if span_ror && num_reqs == 1 {
-            self.annotation_buffers
-                .get(&attn.req_ids[0])
-                .and_then(|ann| {
-                    // Per-TOKEN labels: the kernel indexes span_ids by RAW
-                    // token position, so a span may begin/end mid-block — no
-                    // alignment. Length = the GLOBAL (group-0) token capacity
-                    // (num_global_blocks * full_block_size). `block_ids[0]` is
-                    // the global block table, whose blocks are GLOBAL_BLOCK_SIZE
-                    // tokens — 32 on gemma-4, 16 on uniform. Using the base
-                    // `block_size` (16) HALVED the label vector on gemma, so
-                    // upper-half query positions read the zero tail → span
-                    // isolation silently lost. The kernel reads only up to
-                    // kv_len, so the padded tail stays untouched.
-                    let num_tokens = attn.block_ids[0].len() * full_block_size;
-                    let labels = scratchy_core_common::request::span_ids_per_token(ann, num_tokens);
-                    labels.iter().any(|&l| l != 0).then_some(labels)
-                })
-        } else {
-            None
-        };
-
-        // Sliding KV-cache GROUPS (gemma4 SWA): per sliding group, build the
-        // per-token slot_mapping + per-logical-block block table from
-        // `attn.sliding_groups[s]`, encoded with the SLIDING block size
-        // (`block_size`; the full group above uses the page-unified size).
-        // Same `max_blocks_eff` stride. Empty on non-SWA models — a sliding
-        // layer then resolves to group 0 (the full table) via `layer_to_group`,
-        // exactly the pre-SWA behavior (no mirror buffer needed).
-        let mut sliding_slot_mappings_u32: Vec<Vec<u32>> =
-            Vec::with_capacity(attn.sliding_groups.len());
-        let mut sliding_block_tables_u32: Vec<Vec<u32>> =
-            Vec::with_capacity(attn.sliding_groups.len());
-        for sliding in &attn.sliding_groups {
-            let mut sm = StepSlotMapping::with_capacity(num_tokens);
-            // `i` indexes tokens_before / q_lens / sliding in lockstep.
-            #[allow(clippy::needless_range_loop)]
-            for i in 0..num_reqs {
-                let tokens_before = attn.tokens_before[i];
-                let q_len = attn.q_lens[i];
-                let block_ids = &sliding[i];
+                // Phase 2: reused cache-hit blocks whose KV must NOT be rewritten.
+                let reused = if span_ror {
+                    self.reused_block_buffers.get(&attn.req_ids[i])
+                } else {
+                    None
+                };
+                let cached_through = self.kv_cached_through.get(&attn.req_ids[i]);
+                let cached_through = cached_through.copied().unwrap_or(0);
                 for t in 0..q_len {
                     let abs_pos = tokens_before + t;
-                    let block_idx = abs_pos / block_size.get();
-                    let offset = abs_pos % block_size.get();
-                    if block_idx < block_ids.len() {
-                        sm.write(block_ids[block_idx] * block_size.get() + offset, false);
+                    let block_idx = abs_pos / full_block_size;
+                    let offset = abs_pos % full_block_size;
+                    if block_idx >= block_ids.len() {
+                        slot_mapping.skip();
+                        continue;
+                    }
+                    // A recurrent request resumed short of its KV hit runs these positions for its
+                    // state alone: the cached block keeps the KV every request sharing it reads.
+                    if abs_pos < cached_through {
+                        slot_mapping.skip();
+                        continue;
+                    }
+                    // Phase 2: a reused cache-hit block already holds valid
+                    // (position-independent) K from the request that computed it —
+                    // skip rewriting its KV (u32::MAX = the kernels' write-skip
+                    // sentinel). Attention still READS it via block_table (bit 31).
+                    if reused.is_some_and(|r| r.contains(&block_idx)) {
+                        slot_mapping.skip();
+                        continue;
+                    }
+                    let slot = block_ids[block_idx] * full_block_size + offset;
+                    // ⚠️ SPANS BIT-31 CONTRACT (authoritative definition).
+                    // Bit 31 of a slot_mapping / block_table entry = "this block is
+                    // stored UNROTATED" (rope_append skips K-rotation; attention
+                    // re-ropes on read). EVERY Metal kernel that consumes these
+                    // tables AS AN INDEX must strip bit 31 (`& 0x7FFFFFFFu`, like
+                    // attention's ATTN_BT_MASK) BEFORE dividing/indexing — an
+                    // unmasked read indexes ~2^31 elements OOB and silently corrupts
+                    // the KV cache, but ONLY when spans are active, so it slips
+                    // normal testing (this exact bug hit the int8 + fused-QKV
+                    // V kernels). Consumers: attention.metal, rope.metal,
+                    // fused_qkv_rope_cache, fused_affine_qkv_rope_cache,
+                    // kv_int8.h. Enforced by
+                    // backends/metal/crates/metal/tests/kv_index_bit31_mask_test.rs.
+                    let unrotated = ann.is_some_and(|a| {
+                        a.get(&block_idx)
+                            .is_some_and(scratchy_core_common::BlockKind::is_relocatable)
+                    });
+                    slot_mapping.write(slot, unrotated);
+                }
+            }
+            let slot_mapping_u32: &[u32] = slot_mapping.slots();
+
+            // block_table padded to [num_reqs, max_blocks_per_seq] u32.
+            //
+            // Row stride MUST match the scratchy-target-metal kernel's
+            // `ATTN_PAGED_MAX_BLOCKS_PER_SEQ` function constant (slot 5,
+            // baked from `W::MAX_BLOCKS_PER_SEQ` — default 128 in
+            // `instr.rs::CanonicalParams`). The kernel reads
+            // `block_table + seq_idx * MAX_BLOCKS_PER_SEQ`; if the host
+            // writes with a smaller `runtime_max_blocks` stride, every
+            // `seq_idx > 0` reads from the wrong row offset and pulls
+            // garbage K/V. Symptom: concurrent / batched-decode
+            // requests other than seq_idx=0 produce incoherent output;
+            // single-seq runs are unaffected because only row 0 is read.
+            //
+            // The stride is the RUNTIME per-sequence block capacity the KV pool was
+            // built with (`KvCachePool::max_blocks_per_seq` =
+            // `min(ceil(max_model_len/block_size), num_blocks).max(1)`), NOT the
+            // compile-time `W::MAX_BLOCKS_PER_SEQ` (default 128 ≈ 2k tokens, which
+            // silently truncated long context). Reading the pool field directly
+            // GUARANTEES this equals the kernel function constant: the macro bakes
+            // slot 5 from `ctx.kv_cache.max_blocks_per_seq`, which is this same pool,
+            // so host stride == kernel stride by construction. Fall back to the
+            // formula only if the pool isn't up yet (never, at execute time).
+            let kernel_block_table_stride: usize = self
+                .kv_cache
+                .as_ref()
+                .map(|p| p.max_blocks_per_seq)
+                .unwrap_or_else(|| self.kv_block_cap(usize::MAX));
+            let runtime_max_blocks = attn.block_ids.iter().map(|b| b.len()).max().unwrap_or(0);
+            // Every row is exactly the stride the forward cuts the table at (the pool's KV cap
+            // rung, this pool's `max_blocks_per_seq`), and holds every block a forward reads: the
+            // scheduler computes no position past `max_model_len - 1`, and the stride covers
+            // `max_model_len` or every block of the pool. A request's own row may hold more — the
+            // slots it allocates for drafts past the window, within its `TokenBound` — which the
+            // drafters' slots read whole (`StepRows::block_ids`) and no attention reads: a table row
+            // is a request's row cut at the stride, for every KV group alike (`table_len`).
+            let max_blocks_eff = kernel_block_table_stride.max(1);
+            let table_len = |blocks: &[usize]| blocks.len().min(max_blocks_eff);
+            block_table_u32.refill(std::iter::repeat_n(0, num_reqs * max_blocks_eff));
+            if runtime_max_blocks > 0 {
+                for (i, blocks) in attn.block_ids.iter().enumerate() {
+                    // Spans: relocatable logical blocks get bit 31 so attention
+                    // re-ropes them on read (the kernel masks it for addressing).
+                    let ann = if span_ror {
+                        self.annotation_buffers.get(&attn.req_ids[i])
                     } else {
-                        sm.skip();
+                        None
+                    };
+                    for (j, &bid) in blocks[..table_len(blocks)].iter().enumerate() {
+                        let mut entry = bid as u32;
+                        if ann.is_some_and(|a| {
+                            a.get(&j)
+                                .is_some_and(scratchy_core_common::BlockKind::is_relocatable)
+                        }) {
+                            entry |= scratchy_target_metal::UNROTATED_BLOCK_BIT;
+                        }
+                        block_table_u32[i * max_blocks_eff + j] = entry;
                     }
                 }
             }
-            let mut bt: Vec<u32> = vec![0u32; num_reqs * max_blocks_eff];
-            for (i, blocks) in sliding.iter().enumerate() {
-                // Clamp to the row stride, the KV cap rung picked to hold
-                // `min(max_model_len, pool)` (`kv_block_cap`): the engine caps
-                // max_model_len at the pool's tokens and the scheduler admits no
-                // longer sequence, so this only guards the boundary.
-                for (j, &bid) in blocks.iter().take(max_blocks_eff).enumerate() {
-                    bt[i * max_blocks_eff + j] = bid as u32;
+            let table_room = block_table_u32.bound();
+            let block_table_u32: &[u32] = block_table_u32;
+
+            // Per-block span labels for block-diagonal span attention: label each
+            // block by its Relocatable span (the span's first block + 1; 0 = the
+            // shared prefix / query). Zero-padded to the block_table stride so the
+            // kernel indexes it identically to block_table. Only populated when the
+            // request carries spans; otherwise the kernel's span bound is inert
+            // (full causal, byte-identical).
+            let span_ids_u32: Option<Vec<u32>> = if span_ror && num_reqs == 1 {
+                self.annotation_buffers
+                    .get(&attn.req_ids[0])
+                    .and_then(|ann| {
+                        // Per-TOKEN labels: the kernel indexes span_ids by RAW
+                        // token position, so a span may begin/end mid-block — no
+                        // alignment. Length = the GLOBAL (group-0) token capacity
+                        // (num_global_blocks * full_block_size). `block_ids[0]` is
+                        // the global block table, whose blocks are GLOBAL_BLOCK_SIZE
+                        // tokens — 32 on gemma-4, 16 on uniform. Using the base
+                        // `block_size` (16) HALVED the label vector on gemma, so
+                        // upper-half query positions read the zero tail → span
+                        // isolation silently lost. The kernel reads only up to
+                        // kv_len, so the padded tail stays untouched.
+                        let num_tokens = attn.block_ids[0].len() * full_block_size;
+                        let labels =
+                            scratchy_core_common::request::span_ids_per_token(ann, num_tokens);
+                        labels.iter().any(|&l| l != 0).then_some(labels)
+                    })
+            } else {
+                None
+            };
+
+            // Sliding KV-cache GROUPS (gemma4 SWA): per sliding group, build the
+            // per-token slot_mapping + per-logical-block block table from
+            // `attn.sliding_groups[s]`, encoded with the SLIDING block size
+            // (`block_size`; the full group above uses the page-unified size).
+            // Same `max_blocks_eff` stride. Empty on non-SWA models — a sliding
+            // layer then resolves to group 0 (the full table) via `layer_to_group`,
+            // exactly the pre-SWA behavior (no mirror buffer needed).
+            // A group's scratch is built at the first step that names it, with the full group's
+            // room, and kept.
+            while sliding_scratch.len() < attn.sliding_groups.len() {
+                sliding_scratch.push((
+                    StepSlotMapping::with_room(slot_mapping.slots.bound()),
+                    Bounded::new(table_room),
+                ));
+            }
+            for (sliding, (sm, bt)) in attn.sliding_groups.iter().zip(sliding_scratch.iter_mut()) {
+                sm.begin();
+                // `i` indexes tokens_before / q_lens / sliding in lockstep.
+                #[allow(clippy::needless_range_loop)]
+                for i in 0..num_reqs {
+                    let tokens_before = attn.tokens_before[i];
+                    let q_len = attn.q_lens[i];
+                    let block_ids = &sliding[i];
+                    for t in 0..q_len {
+                        let abs_pos = tokens_before + t;
+                        let block_idx = abs_pos / block_size.get();
+                        let offset = abs_pos % block_size.get();
+                        if block_idx < block_ids.len() {
+                            sm.write(block_ids[block_idx] * block_size.get() + offset, false);
+                        } else {
+                            sm.skip();
+                        }
+                    }
+                }
+                bt.refill(std::iter::repeat_n(0, num_reqs * max_blocks_eff));
+                for (i, blocks) in sliding.iter().enumerate() {
+                    for (j, &bid) in blocks[..table_len(blocks)].iter().enumerate() {
+                        bt[i * max_blocks_eff + j] = bid as u32;
+                    }
                 }
             }
-            sliding_slot_mappings_u32.push(sm.into_slots());
-            sliding_block_tables_u32.push(bt);
-        }
-        // Borrowed views for the per-group ForwardArgmaxRequest fields.
-        let sliding_slot_mapping_refs: Vec<&[u32]> = sliding_slot_mappings_u32
-            .iter()
-            .map(|v| v.as_slice())
-            .collect();
-        let sliding_block_table_refs: Vec<&[u32]> = sliding_block_tables_u32
-            .iter()
-            .map(|v| v.as_slice())
-            .collect();
+            // Borrowed views for the per-group ForwardArgmaxRequest fields (none on a model
+            // without sliding groups, which allocates nothing).
+            let sliding_groups = &sliding_scratch[..attn.sliding_groups.len()];
+            let sliding_slot_mapping_refs: Vec<&[u32]> =
+                sliding_groups.iter().map(|(sm, _)| sm.slots()).collect();
+            let sliding_block_table_refs: Vec<&[u32]> =
+                sliding_groups.iter().map(|(_, bt)| bt.as_slice()).collect();
 
-        let cu_seqlens_u32: Vec<u32> = attn.query_start_loc.iter().map(|&v| v as u32).collect();
-        let seqused_k_u32: Vec<u32> = attn.seq_lens.iter().map(|&v| v as u32).collect();
+            cu_seqlens_u32.clear();
+            seqused_k_u32.clear();
+            for &v in &attn.query_start_loc {
+                cu_seqlens_u32.push(v as u32);
+            }
+            for &v in &attn.seq_lens {
+                seqused_k_u32.push(v as u32);
+            }
+            let (cu_seqlens_u32, seqused_k_u32): (&[u32], &[u32]) = (cu_seqlens_u32, seqused_k_u32);
 
-        let max_seqlen_q = attn.q_lens.iter().copied().max().unwrap_or(0);
-        let max_seqlen_k = attn.seq_lens.iter().copied().max().unwrap_or(0);
-        // A request scoring its prompt (`prompt_logprobs`) whose chunk is in its prompt: the
-        // forward hands back its rows' final hidden states, which the prompt-scoring tile scores
-        // after the step (`score_prompt_rows`).
-        let scores_prompt: Vec<bool> = (0..num_reqs)
-            .map(|i| {
+            let max_seqlen_q = attn.q_lens.iter().copied().max().unwrap_or(0);
+            let max_seqlen_k = attn.seq_lens.iter().copied().max().unwrap_or(0);
+            // A request scoring its prompt (`prompt_logprobs`) whose chunk is in its prompt: the
+            // forward hands back its rows' final hidden states, which the prompt-scoring tile scores
+            // after the step (`score_prompt_rows`).
+            scores_prompt.clear();
+            for i in 0..num_reqs {
                 let req_id = attn.req_ids[i];
                 let start = attn.seq_lens[i] - attn.q_lens[i];
-                (self.sampling_params_map.get(&req_id)).is_some_and(|p| p.prompt_logprobs.is_some())
-                    && start < self.input_batch.prompt_len(req_id)
-            })
-            .collect();
-        // The rows the step samples: every row of a request verifying drafts, any other's last.
-        // The forward's logits, its argmax and every row read off them are theirs, in order.
-        let sampled_rows = ::scratchy_serving_engine::spec_decode::SampledRows::of(
-            &cu_seqlens_u32[..=num_reqs],
-            |i| !prepared.req_inputs[i].spec_token_ids.is_empty(),
-        )
-        .map_err(|e| ExecutorError::WorkerExecution(e.to_string()))?;
-        let req_ids_in_order: Vec<RequestId> = attn.req_ids.clone();
-        let q_lens: Vec<usize> = attn.q_lens.clone();
+                scores_prompt.push(
+                    (self.sampling_params_map.get(&req_id))
+                        .is_some_and(|p| p.prompt_logprobs.is_some())
+                        && start < self.input_batch.prompt_len(req_id),
+                );
+            }
+            let scores_prompt: &[bool] = scores_prompt;
+            // The rows the step samples: every row of a request verifying drafts, any other's last.
+            // The forward's logits, its argmax and every row read off them are theirs, in order.
+            (sampled_rows.refill(&cu_seqlens_u32[..=num_reqs], |i| {
+                prepared.req_inputs[i].has_drafts()
+            }))
+            .map_err(|e| ExecutorError::WorkerExecution(e.to_string()))?;
+            let sampled_rows: &::scratchy_serving_engine::spec_decode::SampledRows = sampled_rows;
+            // The step's requests and their rows, the schedule's own (the requests move into the
+            // step's output at its end).
+            let req_ids_in_order: &[RequestId] = &attn.req_ids;
+            let q_lens: &[usize] = &attn.q_lens;
 
-        // ── Constrained / guided decoding: gather this step's grammar
-        // allow-masks ───────────────────────────────────────────────────
-        // For every request with an active grammar FSM that will sample a
-        // real token this step, build a dense vocab bitset of each sampled
-        // row's allowed tokens and record the logits row to mask. A verify's
-        // rows take the allow-sets along its drafts (`verify_masks`, Splash's
-        // per-row constraint masks), any other request's one row its current
-        // set. The mask is dispatched before argmax and every sampler, the
-        // block drafter's target policy and acceptance among them (it
-        // `.take()`s `grammar_pending`), and the FSM is advanced with the
-        // committed tokens after readback. Skipped (no overhead) when no
-        // request is constrained.
-        #[cfg(feature = "guided-decoding")]
-        {
-            self.grammar_pending = None;
-            if !self.grammar_states.is_empty() {
-                let vocab = self.model.as_deref().map(|m| m.vocab_size()).unwrap_or(0) as u32;
-                if vocab > 0 {
-                    let mut rows: Vec<u32> = Vec::new();
-                    let mut allow_bits: Vec<u32> = Vec::new();
-                    for (i, req_id) in req_ids_in_order.iter().enumerate() {
-                        // Still-prefilling chunk → no token sampled this step.
-                        if !prepared.req_inputs[i].emits_token {
-                            continue;
-                        }
-                        let Some(guide) = self.grammar_states.get_mut(req_id) else {
-                            continue;
-                        };
-                        let masks = guide.verify_masks(&prepared.req_inputs[i].spec_token_ids);
-                        for (row, allowed) in sampled_rows.of_seq(i).zip(masks) {
-                            // `None` => no mask applies (terminated, or thinking); leave the row
-                            // unmasked.
-                            let Some(allowed) = allowed else {
+            // ── Constrained / guided decoding: gather this step's grammar
+            // allow-masks ───────────────────────────────────────────────────
+            // For every request with an active grammar FSM that will sample a
+            // real token this step, build a dense vocab bitset of each sampled
+            // row's allowed tokens and record the logits row to mask. A verify's
+            // rows take the allow-sets along its drafts (`verify_masks`, Splash's
+            // per-row constraint masks), any other request's one row its current
+            // set. The mask is dispatched before argmax and every sampler, the
+            // block drafter's target policy and acceptance among them (it
+            // `.take()`s `grammar_pending`), and the FSM is advanced with the
+            // committed tokens after readback. Skipped (no overhead) when no
+            // request is constrained.
+            #[cfg(feature = "guided-decoding")]
+            {
+                self.grammar_pending = None;
+                if !self.grammar_states.is_empty() {
+                    let vocab = self.model.as_deref().map(|m| m.vocab_size()).unwrap_or(0) as u32;
+                    if vocab > 0 {
+                        let mut rows: Vec<u32> = Vec::new();
+                        let mut allow_bits: Vec<u32> = Vec::new();
+                        for (i, req_id) in req_ids_in_order.iter().enumerate() {
+                            // Still-prefilling chunk → no token sampled this step.
+                            if !prepared.req_inputs[i].emits_token {
+                                continue;
+                            }
+                            let Some(guide) = self.grammar_states.get_mut(req_id) else {
                                 continue;
                             };
-                            rows.push(row as u32);
-                            scratchy_target_metal::grammar_mask::push_allow_bitset_row(
-                                &mut allow_bits,
-                                &allowed,
-                                vocab,
-                            );
+                            let masks =
+                                guide.verify_masks(prepared.drafts(&prepared.req_inputs[i]));
+                            for (row, allowed) in sampled_rows.of_seq(i).zip(masks) {
+                                // `None` => no mask applies (terminated, or thinking); leave the row
+                                // unmasked.
+                                let Some(allowed) = allowed else {
+                                    continue;
+                                };
+                                rows.push(row as u32);
+                                scratchy_target_metal::grammar_mask::push_allow_bitset_row(
+                                    &mut allow_bits,
+                                    &allowed,
+                                    vocab,
+                                );
+                            }
                         }
-                    }
-                    if !rows.is_empty() {
-                        self.grammar_pending = Some(GrammarMaskHost { rows, allow_bits });
+                        if !rows.is_empty() {
+                            self.grammar_pending = Some(GrammarMaskHost { rows, allow_bits });
+                        }
                     }
                 }
             }
-        }
 
-        // GDN per-step state records + step codes (hybrid arches only), one per batched
-        // sequence in the SAME order as `cu_seqlens_q` / `req_ids_in_order`. The metal
-        // `forward_argmax_blocking` uploads these into `ForwardCtx::{recurrent_state_indices,
-        // recurrent_is_fresh}`. A request's FIRST forward (including a recycled slot's new owner)
-        // starts from zero instead of a finished sequence's stale data (the degeneration
-        // guard); a verify step checkpoints its drafts; a prefix-cache hit's scan starts from
-        // its snapshot, and a scan passing a save point stores its state there.
-        self.gdn_pending = match self.gdn_slot_allocator.is_some() {
-            true => Some(self.gdn_step(scheduler_output, &prepared)?),
-            false => None,
-        };
+            // GDN per-step state records + step codes (hybrid arches only), one per batched
+            // sequence in the SAME order as `cu_seqlens_q` / `req_ids_in_order`. The metal
+            // `forward_argmax_blocking` uploads these into `ForwardCtx::{recurrent_state_indices,
+            // recurrent_is_fresh}`. A request's FIRST forward (including a recycled slot's new owner)
+            // starts from zero instead of a finished sequence's stale data (the degeneration
+            // guard); a verify step checkpoints its drafts; a prefix-cache hit's scan starts from
+            // its snapshot, and a scan passing a save point stores its state there.
+            self.gdn_records.settle();
+            if self.gdn_slot_allocator.is_some() {
+                self.gdn_step(scheduler_output, &prepared)?;
+            }
 
-        // ── 5b. Vision encoder for any MM-bearing req at its first
-        // prefill step. Output [n_img_tokens, hidden] + per-image patch
-        // placeholders are parked in `self.mm_pending`; the upcoming
-        // TARGET `forward_argmax_blocking` consumes them into
-        // `ForwardCtx::{mm_embeds, embed_patches}` so the baked
-        // `Instruction::Embed` splices visual tokens into the residual.
-        // Borrows are disjoint fields of `self` (NLL): `mm` (shared),
-        // `mm_data_buffers` (shared), `gpu_device` (mut).
-        #[cfg(feature = "vision")]
-        {
-            self.mm_pending = match (self.mm.as_ref(), self.gpu_device.as_mut()) {
-                (Some(mm), Some(dev)) => unsafe {
-                    Self::run_mm_vision_forward_metal(
-                        mm.as_ref(),
-                        &self.mm_data_buffers,
-                        &prepared,
-                        dev,
-                    )
-                },
-                _ => None,
-            };
-        }
-        #[cfg(not(feature = "vision"))]
-        {
-            self.mm_pending = None;
-        }
+            // ── 5b. Vision encoder for any MM-bearing req at its first
+            // prefill step. Output [n_img_tokens, hidden] + per-image patch
+            // placeholders are parked in `self.mm_pending`; the upcoming
+            // TARGET `forward_argmax_blocking` consumes them into
+            // `ForwardCtx::{mm_embeds, embed_patches}` so the baked
+            // `Instruction::Embed` splices visual tokens into the residual.
+            // Borrows are disjoint fields of `self` (NLL): `mm` (shared),
+            // `mm_data_buffers` (shared), `gpu_device` (mut).
+            #[cfg(feature = "vision")]
+            {
+                self.mm_pending = match (self.mm.as_ref(), self.gpu_device.as_mut()) {
+                    (Some(mm), Some(dev)) => unsafe {
+                        Self::run_mm_vision_forward_metal(
+                            mm.as_ref(),
+                            &self.mm_data_buffers,
+                            &prepared,
+                            dev,
+                        )
+                    },
+                    _ => None,
+                };
+            }
+            #[cfg(not(feature = "vision"))]
+            {
+                self.mm_pending = None;
+            }
 
-        // MRoPE (Qwen3.5-VL): when the loaded multimodal arch consumes 3D
-        // positions (`mm_metadata().mrope_positions`) AND this batch
-        // carries image tokens, build the `[3, n]` (T,H,W) band-split
-        // positions. Built BEFORE the `flat_positions` take (the builder
-        // reads `prepared.flat_positions.len()`). The metal text decoder
-        // consumes these through the per-token cos/sin override
-        // (`build_mrope_cos_sin_override` in the macro forward) with
-        // identity positions, so image tokens aggregate over the 2D grid
-        // instead of collapsing onto a 1D ramp. Text-only / decode steps
-        // (no image tokens → `per_req_mm` empty) keep the 1D positions.
-        #[cfg(feature = "vision")]
-        let mrope_positions_2d: Option<Vec<u32>> = {
-            let mrope = self
-                .mm
-                .as_ref()
-                .map(|m| m.mm_metadata().mrope_positions)
-                .unwrap_or(false);
-            if mrope {
-                if let Some(mm) = self.mm.as_ref() {
-                    let per_req_mm = Self::build_per_req_mm_seq_info_metal(
-                        mm.as_ref(),
-                        &self.mm_data_buffers,
-                        &prepared,
-                    );
-                    if per_req_mm.is_empty() {
-                        None
+            // MRoPE (Qwen3.5-VL): when the loaded multimodal arch consumes 3D
+            // positions (`mm_metadata().mrope_positions`) AND this batch
+            // carries image tokens, build the `[3, n]` (T,H,W) band-split
+            // positions. Built BEFORE the `flat_positions` take (the builder
+            // reads `prepared.flat_positions.len()`). The metal text decoder
+            // consumes these through the per-token cos/sin override
+            // (`build_mrope_cos_sin_override` in the macro forward) with
+            // identity positions, so image tokens aggregate over the 2D grid
+            // instead of collapsing onto a 1D ramp. Text-only / decode steps
+            // (no image tokens → `per_req_mm` empty) keep the 1D positions.
+            #[cfg(feature = "vision")]
+            let mrope_positions_2d: Option<Vec<u32>> = {
+                let mrope = self
+                    .mm
+                    .as_ref()
+                    .map(|m| m.mm_metadata().mrope_positions)
+                    .unwrap_or(false);
+                if mrope {
+                    if let Some(mm) = self.mm.as_ref() {
+                        let per_req_mm = Self::build_per_req_mm_seq_info_metal(
+                            mm.as_ref(),
+                            &self.mm_data_buffers,
+                            &prepared,
+                        );
+                        if per_req_mm.is_empty() {
+                            None
+                        } else {
+                            Some(Self::build_mrope_positions_2d(&prepared, &per_req_mm))
+                        }
                     } else {
-                        Some(Self::build_mrope_positions_2d(&prepared, &per_req_mm))
+                        None
                     }
                 } else {
                     None
                 }
-            } else {
-                None
-            }
-        };
-        #[cfg(not(feature = "vision"))]
-        let mrope_positions_2d: Option<Vec<u32>> = None;
-        let input_ids_u32 = std::mem::take(&mut prepared.flat_token_ids);
-        // `[3, n]` MRoPE override (image batches) or the 1D per-token
-        // positions (everything else). `forward_argmax_blocking` sizes the
-        // `positions` TensorView from this slice's len (3n vs n), which the
-        // macro forward disambiguates to drive the cos/sin override.
-        let positions_u32 = match mrope_positions_2d {
-            Some(p) => p,
-            None => std::mem::take(&mut prepared.flat_positions),
-        };
+            };
+            #[cfg(not(feature = "vision"))]
+            let mrope_positions_2d: Option<Vec<u32>> = None;
+            let input_ids_u32: &[u32] = &prepared.flat_token_ids;
+            // `[3, n]` MRoPE override (image batches) or the 1D per-token
+            // positions (everything else). `forward_argmax_blocking` hands the
+            // forward this whole slice, whose len (3n vs n) the macro forward
+            // disambiguates to drive the cos/sin override.
+            let positions_u32: &[u32] = match &mrope_positions_2d {
+                Some(p) => p,
+                None => &prepared.flat_positions,
+            };
 
-        // ── 6. Forward + per-row argmax via SpecDecodeBackend trait ─
-        //
-        // Phase 5.2a routes the verify forward through
-        // `forward_argmax_blocking`. This loses the fused-CB argmax
-        // optimization (~0.5 ms / 5% per step) — phase 6 re-introduces
-        // it via a dedicated trait primitive. The K-step draft chain
-        // below stays inline until phase 5.4 moves it host-side into
-        // `DraftModelProposer::propose`.
-        // Phase 8: when a draft model is loaded AND we're in lockstep+K
-        // mode (extended-batch disabled), kick off the lockstep prefill
-        // on the dedicated `draft_queue` in a scoped thread, in
-        // parallel with target verify on the main queue. Target writes
-        // target-KV, lockstep writes draft-KV — separate KV pools, no
-        // contention. Saves ~15-20 ms / step on the draft chain
-        // critical path.
-        // A multi-token-prediction head drafts from this step's rows: its pass 1 runs in the step's
-        // command buffer, after the target — it has no lockstep prefill to overlap.
-        let draft_is_head = self.draft_is_head();
-        let block_ids_u32: Vec<Vec<u32>> = (attn.block_ids.iter())
-            .map(|v| v.iter().map(|&b| b as u32).collect())
-            .collect();
-        let (prompt_lens, history_lens): (Vec<u32>, Vec<u32>) = (req_ids_in_order.iter())
-            .map(|&r| {
+            // ── 6. Forward + per-row argmax via SpecDecodeBackend trait ─
+            //
+            // Phase 5.2a routes the verify forward through
+            // `forward_argmax_blocking`. This loses the fused-CB argmax
+            // optimization (~0.5 ms / 5% per step) — phase 6 re-introduces
+            // it via a dedicated trait primitive. The K-step draft chain
+            // below stays inline until phase 5.4 moves it host-side into
+            // `DraftModelProposer::propose`.
+            // Phase 8: when a draft model is loaded AND we're in lockstep+K
+            // mode (extended-batch disabled), kick off the lockstep prefill
+            // on the draft model's own queue in a scoped thread, in
+            // parallel with target verify on the main queue. Target writes
+            // target-KV, lockstep writes draft-KV — separate KV pools, no
+            // contention. Saves ~15-20 ms / step on the draft chain
+            // critical path.
+            prompt_lens.clear();
+            history_lens.clear();
+            for &r in req_ids_in_order {
                 let (prompt, generated) = self.input_batch.history(r);
-                (prompt.len() as u32, (prompt.len() + generated.len()) as u32)
-            })
-            .unzip();
-        let step_rows = ::scratchy_serving_engine::spec_decode::StepRows {
-            req_ids: &req_ids_in_order,
-            input_ids: &input_ids_u32,
-            positions: &positions_u32,
-            slot_mapping: &slot_mapping_u32,
-            cu_seqlens_q: &cu_seqlens_u32,
-            seqused_k: &seqused_k_u32,
-            block_table: &block_table_u32,
-            block_table_stride: max_blocks_eff,
-            block_ids: &block_ids_u32,
-            block_size,
-            prompt_lens: &prompt_lens,
-            history_lens: &history_lens,
-            sampled: &sampled_rows,
-        };
-        let head_passes = match self.mtp_drafter {
-            Some(drafter) if !scheduler_output.draft_req_ids.is_empty() => {
-                let history = |r: RequestId| {
-                    let (prompt, generated) = self.input_batch.history(r);
-                    Some([prompt, generated].concat())
-                };
-                // A hybrid target keeps a drafting sequence's verify rows in a draft lane, held
-                // from here through the step that replays them.
-                let mut holds_draft_state = |r: RequestId| match self.gdn_slot_allocator.as_mut() {
-                    Some(alloc) => alloc.hold_lane(r),
-                    None => true,
-                };
-                drafter.passes(
-                    &step_rows,
-                    &history,
-                    &scheduler_output.draft_req_ids,
-                    &mut holds_draft_state,
-                )
+                prompt_lens.push(prompt.len() as u32);
+                history_lens.push((prompt.len() + generated.len()) as u32);
             }
-            _ => None,
-        };
-        // A block drafter's passes over the step, with each request's ring slot, each lane's verify
-        // of the block it drafted last — its policy and that block's selection — and its next
-        // block's policy.
-        // A request's admission plans the rows its prefill captures into the drafter's rings (Splash
-        // `setDraftContextPlan`), whether or not this step drafts.
-        if let Some(d) = self.dflash2.as_mut() {
-            for op in &scheduler_output.recurrent_state.admissions {
-                (d.contexts).insert(op.req_id, (op.resume, op.save_points.clone()));
+            let (prompt_lens, history_lens): (&[u32], &[u32]) = (prompt_lens, history_lens);
+            let step_rows = ::scratchy_serving_engine::spec_decode::StepRows {
+                req_ids: req_ids_in_order,
+                input_ids: input_ids_u32,
+                positions: positions_u32,
+                slot_mapping: slot_mapping_u32,
+                cu_seqlens_q: cu_seqlens_u32,
+                seqused_k: seqused_k_u32,
+                block_table: block_table_u32,
+                block_table_stride: max_blocks_eff,
+                block_ids: &attn.block_ids,
+                block_size,
+                prompt_lens,
+                history_lens,
+                sampled: sampled_rows,
+            };
+            let head_passes = match self.mtp_drafter {
+                Some(drafter) if !scheduler_output.draft_req_ids.is_empty() => {
+                    let input_batch = &self.input_batch;
+                    let history = |r: RequestId| {
+                        let (prompt, reply) = input_batch.history(r);
+                        ::scratchy_serving_engine::spec_decode::History { prompt, reply }
+                    };
+                    // A hybrid target keeps a drafting sequence's verify rows in a draft lane, held
+                    // from here through the step that replays them.
+                    let mut holds_draft_state =
+                        |r: RequestId| match self.gdn_slot_allocator.as_mut() {
+                            Some(alloc) => alloc.hold_lane(r),
+                            None => true,
+                        };
+                    drafter.passes(
+                        &step_rows,
+                        &history,
+                        &scheduler_output.draft_req_ids,
+                        &mut holds_draft_state,
+                    )
+                }
+                _ => None,
+            };
+            // A block drafter's passes over the step, with each request's ring slot, each lane's verify
+            // of the block it drafted last — its policy and that block's selection — and its next
+            // block's policy.
+            // A request's admission plans the rows its prefill captures into the drafter's rings (Splash
+            // `setDraftContextPlan`), whether or not this step drafts.
+            if let Some(d) = self.dflash2.as_mut() {
+                for op in &scheduler_output.recurrent_state.admissions {
+                    (d.contexts).insert(op.req_id, (op.resume, op.save_points.clone()));
+                }
             }
-        }
-        let block_step = match self.dflash2.as_mut() {
-            Some(d) if !scheduler_output.draft_req_ids.is_empty() => {
-                use ::scratchy_serving_engine::spec_decode::block::SequenceContext;
-                let ops = &scheduler_output.recurrent_state;
-                let windows = d.snapshot_windows.as_ref();
-                // A snapshot this step restores gives back its window only if its save took one;
-                // one this step saves takes its sequence's window only at a position the
-                // sequence's plan captures a window for.
-                let restored = |r: RequestId| {
-                    (ops.restores.iter())
-                        .any(|op| op.req_id == r && windows.is_some_and(|w| w.saved[op.slot]))
-                };
-                let saves: Vec<Vec<u32>> = (req_ids_in_order.iter())
-                    .map(|r| {
+            let block_step = match self.dflash2.as_mut() {
+                Some(d) if !scheduler_output.draft_req_ids.is_empty() => {
+                    use ::scratchy_serving_engine::spec_decode::block::SequenceContext;
+                    let ops = &scheduler_output.recurrent_state;
+                    let windows = d.snapshot_windows.as_ref();
+                    // A snapshot this step restores gives back its window only if its save took one;
+                    // one this step saves takes its sequence's window only at a position the
+                    // sequence's plan captures a window for.
+                    let restored = |r: RequestId| {
+                        (ops.restores.iter())
+                            .any(|op| op.req_id == r && windows.is_some_and(|w| w.saved[op.slot]))
+                    };
+                    // A row a sequence, each refilled in the room it grew to.
+                    dflash_saves.resize_with(req_ids_in_order.len(), Vec::new);
+                    for (r, saves) in req_ids_in_order.iter().zip(dflash_saves.iter_mut()) {
                         let planned = d.contexts.get(r).map_or(&[][..], |(_, p)| &p[..]);
-                        (ops.saves.iter())
-                            .filter(|op| op.req_id == *r && windows.is_some())
-                            .map(|op| op.position)
-                            .filter(|p| planned.contains(p))
-                            .collect()
-                    })
-                    .collect();
-                let contexts: Vec<SequenceContext<'_>> = (req_ids_in_order.iter())
-                    .zip(&saves)
-                    .map(|(&r, saves)| {
+                        saves.clear();
+                        saves.extend(
+                            (ops.saves.iter())
+                                .filter(|op| op.req_id == *r && windows.is_some())
+                                .map(|op| op.position)
+                                .filter(|p| planned.contains(p)),
+                        );
+                    }
+                    let saves = &dflash_saves[..req_ids_in_order.len()];
+                    let mut contexts: Vec<SequenceContext<'_>> =
+                        recycled(std::mem::take(dflash_contexts));
+                    contexts.extend((req_ids_in_order.iter()).zip(saves).map(|(&r, saves)| {
                         let (resume, save_points) = d
                             .contexts
                             .get(&r)
@@ -8259,712 +8698,685 @@ impl Worker for MetalWorker {
                             restored: restored(r),
                             saves,
                         }
-                    })
-                    .collect();
-                let passes = (d.drafter)
-                    .passes(&step_rows, &scheduler_output.draft_req_ids, &contexts)
-                    .map_err(|e| ExecutorError::WorkerExecution(format!("DFlash2: {e}")))?;
-                match passes {
-                    Some(passes) => {
-                        let mut slots_of = |steps: &[usize]| {
-                            (steps.iter())
-                                .map(|&i| d.slots.of(req_ids_in_order[i]))
-                                .collect::<Result<Vec<u32>, String>>()
-                                .map_err(ExecutorError::WorkerExecution)
-                        };
-                        let rebuild_steps = (passes.rebuild.as_ref()).map_or(&[][..], |r| &r.steps);
-                        let restoring = slots_of(rebuild_steps)?;
-                        // The drafter's device takes its target's prefill cap.
-                        let widest =
-                            (self.metal_prefill_bucket_max_m).map_or(usize::MAX, |m| m as usize);
-                        let rebuilds = (passes.rebuild.iter())
-                            .flat_map(|r| r.chunks(widest))
-                            .map(|chunk| Ok((slots_of(&chunk.steps)?, chunk)))
-                            .map(|r: ExecutorResult<_>| r.map(|(slots, chunk)| (chunk, slots)))
-                            .collect::<ExecutorResult<Vec<_>>>()?;
-                        let commit_slots = (passes.commits.iter())
-                            .map(|c| slots_of(&c.steps))
-                            .collect::<ExecutorResult<Vec<Vec<u32>>>>()?;
-                        let lanes = (passes.block.as_ref()).map_or(&[][..], |b| &b.lanes[..]);
-                        let block_slots = (lanes.iter())
-                            .map(|l| d.slots.of(req_ids_in_order[l.step]))
-                            .collect::<Result<Vec<u32>, String>>()
-                            .map_err(ExecutorError::WorkerExecution)?;
-                        // The snapshots' windows: a restore's given back before its rebuild, a
-                        // save's taken whole before the first commit, then its sequence's rows up
-                        // to it after the commit that ends there (Splash `copyWindow` before the
-                        // command, its window captures in it: Runtime.cpp:1570-1606, 2701-2709).
-                        let snapshot = |req: RequestId, at: Option<u32>, ring_slot: u32| {
-                            let from = windows.map_or(0, |w| w.from);
-                            let restore = ops.restores.iter().find(|op| op.req_id == req);
-                            let save = (ops.saves.iter())
-                                .find(|op| op.req_id == req && Some(op.position) == at);
-                            match at {
-                                None => restore,
-                                Some(_) => save,
+                    }));
+                    // The step's, replanned in the room the steps before it grew.
+                    let step = block_scratch.get_or_insert_with(BlockStep::empty);
+                    let planned = (d.drafter).passes(
+                        &step_rows,
+                        &scheduler_output.draft_req_ids,
+                        &contexts,
+                        &mut step.passes,
+                    );
+                    *dflash_contexts = recycled(contexts);
+                    let planned = planned
+                        .map_err(|e| ExecutorError::WorkerExecution(format!("DFlash2: {e}")))?;
+                    match planned {
+                        true => {
+                            let passes = &step.passes;
+                            let mut slots_of = |steps: &[usize]| {
+                                (steps.iter())
+                                    .map(|&i| d.slots.of(req_ids_in_order[i]))
+                                    .collect::<Result<Vec<u32>, String>>()
+                                    .map_err(ExecutorError::WorkerExecution)
+                            };
+                            let rebuild_steps = (passes.rebuild()).map_or(&[][..], |r| &r.steps);
+                            let restoring = slots_of(rebuild_steps)?;
+                            // The drafter's device takes its target's prefill cap.
+                            let widest = (self.metal_prefill_bucket_max_m)
+                                .map_or(usize::MAX, |m| m as usize);
+                            let rebuilds = (passes.rebuild().into_iter())
+                                .flat_map(|r| r.chunks(widest))
+                                .map(|chunk| Ok((slots_of(&chunk.steps)?, chunk)))
+                                .map(|r: ExecutorResult<_>| r.map(|(slots, chunk)| (chunk, slots)))
+                                .collect::<ExecutorResult<Vec<_>>>()?;
+                            // The rest of the step's, refilled in the room the steps before it grew.
+                            step.commit_slots
+                                .resize_with(passes.commits().len(), Vec::new);
+                            for (c, slots) in passes.commits().iter().zip(&mut step.commit_slots) {
+                                slots.clear();
+                                for &i in &c.steps {
+                                    let slot = d.slots.of(req_ids_in_order[i]);
+                                    slots.push(slot.map_err(ExecutorError::WorkerExecution)?);
+                                }
                             }
-                            .map(|op| WindowSnapshot {
-                                ring_slot,
-                                block: from + op.slot,
-                            })
-                            .ok_or_else(|| {
-                                ExecutorError::WorkerExecution(format!(
-                                    "DFlash2: {req} has no snapshot op at {at:?}"
-                                ))
-                            })
-                        };
-                        let restores = (rebuild_steps.iter().zip(&restoring))
-                            .map(|(&i, &slot)| snapshot(req_ids_in_order[i], None, slot))
-                            .collect::<ExecutorResult<Vec<_>>>()?;
-                        let window = d.drafter.window as u32;
-                        let mut taken = Vec::new();
-                        let mut saved_after = Vec::new();
-                        for commit in &passes.commits {
-                            let mut after = Vec::new();
-                            for &(i, at) in &commit.saves {
-                                let req = req_ids_in_order[i];
-                                let ring_slot =
-                                    (d.slots.of(req)).map_err(ExecutorError::WorkerExecution)?;
-                                let snapshot = snapshot(req, Some(at), ring_slot)?;
-                                let first = step_rows.positions[step_rows.cu_seqlens_q[i] as usize];
-                                taken.push(snapshot);
-                                after.push(WindowSave {
-                                    snapshot,
-                                    from: first.max(at.saturating_sub(window)),
-                                    to: at,
-                                });
+                            let lanes = (passes.block()).map_or(&[][..], |b| &b.lanes[..]);
+                            step.block_slots.clear();
+                            for l in lanes {
+                                let slot = d.slots.of(req_ids_in_order[l.step]);
+                                step.block_slots
+                                    .push(slot.map_err(ExecutorError::WorkerExecution)?);
                             }
-                            saved_after.push(after);
-                        }
-                        let rows = d.drafter.budget.drafts as u32 + 1;
-                        let candidates_a_lane = d.drafter.budget.drafts
-                            * scratchy_target_metal::dflash2::CANDIDATES as usize;
-                        let mut step = BlockStep {
-                            passes: ::scratchy_serving_engine::spec_decode::BlockPasses {
-                                rebuild: None,
-                                commits: passes.commits,
-                                block: None,
-                            },
-                            rebuilds,
-                            restores,
-                            saves: taken,
-                            commit_slots,
-                            saved_after,
-                            block_slots,
-                            verify: Vec::new(),
-                            candidates: Vec::new(),
-                            q_probs: Vec::new(),
-                            lane_params: Vec::new(),
-                        };
-                        for lane in lanes {
-                            let req_id = req_ids_in_order[lane.step];
-                            let params = self.sampling_params_map.get(&req_id);
-                            let generated = self.input_batch.history(req_id).1.len() as u32;
-                            let remaining = (params.and_then(|p| p.max_tokens))
-                                .map_or(u32::MAX, |m| m.saturating_sub(generated))
-                                .max(1);
-                            let stops = params.map_or(&[][..], |p| &p.stop_token_ids[..]);
-                            let stop = [0, 1].map(|s| stops.get(s).copied().unwrap_or(u32::MAX));
-                            let temperature = params.map_or(0.0, |p| p.temperature as f32);
-                            let sampling = u32::from(temperature > 0.0);
-                            // A lane verifying no draft keeps its sampler's token, the anchor of
-                            // its next block.
-                            let verify_sampling = u32::from(sampling != 0 && lane.drafts > 0);
-                            tracing::debug!(
-                                "DFlash2 {req_id}: verifies {} drafts, temperature {temperature}, \
-                                 top-k {:?}, top-p {:?}",
-                                lane.drafts,
-                                params.map(|p| p.top_k),
-                                params.map(|p| p.top_p),
-                            );
-                            // The cycle this step verifies: drafted by the step before.
-                            let cycle = match (lane.drafts, d.cycles.remove(&req_id)) {
-                                (0, _) => None,
-                                (_, Some(cycle)) => Some(cycle),
-                                (_, None) => {
+                            // The snapshots' windows: a restore's given back before its rebuild, a
+                            // save's taken whole before the first commit, then its sequence's rows up
+                            // to it after the commit that ends there (Splash `copyWindow` before the
+                            // command, its window captures in it: Runtime.cpp:1570-1606, 2701-2709).
+                            let snapshot = |req: RequestId, at: Option<u32>, ring_slot: u32| {
+                                let from = windows.map_or(0, |w| w.from);
+                                let restore = ops.restores.iter().find(|op| op.req_id == req);
+                                let save = (ops.saves.iter())
+                                    .find(|op| op.req_id == req && Some(op.position) == at);
+                                match at {
+                                    None => restore,
+                                    Some(_) => save,
+                                }
+                                .map(|op| WindowSnapshot {
+                                    ring_slot,
+                                    block: from + op.slot,
+                                })
+                                .ok_or_else(|| {
+                                    ExecutorError::WorkerExecution(format!(
+                                        "DFlash2: {req} has no snapshot op at {at:?}"
+                                    ))
+                                })
+                            };
+                            let restores = (rebuild_steps.iter().zip(&restoring))
+                                .map(|(&i, &slot)| snapshot(req_ids_in_order[i], None, slot))
+                                .collect::<ExecutorResult<Vec<_>>>()?;
+                            let window = d.drafter.window as u32;
+                            step.saves.clear();
+                            step.saved_after
+                                .resize_with(passes.commits().len(), Vec::new);
+                            for (commit, after) in
+                                passes.commits().iter().zip(&mut step.saved_after)
+                            {
+                                after.clear();
+                                for &(i, at) in &commit.saves {
+                                    let req = req_ids_in_order[i];
+                                    let ring_slot = (d.slots.of(req))
+                                        .map_err(ExecutorError::WorkerExecution)?;
+                                    let snapshot = snapshot(req, Some(at), ring_slot)?;
+                                    let first =
+                                        step_rows.positions[step_rows.cu_seqlens_q[i] as usize];
+                                    step.saves.push(snapshot);
+                                    after.push(WindowSave {
+                                        snapshot,
+                                        from: first.max(at.saturating_sub(window)),
+                                        to: at,
+                                    });
+                                }
+                            }
+                            let rows = d.drafter.budget.drafts as u32 + 1;
+                            step.rebuilds = rebuilds;
+                            step.restores = restores;
+                            step.verify.clear();
+                            step.lane_params.clear();
+                            for lane in lanes {
+                                let req_id = req_ids_in_order[lane.step];
+                                let params = self.sampling_params_map.get(&req_id);
+                                let generated = self.input_batch.history(req_id).1.len() as u32;
+                                let remaining = (params.and_then(|p| p.max_tokens))
+                                    .map_or(u32::MAX, |m| m.saturating_sub(generated))
+                                    .max(1);
+                                let stops = params.map_or(&[][..], |p| &p.stop_token_ids[..]);
+                                let stop =
+                                    [0, 1].map(|s| stops.get(s).copied().unwrap_or(u32::MAX));
+                                let temperature = params.map_or(0.0, |p| p.temperature as f32);
+                                let sampling = u32::from(temperature > 0.0);
+                                // A lane verifying no draft keeps its sampler's token, the anchor of
+                                // its next block.
+                                let verify_sampling = u32::from(sampling != 0 && lane.drafts > 0);
+                                tracing::debug!(
+                                    "DFlash2 {req_id}: verifies {} drafts, temperature {temperature}, \
+                                     top-k {:?}, top-p {:?}",
+                                    lane.drafts,
+                                    params.map(|p| p.top_k),
+                                    params.map(|p| p.top_p),
+                                );
+                                // The cycle this step verifies: drafted by the step before, its
+                                // candidates copied on the device from its ring slot's, which then
+                                // holds none. A lane verifying no draft reads none.
+                                let held = (d.slots.by_request.get(&req_id))
+                                    .map(|&slot| &mut d.cycles[slot as usize])
+                                    .filter(|c| **c == Some(req_id))
+                                    .map(Option::take)
+                                    .is_some();
+                                if lane.drafts > 0 && !held {
                                     return Err(ExecutorError::WorkerExecution(format!(
                                         "DFlash2: {req_id} verifies a block no step drafted"
                                     )));
                                 }
-                            };
-                            let Cycle {
-                                candidates,
-                                q_probs,
-                            } = cycle.unwrap_or(Cycle {
-                                candidates: vec![u32::MAX; candidates_a_lane],
-                                q_probs: vec![0.0; candidates_a_lane],
-                            });
-                            step.candidates.extend(candidates);
-                            step.q_probs.extend(q_probs);
-                            let seed = Dflash2::seed(req_id, params);
-                            step.verify
-                                .push(scratchy_target_metal::dflash2::VerifyLane {
-                                    sampled: lane.sampled,
-                                    drafts: lane.drafts,
-                                    position: lane.position,
-                                    remaining,
-                                    stop,
-                                    sampling: verify_sampling,
-                                    top_k: params.map_or(0, |p| p.top_k.max(0) as u32),
-                                    temperature,
-                                    top_p: params.map_or(1.0, |p| p.top_p as f32),
-                                    min_p: params.map_or(0.0, |p| p.min_p as f32),
-                                    exclude_stop: u32::from(params.is_some_and(|p| p.ignore_eos)),
-                                    seed,
-                                });
-                            step.lane_params.push(
-                                scratchy_target_metal::dflash2::DraftLaneParams {
-                                    temperature,
-                                    sampling,
-                                    maximum: rows,
-                                    remaining,
-                                    seed,
-                                    position: lane.position,
-                                    cost: d.cost,
-                                },
-                            );
+                                let seed = Dflash2::seed(req_id, params);
+                                step.verify
+                                    .push(scratchy_target_metal::dflash2::VerifyLane {
+                                        sampled: lane.sampled,
+                                        drafts: lane.drafts,
+                                        position: lane.position,
+                                        remaining,
+                                        stop,
+                                        sampling: verify_sampling,
+                                        top_k: params.map_or(0, |p| p.top_k.max(0) as u32),
+                                        temperature,
+                                        top_p: params.map_or(1.0, |p| p.top_p as f32),
+                                        min_p: params.map_or(0.0, |p| p.min_p as f32),
+                                        exclude_stop: u32::from(
+                                            params.is_some_and(|p| p.ignore_eos),
+                                        ),
+                                        seed,
+                                    });
+                                step.lane_params.push(
+                                    scratchy_target_metal::dflash2::DraftLaneParams {
+                                        temperature,
+                                        sampling,
+                                        maximum: rows,
+                                        remaining,
+                                        seed,
+                                        position: lane.position,
+                                        cost: d.cost,
+                                    },
+                                );
+                            }
+                            Some(&*step)
                         }
-                        step.passes.block = passes.block;
-                        Some(step)
+                        false => None,
                     }
-                    None => None,
+                }
+                _ => None,
+            };
+            // Every snapshot this step saves keeps its window only if the step takes it: a slot saved
+            // again without one no longer gives back the window an earlier save took.
+            if let Some(w) = (self.dflash2.as_mut()).and_then(|d| d.snapshot_windows.as_mut()) {
+                let taken = (block_step.as_ref()).map_or(&[][..], |b| &b.saves[..]);
+                for op in &scheduler_output.recurrent_state.saves {
+                    let block = w.from + op.slot;
+                    w.saved[op.slot] = taken.iter().any(|t| t.block == block);
                 }
             }
-            _ => None,
-        };
-        // Every snapshot this step saves keeps its window only if the step takes it: a slot saved
-        // again without one no longer gives back the window an earlier save took.
-        if let Some(w) = (self.dflash2.as_mut()).and_then(|d| d.snapshot_windows.as_mut()) {
-            let taken = (block_step.as_ref()).map_or(&[][..], |b| &b.saves[..]);
-            for op in &scheduler_output.recurrent_state.saves {
-                let block = w.from + op.slot;
-                w.saved[op.slot] = taken.iter().any(|t| t.block == block);
-            }
-        }
-        // The head's chain lays out here, where a step behind a speculative one in flight picks
-        // into it, with the rest of what depends on that step's outcome.
-        self.pending_chain = match &head_passes {
-            Some(passes) => self.lay_out_chain(passes, behind)?,
-            None => None,
-        };
-        if behind {
-            let selections = self.behind_selections(
-                &positions_u32,
-                &seqused_k_u32,
-                StepBlocks {
-                    full: &attn.block_ids,
-                    full_block_size,
-                    sliding: &attn.sliding_groups,
-                    sliding_block_size: block_size.get(),
-                },
-                head_passes.as_ref(),
-                &req_ids_in_order,
-            )?;
-            let select = (self.select_rows_kernel.as_ref()).map(|k| (*k.pipeline).clone());
-            let (deferral, _) = (self.deferral.as_mut()).ok_or_else(|| {
-                ExecutorError::WorkerExecution("a step behind another is not deferred".into())
-            })?;
-            deferral.selections = selections;
-            deferral.select = select;
-        }
-        let mut picked_drafts: Vec<u32> = Vec::new();
-        let mut head_outcome = HeadOutcome::default();
-        let phase8_parallel_lockstep = self.draft_model.is_some()
-            && !draft_is_head
-            && self.draft_kv_cache.is_some()
-            && self.draft_queue.is_some();
-        let mut async_lockstep_done = false;
-        // Phase-9 results from the lockstep thread (populated when
-        // enabled + eligible; empty otherwise).
-        let mut spec9_seeds_final: Vec<u32> = Vec::new();
-        let mut spec9_drafts_final: Vec<Vec<u32>> = Vec::new();
-        // ── Fused on-GPU sampler prep (peak path) ────────────────────────
-        // Compute this step's non-greedy sampling rows BEFORE the forward —
-        // every input (sample position, still-prefilling gate, spec check,
-        // greedy check) is known pre-forward — and prepare + pin the sampler so
-        // it can be encoded onto the forward's OWN command buffer (in
-        // `forward_argmax_blocking`'s followup, after argmax) instead of a second
-        // command buffer + host wait. Greedy-only / spec / still-prefilling steps
-        // prepare nothing → the argmax fast path stands unchanged.
-        self.pending_sampler = None;
-        // A block drafter's sampled verify lanes draw their rows by Splash's target policy
-        // (`dflash2_target_sampling`, after this sampler in the step's command buffer, as Splash's
-        // cycle samples them once): this sampler's draws there would be overwritten.
-        let target_sampled: std::collections::HashSet<usize> = (block_step.as_ref())
-            .and_then(|s| {
-                let lanes = s.passes.block.as_ref()?.lanes.iter().zip(&s.verify);
-                Some(
-                    lanes
-                        .filter(|(_, v)| v.sampling != 0)
-                        .map(|(l, _)| l.step)
-                        .collect(),
-                )
-            })
-            .unwrap_or_default();
-        let mut fused_sample_jobs: Vec<(usize, u32)> = Vec::new();
-        for (i, req_id) in req_ids_in_order.iter().enumerate() {
-            let req_slice = &prepared.req_inputs[i];
-            // A still-prefilling chunk emits no token.
-            if !req_slice.emits_token || target_sampled.contains(&i) {
-                continue;
-            }
-            let greedy = self
-                .sampling_params_map
-                .get(req_id)
-                .is_none_or(SamplingParams::is_greedy);
-            if greedy {
-                continue;
-            }
-            // A sampled request's verify step samples every row from the target, and the
-            // rejection below keeps its drafts while the sampled tokens equal them: rejection
-            // sampling of one-token (greedy) drafts, whose tokens are the target's distribution.
-            match req_slice.spec_token_ids.is_empty() {
-                true => fused_sample_jobs.push((i, sampled_rows.last_of(i) as u32)),
-                false => {
-                    let rows = sampled_rows.of_seq(i);
-                    fused_sample_jobs.extend(rows.map(|row| (i, row as u32)));
-                }
-            }
-        }
-        if !fused_sample_jobs.is_empty() && self.sampler_kernels.is_some() {
-            match self.prepare_gpu_sampler(&fused_sample_jobs, &req_ids_in_order) {
-                Ok(ps) => self.pending_sampler = Some(ps),
-                Err(e) => tracing::warn!("fused sampler prep failed ({e}); using argmax fallback"),
-            }
-            if behind && self.pending_sampler.is_some() {
-                let uniforms = self.behind_uniforms(&fused_sample_jobs, &req_ids_in_order)?;
-                let (deferral, _) = (self.deferral.as_mut()).ok_or_else(|| {
+            // The head's chain lays out here, where a step behind a speculative one in flight picks
+            // into it, with the rest of what depends on that step's outcome.
+            self.pending_chain = match &head_passes {
+                Some(passes) => self.lay_out_chain(passes, behind)?,
+                None => None,
+            };
+            if behind {
+                // Built into the step's deferral, which lends its room for the call.
+                let mut deferral = (self.deferral.take()).ok_or_else(|| {
                     ExecutorError::WorkerExecution("a step behind another is not deferred".into())
                 })?;
-                deferral.selections.extend(uniforms);
+                let built = self.behind_selections(
+                    positions_u32,
+                    seqused_k_u32,
+                    StepBlocks {
+                        full: &attn.block_ids,
+                        full_block_size,
+                        sliding: &attn.sliding_groups,
+                        sliding_block_size: block_size.get(),
+                    },
+                    head_passes.as_ref(),
+                    req_ids_in_order,
+                    &mut deferral.0.selections,
+                );
+                self.deferral = Some(deferral);
+                built?;
             }
-        }
-        // The rows whose tokens this step scores for logprobs: a request's sampled row, or each of
-        // its verify rows (it keeps the ones it emits).
-        let logprobs_entries: Vec<(usize, u32)> = (req_ids_in_order.iter().enumerate())
-            .filter(|&(i, req_id)| {
-                prepared.req_inputs[i].emits_token
-                    && (self.sampling_params_map.get(req_id)).is_some_and(|p| p.logprobs.is_some())
-            })
-            .flat_map(
-                |(i, _)| match prepared.req_inputs[i].spec_token_ids.is_empty() {
-                    true => vec![(i, sampled_rows.last_of(i) as u32)],
+            // What the step's passes after its target leave, refilled by its forward.
+            head_outcome.clear();
+            // A draft model of its own ([`DraftState::Model`]) with its KV pool runs its lockstep prefill
+            // on its own queue beside the target's verify, lent to the lockstep thread by address
+            // (below): its entry points (the fat pointer to `dyn RingForwards` as two `usize`, so the
+            // closure stays `Send` — `*const dyn T` is `[data, vtable]` on the supported targets) and
+            // its device. Both live in their own boxes, which nothing but the lockstep thread touches
+            // while the target's verify holds `self`. A multi-token-prediction head drafts from this
+            // step's rows: its pass 1 runs in the step's command buffer, after the target — it has no
+            // lockstep prefill to overlap.
+            let phase8_parallel_lockstep: Option<([usize; 2], usize, usize)> =
+                match (&mut self.draft, &self.draft_kv_cache) {
+                    (Some(DraftState::Model { model, device }), Some(_)) => {
+                        let vocab = model.vocab_size() as usize;
+                        let fat: *const dyn scratchy_target_metal::RingForwards = model.forwards();
+                        // SAFETY: a fat pointer's two words, read back as one in the thread.
+                        let model = unsafe {
+                            std::mem::transmute::<
+                                *const dyn scratchy_target_metal::RingForwards,
+                                [usize; 2],
+                            >(fat)
+                        };
+                        Some((model, (&mut **device as *mut GpuDevice) as usize, vocab))
+                    }
+                    _ => None,
+                };
+            let mut async_lockstep_done = false;
+            // Phase-9 results from the lockstep thread (populated when
+            // enabled + eligible; empty otherwise).
+            let mut spec9_seeds_final: Vec<u32> = Vec::new();
+            let mut spec9_drafts_final: Vec<Vec<u32>> = Vec::new();
+            // ── Fused on-GPU sampler prep (peak path) ────────────────────────
+            // Compute this step's non-greedy sampling rows BEFORE the forward —
+            // every input (sample position, still-prefilling gate, spec check,
+            // greedy check) is known pre-forward — and prepare + pin the sampler so
+            // it can be encoded onto the forward's OWN command buffer (in
+            // `forward_argmax_blocking`'s followup, after argmax) instead of a second
+            // command buffer + host wait. Greedy-only / spec / still-prefilling steps
+            // prepare nothing → the argmax fast path stands unchanged.
+            self.pending_sampler = None;
+            // A block drafter's sampled verify lanes draw their rows by Splash's target policy
+            // (`dflash2_target_sampling`, after this sampler in the step's command buffer, as Splash's
+            // cycle samples them once): this sampler's draws there would be overwritten.
+            // A scan of the block's lanes, a sequence's verify among them at most once.
+            let target_sampled = |i: usize| {
+                (block_step.as_ref()).is_some_and(|s| {
+                    (s.passes.block()).is_some_and(|b| {
+                        (b.lanes.iter().zip(&s.verify)).any(|(l, v)| v.sampling != 0 && l.step == i)
+                    })
+                })
+            };
+            let mut fused_sample_jobs: Vec<(usize, u32)> = Vec::new();
+            for (i, req_id) in req_ids_in_order.iter().enumerate() {
+                let req_slice = &prepared.req_inputs[i];
+                // A still-prefilling chunk emits no token.
+                if !req_slice.emits_token || target_sampled(i) {
+                    continue;
+                }
+                let greedy = self
+                    .sampling_params_map
+                    .get(req_id)
+                    .is_none_or(SamplingParams::is_greedy);
+                if greedy {
+                    continue;
+                }
+                // A sampled request's verify step samples every row from the target, and the
+                // rejection below keeps its drafts while the sampled tokens equal them: rejection
+                // sampling of one-token (greedy) drafts, whose tokens are the target's distribution.
+                match !req_slice.has_drafts() {
+                    true => {
+                        fused_sample_jobs.push((i, usize::from(sampled_rows.last_of(i)) as u32))
+                    }
+                    false => {
+                        let rows = sampled_rows.of_seq(i);
+                        fused_sample_jobs.extend(rows.map(|row| (i, row as u32)));
+                    }
+                }
+            }
+            if !fused_sample_jobs.is_empty() && self.sampler_kernels.is_some() {
+                match self.prepare_gpu_sampler(&fused_sample_jobs, req_ids_in_order) {
+                    Ok(ps) => self.pending_sampler = Some(ps),
+                    Err(e) => {
+                        tracing::warn!("fused sampler prep failed ({e}); using argmax fallback")
+                    }
+                }
+                if behind && self.pending_sampler.is_some() {
+                    let mut deferral = (self.deferral.take()).ok_or_else(|| {
+                        ExecutorError::WorkerExecution(
+                            "a step behind another is not deferred".into(),
+                        )
+                    })?;
+                    let built = self.behind_uniforms(
+                        &fused_sample_jobs,
+                        req_ids_in_order,
+                        &mut deferral.0.selections,
+                    );
+                    self.deferral = Some(deferral);
+                    built?;
+                }
+            }
+            // The rows whose tokens this step scores for logprobs: a request's sampled row, or each of
+            // its verify rows (it keeps the ones it emits).
+            let logprobs_entries: Vec<(usize, u32)> = (req_ids_in_order.iter().enumerate())
+                .filter(|&(i, req_id)| {
+                    prepared.req_inputs[i].emits_token
+                        && (self.sampling_params_map.get(req_id))
+                            .is_some_and(|p| p.logprobs.is_some())
+                })
+                .flat_map(|(i, _)| match !prepared.req_inputs[i].has_drafts() {
+                    true => vec![(i, usize::from(sampled_rows.last_of(i)) as u32)],
                     false => (sampled_rows.of_seq(i))
                         .map(|row| (i, row as u32))
                         .collect(),
-                },
-            )
-            .collect();
-        self.logprobs_step = (!logprobs_entries.is_empty()).then(|| LogprobsStep {
-            layout: scratchy_target_metal::logprobs::LogprobsLayout::of(logprobs_entries.len()),
-            entries: logprobs_entries,
-        });
-        // The prompt rows this step scores: row `j` of a scoring request's chunk (step row
-        // `cu_seqlens_q[i] + j`) sits at prompt position `start + j` and predicts the token after
-        // it — every row whose next token is still prompt (the last prompt row's is the first
-        // generated one, `logprobs`' to score). The forward hands their final hidden states back.
-        let mut prompt_rows: Vec<PromptRow> = Vec::new();
-        for i in (0..num_reqs).filter(|&i| scores_prompt[i]) {
-            let req_id = attn.req_ids[i];
-            let start = attn.seq_lens[i] - attn.q_lens[i];
-            let prompt_len = self.input_batch.prompt_len(req_id);
-            if start == 0 {
-                self.prompt_logprobs_acc.remove(&req_id);
-            }
-            for j in 0..attn.q_lens[i] {
-                let position = start + j + 1;
-                if position >= prompt_len {
-                    break;
+                })
+                .collect();
+            self.logprobs_step = (!logprobs_entries.is_empty()).then(|| LogprobsStep {
+                layout: scratchy_target_metal::logprobs::LogprobsLayout::of(logprobs_entries.len()),
+                entries: logprobs_entries,
+            });
+            // The prompt rows this step scores: row `j` of a scoring request's chunk (step row
+            // `cu_seqlens_q[i] + j`) sits at prompt position `start + j` and predicts the token after
+            // it — every row whose next token is still prompt (the last prompt row's is the first
+            // generated one, `logprobs`' to score). The forward hands their final hidden states back.
+            let mut prompt_rows: Vec<PromptRow> = Vec::new();
+            for i in (0..num_reqs).filter(|&i| scores_prompt[i]) {
+                let req_id = attn.req_ids[i];
+                let start = attn.seq_lens[i] - attn.q_lens[i];
+                let prompt_len = self.input_batch.prompt_len(req_id);
+                if start == 0 {
+                    self.prompt_logprobs_acc.remove(&req_id);
                 }
-                let token = self.input_batch.token_at(req_id, position).ok_or_else(|| {
-                    ExecutorError::WorkerExecution(format!(
-                        "prompt logprobs of {req_id}: no prompt token at {position}"
-                    ))
-                })?;
-                prompt_rows.push(PromptRow {
-                    req: i,
-                    step_row: cu_seqlens_u32[i] + j as u32,
-                    position,
-                    token,
-                });
-            }
-        }
-        let prompt_hidden_rows: Vec<u32> = prompt_rows.iter().map(|r| r.step_row).collect();
-        let mut prompt_hidden: Vec<u8> = Vec::new();
-        let argmax_vec: Vec<u32> = {
-            use ::scratchy_serving_engine::spec_decode::{
-                ForwardArgmaxRequest, KvPoolHandle, ModelHandle, SpecDecodeBackend,
-            };
-            let req = ForwardArgmaxRequest {
-                input_ids: &input_ids_u32,
-                positions: &positions_u32,
-                slot_mapping: &slot_mapping_u32,
-                cu_seqlens_q: &cu_seqlens_u32,
-                seqused_k: &seqused_k_u32,
-                span_ids: span_ids_u32.as_deref(),
-                block_table: &block_table_u32,
-                sliding_slot_mappings: &sliding_slot_mapping_refs,
-                sliding_block_tables: &sliding_block_table_refs,
-                block_table_stride: max_blocks_eff,
-                max_seqlen_q,
-                max_seqlen_k,
-                num_tokens,
-                sampled_rows: Some(sampled_rows.rows()),
-                target_hidden: None,
-            };
-            // Phase 9: the worker-side speculative K-step chain (runs
-            // in the lockstep thread, overlapped with target verify).
-            // Off until baseline bench validates the projected ~13%
-            // TPOT win.
-            let phase9_speculative_chain = false;
-
-            // Spec-9 eligibility, single-req case only for now.
-            // Derive K from q_lens[0] (= drafts + 1 bonus when the
-            // req was spec-decoded last step; = 1 otherwise). Skip
-            // first-step / multi-req / chunked-prefill cases — they
-            // fall through to the regular chain in the proposer.
-            let spec9_single_req_eligible: bool = phase9_speculative_chain
-                && num_reqs == 1
-                && prepared
-                    .req_inputs
-                    .first()
-                    .is_some_and(|r| !r.spec_token_ids.is_empty())
-                && q_lens.first().copied().unwrap_or(0) >= 2;
-            let spec9_k: usize = if spec9_single_req_eligible {
-                q_lens[0] - 1
-            } else {
-                0
-            };
-            let spec9_tokens_before: usize = if spec9_single_req_eligible {
-                attn.tokens_before[0]
-            } else {
-                0
-            };
-            let spec9_block_ids: Vec<u32> = if spec9_single_req_eligible {
-                attn.block_ids[0].iter().map(|&b| b as u32).collect()
-            } else {
-                Vec::new()
-            };
-            let spec9_block_size: usize = self.config.block_size.get();
-
-            if phase8_parallel_lockstep {
-                // Snapshot of inputs the lockstep thread needs.
-                // Raw-pointer borrow of draft_model / draft_kv_cache is
-                // sound here: both are accessed ONLY by the lockstep
-                // thread (target verify uses self.model + self.kv_cache,
-                // disjoint fields) and the thread can't outlive the
-                // scope (scoped threads are joined before scope exit).
-                // Decompose the fat pointer to `dyn MetalWeights`
-                // into two `usize` so the closure stays `Send`.
-                // `*const dyn T` is `[data, vtable]` on the supported
-                // targets; transmute to extract both.
-                let dm_pair: [usize; 2] = {
-                    let fat: *const dyn scratchy_target_metal::MetalWeights =
-                        self.draft_model.as_deref().expect("checked above");
-                    unsafe {
-                        std::mem::transmute::<
-                            *const dyn scratchy_target_metal::MetalWeights,
-                            [usize; 2],
-                        >(fat)
+                for j in 0..attn.q_lens[i] {
+                    let position = start + j + 1;
+                    if position >= prompt_len {
+                        break;
                     }
+                    let token = self.input_batch.token_at(req_id, position).ok_or_else(|| {
+                        ExecutorError::WorkerExecution(format!(
+                            "prompt logprobs of {req_id}: no prompt token at {position}"
+                        ))
+                    })?;
+                    prompt_rows.push(PromptRow {
+                        req: i,
+                        step_row: cu_seqlens_u32[i] + j as u32,
+                        position,
+                        token,
+                    });
+                }
+            }
+            let prompt_hidden_rows: Vec<u32> = prompt_rows.iter().map(|r| r.step_row).collect();
+            let mut prompt_hidden: Vec<u8> = Vec::new();
+            let forwarded: Forwarded = {
+                use ::scratchy_serving_engine::spec_decode::{ForwardArgmaxRequest, KvPoolHandle};
+                let req = ForwardArgmaxRequest {
+                    input_ids: input_ids_u32,
+                    positions: positions_u32,
+                    slot_mapping: slot_mapping_u32,
+                    cu_seqlens_q: cu_seqlens_u32,
+                    seqused_k: seqused_k_u32,
+                    span_ids: span_ids_u32.as_deref(),
+                    block_table: block_table_u32,
+                    sliding_slot_mappings: &sliding_slot_mapping_refs,
+                    sliding_block_tables: &sliding_block_table_refs,
+                    block_table_stride: max_blocks_eff,
+                    max_seqlen_q,
+                    max_seqlen_k,
+                    num_tokens,
+                    sampled_rows: Some(sampled_rows.rows()),
+                    target_hidden: None,
                 };
-                let dkv_addr: usize = (self.draft_kv_cache.as_ref().expect("checked above")
-                    as *const KvCachePool) as usize;
-                // Spec-9: raw pointers for argmax + chain_advance
-                // kernels so the speculative chain can call
-                // `metal_chain_dispatch` from inside the thread
-                // (no `&self` access while target verify is in flight).
-                let spec9_argmax_addr: usize = self.draft_argmax_kernels.as_ref().map_or(0, |k| {
-                    k as *const scratchy_target_metal::argmax::ArgmaxKernels as usize
-                });
-                let spec9_chain_addr: usize =
-                    self.draft_chain_advance_kernel.as_ref().map_or(0, |k| {
-                        k as *const scratchy_target_metal::chain_advance::ChainAdvanceKernel
-                            as usize
-                    });
-                let main_dev = self.gpu_device.as_ref().expect("init");
-                let mtl_device_clone = main_dev.device.clone();
-                let allocator_clone = main_dev.allocator.clone();
-                let draft_queue_clone = self.draft_queue.as_ref().expect("checked above").clone();
-                // Snapshot host slices the lockstep thread reads.
-                let lock_input_ids = &input_ids_u32;
-                let lock_positions = &positions_u32;
-                let lock_slot_mapping = &slot_mapping_u32;
-                let lock_cu_seqlens = &cu_seqlens_u32;
-                let lock_seqused_k = &seqused_k_u32;
-                let lock_block_table = &block_table_u32;
-                let lock_block_table_stride = max_blocks_eff;
-                let lock_max_q = max_seqlen_q;
-                let lock_max_k = max_seqlen_k;
-                let lock_num_tokens = num_tokens;
-                let lock_num_reqs = num_reqs;
+                // Phase 9: the worker-side speculative K-step chain (runs
+                // in the lockstep thread, overlapped with target verify).
+                // Off until baseline bench validates the projected ~13%
+                // TPOT win.
+                let phase9_speculative_chain = false;
 
-                // Stage-1 spec9 hypothesis probe: capture draft's
-                // last-row-per-req argmax inside the scoped lockstep
-                // thread so we can compare to target's actual bonus
-                // after the join. Pure measurement — no behavioral
-                // change yet. Spec-9 captures (moved into thread closure).
-                let spec9_eligible_thread = spec9_single_req_eligible;
-                let spec9_k_thread = spec9_k;
-                let spec9_tokens_before_thread = spec9_tokens_before;
-                let spec9_block_ids_thread = spec9_block_ids.clone();
-                let spec9_block_size_thread = spec9_block_size;
-                let spec9_block_table_stride_thread = lock_block_table_stride;
-                let (v, spec9_seeds_out, spec9_drafts_out): (Vec<u32>, Vec<u32>, Vec<Vec<u32>>) =
-                    std::thread::scope(|s| -> ExecutorResult<_> {
+                // Spec-9 eligibility, single-req case only for now.
+                // Derive K from q_lens[0] (= drafts + 1 bonus when the
+                // req was spec-decoded last step; = 1 otherwise). Skip
+                // first-step / multi-req / chunked-prefill cases — they
+                // fall through to the regular chain in the proposer.
+                let spec9_single_req_eligible: bool = phase9_speculative_chain
+                    && num_reqs == 1
+                    && prepared.req_inputs.first().is_some_and(|r| r.has_drafts())
+                    && q_lens.first().copied().unwrap_or(0) >= 2;
+                let spec9_k: usize = if spec9_single_req_eligible {
+                    q_lens[0] - 1
+                } else {
+                    0
+                };
+                let spec9_tokens_before: usize = if spec9_single_req_eligible {
+                    attn.tokens_before[0]
+                } else {
+                    0
+                };
+                let spec9_block_ids: Vec<u32> = if spec9_single_req_eligible {
+                    attn.block_ids[0].iter().map(|&b| b as u32).collect()
+                } else {
+                    Vec::new()
+                };
+                let spec9_block_size: usize = self.config.block_size.get();
+
+                if let Some((dm_pair, draft_device_addr, draft_vocab)) = phase8_parallel_lockstep {
+                    // Snapshot of inputs the lockstep thread needs.
+                    // Raw-pointer borrow of the draft model, its device and draft_kv_cache is
+                    // sound here: all are accessed ONLY by the lockstep
+                    // thread (target verify uses self.model + self.kv_cache + self.gpu_device,
+                    // disjoint fields) and the thread can't outlive the
+                    // scope (scoped threads are joined before scope exit).
+                    let dkv_addr: usize = (self.draft_kv_cache.as_ref().expect("checked above")
+                        as *const KvCachePool) as usize;
+                    // Spec-9: the draft's argmax + chain_advance kernels, lent to the thread by
+                    // address so the speculative chain can call `metal_chain_dispatch` from inside
+                    // it (no `&self` access while target verify is in flight). Exclusively: the
+                    // target's verify binds its own kernels' tables, never the draft model's (a
+                    // head's are the draft's, and a worker drafts with a head or a model, not both).
+                    let spec9_argmax_addr: usize =
+                        self.draft_argmax_kernels.as_mut().map_or(0, |k| {
+                            k as *mut scratchy_target_metal::argmax::ArgmaxKernels as usize
+                        });
+                    let spec9_chain_addr: usize =
+                        self.draft_chain_advance_kernel.as_mut().map_or(0, |k| {
+                            k as *mut scratchy_target_metal::chain_advance::ChainAdvanceKernel
+                                as usize
+                        });
+                    // Snapshot host slices the lockstep thread reads.
+                    let lock_input_ids = input_ids_u32;
+                    let lock_positions = positions_u32;
+                    let lock_slot_mapping = slot_mapping_u32;
+                    let lock_cu_seqlens = cu_seqlens_u32;
+                    let lock_seqused_k = seqused_k_u32;
+                    let lock_block_table = block_table_u32;
+                    let lock_block_table_stride = max_blocks_eff;
+                    let lock_max_q = max_seqlen_q;
+                    let lock_max_k = max_seqlen_k;
+                    let lock_num_tokens = num_tokens;
+                    let lock_num_reqs = num_reqs;
+                    // Each sequence's last row: the rows the draft samples.
+                    (draft_sampled.refill_last_rows(lock_cu_seqlens))
+                        .map_err(|e| ExecutorError::WorkerExecution(e.to_string()))?;
+                    let lock_sampled_rows = draft_sampled.rows();
+
+                    // Stage-1 spec9 hypothesis probe: capture draft's
+                    // last-row-per-req argmax inside the scoped lockstep
+                    // thread so we can compare to target's actual bonus
+                    // after the join. Pure measurement — no behavioral
+                    // change yet. Spec-9 captures (moved into thread closure).
+                    let spec9_eligible_thread = spec9_single_req_eligible;
+                    let spec9_k_thread = spec9_k;
+                    let spec9_tokens_before_thread = spec9_tokens_before;
+                    let spec9_block_ids_thread = spec9_block_ids.clone();
+                    let spec9_block_size_thread = spec9_block_size;
+                    let spec9_block_table_stride_thread = lock_block_table_stride;
+                    let lockstep = std::thread::scope(|s| -> ExecutorResult<_> {
                         let lockstep_handle =
-                        s.spawn(move || -> Result<(Vec<u32>, Vec<Vec<u32>>), String> {
-                        // Build shadow GpuDevice on draft_queue.
-                        let mut shadow_device = GpuDevice {
-                            device: mtl_device_clone,
-                            queue: draft_queue_clone,
-                            allocator: allocator_clone,
-                            // Draft chain shadow device: draft is a small
-                            // non-GDN model; keep all its buckets (no prune),
-                            // and every bucket row's decode partials.
-                            metal_bucket_max_m: None,
-                            max_decode_rows: None,
-                            // The draft chain runs under spec-decode: chunked addressing.
-                            kv_addressing:
-                                scratchy_target_metal::tape::lowered::KvAddressing::Chunked,
-                            // It runs beside the target: its arena is its own.
-                            host: None,
-                            // Its verify seed is an argmax the host runs over the logits.
-                            terminal_reads:
-                                scratchy_target_metal::interpreter::metal::TerminalReads::Host,
-                        };
-                        // Upload host slices into fresh shared
-                        // MTLBuffers (thread-local, dropped at thread
-                        // exit).
-                        let dev = &shadow_device.device;
-                        let b_in = Self::alloc_shared_u32_buf(dev, lock_input_ids);
-                        let b_pos = Self::alloc_shared_u32_buf(dev, lock_positions);
-                        let b_slot = Self::alloc_shared_u32_buf(dev, lock_slot_mapping);
-                        let b_cu = Self::alloc_shared_u32_buf(dev, lock_cu_seqlens);
-                        let b_su = Self::alloc_shared_u32_buf(dev, lock_seqused_k);
-                        let b_bt = Self::alloc_shared_u32_buf(dev, lock_block_table);
-
-                        let dt = scratchy_target_metal::dtype::DType::U32;
-                        let v_in = unsafe { TensorView::from_raw(GpuTensor::new(
-                            b_in.contents().as_ptr() as *mut u8,
-                            &[lock_num_tokens.max(1)], dt)) };
-                        let v_pos = unsafe { TensorView::from_raw(GpuTensor::new(
-                            b_pos.contents().as_ptr() as *mut u8,
-                            &[lock_num_tokens.max(1)], dt)) };
-                        let v_slot = unsafe { TensorView::from_raw(GpuTensor::new(
-                            b_slot.contents().as_ptr() as *mut u8,
-                            &[lock_num_tokens.max(1)], dt)) };
-                        let v_cu = unsafe { TensorView::from_raw(GpuTensor::new(
-                            b_cu.contents().as_ptr() as *mut u8,
-                            &[lock_cu_seqlens.len().max(1)], dt)) };
-                        let v_su = unsafe { TensorView::from_raw(GpuTensor::new(
-                            b_su.contents().as_ptr() as *mut u8,
-                            &[lock_seqused_k.len().max(1)], dt)) };
-                        let v_bt = unsafe { TensorView::from_raw(GpuTensor::new(
-                            b_bt.contents().as_ptr() as *mut u8,
-                            &[lock_num_reqs.max(1), lock_block_table_stride.max(1)], dt)) };
-
-                        // Reassemble fat pointer from (data, vtable)
-                        // pair, then immutable-borrow.
-                        let dm_fat_reassembled: *const dyn scratchy_target_metal::MetalWeights =
-                            unsafe {
-                                std::mem::transmute::<
-                                    [usize; 2],
-                                    *const dyn scratchy_target_metal::MetalWeights,
-                                >(dm_pair)
-                            };
-                        let dm = unsafe { &*dm_fat_reassembled };
-                        let dkv: &KvCachePool =
-                            unsafe { &*(dkv_addr as *const KvCachePool) };
-                        let ctx = scratchy_target_metal::ForwardCtx {
-                            input_ids: v_in,
-                            positions: v_pos,
-                            slot_mapping: v_slot,
-                            cu_seqlens_q: v_cu,
-                            seqused_k: v_su,
-                            span_ids: None,
-                            block_table: v_bt,
-                            // Spec-9 chain is single-group (no sliding groups).
-                            sliding_slot_mappings: Vec::new(),
-                            sliding_block_tables: Vec::new(),
-                            max_seqlen_q: lock_max_q,
-                            max_seqlen_k: lock_max_k,
-                            kv_cache: dkv,
-                            // Text-only forward — no vision splice / encoder inputs.
-                            mm_embeds: None,
-                            embed_patches: &[],
-                            vision_rope_cos: None,
-                            vision_rope_sin: None,
-                            vision_rope_freqs: None,
-                            pixels: None,
-                            pos_embeds: None,
-                            target_hidden: None,
-                            hidden_out: None,
-                            vision_cu_seqlens_full: None,
-                            vision_cu_seqlens_window: None,
-                            vision_max_seqlen_full: None,
-                            vision_max_seqlen_window: None,
-                            vision_window_index: None,
-                            vision_reverse_indices: None,
-                            vision_position_ids: None,
-                            recurrent_state: None,
-                            recurrent_state_indices: None,
-                            recurrent_is_fresh: None,
-                            draft_ring: None,
-                            draft: None,
-                            sampled_rows: None,
-                            device_inputs: &[],
-                            deferred: None,
-                            reads: Reads::Outputs,
-                            backbone_rows: None,
-                        };
-                        // A GPU failure fails the step, as the target's forward does, rather than
-                        // panicking this thread and, through its join, the executor's.
-                        let logits = unsafe {
-                            dm.forward_with_metal_followup(
-                                scratchy_target_metal::ForwardCtxHandle::new(&ctx),
-                                scratchy_target_metal::ForwardDeviceHandle::new(&mut shadow_device),
-                                lock_num_tokens as u64,
-                                None,
-                            )
-                        }
-                        .map_err(|e| e.0)?;
-
-                        // Phase-9: argmax of the last verify position
-                        // per req IS draft's prediction of what target
-                        // will sample as the step's bonus token.
-                        // Computed when the speculative chain is
-                        // enabled. Bf16 only (matches `metal_dtype()`
-                        // for our test models).
-                        let need_spec_seed = spec9_eligible_thread;
-                        let spec_seeds: Vec<u32> = if need_spec_seed {
-                            let logits_ptr =
-                                logits.as_gpu_tensor().raw_ptr() as *const u8;
-                            let vocab = dm.vocab_size() as usize;
-                            let mut out = Vec::with_capacity(lock_num_reqs);
-                            // The draft samples each sequence's last row: its logits row `i`.
-                            for i in 0..lock_num_reqs {
-                                let row_off = i * vocab * 2;
-                                let row = unsafe {
-                                    std::slice::from_raw_parts(
-                                        logits_ptr.add(row_off) as *const u16,
-                                        vocab,
-                                    )
+                            s.spawn(move || -> Result<(Vec<u32>, Vec<Vec<u32>>), String> {
+                            // Reassemble fat pointer from (data, vtable)
+                            // pair, then immutable-borrow.
+                            let dm_fat_reassembled: *const dyn scratchy_target_metal::RingForwards =
+                                unsafe {
+                                    std::mem::transmute::<
+                                        [usize; 2],
+                                        *const dyn scratchy_target_metal::RingForwards,
+                                    >(dm_pair)
                                 };
-                                let mut best_idx: u32 = 0;
-                                let mut best_val: f32 = f32::NEG_INFINITY;
-                                for (j, &bits) in row.iter().enumerate() {
-                                    let v = f32::from_bits((bits as u32) << 16);
-                                    if v > best_val {
-                                        best_val = v;
-                                        best_idx = j as u32;
+                            let dm = unsafe { &*dm_fat_reassembled };
+                            // The draft model's own device, on its own queue ([`DraftState::Model`]).
+                            let lockstep_device: &mut GpuDevice =
+                                unsafe { &mut *(draft_device_addr as *mut GpuDevice) };
+                            let dkv: &KvCachePool =
+                                unsafe { &*(dkv_addr as *const KvCachePool) };
+                            // The host slices it reads, one position a token.
+                            let ctx = scratchy_target_metal::ForwardCtx {
+                                step: scratchy_target_metal::StepInputs::Tokens(scratchy_target_metal::StepTokens {
+                                    num_tokens: NumTokens(lock_num_tokens as u32),
+                                    input_ids: lock_input_ids,
+                                    positions: scratchy_target_metal::Positions::Flat(lock_positions),
+                                    cu_seqlens_q: lock_cu_seqlens,
+                                    kv: scratchy_target_metal::KvSlots {
+                                            slot_mapping: lock_slot_mapping,
+                                            seqused_k: lock_seqused_k,
+                                            block_table: lock_block_table,
+                                            // Spec-9 chain is single-group (no sliding groups).
+                                            sliding_slot_mappings: &[],
+                                            sliding_block_tables: &[],
+                                    },
+                                }),
+                                span_ids: None,
+                                max_seqlen_q: lock_max_q,
+                                max_seqlen_k: lock_max_k,
+                                kv_cache: dkv,
+                                // Text-only forward — no vision splice / encoder inputs.
+                                mm_embeds: None,
+                                embed_patches: &[],
+                                vision_rope_cos: None,
+                                vision_rope_sin: None,
+                                vision_rope_freqs: None,
+                                pixels: None,
+                                pos_embeds: None,
+                                target_hidden: None,
+                                hidden_out: None,
+                                vision_cu_seqlens_window: None,
+                                vision_max_seqlen_full: None,
+                                vision_max_seqlen_window: None,
+                                vision_window_index: None,
+                                vision_reverse_indices: None,
+                                vision_position_ids: None,
+                                recurrent_state: None,
+                                recurrent_state_indices: None,
+                                recurrent_is_fresh: None,
+                                draft_ring: None,
+                                draft: None,
+                                sampled_rows: lock_sampled_rows,
+                                device_inputs: &[],
+                                deferred: None,
+                                reads: Reads::Outputs,
+                                backbone_rows: None,
+                            };
+                            // A GPU failure fails the step, as the target's forward does, rather than
+                            // panicking this thread and, through its join, the executor's.
+                            let logits = unsafe {
+                                dm.forward_with_metal_followup(
+                                    scratchy_target_metal::ForwardCtxHandle::new(&ctx),
+                                    scratchy_target_metal::ForwardDeviceHandle::new(&mut *lockstep_device),
+                                    NumTokens::from(lock_num_tokens as u32),
+                                    None,
+                                )
+                            }
+                            .map_err(|e| e.0)?;
+
+                            // Phase-9: argmax of the last verify position
+                            // per req IS draft's prediction of what target
+                            // will sample as the step's bonus token.
+                            // Computed when the speculative chain is
+                            // enabled. Bf16 only (matches `metal_dtype()`
+                            // for our test models).
+                            let need_spec_seed = spec9_eligible_thread;
+                            let spec_seeds: Vec<u32> = if need_spec_seed {
+                                let logits_ptr = logits.host_ptr().cast_const();
+                                let vocab = draft_vocab;
+                                let mut out = Vec::with_capacity(lock_num_reqs);
+                                // The draft samples each sequence's last row: its logits row `i`.
+                                for i in 0..lock_num_reqs {
+                                    let row_off = i * vocab * 2;
+                                    let row = unsafe {
+                                        std::slice::from_raw_parts(
+                                            logits_ptr.add(row_off) as *const u16,
+                                            vocab,
+                                        )
+                                    };
+                                    let mut best_idx: u32 = 0;
+                                    let mut best_val: f32 = f32::NEG_INFINITY;
+                                    for (j, &bits) in row.iter().enumerate() {
+                                        let v = f32::from_bits((bits as u32) << 16);
+                                        if v > best_val {
+                                            best_val = v;
+                                            best_idx = j as u32;
+                                        }
                                     }
+                                    out.push(best_idx);
                                 }
-                                out.push(best_idx);
-                            }
-                            out
-                        } else {
-                            Vec::new()
-                        };
+                                out
+                            } else {
+                                Vec::new()
+                            };
 
-                        // Phase-9 speculative chain (single-req case):
-                        // dispatch the K-step chain on draft_queue using
-                        // spec_seeds[0] as the iter-0 input_ids. Runs
-                        // serially after lockstep on draft_queue, but
-                        // in parallel with target verify on main_queue.
-                        // If target's sampled bonus matches spec_seed
-                        // AND target accepted all K drafts, the proposer
-                        // returns these drafts directly and the chain
-                        // is hidden behind target verify. Otherwise,
-                        // proposer falls back to running the chain
-                        // with the corrected seed (re-overwrites
-                        // draft KV at the now-correct positions —
-                        // see `project-spec-decode-phase6-handoff`).
-                        let spec_drafts: Vec<Vec<u32>> = if spec9_eligible_thread
-                            && !spec_seeds.is_empty()
-                        {
-                            let argmax_kernels_ref: &scratchy_target_metal::argmax::ArgmaxKernels = unsafe {
-                                &*(spec9_argmax_addr
-                                    as *const scratchy_target_metal::argmax::ArgmaxKernels)
-                            };
-                            let chain_kernel_ref: &scratchy_target_metal::chain_advance::ChainAdvanceKernel = unsafe {
-                                &*(spec9_chain_addr
-                                    as *const scratchy_target_metal::chain_advance::ChainAdvanceKernel)
-                            };
-                            // Single-req inputs assuming "all K drafts
-                            // accepted + bonus": position after bonus =
-                            // tokens_before + (q_lens-1) + 1 + 1 ...
-                            // Actually simpler — the K-step chain's
-                            // iter-0 position is `tokens_before + q_lens`
-                            // (= the slot after the bonus that target
-                            // will sample). For was_spec_decode this
-                            // ASSUMES all K drafts accepted (the
-                            // "all-hit" speculative case the proposer
-                            // validates).
-                            let chain_pos = spec9_tokens_before_thread
-                                + spec9_k_thread + 1;
-                            let block_idx = chain_pos / spec9_block_size_thread;
-                            let offset = chain_pos % spec9_block_size_thread;
-                            let mut spec_slot = StepSlotMapping::with_capacity(1);
-                            match spec9_block_ids_thread.get(block_idx) {
-                                Some(&block) => spec_slot.write(
-                                    block as usize * spec9_block_size_thread + offset,
-                                    false,
-                                ),
-                                None => spec_slot.skip(),
-                            }
-                            let spec_input_ids: Vec<u32> = vec![spec_seeds[0]];
-                            let spec_positions: Vec<u32> = vec![chain_pos as u32];
-                            let spec_slot: Vec<u32> = spec_slot.into_slots();
-                            let spec_cu: Vec<u32> = vec![0, 1];
-                            let spec_su: Vec<u32> = vec![(chain_pos + 1) as u32];
-                            let spec_req =
-                                ::scratchy_serving_engine::spec_decode::ForwardArgmaxRequest {
-                                    input_ids: &spec_input_ids,
-                                    positions: &spec_positions,
-                                    slot_mapping: &spec_slot,
-                                    cu_seqlens_q: &spec_cu,
-                                    seqused_k: &spec_su,
-                                    span_ids: None,
-                                    block_table: lock_block_table,
-                                    // Spec-9 chain is single-group (no SWA groups).
-                                    sliding_slot_mappings: &[],
-                                    sliding_block_tables: &[],
-                                    block_table_stride:
-                                        spec9_block_table_stride_thread,
-                                    max_seqlen_q: 1,
-                                    max_seqlen_k: chain_pos + 1,
-                                    num_tokens: 1,
-                                    sampled_rows: None,
-                                    target_hidden: None,
+                            // Phase-9 speculative chain (single-req case):
+                            // dispatch the K-step chain on the draft model's queue using
+                            // spec_seeds[0] as the iter-0 input_ids. Runs
+                            // serially after lockstep on the draft model's queue, but
+                            // in parallel with target verify on main_queue.
+                            // If target's sampled bonus matches spec_seed
+                            // AND target accepted all K drafts, the proposer
+                            // returns these drafts directly and the chain
+                            // is hidden behind target verify. Otherwise,
+                            // proposer falls back to running the chain
+                            // with the corrected seed (re-overwrites
+                            // draft KV at the now-correct positions —
+                            // see `project-spec-decode-phase6-handoff`).
+                            let spec_drafts: Vec<Vec<u32>> = if spec9_eligible_thread
+                                && !spec_seeds.is_empty()
+                            {
+                                // SAFETY: lent to this thread alone for the scope (above).
+                                let argmax_kernels_ref: &mut scratchy_target_metal::argmax::ArgmaxKernels = unsafe {
+                                    &mut *(spec9_argmax_addr
+                                        as *mut scratchy_target_metal::argmax::ArgmaxKernels)
                                 };
-                            metal_chain_dispatch(
-                                dm,
-                                dkv,
-                                &mut shadow_device,
-                                argmax_kernels_ref,
-                                chain_kernel_ref,
-                                &spec_req,
-                                spec9_k_thread,
-                            )
-                            .unwrap_or_else(|_e| Vec::new())
-                        } else {
-                            Vec::new()
-                        };
+                                let chain_kernel_ref: &mut scratchy_target_metal::chain_advance::ChainAdvanceKernel = unsafe {
+                                    &mut *(spec9_chain_addr
+                                        as *mut scratchy_target_metal::chain_advance::ChainAdvanceKernel)
+                                };
+                                // Single-req inputs assuming "all K drafts
+                                // accepted + bonus": position after bonus =
+                                // tokens_before + (q_lens-1) + 1 + 1 ...
+                                // Actually simpler — the K-step chain's
+                                // iter-0 position is `tokens_before + q_lens`
+                                // (= the slot after the bonus that target
+                                // will sample). For was_spec_decode this
+                                // ASSUMES all K drafts accepted (the
+                                // "all-hit" speculative case the proposer
+                                // validates).
+                                let chain_pos = spec9_tokens_before_thread
+                                    + spec9_k_thread + 1;
+                                let block_idx = chain_pos / spec9_block_size_thread;
+                                let offset = chain_pos % spec9_block_size_thread;
+                                let mut spec_slot = StepSlotMapping::with_room(Bound::new(1));
+                                match spec9_block_ids_thread.get(block_idx) {
+                                    Some(&block) => spec_slot.write(
+                                        block as usize * spec9_block_size_thread + offset,
+                                        false,
+                                    ),
+                                    None => spec_slot.skip(),
+                                }
+                                let spec_input_ids: Vec<u32> = vec![spec_seeds[0]];
+                                let spec_positions: Vec<u32> = vec![chain_pos as u32];
+                                let spec_slot = spec_slot.slots();
+                                let spec_cu: Vec<u32> = vec![0, 1];
+                                let spec_su: Vec<u32> = vec![(chain_pos + 1) as u32];
+                                let spec_req =
+                                    ::scratchy_serving_engine::spec_decode::ForwardArgmaxRequest {
+                                        input_ids: &spec_input_ids,
+                                        positions: &spec_positions,
+                                        slot_mapping: spec_slot,
+                                        cu_seqlens_q: &spec_cu,
+                                        seqused_k: &spec_su,
+                                        span_ids: None,
+                                        block_table: lock_block_table,
+                                        // Spec-9 chain is single-group (no SWA groups).
+                                        sliding_slot_mappings: &[],
+                                        sliding_block_tables: &[],
+                                        block_table_stride:
+                                            spec9_block_table_stride_thread,
+                                        max_seqlen_q: 1,
+                                        max_seqlen_k: chain_pos + 1,
+                                        num_tokens: 1,
+                                        sampled_rows: None,
+                                        target_hidden: None,
+                                    };
+                                metal_chain_dispatch(
+                                    dm,
+                                    dkv,
+                                    &mut *lockstep_device,
+                                    (argmax_kernels_ref, chain_kernel_ref),
+                                    &spec_req,
+                                    spec9_k_thread,
+                                    &mut ::scratchy_serving_engine::spec_decode::SampledRows::with_room(
+                                        Bound::new(1),
+                                        Bound::new(1),
+                                    ),
+                                )
+                                .unwrap_or_else(|_e| Vec::new())
+                            } else {
+                                Vec::new()
+                            };
 
-                        Ok((spec_seeds, spec_drafts))
-                    });
+                            Ok((spec_seeds, spec_drafts))
+                        });
 
                         let r = self
-                            .forward_argmax_hidden_blocking(
-                                ModelHandle::TARGET,
+                            .forward_argmax_then(
+                                Forward::Target(None),
                                 KvPoolHandle::TARGET,
                                 &req,
                                 &prompt_hidden_rows,
+                                head_outcome,
                             )
-                            .map(|(argmax, hidden)| {
-                                prompt_hidden = hidden;
-                                argmax
+                            .map(|mut out| {
+                                prompt_hidden = std::mem::take(&mut out.hidden);
+                                out
                             })
                             .map_err(|e| {
                                 ExecutorError::WorkerExecution(format!("spec verify forward: {e}"))
@@ -8978,19 +9390,20 @@ impl Worker for MetalWorker {
                             .map_err(|e| {
                                 ExecutorError::WorkerExecution(format!("draft forward: {e}"))
                             })?;
-                        let target_argmax = r?;
+                        let target = r?;
+                        let target_argmax = target.tokens();
                         if !spec_seeds.is_empty() && !target_argmax.is_empty() {
                             // Probe: compare draft's predicted bonus
                             // vs target's actual bonus (per req).
                             // Each request's last sampled row is its last verify row.
                             let seeds = spec_seeds.iter().take(lock_num_reqs).enumerate();
                             for (i, &spec_seed) in seeds {
-                                let target_bonus_idx = sampled_rows.last_of(i);
+                                let target_bonus_idx = usize::from(sampled_rows.last_of(i));
                                 if target_bonus_idx < target_argmax.len() {
                                     let target_bonus = target_argmax[target_bonus_idx];
                                     eprintln!(
                                         "[spec9-probe] req={} spec_seed={} \
-                                     target_bonus={} match={}",
+                                         target_bonus={} match={}",
                                         i,
                                         spec_seed,
                                         target_bonus,
@@ -8999,435 +9412,403 @@ impl Worker for MetalWorker {
                                 }
                             }
                         }
-                        Ok((target_argmax, spec_seeds, spec_drafts))
-                    })?;
-                async_lockstep_done = true;
-                spec9_seeds_final = spec9_seeds_out;
-                spec9_drafts_final = spec9_drafts_out;
-                v
-            } else {
-                let then = match (&head_passes, &block_step) {
-                    (Some(passes), _) => Some(Then::Mtp(passes)),
-                    (None, Some(step)) => Some(Then::Block(step)),
-                    (None, None) => None,
-                };
-                let mut out = self
-                    .forward_argmax_then(
-                        ModelHandle::TARGET,
-                        KvPoolHandle::TARGET,
-                        &req,
-                        &prompt_hidden_rows,
-                        then,
-                    )
-                    .map_err(|e| {
-                        ExecutorError::WorkerExecution(format!("spec verify forward: {e}"))
-                    })?;
-                prompt_hidden = std::mem::take(&mut out.hidden);
-                picked_drafts = std::mem::take(&mut out.head.drafts);
-                head_outcome = out.head;
-                out.tokens
-            }
-        };
-        // A deferred step: its tokens stay on the device until the engine, and
-        // the next step but one, wait for them.
-        if let Some((done, argmax)) = self.committed.take() {
-            self.sampler_logits = None;
-            if let Some(committed_chain) = self.committed_chain.take() {
-                let output = self.commit_speculative(
-                    done,
-                    argmax,
-                    committed_chain,
-                    &req_ids_in_order,
-                    &q_lens,
-                )?;
-                return Ok(self.finish_fills(fills, output));
-            }
-            let mut rows = Vec::with_capacity(num_reqs);
-            for (i, &req_id) in req_ids_in_order.iter().enumerate() {
-                if prepared.req_inputs[i].emits_token {
-                    self.input_batch.commit_in_flight(req_id, q_lens[i]);
-                    rows.push((req_id, sampled_rows.last_of(i)));
-                } else {
-                    self.input_batch.commit_step(req_id, &[], q_lens[i], false);
-                }
-            }
-            let step = InFlightStep {
-                done: Arc::new(done),
-                argmax,
-                rows,
-                spec: None,
-                lead: self.lead_of(behind, &req_ids_in_order)?,
-            };
-            let (done, lead, argmax) = (
-                Arc::clone(&step.done),
-                step.lead.clone(),
-                Arc::clone(&step.argmax),
-            );
-            let rows: Vec<usize> = step.rows.iter().map(|&(_, row)| row).collect();
-            let output = ModelRunnerOutput::deferred(
-                step.rows.iter().map(|&(req_id, _)| req_id).collect(),
-                Box::new(move |out| {
-                    let tokens = sampled(&done, lead.as_deref(), &argmax, rows.into_iter())
-                        .map_err(|e| e.to_string())?;
-                    scratchy_serving_engine::executor::push_one_per_row(out, tokens);
-                    Ok(())
-                }),
-            );
-            self.in_flight.push_back(step);
-            return Ok(self.finish_fills(fills, output));
-        }
-        let total_n = argmax_vec.len() as u32;
-        let argmax_slice: &[u32] = &argmax_vec;
-
-        // ── 6.5. Pooling (embedding) requests ───────────────────
-        //
-        // An encoder layout has no lm_head: the terminal arena slot the
-        // forward just wrote IS `[num_tokens, hidden_size]` hidden
-        // states (that's what `METAL_VOCAB_SIZE` carries on encoder
-        // arches, and what `sampler_logits` captured). Slice out each
-        // request's rows and pool them host-side — the vectors are
-        // `hidden_size` wide, so the D2H is a few KB and the arithmetic
-        // is not worth a kernel.
-        //
-        // The argmax the forward ran on the way here is meaningless for
-        // these rows; the engine discards `sampled_token_ids` for a
-        // pooling request and finishes it after this single pass.
-        let pooler_output = if self.config.is_pooling {
-            let (buf, width) = self.sampler_logits.as_ref().ok_or_else(|| {
-                ExecutorError::WorkerExecution(
-                    "pooling: forward captured no terminal buffer".into(),
-                )
-            })?;
-            let hidden = *width as usize;
-            let is_bf16 = matches!(
-                self.model
-                    .as_deref()
-                    .ok_or_else(|| ExecutorError::WorkerExecution(
-                        "pooling: model not loaded".into()
-                    ))?
-                    .metal_dtype(),
-                scratchy_target_metal::interpreter::metal::MetalDtype::Bf16
-            );
-            // SAFETY: arena slots are StorageModeShared and the forward
-            // is blocking — the GPU is done writing these `num_tokens *
-            // hidden` elements before `contents()` is read.
-            let raw: &[u16] = unsafe {
-                std::slice::from_raw_parts(
-                    buf.contents().as_ptr() as *const u16,
-                    num_tokens * hidden,
-                )
-            };
-            let mut map: std::collections::HashMap<RequestId, EmbeddingData> =
-                std::collections::HashMap::with_capacity(num_reqs);
-            for (i, &req_id) in req_ids_in_order.iter().enumerate() {
-                let req_slice = &prepared.req_inputs[i];
-                let rows = req_slice.token_count;
-                if rows == 0 {
-                    continue;
-                }
-                let start = req_slice.token_start * hidden;
-                let f32_rows: Vec<f32> = raw[start..start + rows * hidden]
-                    .iter()
-                    .map(|&b| {
-                        if is_bf16 {
-                            half::bf16::from_bits(b).to_f32()
-                        } else {
-                            half::f16::from_bits(b).to_f32()
-                        }
-                    })
-                    .collect();
-                let mut pooled = scratchy_core_model::embedding::pool_rows(
-                    &f32_rows,
-                    rows,
-                    hidden,
-                    self.pooling_strategy,
-                );
-                let data = if self.pooling_strategy
-                    == scratchy_core_model::embedding::PoolingStrategy::AllTokens
-                {
-                    EmbeddingData::Multi(pooled)
-                } else {
-                    EmbeddingData::Single(pooled.remove(0))
-                };
-                map.insert(req_id, data);
-            }
-            Some(map)
-        } else {
-            None
-        };
-
-        // ── 6.6. Per-request rejection sampling (phase 4.6) ──
-        //
-        // Build `sampled_token_ids` + `was_spec_decode` BEFORE the
-        // draft phase so the K-step chain can seed from accepted
-        // (= argmax under greedy) tokens instead of raw target argmax.
-        // For non-spec batches (`ReqSlice.spec_token_ids` empty), grab
-        // the single argmax at the req's last sample position. For
-        // verify batches (K drafts), run `greedy_rejection_sample`
-        // over the K+1 contiguous argmax rows.
-        let mut sampled_token_ids: Vec<Vec<u32>> = Vec::with_capacity(num_reqs);
-        let mut was_spec_decode: Vec<bool> = Vec::with_capacity(num_reqs);
-        // A block drafter's lanes are accepted on the device (Splash's `decode_accept_dflash`): each
-        // verifying request's retained rows and accepted drafts, its tokens the device's.
-        let device_verified: std::collections::HashMap<usize, (u32, u32)> =
-            (block_step.as_ref().and_then(|s| s.passes.block.as_ref()))
-                .map(|b| {
-                    (b.lanes.iter().zip(&head_outcome.verified))
-                        .filter(|(lane, _)| lane.drafts > 0)
-                        .map(|(lane, &verified)| (lane.step, verified))
-                        .collect()
-                })
-                .unwrap_or_default();
-        let mut req_id_to_index: std::collections::HashMap<RequestId, usize> =
-            std::collections::HashMap::with_capacity(num_reqs);
-        // Non-greedy rows were computed + prepared (`fused_sample_jobs` /
-        // `self.pending_sampler`) BEFORE the forward and sampled ON the forward
-        // CB, which copied their tokens over the argmax at their rows.
-        for (i, &req_id) in req_ids_in_order.iter().enumerate() {
-            let req_slice = &prepared.req_inputs[i];
-            req_id_to_index.insert(req_id, i);
-            // Intermediate chunk: the chunk stops short of the end of the
-            // request's history (a prefill chunk, or a resume re-prefilling
-            // what it had generated — `emits_token` false). Such a chunk
-            // writes its K/V into the cache but must NOT emit a sampled token
-            // — only a chunk that reaches the end of the history produces
-            // output. This matches Python vLLM, which excludes still-
-            // prefilling requests from the logits/sample set.
-            //
-            // Without this gate every non-final chunk emits one spurious
-            // token: the greedy argmax at the chunk's last prompt position
-            // (e.g. the model's continuation of the boilerplate). The engine
-            // (`update_from_output`) appends whatever the worker returns, so
-            // that token is prepended before the real first generated token
-            // — the "doubled first token" / prompt-echo symptom of chunked
-            // prefill. `commit_step` still advances `tokens_in_pool` by the
-            // chunk's `q_len` (it keys on `input_token_count`, not the token
-            // slice), so an empty emit leaves prefill bookkeeping correct.
-            if !req_slice.emits_token {
-                sampled_token_ids.push(Vec::new());
-                was_spec_decode.push(false);
-                continue;
-            }
-            if req_slice.spec_token_ids.is_empty() {
-                let row = sampled_rows.last_of(i);
-                debug_assert!(row < total_n as usize);
-                // The row's token: its sampled token for a non-greedy request,
-                // the GPU argmax otherwise (or if the fused sampler was skipped).
-                sampled_token_ids.push(vec![argmax_slice[row]]);
-                was_spec_decode.push(false);
-            } else {
-                let rows = sampled_rows.of_seq(i);
-                debug_assert!(rows.end <= total_n as usize);
-                let target_ids = &argmax_slice[rows];
-                let (accepted_tokens, num_accepted_drafts) = match device_verified.get(&i) {
-                    Some(&(retained, accepted)) => {
-                        tracing::debug!(
-                            "DFlash2 {req_id}: accepted {accepted} of {} drafts, retained {retained}",
-                            req_slice.spec_token_ids.len()
-                        );
-                        let retained = (retained as usize).clamp(1, target_ids.len());
-                        (target_ids[..retained].to_vec(), retained - 1)
-                    }
-                    None => {
-                        let rejection =
-                            ::scratchy_serving_engine::spec_decode::greedy_rejection_sample(
-                                target_ids,
-                                &req_slice.spec_token_ids,
-                            );
-                        (rejection.accepted_tokens, rejection.num_accepted_drafts)
-                    }
-                };
-                if let Some(alloc) = self.gdn_slot_allocator.as_mut() {
-                    alloc.verified(req_id, num_accepted_drafts, req_slice.spec_token_ids.len());
-                }
-                sampled_token_ids.push(accepted_tokens);
-                was_spec_decode.push(true);
-            }
-        }
-
-        // The captured logits slot is consumed; drop the retained clone so it
-        // can't be mistaken for a later step's logits.
-        self.sampler_logits = None;
-
-        // ── 6.65. Constrained / guided decoding: advance grammar FSMs ──
-        // Feed each grammar request the tokens it just committed, in order —
-        // a verify's accepted drafts and its correction, any other request's
-        // one token, each from a masked row — so the next step's allow-sets
-        // reflect them. `advance` returning false means a token wasn't in the
-        // grammar's allow-set — a mask/FSM desync that should never happen,
-        // surfaced as a warning.
-        #[cfg(feature = "guided-decoding")]
-        if !self.grammar_states.is_empty() {
-            for (i, req_id) in req_ids_in_order.iter().enumerate() {
-                let Some(guide) = self.grammar_states.get_mut(req_id) else {
-                    continue;
-                };
-                for &tok in &sampled_token_ids[i] {
-                    if !guide.advance(tok) {
-                        tracing::warn!(
-                            "guided-decoding: req {req_id} sampled token {tok} rejected by \
-                             grammar (mask/advance desync); decoding may diverge"
-                        );
-                    }
-                }
-            }
-        }
-
-        // ── 7. Commit per-request state ─────────────────────────
-        // Appends this step's emitted tokens to the history the next step's
-        // chunk and the on-GPU sampler's penalties read; appending AFTER
-        // sampling means a step's penalty is based on tokens generated
-        // strictly before it (standard vLLM behavior).
-        for (i, &req_id) in req_ids_in_order.iter().enumerate() {
-            let q_len = q_lens[i];
-            self.input_batch
-                .commit_step(req_id, &sampled_token_ids[i], q_len, was_spec_decode[i]);
-        }
-
-        // ── 8. The head's drafts ────────────────────────────────
-        // For the requests the engine planned, picked by the head's passes in the step's command
-        // buffer, each from its newest row by the tokens just committed; the engine schedules them
-        // into the next step.
-        // TODO: the step's tokens wait for these passes, so a prompt's first token waits for the
-        // head's prime over every prompt row and its newest row's passes (`spec_decode::mtp`'s
-        // module docs).
-        let draft_token_ids = match (self.mtp_drafter, head_passes.as_ref()) {
-            (Some(drafter), Some(passes)) => {
-                let history: std::collections::HashMap<RequestId, Vec<u32>> = (scheduler_output)
-                    .draft_req_ids
-                    .iter()
-                    .map(|&r| {
-                        let (prompt, generated) = self.input_batch.history(r);
-                        (r, [prompt, generated].concat())
-                    })
-                    .collect();
-                let history = |r: RequestId| history.get(&r).cloned();
-                let drafts = (passes.drafting.as_ref()).map(|Drafting { chain, .. }| {
-                    let picked = &picked_drafts;
-                    drafter.drafts(chain, picked, &step_rows, &sampled_token_ids, &history)
-                });
-                Some(drafts.unwrap_or_default())
-            }
-            // A block drafter's, its block's proposals for each lane that got a token; each
-            // lane's cycle waits for the step that verifies its block.
-            _ => match (self.dflash2.as_mut(), block_step.as_ref()) {
-                (Some(d), Some(step)) => {
-                    let block = (step.passes.block.as_ref()).filter(|b| b.drafts);
-                    let drafts = block.map(|b| {
-                        let candidates = d.drafter.budget.drafts
-                            * scratchy_target_metal::dflash2::CANDIDATES as usize;
-                        for (lane, l) in b.lanes.iter().enumerate() {
-                            let span = |n: usize| lane * n..(lane + 1) * n;
-                            let cycle = Cycle {
-                                candidates: head_outcome.candidates[span(candidates)].to_vec(),
-                                q_probs: head_outcome.q_probs[span(candidates)].to_vec(),
-                            };
-                            d.cycles.insert(req_ids_in_order[l.step], cycle);
-                        }
-                        let rows = &head_outcome.verify_rows;
-                        d.drafter
-                            .drafts(b, &picked_drafts, rows, &step_rows, &sampled_token_ids)
+                        Ok((target, spec_seeds, spec_drafts))
                     });
-                    Some(drafts.unwrap_or_default())
+                    let (v, spec9_seeds_out, spec9_drafts_out): (
+                        Forwarded,
+                        Vec<u32>,
+                        Vec<Vec<u32>>,
+                    ) = lockstep?;
+                    async_lockstep_done = true;
+                    spec9_seeds_final = spec9_seeds_out;
+                    spec9_drafts_final = spec9_drafts_out;
+                    v
+                } else {
+                    let then = match (&head_passes, &block_step) {
+                        (Some(passes), _) => Some(Then::Mtp(passes)),
+                        (None, Some(step)) => Some(Then::Block(step)),
+                        (None, None) => None,
+                    };
+                    let mut out = self
+                        .forward_argmax_then(
+                            Forward::Target(then),
+                            KvPoolHandle::TARGET,
+                            &req,
+                            &prompt_hidden_rows,
+                            head_outcome,
+                        )
+                        .map_err(|e| {
+                            ExecutorError::WorkerExecution(format!("spec verify forward: {e}"))
+                        })?;
+                    prompt_hidden = std::mem::take(&mut out.hidden);
+                    out
                 }
-                _ => None,
-            },
-        };
+            };
+            // A deferred step: its tokens stay on the device until the engine, and
+            // the next step but one, wait for them.
+            if let Some((done, argmax)) = self.committed.take() {
+                self.sampler_logits = None;
+                if let Some(committed_chain) = self.committed_chain.take() {
+                    self.commit_speculative(
+                        (done, argmax),
+                        committed_chain,
+                        req_ids_in_order,
+                        q_lens,
+                        readbacks,
+                        out,
+                    )?;
+                    self.finish_fills(fills, out);
+                    return Ok(());
+                }
+                let emits = |i: &usize| prepared.req_inputs[*i].emits_token;
+                for (i, &req_id) in req_ids_in_order.iter().enumerate() {
+                    match emits(&i) {
+                        true => self.input_batch.commit_in_flight(req_id, q_lens[i]),
+                        false => self.input_batch.commit_step(req_id, &[], q_lens[i], false),
+                    }
+                }
+                let lead = self.lead_of(behind, req_ids_in_order)?;
+                let read = readbacks.open(|read| {
+                    read.rows.clear();
+                    for i in (0..num_reqs).filter(emits) {
+                        read.rows
+                            .push((req_ids_in_order[i], sampled_rows.last_of(i)));
+                    }
+                    ArmedRead {
+                        done: Arc::new(done),
+                        argmax,
+                        kind: ReadKind::Plain { lead },
+                    }
+                });
+                self.in_flight.push_back(read.clone());
+                out.rearm_readback(
+                    (0..num_reqs).filter(emits).map(|i| req_ids_in_order[i]),
+                    read,
+                );
+                self.finish_fills(fills, out);
+                return Ok(());
+            }
+            let argmax_slice: &[u32] = forwarded.tokens();
+            let total_n = argmax_slice.len() as u32;
 
-        // ── 9. Draft seed bundle ──────────────────────────────
-        //
-        // Pre-5.4 the worker ran the lockstep prefill + K autoregressive
-        // draft decode chain inline here against `self.draft_model` +
-        // `self.draft_kv_cache`. As of phase 5.4 the chain lives in
-        // `scratchy_serving_engine::spec_decode::DraftModelProposer::propose_for_step`
-        // (host-side) and reaches the same GPU paths via the
-        // `SpecDecodeBackend` trait. The worker just pre-packages the
-        // owned-data the proposer needs into `draft_seed_inputs`; the
-        // engine pulls `executor.spec_decode_backend()` and drives the
-        // chain in `finalize_step`.
-        let draft_seed_inputs: Option<::scratchy_serving_engine::spec_decode::DraftSeedInputs> =
-            if self.mtp_drafter.is_none()
-                && self.draft_model.is_some()
-                && self.draft_kv_cache.is_some()
-            {
-                Some(::scratchy_serving_engine::spec_decode::DraftSeedInputs {
-                    input_ids: input_ids_u32,
-                    positions: positions_u32,
-                    slot_mapping: slot_mapping_u32,
-                    cu_seqlens_q: cu_seqlens_u32,
-                    seqused_k: seqused_k_u32,
-                    block_table: block_table_u32,
-                    block_table_stride: max_blocks_eff,
-                    max_seqlen_q,
-                    max_seqlen_k,
-                    num_tokens,
-                    req_ids: req_ids_in_order.clone(),
-                    block_ids: block_ids_u32,
-                    tokens_before: attn.tokens_before.clone(),
-                    q_lens: q_lens.clone(),
-                    was_spec_decode: was_spec_decode.clone(),
-                    block_size,
-                    // Phase 8: when target verify ran in parallel
-                    // with lockstep prefill on draft_queue (above),
-                    // the worker has already waited for both — the
-                    // proposer skips its in-proposer lockstep call.
-                    async_lockstep_done,
-                    speculative_seeds: spec9_seeds_final.clone(),
-                    speculative_chain_drafts: spec9_drafts_final.clone(),
-                })
+            // ── 6.5. Pooling (embedding) requests ───────────────────
+            //
+            // An encoder layout has no lm_head: the terminal arena slot the
+            // forward just wrote IS `[num_tokens, hidden_size]` hidden
+            // states (that's what `METAL_VOCAB_SIZE` carries on encoder
+            // arches, and what `sampler_logits` captured). Slice out each
+            // request's rows and pool them host-side — the vectors are
+            // `hidden_size` wide, so the D2H is a few KB and the arithmetic
+            // is not worth a kernel.
+            //
+            // The argmax the forward ran on the way here is meaningless for
+            // these rows; the engine discards `sampled_token_ids` for a
+            // pooling request and finishes it after this single pass.
+            let pooler_output = if self.config.is_pooling {
+                let (buf, width) = self.sampler_logits.as_ref().ok_or_else(|| {
+                    ExecutorError::WorkerExecution(
+                        "pooling: forward captured no terminal buffer".into(),
+                    )
+                })?;
+                let hidden = *width as usize;
+                let is_bf16 = matches!(
+                    self.model
+                        .as_deref()
+                        .ok_or_else(|| ExecutorError::WorkerExecution(
+                            "pooling: model not loaded".into()
+                        ))?
+                        .metal_dtype(),
+                    scratchy_target_metal::interpreter::metal::MetalDtype::Bf16
+                );
+                // SAFETY: arena slots are StorageModeShared and the forward
+                // is blocking — the GPU is done writing these `num_tokens *
+                // hidden` elements before `contents()` is read.
+                let raw: &[u16] = unsafe {
+                    std::slice::from_raw_parts(
+                        buf.contents().as_ptr() as *const u16,
+                        num_tokens * hidden,
+                    )
+                };
+                let mut map: std::collections::HashMap<RequestId, EmbeddingData> =
+                    std::collections::HashMap::with_capacity(num_reqs);
+                for (i, &req_id) in req_ids_in_order.iter().enumerate() {
+                    let req_slice = &prepared.req_inputs[i];
+                    let rows = req_slice.token_count;
+                    if rows == 0 {
+                        continue;
+                    }
+                    let start = req_slice.token_start * hidden;
+                    let f32_rows: Vec<f32> = raw[start..start + rows * hidden]
+                        .iter()
+                        .map(|&b| {
+                            if is_bf16 {
+                                half::bf16::from_bits(b).to_f32()
+                            } else {
+                                half::f16::from_bits(b).to_f32()
+                            }
+                        })
+                        .collect();
+                    let mut pooled = scratchy_core_model::embedding::pool_rows(
+                        &f32_rows,
+                        rows,
+                        hidden,
+                        self.pooling_strategy,
+                    );
+                    let data = if self.pooling_strategy
+                        == scratchy_core_model::embedding::PoolingStrategy::AllTokens
+                    {
+                        EmbeddingData::Multi(pooled)
+                    } else {
+                        EmbeddingData::Single(pooled.remove(0))
+                    };
+                    map.insert(req_id, data);
+                }
+                Some(map)
             } else {
                 None
             };
 
-        let logprobs = self.read_logprobs(&req_ids_in_order, &sampled_token_ids)?;
-        self.score_prompt_rows(
-            &prompt_rows,
-            &prompt_hidden,
-            &req_ids_in_order,
-            max_blocks_eff,
-        )?;
-        // A scoring request whose chunk ends its prompt — the step that emits its first token, the
-        // one the engine reports — hands over its prompt logprobs whole.
-        let prompt_logprobs_dict = (0..num_reqs)
-            .filter(|&i| scores_prompt[i] && prepared.req_inputs[i].emits_token)
-            .map(|i| {
+            // ── 6.6. Per-request rejection sampling (phase 4.6) ──
+            //
+            // Each request's row of the step's output, and whether it verified drafts, BEFORE the
+            // draft phase so the K-step chain can seed from accepted (= argmax under greedy) tokens
+            // instead of raw target argmax. A request with no drafts takes the single argmax at its
+            // last sample position; one verifying K drafts takes the accepted prefix of its K+1
+            // contiguous argmax rows (`greedy_accepted`), read in place.
+            out.lay(req_ids_in_order.iter().copied());
+            was_spec_decode.clear();
+            // A block drafter's lanes are accepted on the device (Splash's `decode_accept_dflash`): each
+            // verifying request's retained rows and accepted drafts, its tokens the device's. A scan
+            // of the block's lanes, a sequence's among them at most once.
+            let device_verified = |i: usize| {
+                (block_step.as_ref().and_then(|s| s.passes.block())).and_then(|b| {
+                    (b.lanes.iter().zip(&head_outcome.verified))
+                        .find(|(lane, _)| lane.drafts > 0 && lane.step == i)
+                        .map(|(_, &verified)| verified)
+                })
+            };
+            // Non-greedy rows were computed + prepared (`fused_sample_jobs` /
+            // `self.pending_sampler`) BEFORE the forward and sampled ON the forward
+            // CB, which copied their tokens over the argmax at their rows.
+            for (i, &req_id) in req_ids_in_order.iter().enumerate() {
+                let req_slice = &prepared.req_inputs[i];
+                let drafts = prepared.drafts(req_slice);
+                // Intermediate chunk: the chunk stops short of the end of the
+                // request's history (a prefill chunk, or a resume re-prefilling
+                // what it had generated — `emits_token` false). Such a chunk
+                // writes its K/V into the cache but must NOT emit a sampled token
+                // — only a chunk that reaches the end of the history produces
+                // output. This matches Python vLLM, which excludes still-
+                // prefilling requests from the logits/sample set.
+                //
+                // Without this gate every non-final chunk emits one spurious
+                // token: the greedy argmax at the chunk's last prompt position
+                // (e.g. the model's continuation of the boilerplate). The engine
+                // (`update_from_output`) appends whatever the worker returns, so
+                // that token is prepended before the real first generated token
+                // — the "doubled first token" / prompt-echo symptom of chunked
+                // prefill. `commit_step` still advances `tokens_in_pool` by the
+                // chunk's `q_len` (it keys on `input_token_count`, not the token
+                // slice), so an empty emit leaves prefill bookkeeping correct.
+                if !req_slice.emits_token {
+                    was_spec_decode.push(false);
+                    continue;
+                }
+                let row = &mut out.sampled_mut().rows_mut()[i];
+                if drafts.is_empty() {
+                    let at = usize::from(sampled_rows.last_of(i));
+                    debug_assert!(at < total_n as usize);
+                    // The row's token: its sampled token for a non-greedy request,
+                    // the GPU argmax otherwise (or if the fused sampler was skipped).
+                    row.push(argmax_slice[at]);
+                    was_spec_decode.push(false);
+                } else {
+                    let rows = sampled_rows.of_seq(i);
+                    debug_assert!(rows.end <= total_n as usize);
+                    let target_ids = &argmax_slice[rows];
+                    let kept = match device_verified(i) {
+                        Some((retained, accepted)) => {
+                            tracing::debug!(
+                                "DFlash2 {req_id}: accepted {accepted} of {} drafts, retained {retained}",
+                                drafts.len()
+                            );
+                            &target_ids[..(retained as usize).clamp(1, target_ids.len())]
+                        }
+                        None => ::scratchy_serving_engine::spec_decode::greedy_accepted(
+                            target_ids, drafts,
+                        ),
+                    };
+                    row.extend_from_slice(kept);
+                    let num_accepted_drafts = kept.len() - 1;
+                    if let Some(alloc) = self.gdn_slot_allocator.as_mut() {
+                        alloc.verified(req_id, num_accepted_drafts, drafts.len());
+                    }
+                    was_spec_decode.push(true);
+                }
+            }
+
+            // The captured logits slot is consumed; drop the retained clone so it
+            // can't be mistaken for a later step's logits.
+            self.sampler_logits = None;
+
+            // ── 6.65. Constrained / guided decoding: advance grammar FSMs ──
+            // Feed each grammar request the tokens it just committed, in order —
+            // a verify's accepted drafts and its correction, any other request's
+            // one token, each from a masked row — so the next step's allow-sets
+            // reflect them. `advance` returning false means a token wasn't in the
+            // grammar's allow-set — a mask/FSM desync that should never happen,
+            // surfaced as a warning.
+            #[cfg(feature = "guided-decoding")]
+            if !self.grammar_states.is_empty() {
+                for (i, req_id) in req_ids_in_order.iter().enumerate() {
+                    let Some(guide) = self.grammar_states.get_mut(req_id) else {
+                        continue;
+                    };
+                    for &tok in &out.sampled()[i] {
+                        if !guide.advance(tok) {
+                            tracing::warn!(
+                                "guided-decoding: req {req_id} sampled token {tok} rejected by \
+                                 grammar (mask/advance desync); decoding may diverge"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // ── 7. Commit per-request state ─────────────────────────
+            // Appends this step's emitted tokens to the history the next step's
+            // chunk and the on-GPU sampler's penalties read; appending AFTER
+            // sampling means a step's penalty is based on tokens generated
+            // strictly before it (standard vLLM behavior).
+            for (i, &req_id) in req_ids_in_order.iter().enumerate() {
+                let q_len = q_lens[i];
+                self.input_batch
+                    .commit_step(req_id, &out.sampled()[i], q_len, was_spec_decode[i]);
+            }
+
+            // ── 8. The head's drafts ────────────────────────────────
+            // For the requests the engine planned, picked by the head's passes in the step's command
+            // buffer, each from its newest row by the tokens just committed; the engine schedules them
+            // into the next step. A head's drafts; a draft model's K-step chain runs host-side, its
+            // proposer filling `set_spec_token_ids` directly.
+            // TODO: the step's tokens wait for these passes, so a prompt's first token waits for the
+            // head's prime over every prompt row and its newest row's passes (`spec_decode::mtp`'s
+            // module docs).
+            match (self.mtp_drafter, head_passes.as_ref()) {
+                (Some(drafter), Some(passes)) => {
+                    let input_batch = &self.input_batch;
+                    let history = |r: RequestId| {
+                        let (prompt, reply) = input_batch.history(r);
+                        ::scratchy_serving_engine::spec_decode::History { prompt, reply }
+                    };
+                    let (produced, drafts) = out.sampled_and_drafts();
+                    drafts.mark_drafted();
+                    if let Some(Drafting { chain, .. }) = passes.drafting.as_ref() {
+                        let picked = &head_outcome.drafts;
+                        drafter.drafts(chain, picked, &step_rows, produced, &history, drafts);
+                    }
+                }
+                // A block drafter's, its block's proposals for each lane that got a token; each
+                // lane's cycle waits for the step that verifies its block.
+                _ => {
+                    if let (Some(d), Some(step)) = (self.dflash2.as_mut(), block_step.as_ref()) {
+                        let (produced, drafts) = out.sampled_and_drafts();
+                        drafts.mark_drafted();
+                        if let Some(b) = (step.passes.block()).filter(|b| b.drafts) {
+                            for l in &b.lanes {
+                                let req_id = req_ids_in_order[l.step];
+                                // The lane drafted on its ring slot, taken this step at the latest;
+                                // its step's command buffer kept the block in the slot's cycle.
+                                d.cycles[d.slots.by_request[&req_id] as usize] = Some(req_id);
+                            }
+                            let selection = head_outcome.selection.as_ref();
+                            let picked = selection.map_or(&[][..], BlockSelection::tokens);
+                            let rows = selection.map_or(&[][..], BlockSelection::verify_rows);
+                            d.drafter
+                                .drafts(b, picked, rows, &step_rows, produced, drafts);
+                        }
+                    }
+                }
+            }
+
+            // ── 9. Draft seed bundle ──────────────────────────────
+            //
+            // Pre-5.4 the worker ran the lockstep prefill + K autoregressive
+            // draft decode chain inline here against the draft model +
+            // `self.draft_kv_cache`. As of phase 5.4 the chain lives in
+            // `scratchy_serving_engine::spec_decode::DraftModelProposer::propose_for_step`
+            // (host-side) and reaches the same GPU paths via the
+            // `SpecDecodeBackend` trait. The worker just pre-packages the
+            // owned-data the proposer needs into `draft_seed_inputs`; the
+            // engine pulls `executor.spec_decode_backend()` and drives the
+            // chain in `finalize_step`. Each arm writes the output in place: a step with no draft
+            // model never builds a bundle to move into it.
+            if self.mtp_drafter.is_none() && self.draft.is_some() && self.draft_kv_cache.is_some() {
+                out.draft_seed_inputs =
+                    Some(::scratchy_serving_engine::spec_decode::DraftSeedInputs {
+                        input_ids: input_ids_u32.to_vec(),
+                        positions: positions_u32.to_vec(),
+                        slot_mapping: slot_mapping_u32.to_vec(),
+                        cu_seqlens_q: cu_seqlens_u32.to_vec(),
+                        seqused_k: seqused_k_u32.to_vec(),
+                        block_table: block_table_u32.to_vec(),
+                        block_table_stride: max_blocks_eff,
+                        max_seqlen_q,
+                        max_seqlen_k,
+                        num_tokens,
+                        req_ids: req_ids_in_order.to_vec(),
+                        block_ids: (attn.block_ids.iter())
+                            .map(|row| row.iter().map(|&b| b as u32).collect())
+                            .collect(),
+                        tokens_before: attn.tokens_before.clone(),
+                        q_lens: q_lens.to_vec(),
+                        was_spec_decode: was_spec_decode.to_vec(),
+                        block_size,
+                        // Phase 8: when target verify ran in parallel
+                        // with lockstep prefill on the draft model's queue (above),
+                        // the worker has already waited for both — the
+                        // proposer skips its in-proposer lockstep call.
+                        async_lockstep_done,
+                        speculative_seeds: spec9_seeds_final.clone(),
+                        speculative_chain_drafts: spec9_drafts_final.clone(),
+                    });
+            } else {
+                out.draft_seed_inputs = None;
+            }
+
+            out.logprobs = self.read_logprobs(req_ids_in_order, out.sampled())?;
+            self.score_prompt_rows(
+                &prompt_rows,
+                &prompt_hidden,
+                req_ids_in_order,
+                max_blocks_eff,
+            )?;
+            // A scoring request whose chunk ends its prompt — the step that emits its first token, the
+            // one the engine reports — hands over its prompt logprobs whole.
+            for i in
+                (0..num_reqs).filter(|&i| scores_prompt[i] && prepared.req_inputs[i].emits_token)
+            {
                 let req_id = req_ids_in_order[i];
                 let scored = self.prompt_logprobs_acc.remove(&req_id).unwrap_or_default();
-                (req_id, scored)
-            })
-            .collect();
-        let output = ModelRunnerOutput {
-            req_ids: req_ids_in_order,
-            req_id_to_index,
-            sampled_token_ids,
-            logprobs,
-            prompt_logprobs_dict,
-            // A head's drafts; a draft model's K-step chain runs host-side, its proposer filling
-            // `set_spec_token_ids` directly.
-            draft_token_ids,
-            draft_seed_inputs,
-            pooler_output,
-            // ⛔ EMPTY, AND THE EMPTINESS IS THE STATEMENT. `kv_extent` reports a KV span that has run
-            // ahead of a request's token count, which happens only where a batched write appends every
-            // row of a batch at ONE slot (a collapsed-write paged pool). Here each request is written
-            // at its own `slot_mapping` position, so slot == token, the whole computed prefix is
+                out.prompt_logprobs_dict.insert(req_id, scored);
+            }
+            out.pooler_output = pooler_output;
+            // ⛔ `kv_extent` STAYS EMPTY AND `kv_pool_reach` `None`, AND THE EMPTINESS IS THE STATEMENT
+            // (`ModelRunnerOutput::lay` empties them). `kv_extent` reports a KV span that has run ahead
+            // of a request's token count, which happens only where a batched write appends every row
+            // of a batch at ONE slot (a collapsed-write paged pool). Here each request is written at
+            // its own `slot_mapping` position, so slot == token, the whole computed prefix is
             // cacheable, and the scheduler's own arithmetic is already right — reporting would give it
-            // a second source for a number it can derive correctly.
+            // a second source for a number it can derive correctly. Token-addressed KV: the write slot
+            // IS the token count, so a new request's own allocation already covers the page it writes.
             //
-            // ⛔⛔ THIS FILE DID NOT COMPILE FOR FOUR COMMITS BECAUSE THE FIELD WAS ADDED WITHOUT IT.
-            // `--features metal` was broken on this branch from cc9d77c1 while every check I ran was
-            // either `--features superdsc` or a host test in another crate. A backend that is not built
-            // is not a backend that is fine: build EVERY feature a shared struct is used by.
-            kv_extent: std::collections::HashMap::new(),
-            // Token-addressed KV: the write slot IS the token count, so a new request's own allocation
-            // already covers the page it writes. Nothing to report.
-            kv_pool_reach: None,
-            kv_backed: None,
             // The step's fills, which `finish_fills` reports.
-            failed_fills: Vec::new(),
-            d2h_resolver: None,
+            self.finish_fills(fills, out);
+            Ok(())
         };
-        Ok(self.finish_fills(fills, output))
+        let stepped = step(&mut scratch);
+        self.step_scratch = Some(scratch);
+        stepped
     }
 
     fn compile_or_warm_up_model(&mut self) -> ExecutorResult<()> {
@@ -9440,8 +9821,9 @@ impl Worker for MetalWorker {
         self.is_shutdown = true;
         // A step committed without waiting for it finishes before what it reads
         // is released.
-        for step in self.in_flight.drain(..) {
-            if let Err(e) = step.done.wait() {
+        let steps = self.in_flight.drain(..);
+        for step in steps {
+            if let Err(e) = step.step().done.wait() {
                 tracing::warn!("deferred forward failed at shutdown: {e}");
             }
         }
@@ -9483,6 +9865,7 @@ impl Worker for MetalWorker {
             self.grammar_states.clear();
             self.grammar_factory = None;
         }
+        self.draft = None;
         self.gpu_device = None;
         self.metal_device = None;
     }
@@ -9514,7 +9897,7 @@ impl Worker for MetalWorker {
     }
 
     fn pipelines_speculative_steps(&self) -> bool {
-        self.mtp_drafter.is_some() && self.select_rows_kernel.is_some()
+        self.mtp_drafter.is_some() && self.drafts
     }
 
     /// An int8 KV cache holds every layer in stores of its own, each mapped through the blocks its
@@ -9525,8 +9908,7 @@ impl Worker for MetalWorker {
     fn hybrid_kv_stores(&self) -> scratchy_core_common::HybridKvStores {
         let coded = |m: &dyn scratchy_target_metal::MetalWeights| m.kv_codec().is_int8();
         let target_coded = self.model.as_deref().is_some_and(coded);
-        let head_coded =
-            !self.head_reads_target_kv() || self.draft_model.as_deref().is_some_and(coded);
+        let head_coded = !self.head_reads_target_kv() || self.draft_model().is_some_and(coded);
         if self.kv_is_hybrid && target_coded && head_coded {
             scratchy_core_common::HybridKvStores::GlobalApart
         } else {
@@ -9540,14 +9922,8 @@ impl Worker for MetalWorker {
     /// block a step names, so the scheduler must hand out blocks already mapped before never-used
     /// ones, or distinct prompts one at a time map the pool far past what they hold.
     fn kv_backing(&self) -> scratchy_core_common::KvBacking {
-        // The recurrent-state fact, not the snapshot count: a recurrent model's KV is
-        // allocated whole at startup even when prefix caching is off (pool empty) — mapping
-        // while serving is what this backend never does for them.
-        if self.recurrent_slot_bytes(None).is_some() {
-            scratchy_core_common::KvBacking::Allocated
-        } else {
-            scratchy_core_common::KvBacking::OnFirstUse
-        }
+        // Read off the model when it loaded (`load_model`).
+        self.kv_backing
     }
 
     /// The blocks the shared pool's stores have mapped, and int8's (every store registered for
@@ -9640,7 +10016,7 @@ mod tests {
     /// slot counts as the same slot.
     #[test]
     fn a_slot_written_twice_in_a_step_keeps_its_first_writer() {
-        let mut step = StepSlotMapping::with_capacity(9);
+        let mut step = StepSlotMapping::with_room(super::Bound::new(9));
         for (slot, unrotated) in [(64, false), (65, false)] {
             step.write(slot, unrotated);
         }
@@ -9654,8 +10030,21 @@ mod tests {
         }
         let (skip, span) = (u32::MAX, scratchy_target_metal::UNROTATED_BLOCK_BIT);
         assert_eq!(
-            step.into_slots(),
+            step.slots(),
             [64, 65, skip, skip, skip, 66 | span, skip, skip, 67]
         );
+        // Begun again, the step's first write of a slot is its writer.
+        step.begin();
+        step.write(64, false);
+        assert_eq!(step.slots(), [64]);
+    }
+
+    /// A step writing more tokens than its room is a slice-index panic, never a reallocation.
+    #[test]
+    #[should_panic]
+    fn a_write_past_the_room_panics() {
+        let mut step = StepSlotMapping::with_room(super::Bound::new(1));
+        step.write(1, false);
+        step.skip();
     }
 }

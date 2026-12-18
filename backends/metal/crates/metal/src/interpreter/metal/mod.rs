@@ -44,13 +44,21 @@ pub use crate::BLOCKS_PER_CHUNK;
 pub use bucket::{BakedBucket, BakedBuckets, Buckets, Door, Fits, Picked, bucket, bucket_row};
 pub use forward::{
     Deferral, DeviceInput, DeviceInputInto, DraftInputs, ForwardError, ForwardInputs, ForwardReads,
-    GpuSpan, InFlight, build_mrope_cos_sin_override, last_gpu_span,
+    ForwardRows, GpuSpan, InFlight, KvSlots, MmDstRows, MropeTable, Positions, RopeRows,
+    StepInputs, StepTokens, TokenInputs, TokenStride, last_gpu_span,
 };
 pub use pool::{
-    FoldBand, MetalBucketSpec, MetalRungs, MetalWorkerPool, Onto, PROMPT_SCORING_ROWS, PickedRung,
-    PoolBuildError, PooledWorker, RuntimeFactory, WorkerGuard, device_class, host_guest, pick_rung,
+    FoldBand, ForwardsOnto, MetalBucketSpec, MetalRungs, MetalWorkerPool, Onto,
+    PROMPT_SCORING_ROWS, PickedRung, PoolBuildError, PooledWorker, RowsOut, RuntimeFactory, SetIx,
+    TargetRows, WorkerGuard, device_class, host_guest, onto_staging_bytes, pick_rung,
+    ring_staging_bytes, target_rows,
 };
-pub use runtime::{DraftRuntimeBuffers, RuntimeBindings};
+pub use runtime::{
+    BlockTable, DraftBindings, DraftInputBuffers, DraftRuntimeBuffers, DrafterInputs, HeldBytes,
+    Input, InputSet, InputSetLayout, InputSets, InputTables, KvGroups, LiveBlocks, NoSlot,
+    OntoPlays, OntoSets, Padding, PerSet, RingSets, RuntimeBindings, SetRole, StagingBound, Zero,
+};
+pub(crate) use runtime::{Covered, Put};
 pub use worker::{
     Activation, ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, BindSources, BoundBuffer,
     BucketBaking, BucketStep, ByRank, GuestArena, HostArena, HostPart, Hosting, MetalWorker, Rank,

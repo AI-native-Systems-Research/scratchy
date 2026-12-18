@@ -30,7 +30,7 @@ pub mod telemetry;
 // These allow downstream crates to write `use scratchy_core_common::SamplingParams;`
 // instead of `use scratchy_core_common::sampling::SamplingParams;`.
 
-pub use bounded::{Bound, Bounded};
+pub use bounded::{Bound, Bounded, RaggedRows, StepRun};
 pub use engine_io::{
     EmbeddingData, EngineCoreEvent, EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs,
     EngineCoreRequest, FinishReason, SchedulerStats, SpecDecodingStats, StopReason,

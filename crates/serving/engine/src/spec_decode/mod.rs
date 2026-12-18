@@ -29,14 +29,14 @@ pub use backend::{
     SampledRows, SpecDecodeBackend,
 };
 pub use block::{Block, BlockDrafter, BlockLane, BlockPasses, Commit};
-pub use draft_context::{DraftContextError, DraftContextPlan};
+pub use draft_context::{DraftContextError, DraftContextPlan, DraftWindow};
 pub use mtp::{
-    BLOCK_LANES, Chain, DraftBudget, DraftVocab, Drafting, HeadPasses, MtpDrafter, MtpProposer,
-    MtpProposerConfig, PassOne, StepRows,
+    BLOCK_LANES, Chain, DraftBudget, DraftVocab, Drafting, HeadPasses, History, MtpDrafter,
+    MtpProposer, MtpProposerConfig, PassOne, StepRows,
 };
 pub use ngram::{NgramProposer, NgramProposerConfig};
 pub use proposer::{DraftModelProposer, DraftSeedInputs, Proposer, ProposerStepCtx};
-pub use verify::{RejectionResult, greedy_rejection_sample};
+pub use verify::{RejectionResult, greedy_accepted, greedy_rejection_sample};
 
 /// Configuration for the draft-model proposer.
 ///

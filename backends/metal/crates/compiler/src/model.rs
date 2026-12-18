@@ -101,6 +101,80 @@ impl ArenaTypes {
     }
 }
 
+/// A model's row inputs, one `T` each: their bytes a row (`RowInputs<u64>`, zero for an input the
+/// model reads none of), or what its forward writes into each (`RowInputs<TokenStream>`, an
+/// `Option` of the input).
+///
+/// The bytes — non-zero exactly for each input a tape of the model binds — are the one fact both
+/// renderings read: what `METAL_INPUT_SET` sizes ([`Self::layout_args`]) and which inputs the
+/// forward writes ([`Self::forward_fields`]). A forward writes an input exactly when its set holds
+/// room for it — a vision tower, with no multimodal splice, writes no splice rows — and a new
+/// input names its bytes and its write in the one struct both read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowInputs<T> {
+    /// A vision tower's 2D-RoPE angles: f32 `[vision_head_dim/2]`.
+    vision_rope_freqs: T,
+    /// A vision tower's patch rows: model-dtype `[vision_in_features]`.
+    pixels: T,
+    /// A vision tower's learned positional embedding: model-dtype `[vision_embed_dim]`.
+    pos_embeds: T,
+    /// An MTP head's target hidden rows: model-dtype `[target hidden]`.
+    target_hidden: T,
+    /// A body with the multimodal splice: its embeddings, bf16 `[hidden]`.
+    mm_embeds: T,
+    /// A body with the multimodal splice: its destination rows, one u32.
+    mm_dst_rows: T,
+    /// An MRoPE decoder's cos/sin rows: model-dtype `[rot_dim]`.
+    mrope_cos_sin: T,
+}
+
+impl<T> RowInputs<T> {
+    /// Each input, by its `ForwardInputs` field, in `InputSetLayout::of`'s order.
+    fn named(self) -> [(&'static str, T); 7] {
+        let Self {
+            vision_rope_freqs,
+            pixels,
+            pos_embeds,
+            target_hidden,
+            mm_embeds,
+            mm_dst_rows,
+            mrope_cos_sin,
+        } = self;
+        [
+            ("vision_rope_freqs", vision_rope_freqs),
+            ("pixels", pixels),
+            ("pos_embeds", pos_embeds),
+            ("target_hidden", target_hidden),
+            ("mm_embeds", mm_embeds),
+            ("mm_dst_rows", mm_dst_rows),
+            ("mrope_cos_sin", mrope_cos_sin),
+        ]
+    }
+}
+
+impl RowInputs<u64> {
+    /// The bytes a row of each, as `InputSetLayout::of`'s row consts.
+    fn layout_args(self) -> TokenStream {
+        let bytes =
+            (self.named().into_iter()).map(|(_, b)| proc_macro2::Literal::u64_unsuffixed(b));
+        quote!(#(#bytes,)*)
+    }
+
+    /// The `ForwardInputs` fields of the inputs: `writes`' of each the set holds room for, `None`
+    /// of each it holds none of.
+    fn forward_fields(self, writes: RowInputs<TokenStream>) -> TokenStream {
+        let fields =
+            (self.named().into_iter().zip(writes.named())).map(|((name, bytes), (_, write))| {
+                let name = format_ident!("{name}");
+                match bytes {
+                    0 => quote!(#name: ::core::option::Option::None,),
+                    _ => quote!(#name: #write,),
+                }
+            });
+        quote!(#(#fields)*)
+    }
+}
+
 /// Whether an extent of `shape` computes over a bucket's rows: names `num_tokens` or `sk_bucket`
 /// anywhere but as its rows themselves (`Act<M, D>`), so it is an extent only where its dims' laws
 /// hold at the bucket's rows.
@@ -196,7 +270,8 @@ fn metal_off_tape_tokens(
     vocab_suffix: Option<scratchy_target_metal::off_tape::VocabSuffix>,
 ) -> TokenStream {
     use scratchy_target_metal::off_tape::{
-        ByCodes, Dflash2Role, OffTape, SuffixKernels, TargetSampling, VocabSuffix,
+        ByCodes, Dflash2Role, EachKey, Key, OffTape, SamplerStages, SuffixKernels, Symbol as _,
+        TabledKernel, TargetSampling, Uniform, VocabSuffix,
     };
     use scratchy_target_metal::tape::ids::{BlockSize, HiddenSize, LogitsWidth, NumDrafts, RotDim};
     use scratchy_target_metal::tape::kernel_constants::{DraftAcceptConstants, MtpChainConstants};
@@ -239,7 +314,24 @@ fn metal_off_tape_tokens(
             (None, None) => Dflash2Role::None,
         },
     );
-    let ids = keys.map(|key| crate::static_tape::kernel_ref(&key));
+    // Each kernel made from its key's symbol, of the kind its key is: `Baked::new` takes a symbol
+    // of the kind its field is of, so one of another kind fails the build. The bake's static gives
+    // what no type states: the metallib and namespace it compiled the kernel in.
+    struct Baked;
+    impl EachKey for Baked {
+        type Out = TokenStream;
+        fn key<M: TabledKernel>(&mut self, key: Key<M>) -> TokenStream {
+            let kernel = crate::static_tape::kernel_ref(&key.pipeline_key());
+            let symbol: TokenStream =
+                (key.symbol.path().parse()).expect("a kernel's symbol spells a Rust expression");
+            quote!(::scratchy_target_metal::off_tape::Baked::new(
+                #symbol,
+                #kernel.metallib,
+                #kernel.namespace,
+            ))
+        }
+    }
+    let ids = keys.map(&mut Baked);
     let OffTape {
         vocab,
         argmax,
@@ -247,9 +339,11 @@ fn metal_off_tape_tokens(
         logprobs,
         grammar_mask,
         sampler,
+        sampler_telemetry,
         chain_advance,
         mtp_chain,
         select_rows,
+        drafts,
         vocab_suffix,
         dflash2_accept,
         dflash2_sampling,
@@ -313,17 +407,31 @@ fn metal_off_tape_tokens(
         },
     );
     let vocab = vocab.get();
-    let sampler = sampler.iter().map(|row| {
-        let row = row.iter();
-        quote!([#(#row),*])
-    });
+    fn stages<Finalize: TabledKernel>(
+        s: SamplerStages<Uniform<TokenStream>, Finalize>,
+    ) -> TokenStream {
+        let SamplerStages {
+            softmax_reduce,
+            softmax_materialize,
+            descent: [round1, round2],
+            count_compact,
+            finalize,
+        } = s;
+        quote!(::scratchy_target_metal::off_tape::SamplerStages {
+            softmax_reduce: #softmax_reduce,
+            softmax_materialize: #softmax_materialize,
+            descent: [#round1, #round2],
+            count_compact: #count_compact,
+            finalize: #finalize,
+        })
+    }
+    let (sampler, sampler_telemetry) = (stages(sampler), stages(sampler_telemetry));
     let option = |k: Option<TokenStream>| match k {
         Some(k) => quote!(::core::option::Option::Some(#k)),
         None => quote!(::core::option::Option::None),
     };
-    let (mtp_chain, select_rows, vocab_suffix, dflash2_accept, dflash2_sampling) = (
+    let (mtp_chain, vocab_suffix, dflash2_accept, dflash2_sampling) = (
         option(mtp_chain),
-        option(select_rows),
         option(vocab_suffix),
         option(dflash2_accept),
         option(dflash2_sampling),
@@ -338,10 +446,12 @@ fn metal_off_tape_tokens(
                 argmax_dual_write: #argmax_dual_write,
                 logprobs: #logprobs,
                 grammar_mask: #grammar_mask,
-                sampler: [#(#sampler),*],
+                sampler: #sampler,
+                sampler_telemetry: #sampler_telemetry,
                 chain_advance: #chain_advance,
                 mtp_chain: #mtp_chain,
                 select_rows: #select_rows,
+                drafts: #drafts,
                 vocab_suffix: #vocab_suffix,
                 dflash2_accept: #dflash2_accept,
                 dflash2_sampling: #dflash2_sampling,
@@ -1284,6 +1394,26 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     // its colours'.
     let metal_ranked_slots = proc_macro2::Literal::usize_unsuffixed(metal_arena_slots as usize);
     let metal_arena_types = metal_arena_types.tokens();
+    // An MTP head's body reads its target's final hidden rows (`RowsExtern::TargetHidden`).
+    let reads_target_hidden = fuf_reads_target_hidden(fuf);
+    // How the model's forwards reach the device ([`SetRole`]), its role's one statement: a head's
+    // only onto its target's command buffer, every other model's through its own.
+    let set_role = match reads_target_hidden {
+        true => quote! { ::scratchy_target_metal::interpreter::metal::OntoSets },
+        false => quote! { ::scratchy_target_metal::interpreter::metal::RingSets },
+    };
+    // A row of the rows a target captures for its DFlash2 drafter (model dtype, `slots · hidden`;
+    // 0 on a model no drafter reads).
+    let captured_row_bytes = {
+        let hidden_size = model.bounds.get("hidden_size").copied().unwrap_or(0);
+        let slots = (model
+            .layer_sets
+            .get(scratchy_forward_compiler_frontend::draft_capture::DRAFT_CAPTURE_LAYERS))
+        .map_or(0, |s| s.members().len() as u64);
+        slots * hidden_size * 2
+    };
+    let captured_row_bytes_lit =
+        proc_macro2::Literal::usize_unsuffixed(captured_row_bytes as usize);
     metal_arena_bytes_statics.push(quote! {
         /// The model's arena: the colours and arenas its buckets' colourings make, and its slots
         /// ranked by their bytes.
@@ -1310,6 +1440,11 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         #[cfg(scratchy_target = "metal")]
         impl ::scratchy_target_metal::interpreter::metal::BakedBuckets for Weights {
             type Bucket = __buckets::Bucket;
+            // How its forwards reach the device: a head's — a forward reading its target's hidden
+            // states — only onto its target's command buffer; every other model's through command
+            // buffers of its own.
+            type Sets = #set_role;
+            const CAPTURED_ROW_BYTES: usize = #captured_row_bytes_lit;
         }
     });
 
@@ -1324,103 +1459,75 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         proc_macro2::Literal::u32_unsuffixed(max_m as u32)
     };
 
-    // Vision runtime-extern buffer sizes (bytes), baked from the largest
-    // bucket + vision geometry. Zero (→ alloc's 16-byte floor) on
-    // non-vision arches (the `vision_*` bounds are absent in text
-    // configs). `freqs` is f32 `[total_L, vision_head_dim/2]`; `pixels`
-    // is the model dtype (bf16) `[num_tokens, vision_in_features]`.
-    // An MTP head's body reads its target's final hidden rows (`RowsExtern::TargetHidden`).
-    let reads_target_hidden = fuf_reads_target_hidden(fuf);
-    // The width of those rows (the `TargetHidden` extern's): its target's hidden size — which a
-    // drafter of its own width (Gemma 4's assistant) reads and exports at, its passes chained at.
+    // The model's row inputs' bytes a row ([`RowInputs`]): what its step input sets size and its
+    // forward writes, each zero (→ alloc's 16-byte floor, and no write) on a model that reads
+    // none of it.
+    // The width of the `TargetHidden` extern's rows: its target's hidden size — which a drafter
+    // of its own width (Gemma 4's assistant) reads and exports at, its passes chained at.
     let target_hidden_width: u64 = model
         .bounds
         .get("backbone_hidden_size")
         .or_else(|| model.bounds.get("hidden_size"))
         .copied()
         .unwrap_or(0);
-    let (
-        vision_freqs_bytes_lit,
-        vision_pixels_bytes_lit,
-        vision_posemb_bytes_lit,
-        target_hidden_bytes_lit,
-        mm_embeds_bytes_lit,
-        mm_dst_rows_bytes_lit,
-        mrope_cos_sin_bytes_lit,
-    ) = {
-        let max_m = num_tokens_points.iter().copied().max().unwrap_or(0);
+    // An MRoPE text decoder's (config carries `rope_scaling.mrope_section`) rotary width:
+    // `partial_rotary_factor * head_dim` (Qwen3.5: 0.25*256 = 64), mirroring the rope-cache
+    // builder / `ROT_DIM` fn-const. What its cos/sin rows are sized at and its recipe fills.
+    let mrope_rot_dim: Option<u32> = model.mrope_section.map(|_| {
+        let head_dim = u64::from(model.text.head_dim.get());
+        model
+            .scalars
+            .get("partial_rotary_factor")
+            .copied()
+            .filter(|&f| (f - 1.0).abs() > 1e-9)
+            .map(|f| (f * head_dim as f64).round() as u32)
+            .unwrap_or(head_dim as u32)
+    });
+    let row_inputs: RowInputs<u64> = {
+        use scratchy_target_metal::tape::lowered::RuntimeBindingKind as K;
         let vis_head_dim = model.bounds.get("vision_head_dim").copied().unwrap_or(0);
         let vis_in_features = model.bounds.get("vision_in_features").copied().unwrap_or(0);
         let vis_embed_dim = model.bounds.get("vision_embed_dim").copied().unwrap_or(0);
         let hidden_size = model.bounds.get("hidden_size").copied().unwrap_or(0);
-        let freqs_bytes = max_m * (vis_head_dim / 2) * 4;
-        let pixels_bytes = max_m * vis_in_features * 2;
-        // pos_embeds: model-dtype (bf16) `[num_tokens, vision_embed_dim]`,
-        // host-interpolated and added to the patch-embed output.
-        let posemb_bytes = max_m * vis_embed_dim * 2;
-        // target_hidden (MTP heads): model-dtype `[num_tokens, target_hidden_width]`, the
-        // target's final hidden rows. Zero unless the body reads the extern.
-        let target_hidden_bytes = match reads_target_hidden {
-            true => max_m * target_hidden_width * 2,
+        // An input's bytes a row: its `width` where a tape of the model binds it (a kernel of its
+        // forward reads it), none where none does — a vision tower reads no splice rows, a
+        // decoder no patches. A tape reading an input the model has no width for is a defect of
+        // the bake.
+        let row = |kind: K, width: u64| match metal_tape_cmds.reads(kind) {
+            true if width > 0 => width,
+            true => panic!(
+                "[metal row inputs] {}: its tapes read {kind:?}, which it has no width for",
+                model.source_stem
+            ),
             false => 0,
         };
-        // mm splice (text decoder): mm_embeds = bf16 `[max_m, hidden]`;
-        // mm_dst_rows = u32 `[max_m]`. Zero on non-MM arches.
-        let mm_embeds_bytes = max_m * hidden_size * 2;
-        let mm_dst_rows_bytes = max_m * 4;
-        // MRoPE cos/sin override (MRoPE text decoders only): model-dtype
-        // (f16/bf16 → 2 bytes) `[max_m, rot_dim]`. 0 on 1D-rope arches
-        // (the `resolve_bindings` swap never fires, so the buffer is
-        // never bound — `alloc`'s 16-byte floor covers the placeholder).
-        // `rot_dim = partial_rotary_factor * head_dim` (Qwen3.5: 0.25*256
-        // = 64), mirroring the rope-cache builder / `ROT_DIM` fn-const.
-        let mrope_cos_sin_bytes = if model.mrope_section.is_some() {
-            let head_dim = u64::from(model.text.head_dim.get());
-            let rot_dim = model
-                .scalars
-                .get("partial_rotary_factor")
-                .copied()
-                .filter(|&f| (f - 1.0).abs() > 1e-9)
-                .map(|f| (f * head_dim as f64).round() as u64)
-                .unwrap_or(head_dim);
-            max_m * rot_dim * 2
-        } else {
-            0
-        };
-        (
-            proc_macro2::Literal::u64_unsuffixed(freqs_bytes),
-            proc_macro2::Literal::u64_unsuffixed(pixels_bytes),
-            proc_macro2::Literal::u64_unsuffixed(posemb_bytes),
-            proc_macro2::Literal::u64_unsuffixed(target_hidden_bytes),
-            proc_macro2::Literal::u64_unsuffixed(mm_embeds_bytes),
-            proc_macro2::Literal::u64_unsuffixed(mm_dst_rows_bytes),
-            proc_macro2::Literal::u64_unsuffixed(mrope_cos_sin_bytes),
-        )
+        RowInputs {
+            vision_rope_freqs: row(K::VisionRopeFreqs, (vis_head_dim / 2) * 4),
+            pixels: row(K::Pixels, vis_in_features * 2),
+            pos_embeds: row(K::VisionPosEmbeds, vis_embed_dim * 2),
+            target_hidden: row(K::TargetHidden, target_hidden_width * 2),
+            // The multimodal splice's (`OpKind::MmEmbedSplice`, a decoder's after its embedding).
+            mm_embeds: row(K::MmEmbeds, hidden_size * 2),
+            mm_dst_rows: row(K::MmDstRows, 4),
+            // Model dtype (f16/bf16 → 2 bytes).
+            mrope_cos_sin: row(
+                K::MropeCosSin,
+                mrope_rot_dim.map_or(0, |rot_dim| u64::from(rot_dim) * 2),
+            ),
+        }
     };
+    let row_inputs_layout = row_inputs.layout_args();
     // The rows a target captures for its DFlash2 drafter (model dtype, `[max_m, slots · hidden]`;
     // 0 on a model no drafter reads), and a drafter's block (its drafts and their anchor).
-    let (draft_capture_bytes_lit, draft_rows_lit, captured_rows) = {
+    let (draft_capture_bytes_lit, draft_rows_lit) = {
         let max_m = num_tokens_points.iter().copied().max().unwrap_or(0);
-        let hidden_size = model.bounds.get("hidden_size").copied().unwrap_or(0);
-        let slots = (model
-            .layer_sets
-            .get(scratchy_forward_compiler_frontend::draft_capture::DRAFT_CAPTURE_LAYERS))
-        .map_or(0, |s| s.members().len() as u64);
         let rows = *model.bounds.get("spec_drafts").unwrap_or(&0) + 1;
-        let bytes = max_m * slots * hidden_size * 2;
-        // What a step's followup gets of them, from the worker's runtime bindings: they, or none
-        // on a model no drafter reads.
-        let captured_rows = match bytes > 0 {
-            true => (quote! { runtime }, quote! { Some(&*runtime.draft_capture) }),
-            false => (quote! { _ }, quote! { None }),
-        };
+        let bytes = max_m * captured_row_bytes;
         (
             proc_macro2::Literal::u64_unsuffixed(bytes),
             proc_macro2::Literal::u64_unsuffixed(rows),
-            captured_rows,
         )
     };
-    let (captured_runtime, captured_rows) = captured_rows;
 
     // Width of ONE row of the terminal arena slot, baked at
     // macro-expansion time: the metal forward shapes its returned
@@ -1443,7 +1550,27 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     // rows its step samples, at the front; an encoder's hidden state at every row.
     let terminal_rows = match layout {
         BackboneLayout::Decoder => quote! { inputs.sampled_rows.len() },
-        BackboneLayout::Encoder => quote! { n },
+        BackboneLayout::Encoder => quote! { inputs.num_tokens().get() as usize },
+    };
+    // The terminal slot a forward leaves, of `buffer` in `dtype`: a decoder's logits of its `rows`
+    // sampled rows, an encoder's hidden state at each of its `rows` tokens.
+    let terminal_slot = match layout {
+        BackboneLayout::Decoder => quote! {
+            ::scratchy_target_metal::model::TerminalSlot::logits(
+                buffer,
+                ::scratchy_target_metal::model::SampledRowCount(rows as u32),
+                ::scratchy_target_metal::tape::ids::LogitsWidth(METAL_VOCAB_SIZE as u32),
+                dtype,
+            )
+        },
+        BackboneLayout::Encoder => quote! {
+            ::scratchy_target_metal::model::TerminalSlot::hidden(
+                buffer,
+                ::scratchy_target_metal::tape::ids::NumTokens(rows as u32),
+                ::scratchy_target_metal::tape::ids::HiddenSize(METAL_VOCAB_SIZE as u32),
+                dtype,
+            )
+        },
     };
 
     // Per-forward MRoPE cos/sin override builder, spliced into the metal
@@ -1457,80 +1584,133 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     // baked `WeightBundleKind::CosSin` pointer to `runtime.mrope_cos_sin`
     // under the same `W::MROPE_SECTION` gate. Every 1D-rope arch keeps
     // `positions` untouched and passes `mrope_cos_sin: None`. The `[3, n]`
-    // vs broadcast `[n]` positions are disambiguated at runtime by
-    // `ctx.positions` numel (the worker uploads `[3, n]` only when image
-    // tokens are present).
+    // vs broadcast `[n]` positions are the two variants of the step's
+    // `Positions` (the worker hands `Mrope` only when image tokens are present).
     // MRoPE (Qwen3.5-VL): the per-token rotary cos/sin rows a forward reads in place of the
     // position-indexed cache, built on the host from its positions (`metal_rope_rows`); `None` on
-    // 1D-rope arches, whose rope reads the positions.
-    let metal_rope_rows_fn: proc_macro2::TokenStream = match model.mrope_section {
-        Some([t, h, w]) => {
-            let head_dim = u64::from(model.text.head_dim.get());
-            let rot_dim_val = model
-                .scalars
-                .get("partial_rotary_factor")
-                .copied()
-                .filter(|&f| (f - 1.0).abs() > 1e-9)
-                .map(|f| (f * head_dim as f64).round() as u32)
-                .unwrap_or(head_dim as u32);
+    // 1D-rope arches, whose rope reads the positions. Keyed on the input set's room for them
+    // (`row_inputs.mrope_cos_sin`), as the forward's write of them is.
+    let (metal_rope_recipe_fn, mrope_runtime_block) = match (model.mrope_section.zip(mrope_rot_dim))
+        .filter(|_| row_inputs.mrope_cos_sin > 0)
+    {
+        Some(([t, h, w], rot_dim_val)) => {
             let rope_theta_val: f64 = model.text.rope_theta.get();
-            let rope_theta_lit = proc_macro2::Literal::f64_unsuffixed(rope_theta_val);
+            // inv_freq[i] = 1 / θ^(2i/rot_dim) — the RotaryCache builder's, each an exact literal
+            // of its bits.
+            let inv_freq = (0..rot_dim_val / 2).map(|i| {
+                let f = 1.0 / rope_theta_val.powf(2.0 * f64::from(i) / f64::from(rot_dim_val));
+                let bits = proc_macro2::Literal::u64_suffixed(f.to_bits());
+                quote! { f64::from_bits(#bits) }
+            });
             let t_lit = proc_macro2::Literal::u32_unsuffixed(t);
             let h_lit = proc_macro2::Literal::u32_unsuffixed(h);
             let w_lit = proc_macro2::Literal::u32_unsuffixed(w);
-            let rot_dim_lit2 = proc_macro2::Literal::u32_unsuffixed(rot_dim_val);
-            quote! {
-                /// The rotary cos/sin rows a forward of `n` tokens at `positions` (`[n]`, or MRoPE's
-                /// `[3, n]`) reads in place of the position-indexed cache — its positions then each
-                /// row's own index.
+            let rot_dim_lit = proc_macro2::Literal::u32_unsuffixed(rot_dim_val);
+            let rope_rows_fn = quote! {
+                /// The model's MRoPE rotary table: what a forward's per-token cos/sin rows are
+                /// filled from.
                 #[cfg(scratchy_target = "metal")]
-                pub fn metal_rope_rows(
-                    positions: &[u32],
-                    n: usize,
-                ) -> ::core::option::Option<::std::vec::Vec<u8>> {
-                    ::core::option::Option::Some(
-                        ::scratchy_target_metal::interpreter::metal::build_mrope_cos_sin_override(
-                            positions,
-                            n,
-                            #rot_dim_lit2 as usize,
-                            #rope_theta_lit,
-                            [#t_lit, #h_lit, #w_lit],
-                            <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS.act_dtype(),
-                        ),
-                    )
+                static METAL_MROPE_TABLE: ::scratchy_target_metal::interpreter::metal::MropeTable =
+                    ::scratchy_target_metal::interpreter::metal::MropeTable {
+                        rot_dim: ::scratchy_target_metal::tape::ids::RotDim(#rot_dim_lit),
+                        section: [#t_lit, #h_lit, #w_lit],
+                        inv_freq: &[#(#inv_freq),*],
+                        dtype: <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS.act_dtype(),
+                    };
+
+                /// Each row's own index, as many as the largest bucket's rows: the positions an
+                /// MRoPE forward's rope reads its per-token rows at.
+                #[cfg(scratchy_target = "metal")]
+                static METAL_IDENTITY_POSITIONS: [u32; #max_bucket_m_lit] = {
+                    let mut positions = [0u32; #max_bucket_m_lit];
+                    let mut i = 0;
+                    while i < positions.len() {
+                        positions[i] = i as u32;
+                        i += 1;
+                    }
+                    positions
+                };
+
+                /// The rotary cos/sin rows a forward at `positions` (one a token, or MRoPE's
+                /// `[3, n]`) reads in place of the position-indexed cache — its positions then each
+                /// row's own index — as their recipe.
+                #[cfg(scratchy_target = "metal")]
+                pub fn metal_rope_recipe(
+                    positions: ::scratchy_target_metal::interpreter::metal::Positions<'_>,
+                ) -> ::core::option::Option<::scratchy_target_metal::interpreter::metal::RopeRows<'_>> {
+                    ::core::option::Option::Some(::scratchy_target_metal::interpreter::metal::RopeRows {
+                        positions,
+                        table: &METAL_MROPE_TABLE,
+                    })
                 }
-            }
-        }
-        None => quote! {
-            /// None: this model's rope reads the positions.
-            #[cfg(scratchy_target = "metal")]
-            pub fn metal_rope_rows(
-                _positions: &[u32],
-                _n: usize,
-            ) -> ::core::option::Option<::std::vec::Vec<u8>> {
-                ::core::option::Option::None
-            }
-        },
-    };
-    let mrope_runtime_block = quote! {
-        let mut __mrope_ident_vec: ::std::vec::Vec<u32> = ::std::vec::Vec::new();
-        let __rope_rows = if !ctx.positions.as_raw().raw_ptr().is_null() {
-            let __pos_all = ::std::slice::from_raw_parts(
-                ctx.positions.as_raw().raw_ptr() as *const u32,
-                ctx.positions.as_raw().numel(),
-            );
-            metal_rope_rows(__pos_all, n)
-        } else {
-            ::core::option::Option::None
-        };
-        let (positions, mrope_cos_sin): (&[u32], ::core::option::Option<&[u8]>) =
-            match &__rope_rows {
-                ::core::option::Option::Some(rows) => {
-                    __mrope_ident_vec.extend(0..n as u32);
-                    (__mrope_ident_vec.as_slice(), ::core::option::Option::Some(rows.as_slice()))
-                }
-                ::core::option::Option::None => (positions, ::core::option::Option::None),
             };
+            let runtime_block = quote! {
+                let rope_rows = rows.tokens().and_then(|__t| metal_rope_recipe(__t.positions()));
+                let rows = match (rope_rows, rows) {
+                    (
+                        ::core::option::Option::Some(_),
+                        ::scratchy_target_metal::interpreter::metal::ForwardRows::Tokens(__t),
+                    ) => ::scratchy_target_metal::interpreter::metal::ForwardRows::Tokens(__t.at_positions(
+                        ::scratchy_target_metal::interpreter::metal::Positions::Flat(
+                            &METAL_IDENTITY_POSITIONS[..__t.num_tokens().get() as usize],
+                        ),
+                    )),
+                    (_, __rows) => __rows,
+                };
+            };
+            (rope_rows_fn, runtime_block)
+        }
+        None => (
+            quote! {
+                /// None: this model's rope reads the positions.
+                #[cfg(scratchy_target = "metal")]
+                pub fn metal_rope_recipe(
+                    _positions: ::scratchy_target_metal::interpreter::metal::Positions<'_>,
+                ) -> ::core::option::Option<::scratchy_target_metal::interpreter::metal::RopeRows<'_>> {
+                    ::core::option::Option::None
+                }
+            },
+            // Its forward writes no cos/sin rows (`row_inputs.mrope_cos_sin` is zero).
+            TokenStream::new(),
+        ),
+    };
+    // What the forward writes into each row input its set holds room for (`row_inputs`).
+    let row_input_fields = {
+        // A `ctx` view's bytes, as the worker copies them verbatim: a vision tower's f32 angles
+        // and model-dtype patches and positional embeddings, an MTP head's target hidden rows,
+        // the splice's vision embeddings — each `None` on a step that carries none.
+        let view = |field: &str| {
+            let field = format_ident!("{field}");
+            quote! {
+                ctx.#field.map(|tv| {
+                    ::std::slice::from_raw_parts(
+                        tv.as_raw().raw_ptr() as *const u8,
+                        tv.as_raw().size_bytes(),
+                    )
+                })
+            }
+        };
+        row_inputs.forward_fields(RowInputs {
+            vision_rope_freqs: view("vision_rope_freqs"),
+            pixels: view("pixels"),
+            pos_embeds: view("pos_embeds"),
+            target_hidden: view("target_hidden"),
+            mm_embeds: view("mm_embeds"),
+            // Every forward of a splicing body writes them (all-`u32::MAX` for a text-only
+            // batch): its splice command reads `MAX` (= skip) for a non-image row, where an
+            // unwritten buffer would scatter garbage into the residual. A recipe the pool writes
+            // in place.
+            mm_dst_rows: quote! {
+                ::core::option::Option::Some(
+                    ::scratchy_target_metal::interpreter::metal::MmDstRows {
+                        rows: rows.num_tokens(),
+                        patches: ctx.embed_patches,
+                    },
+                )
+            },
+            // The MRoPE block's recipe (`mrope_runtime_block`).
+            mrope_cos_sin: quote!(rope_rows),
+        })
     };
 
     // What it lends or borrows: a head (its body reads the target's hidden rows) is lent its
@@ -1602,6 +1782,390 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         let vocab_suffix = metal_vocab_suffix(program, fuf, model, mc);
         metal_arena_bytes_statics.push(metal_off_tape_tokens(logits_width, mc, head, vocab_suffix));
     }
+    // The entry points of the model's role ([`SetRole`]): a model of its own's commits, or a
+    // head's forwards onto its target's command buffer — only the one its pool has.
+    let role_entries = match reads_target_hidden {
+        true => quote! {
+        /// One forward encoded onto `encoder` — another model's command buffer, committed through
+        /// its pool's ring slot `slot`, after that model's forward, whose outputs
+        /// `ctx.device_inputs` read — with its input writes at its head
+        /// (`MetalWorkerPool::forward_onto`). The returned `Onto` holds its worker out of the pool
+        /// until it drops, once that command buffer is done.
+        ///
+        /// # Safety
+        /// Every view `ctx` holds points at live memory of the shapes it names.
+        #[cfg(scratchy_target = "metal")]
+        pub unsafe fn forward_onto<'w>(
+            wm: &'w Weights,
+            ctx: &::scratchy_target_metal::OntoCtx<'_>,
+            device: &mut crate::__gpu::GpuDevice,
+            num_tokens: ::scratchy_target_metal::tape::ids::NumTokens,
+            encoder: &::scratchy_target_metal::model::ProtocolObject<
+                dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
+            >,
+            slot: ::scratchy_target_metal::model::RingSlot,
+        ) -> ::core::result::Result<::scratchy_target_metal::interpreter::metal::Onto<'w>, ::scratchy_target_metal::interpreter::metal::ForwardError> {
+            unsafe {
+                resident_metal_pool(wm, ctx.ctx(), device)
+                    .forward_onto(ctx, num_tokens, encoder, slot)
+            }
+        }
+
+        /// What this model's forwards onto another's command buffer read of it, through its pool
+        /// (`Onto::then`, `Onto::outputs`): the inputs it builds, and its logits' width.
+        #[cfg(scratchy_target = "metal")]
+        impl ::scratchy_target_metal::interpreter::metal::ForwardsOnto for Weights {
+            const VOCAB: u32 = METAL_VOCAB_SIZE as u32;
+
+            unsafe fn with_forward_inputs<R>(
+                stride: ::scratchy_target_metal::interpreter::metal::TokenStride,
+                ctx: &crate::__gpu::ForwardCtx<'_>,
+                num_tokens: ::scratchy_target_metal::tape::ids::NumTokens,
+                run: impl FnOnce(&::scratchy_target_metal::interpreter::metal::ForwardInputs<'_>) -> R,
+            ) -> R {
+                unsafe { with_forward_inputs(stride, ctx, u64::from(num_tokens.get()), run) }
+            }
+        }
+
+
+        /// This model's entry point, as a model whose forwards are only played onto another's
+        /// command buffer reaches it (`MetalWeights::forwards`).
+        #[cfg(scratchy_target = "metal")]
+        impl ::scratchy_target_metal::OntoForwards for Weights {
+            unsafe fn metal_forward_onto<'w>(
+                &'w self,
+                ctx: &::scratchy_target_metal::OntoCtx<'_>,
+                device: crate::__gpu::ForwardDeviceHandle<'_>,
+                num_tokens: ::scratchy_target_metal::tape::ids::NumTokens,
+                encoder: &::scratchy_target_metal::model::ProtocolObject<
+                    dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
+                >,
+                slot: ::scratchy_target_metal::model::RingSlot,
+            ) -> ::core::result::Result<::scratchy_target_metal::interpreter::metal::Onto<'w>, ::scratchy_target_metal::interpreter::metal::ForwardError> {
+                let device: &mut crate::__gpu::GpuDevice = unsafe { device.as_mut() };
+                unsafe { forward_onto(self, ctx, device, num_tokens, encoder, slot) }
+            }
+        }
+        },
+        false => quote! {
+        /// Per-canonical metal forward dispatch. Lazy-inits
+        /// `weights.metal_pool` on the first call (factory closure
+        /// captures the per-layer `metal::Buffer` Arc-handles from
+        /// `ctx.kv_cache` and the `MAX_BLOCKS_PER_SEQ` block-table
+        /// stride from `<Weights as CanonicalParams>`); on every call
+        /// hands the host input slices `ctx` borrows to
+        /// `MetalWorkerPool::forward`, and copies the tape_index's
+        /// terminal arena slot out as a fresh `OwnedTensor` of
+        /// `[num_tokens, vocab_size]` f16 logits.
+        #[cfg(scratchy_target = "metal")]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe fn forward(
+            wm: &Weights,
+            ctx: &crate::__gpu::ForwardCtx,
+            device: &mut crate::__gpu::GpuDevice,
+            num_tokens: u64,
+        ) -> crate::__gpu::OwnedTensor {
+            unsafe { forward_with_metal_followup(wm, ctx, device, num_tokens, None) }
+                .map(::scratchy_target_metal::model::TerminalSlot::into_owned)
+                .unwrap_or_else(|e| ::core::panic!("{e}"))
+        }
+
+        /// Same as [`forward`] but takes an optional encoder-tail hook
+        /// that's invoked on the same MTL4 compute encoder used to
+        /// encode the forward, AFTER the bucket dispatches and BEFORE
+        /// `endEncoding`. Lets the caller (the executor's argmax
+        /// dispatch, today) append its own dispatches onto the same
+        /// CB so forward + tail share one commit and one host wait.
+        #[cfg(scratchy_target = "metal")]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe fn forward_with_metal_followup(
+            wm: &Weights,
+            ctx: &crate::__gpu::ForwardCtx,
+            device: &mut crate::__gpu::GpuDevice,
+            num_tokens: u64,
+            followup: ::core::option::Option<::scratchy_target_metal::model::MetalForwardFollowup<'_>>,
+        ) -> ::core::result::Result<::scratchy_target_metal::model::TerminalSlot, ::scratchy_target_metal::model::GpuExecutionFailed> {
+            let pool = resident_metal_pool(wm, ctx, device);
+            // A guest's slots are its host's, which may be sparse: the host reads none of them.
+            assert!(
+                ctx.hidden_out.is_none()
+                    || pool.role() != ::scratchy_target_metal::interpreter::metal::ArenaRole::Guest,
+                "a forward asked the host for hidden rows of a pool that runs in another's arena \
+                 (an MTP head's)"
+            );
+
+            // ── Run forward, hand back its terminal slot ──────────
+            //
+            // The pool picks the tape_index from `num_tokens`, runs
+            // `executeCommandsInBuffer`, waits for completion, then invokes
+            // the closure with `&MetalWorker` + the bucket. The
+            // bucket's terminal arena slot holds the lm_head output —
+            // the logits of the rows the step samples, at its front;
+            // the caller gets that buffer's handle (a reference-count
+            // clone — no copy) as a `TerminalSlot`, and reads
+            // `[sampled rows, vocab_size]` logits without taking
+            // ownership of the worker's arena.
+            with_forward_inputs(pool.stride(), ctx, num_tokens, |inputs| {
+                let n = inputs.num_tokens().get() as usize;
+                let rows = #terminal_rows;
+                // Adapter: pool's tail receives `(encoder, worker, runtime, bucket, slot)`
+                // and returns `Result<(), ForwardError>`. The public hook, the caller's borrowed
+                // `FnMut` (`MetalForwardFollowup::call`, by value: once), is
+                // `(encoder, FollowupOutputs) -> Result<(), String>`.
+                // Resolve the outputs from the worker's arena, its runtime bindings and the
+                // canonical's compile-time vocab; map error variants.
+                let tail_adapter = followup.map(|f| {
+                    move |enc: &::scratchy_target_metal::model::ProtocolObject<
+                              dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
+                          >,
+                          worker: &::scratchy_target_metal::interpreter::metal::MetalWorker<Weights>,
+                          runtime: &::scratchy_target_metal::interpreter::metal::RuntimeBindings<
+                              ::scratchy_target_metal::interpreter::metal::RingSets,
+                          >,
+                          bucket: &__buckets::Bucket,
+                          slot: ::scratchy_target_metal::model::RingSlot|
+                          -> ::core::result::Result<
+                        (),
+                        ::scratchy_target_metal::interpreter::metal::ForwardError,
+                    > {
+                        let spec = ::scratchy_target_metal::interpreter::metal::Buckets::row(bucket);
+                        // Its final hidden states, and a DFlash2 head's target's captured rows: a
+                        // row each of the bucket's rows.
+                        let target = ::scratchy_target_metal::interpreter::metal::target_rows(
+                            worker, runtime, bucket,
+                        );
+                        let outputs = ::scratchy_target_metal::model::FollowupOutputs {
+                            logits: &worker.arena[spec.terminal_slot as usize],
+                            hidden: target.hidden,
+                            captured: target.captured,
+                            // The arena its guest (an MTP head) is built in: this pool's.
+                            hosted: pool.hosted(),
+                            rows: rows as u32,
+                            vocab: METAL_VOCAB_SIZE as u32,
+                            // The ring slot its command buffer is committed through.
+                            slot,
+                        };
+                        f.call(enc, outputs).map_err(
+                            ::scratchy_target_metal::interpreter::metal::ForwardError::Followup,
+                        )
+                    }
+                });
+                pool.forward_with_tail(
+                    inputs,
+                    |worker, bucket| {
+                        let spec = ::scratchy_target_metal::interpreter::metal::Buckets::row(bucket);
+                        use ::scratchy_target_metal::interpreter::metal::__re::MTLBuffer as _;
+                        // The caller's rows of the final hidden states (an MTP head's next input),
+                        // before the worker goes back to the pool and its arena is reused.
+                        if let Some(h) = ctx.hidden_out {
+                            let row_bytes =
+                                <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS.hidden().get() * 2;
+                            let hidden = worker.arena[spec.backbone_slot as usize].contents();
+                            let mut out = h.out.borrow_mut();
+                            out.clear();
+                            for &row in h.rows {
+                                assert!((row as usize) < n, "hidden row {row} past the forward's {n} rows");
+                                // SAFETY: the backbone slot holds `[n, HIDDEN_SIZE]` 2-byte rows (the
+                                // bucket's arena is sized for at least `n`), and `row < n`.
+                                out.extend_from_slice(unsafe {
+                                    ::std::slice::from_raw_parts(
+                                        (hidden.as_ptr() as *const u8).add(row as usize * row_bytes),
+                                        row_bytes,
+                                    )
+                                });
+                            }
+                        }
+                        // A sparse (private) slot the host cannot read is the GPU's argmax and
+                        // sampler's to bind; a pool whose owner reads it on the host keeps the slot
+                        // shared (`TerminalReads::Host`).
+                        let buffer = worker.arena[spec.terminal_slot as usize].clone();
+                        let dtype = match <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS.act_dtype() {
+                            ::scratchy_target_metal::interpreter::metal::MetalDtype::F16 =>
+                                crate::__gpu::dtype::DType::F16,
+                            ::scratchy_target_metal::interpreter::metal::MetalDtype::Bf16 =>
+                                crate::__gpu::dtype::DType::BF16,
+                        };
+                        #terminal_slot
+                    },
+                    tail_adapter,
+                )
+            })
+            // A command buffer the GPU failed (an out-of-memory, say) fails this step, not the
+            // worker thread: the executor fails its requests and schedules again. Any other error
+            // is an invariant the forward broke (no bucket fits, an input past its buffer,
+            // KV not mapped), which still stops the server.
+            .map_err(|e| match e {
+                ::scratchy_target_metal::interpreter::metal::ForwardError::ExecutionFailed(_) => {
+                    ::scratchy_target_metal::model::GpuExecutionFailed(e.to_string())
+                }
+                // Its `Display` names `MetalWorkerPool::forward` already.
+                other => ::core::panic!("{other}"),
+            })
+        }
+
+        /// Phase 6 chain entry point. Opens ONE MTL4 cmdbuf on the
+        /// pool's MTL4 queue and invokes `body` with a
+        /// [`ChainStepHandle`] adapter + the worker's runtime + the
+        /// chain encoder. Caller drives K bucket forwards + per-iter
+        /// argmax + chain_advance dispatches onto the same encoder;
+        /// pool owns CB lifecycle (one commit, one host wait for
+        /// the entire chain). Falls back to a clear error string when
+        /// the bucket pick fails for the iter shape.
+        ///
+        /// `num_tokens` is the shape of EACH forward iter (constant
+        /// across iters because the K-step decode shape is fixed).
+        ///
+        /// [`ChainStepHandle`]: ::scratchy_target_metal::model::ChainStepHandle
+        #[cfg(scratchy_target = "metal")]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe fn forward_chain_with_encoder(
+            wm: &Weights,
+            ctx: &crate::__gpu::ForwardCtx,
+            device: &mut crate::__gpu::GpuDevice,
+            num_tokens: u64,
+            body: ::scratchy_target_metal::model::MetalChainBody<'_>,
+        ) -> ::core::result::Result<(), ::scratchy_target_metal::interpreter::metal::ForwardError> {
+            let pool = resident_metal_pool(wm, ctx, device);
+            with_forward_inputs(pool.stride(), ctx, num_tokens, |inputs| {
+                // The bucket of iter 0's tokens, at the door. The chain's shape is constant across
+                // iters, so every iter plays it, at its tokens.
+                let bucket = pool.bucket_for(inputs)?;
+                let terminal_slot =
+                    ::scratchy_target_metal::interpreter::metal::Buckets::row(&bucket).terminal_slot
+                        as usize;
+                let vocab = METAL_VOCAB_SIZE as u32;
+
+                pool.with_chain_encoder(
+                    inputs,
+                    |worker, runtime, set, enc| {
+                        // Concrete adapter that satisfies the non-generic
+                        // `ChainStepHandle` trait. Holds the worker
+                        // borrow + the bucket; calls
+                        // `worker.run_bucket_mtl4` to encode one iter onto
+                        // the encoder.
+                        struct Adapter<'a, W: ::scratchy_forward_compiler::CanonicalParams
+                            + ::scratchy_target_metal::interpreter::metal::BakedBuckets>
+                        {
+                            worker: &'a ::scratchy_target_metal::interpreter::metal::MetalWorker<W>,
+                            set: ::scratchy_target_metal::interpreter::metal::SetIx<W::Sets>,
+                            bucket: W::Bucket,
+                            terminal_slot: usize,
+                            vocab: u32,
+                        }
+                        impl<W: ::scratchy_forward_compiler::CanonicalParams
+                            + ::scratchy_target_metal::interpreter::metal::BakedBuckets>
+                            ::scratchy_target_metal::model::ChainStepHandle for Adapter<'_, W>
+                        {
+                            fn run_forward_step(
+                                &self,
+                                encoder: &::scratchy_target_metal::model::ProtocolObject<
+                                    dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
+                                >,
+                                num_seqs: u32,
+                                sampled_rows: ::scratchy_target_metal::model::SampledRowCount,
+                            ) -> ::core::result::Result<(), ::std::string::String> {
+                                self.worker
+                                    .run_bucket_mtl4(
+                                        &self.bucket,
+                                        num_seqs,
+                                        sampled_rows,
+                                        ::scratchy_target_metal::interpreter::metal::ForwardReads::Outputs,
+                                        encoder,
+                                        self.set,
+                                    )
+                                    .map_err(|e| format!("run_bucket_mtl4: {e:?}"))
+                            }
+
+                            fn logits_buf(
+                                &self,
+                            ) -> &::scratchy_target_metal::model::ProtocolObject<
+                                dyn ::scratchy_target_metal::model::MTLBuffer,
+                            > {
+                                &self.worker.arena[self.terminal_slot]
+                            }
+
+                            fn vocab(&self) -> u32 { self.vocab }
+                        }
+                        let adapter = Adapter {
+                            worker,
+                            set,
+                            bucket,
+                            terminal_slot,
+                            vocab,
+                        };
+                        // Erase the metal-typed `&InputSet` the chain reads behind the
+                        // neutral handle so `MetalChainBody` (defined in the
+                        // target-free compiler) names no metal-target type; the
+                        // worker's body closure recovers `&InputSet`.
+                        body(
+                            &adapter,
+                            ::scratchy_target_metal::model::MetalRuntimeHandle::new(
+                                runtime.sets.get(set),
+                            ),
+                            enc,
+                        )
+                        .map_err(
+                            ::scratchy_target_metal::interpreter::metal::ForwardError::Followup,
+                        )
+                    },
+                )
+            })
+        }
+
+        /// This model's entry points, as a model whose forwards commit their own command buffers
+        /// reaches them (`MetalWeights::forwards`).
+        #[cfg(scratchy_target = "metal")]
+        impl ::scratchy_target_metal::RingForwards for Weights {
+            unsafe fn forward(
+                &self,
+                ctx: crate::__gpu::ForwardCtxHandle<'_>,
+                device: crate::__gpu::ForwardDeviceHandle<'_>,
+                num_tokens: ::scratchy_target_metal::tape::ids::NumTokens,
+            ) -> crate::__gpu::OwnedTensor {
+                let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
+                let device: &mut crate::__gpu::GpuDevice = unsafe { device.as_mut() };
+                unsafe { forward(self, ctx, device, u64::from(num_tokens.get())) }
+            }
+
+            unsafe fn forward_with_metal_followup(
+                &self,
+                ctx: crate::__gpu::ForwardCtxHandle<'_>,
+                device: crate::__gpu::ForwardDeviceHandle<'_>,
+                num_tokens: ::scratchy_target_metal::tape::ids::NumTokens,
+                followup: ::core::option::Option<::scratchy_target_metal::model::MetalForwardFollowup<'_>>,
+            ) -> ::core::result::Result<::scratchy_target_metal::model::TerminalSlot, ::scratchy_target_metal::model::GpuExecutionFailed> {
+                let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
+                let device: &mut crate::__gpu::GpuDevice = unsafe { device.as_mut() };
+                let num_tokens = u64::from(num_tokens.get());
+                unsafe { forward_with_metal_followup(self, ctx, device, num_tokens, followup) }
+            }
+
+            unsafe fn metal_chain_with_encoder(
+                &self,
+                ctx: crate::__gpu::ForwardCtxHandle<'_>,
+                device: crate::__gpu::ForwardDeviceHandle<'_>,
+                num_tokens: ::scratchy_target_metal::tape::ids::NumTokens,
+                body: ::scratchy_target_metal::model::MetalChainBody<'_>,
+            ) -> ::core::result::Result<(), ::scratchy_target_metal::interpreter::metal::ForwardError> {
+                let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
+                let device: &mut crate::__gpu::GpuDevice = unsafe { device.as_mut() };
+                let num_tokens = u64::from(num_tokens.get());
+                unsafe { forward_chain_with_encoder(self, ctx, device, num_tokens, body) }
+            }
+        }
+        },
+    };
+    let role_entries = quote! {
+        #role_entries
+
+        /// This model's entry points, as its role has them (`MetalWeights::forwards`): its
+        /// `BakedBuckets::Sets`'.
+        #[cfg(scratchy_target = "metal")]
+        pub fn forwards(wm: &Weights) -> ::scratchy_target_metal::Forwards<'_> {
+            <<Weights as ::scratchy_target_metal::interpreter::metal::BakedBuckets>::Sets as
+                ::scratchy_target_metal::interpreter::metal::SetRole>::forwards(wm)
+        }
+    };
     let metal_emission = quote! {
         #(#metal_arena_bytes_statics)*
 
@@ -1636,28 +2200,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         #[cfg(scratchy_target = "metal")]
         pub const METAL_MAX_BUCKET_M: u32 = #max_bucket_m_lit;
 
-        /// Byte size of the vision 2D-RoPE `freqs` runtime buffer
-        /// (f32 `[max_bucket_m, vision_head_dim/2]`). 0 on non-vision
-        /// arches (`alloc` floors to 16 bytes).
-        #[cfg(scratchy_target = "metal")]
-        pub const METAL_VISION_FREQS_BYTES: u64 = #vision_freqs_bytes_lit;
-
-        /// Byte size of the vision `pixels` runtime buffer (model dtype
-        /// `[max_bucket_m, vision_in_features]`). 0 on non-vision arches.
-        #[cfg(scratchy_target = "metal")]
-        pub const METAL_VISION_PIXELS_BYTES: u64 = #vision_pixels_bytes_lit;
-
-        /// Byte size of the vision `pos_embeds` runtime buffer (model
-        /// dtype `[max_bucket_m, vision_embed_dim]`). 0 on non-vision
-        /// arches and on towers without a learned positional embedding.
-        #[cfg(scratchy_target = "metal")]
-        pub const METAL_VISION_POSEMB_BYTES: u64 = #vision_posemb_bytes_lit;
-
-        /// Byte size of the `target_hidden` runtime buffer (model dtype
-        /// `[max_bucket_m, hidden]`). 0 on every arch but an MTP head.
-        #[cfg(scratchy_target = "metal")]
-        pub const METAL_TARGET_HIDDEN_BYTES: u64 = #target_hidden_bytes_lit;
-
         /// Byte size of the rows a target captures for its DFlash2 drafter (model dtype
         /// `[max_bucket_m, slots · hidden]`). 0 on a model no drafter reads.
         #[cfg(scratchy_target = "metal")]
@@ -1667,20 +2209,48 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         #[cfg(scratchy_target = "metal")]
         pub const METAL_DRAFT_ROWS: u64 = #draft_rows_lit;
 
-        /// Byte size of the `mm_embeds` splice buffer (bf16
-        /// `[max_bucket_m, hidden]`) and the `mm_dst_rows` buffer (u32
-        /// `[max_bucket_m]`). 0 on arches without the multimodal splice.
+        /// The step inputs' bytes that follow from the model alone, each row input's at
+        /// [`METAL_MAX_BUCKET_M`] rows, zero for an input the model reads none of: with the KV
+        /// pool's block tables ([`metal_input_tables`]), what each step input set allocates and
+        /// the memory budget prices.
         #[cfg(scratchy_target = "metal")]
-        pub const METAL_MM_EMBEDS_BYTES: u64 = #mm_embeds_bytes_lit;
-        #[cfg(scratchy_target = "metal")]
-        pub const METAL_MM_DST_ROWS_BYTES: u64 = #mm_dst_rows_bytes_lit;
+        pub const METAL_INPUT_SET: ::scratchy_target_metal::interpreter::metal::InputSetLayout =
+            ::scratchy_target_metal::interpreter::metal::InputSetLayout::of::<
+                // Its role's ([`SetRole`]): a ring slot's each, or a head's one.
+                <Weights as ::scratchy_target_metal::interpreter::metal::BakedBuckets>::Sets,
+                METAL_MAX_BUCKET_M,
+                // Its row inputs' bytes a row: a vision tower's angles, patches and positional
+                // embeddings, an MTP head's target hidden rows, a splicing body's embeddings and
+                // destination rows, an MRoPE decoder's cos/sin rows — the inputs its forward
+                // writes.
+                #row_inputs_layout
+                METAL_DRAFT_ROWS,
+            >();
 
-        /// Byte size of the MRoPE cos/sin override buffer (model dtype
-        /// `[max_bucket_m, rot_dim]`). 0 on 1D-rope arches (the rope
-        /// kernel keeps the static cos/sin cache; `alloc` floors to 16
-        /// bytes and the buffer is never bound).
+        /// A step input set's row and KV inputs for a pool whose buckets the budget caps at
+        /// `bucket_cap` rows (`None`: the compiled ladder's every bucket), over a KV pool of
+        /// `groups` groups and `stride` blocks a row, for a batch of at most `decode_rows`
+        /// sequences (`None`: a bucket's every row): what the factory sizes them by and the memory
+        /// budget prices them at.
         #[cfg(scratchy_target = "metal")]
-        pub const METAL_MROPE_COS_SIN_BYTES: u64 = #mrope_cos_sin_bytes_lit;
+        pub fn metal_input_tables(
+            bucket_cap: ::core::option::Option<u32>,
+            groups: ::scratchy_target_metal::interpreter::metal::KvGroups,
+            stride: ::scratchy_target_metal::tape::ids::MaxBlocksPerSeq,
+            decode_rows: ::core::option::Option<::scratchy_target_metal::tape::ids::DecodeRows>,
+        ) -> ::scratchy_target_metal::interpreter::metal::InputTables {
+            METAL_INPUT_SET.tables(
+                bucket_cap,
+                groups,
+                stride,
+                decode_rows,
+                // A full-attention block's tokens: span labels cover a row's blocks. None without
+                // attention.
+                <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS
+                    .attention()
+                    .map(|a| a.global().page()),
+            )
+        }
 
         /// Width of one row of the terminal arena slot: `vocab_size`
         /// on decoder layouts (the lm_head Gemm's output),
@@ -1825,11 +2395,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 let __int8_kv_layers = <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS
                     .kv_layers()
                     .map(::scratchy_forward_compiler::model_facts::KvLayers::get);
-                // The attention's global class: the full layers' pages and kv heads. `None` for a
-                // model without attention, which has neither.
-                let __global = <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS
-                    .attention()
-                    .map(|a| a.global());
                 let __int8_layers: ::std::vec::Vec<
                     ::std::option::Option<::scratchy_forward_compiler::model_facts::HeadGeometry>,
                 > = {
@@ -1849,18 +2414,30 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 };
                 // The stores register with the device's allocator, whose KV growth maps them.
                 let __int8_allocator = device.allocator.clone();
-                // A step's block tables: a row per sequence, at most the serving batch (every
-                // row of the largest bucket when the worker has not stashed one), each the KV
-                // pool's row stride — the KV cap rung it runs on, which the host pads every row
-                // to.
-                let __bt_stride = ctx.kv_cache.max_blocks_per_seq as u64;
-                let __bt_rows = device.max_decode_rows.map_or(METAL_MAX_BUCKET_M, |r| {
-                    r.get().min(METAL_MAX_BUCKET_M)
-                }) as u64;
-                let factory: ::scratchy_target_metal::interpreter::metal::RuntimeFactory =
+                // A step's row inputs, at the rows of the largest bucket the budget's cap keeps,
+                // and its KV inputs: a slot mapping and a block table a KV-cache group, a row per
+                // sequence, at most the serving batch, each the KV pool's row stride — the KV cap
+                // rung it runs on, which the host pads every row to.
+                let __tables = metal_input_tables(
+                    device.metal_bucket_max_m,
+                    ::scratchy_target_metal::interpreter::metal::KvGroups::from(num_kv_groups),
+                    ::scratchy_target_metal::tape::ids::MaxBlocksPerSeq::from(
+                        ctx.kv_cache.max_blocks_per_seq as u32,
+                    ),
+                    device.max_decode_rows,
+                );
+                // A DFlash2 drafter's: `ctx` lends it its rings.
+                let __drafter = match __draft_rings.is_some() {
+                    true => ::scratchy_target_metal::interpreter::metal::DrafterInputs::Held,
+                    false => ::scratchy_target_metal::interpreter::metal::DrafterInputs::None,
+                };
+                // How the forwards one `Onto` plays come, stashed by the worker that plays them.
+                let __onto_plays = device.onto_plays;
+                let factory: ::scratchy_target_metal::interpreter::metal::RuntimeFactory<
+                    <Weights as ::scratchy_target_metal::interpreter::metal::BakedBuckets>::Sets,
+                > =
                     ::scratchy_target_metal::interpreter::metal::RuntimeFactory::new(move |dev, host| {
-                        let max_m = METAL_MAX_BUCKET_M as u64;
-                        let alloc = |bytes: u64| {
+                        let mut alloc = |bytes: u64| {
                             use ::scratchy_target_metal::interpreter::metal::__re::MTLDevice as _;
                             dev.newBufferWithLength_options(
                                 bytes.max(16) as usize,
@@ -1891,29 +2468,17 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                             )
                         });
                         ::scratchy_target_metal::interpreter::metal::RuntimeBindings {
-                            input_ids: alloc(max_m * 4),
-                            positions: alloc(max_m * 4),
-                            // One slot_mapping + block_table per KV-cache group
-                            // (vLLM hybrid layout). Uniform models have one
-                            // group; gemma4 SWA has full + N sliding. The worker
-                            // sizes the group count + fills layer_to_group from
-                            // the model's HybridKvLayout at runtime (stage 6);
-                            // the default single group is byte-identical to the
-                            // pre-hybrid path.
-                            slot_mappings: (0..num_kv_groups).map(|_| alloc(max_m * 4)).collect(),
-                            cu_seqlens_q: alloc((max_m + 1) * 4),
-                            seq_used_k: alloc(max_m * 4),
-                            // Per-token span label for block-diagonal span
-                            // attention, for a step of one sequence: as many as
-                            // its full-attention row reaches, the stride's blocks of
-                            // `GLOBAL_BLOCK_SIZE` tokens. All-zero unless the
-                            // request carries Relocatable spans.
-                            span_ids: alloc(
-                                __global.map_or(0, |g| __bt_stride * g.page().get() as u64 * 4),
+                            // The buffers one forward's inputs are written into: one set a ring
+                            // slot of the pool's commits, or the one its forwards played onto
+                            // another's command buffer read, as its role is.
+                            sets: ::scratchy_target_metal::interpreter::metal::InputSets::new(
+                                |_| METAL_INPUT_SET.set(__tables, &mut alloc),
                             ),
-                            block_tables: (0..num_kv_groups)
-                                .map(|_| alloc(__bt_rows * __bt_stride * 4))
-                                .collect(),
+                            onto_staging: METAL_INPUT_SET.onto_staging(
+                                __tables,
+                                __drafter,
+                                __onto_plays,
+                            ),
                             layer_to_group: kv_layer_to_group.clone(),
                             // Int8: when provisioned, every coded layer's KV points at
                             // the one fp16 scratch (the writers and the per-layer
@@ -1952,89 +2517,35 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                                 .map(|_| alloc(16))
                                 .collect(),
                             int8: __int8_prov,
-                            // 4 bytes — worker writes the forward's
-                            // `num_tokens` here before dispatch: the MoE
-                            // sort counts the step's live pairs.
-                            num_tokens_u32: alloc(4),
-                            // 4 bytes — worker writes the sampled rows'
-                            // count here before dispatch so the lm_head
-                            // slice's gather / scatter know how many rows
-                            // to move.
-                            num_sample_rows_u32: alloc(4),
-                            // [max_m] u32 — worker writes the sampled
-                            // rows here before dispatch.
-                            sample_indices: alloc(max_m * 4),
-                            // GDN persistent state (per-layer) + per-forward
-                            // indices/fresh flags (Shared, overwritten each
-                            // forward). Index buffers sized to the max bucket
-                            // (num_seqs <= num_tokens <= max_m): a 24-byte
-                            // `GdnSeqSlots` record a sequence, a u32 step code.
+                            // GDN persistent state (per-layer).
                             gdn_state_conv: gdn_conv.clone(),
                             gdn_state_ssm: gdn_ssm.clone(),
                             gdn_lanes_conv: gdn_lanes_conv.clone(),
                             gdn_lanes_ssm: gdn_lanes_ssm.clone(),
-                            gdn_state_indices: alloc(
-                                max_m
-                                    * ::std::mem::size_of::<
-                                        ::scratchy_state_decoder_gdn::pool::GdnSeqSlots,
-                                    >() as u64,
-                            ),
-                            gdn_is_fresh: alloc(max_m * 4),
-                            // Vision externs: sized from the baked
-                            // METAL_VISION_*_BYTES consts (16-byte floor
-                            // on non-vision arches). Overwritten per
-                            // forward by `write_runtime_inputs`.
-                            vision_rope_freqs: alloc(METAL_VISION_FREQS_BYTES),
-                            pixels: alloc(METAL_VISION_PIXELS_BYTES),
-                            vision_pos_embeds: alloc(METAL_VISION_POSEMB_BYTES),
-                            target_hidden: alloc(METAL_TARGET_HIDDEN_BYTES),
-                            mm_embeds: alloc(METAL_MM_EMBEDS_BYTES),
-                            mm_dst_rows: alloc(METAL_MM_DST_ROWS_BYTES),
-                            mrope_cos_sin: alloc(METAL_MROPE_COS_SIN_BYTES),
-                            // Qwen2.5-VL windowed-attention externs:
-                            // i32/u32 rows bounded by the max bucket.
-                            // Tiny — sized unconditionally.
-                            vision_cu_seqlens_full: alloc(
-                                (METAL_MAX_BUCKET_M as u64 + 8) * 4,
-                            ),
-                            vision_cu_seqlens_window: alloc(
-                                (METAL_MAX_BUCKET_M as u64 + 8) * 4,
-                            ),
-                            vision_window_index: alloc(
-                                (METAL_MAX_BUCKET_M as u64 + 8) * 4,
-                            ),
-                            vision_reverse_indices: alloc(
-                                (METAL_MAX_BUCKET_M as u64 + 8) * 4,
-                            ),
-                            vision_position_ids: alloc(
-                                (METAL_MAX_BUCKET_M as u64 + 8) * 4,
-                            ),
                             // The rows a target captures for its DFlash2 drafter: every row of
                             // the largest bucket, a block a captured layer (16-byte floor on a
                             // model no drafter reads).
                             draft_capture: alloc(METAL_DRAFT_CAPTURE_BYTES),
                             // A DFlash2 drafter's buffers: its rings, the pool `ctx` lends (kept
-                            // across forwards, pinned by it), and a cycle's per-lane inputs and
-                            // outputs, sized for the largest bucket's lanes.
+                            // across forwards, pinned by it), the retained counts the device
+                            // writes, and a cycle's outputs, sized for the largest bucket's lanes.
                             draft: __draft_rings.as_ref().map(|(keys, values, windows)| {
-                                let lanes = max_m / METAL_DRAFT_ROWS.max(1);
-                                ::scratchy_target_metal::interpreter::metal::DraftRuntimeBuffers {
-                                    ring_keys: keys.clone(),
-                                    ring_values: values.clone(),
-                                    ring_slots: alloc(lanes * 4),
-                                    windows: windows.clone(),
-                                    retained: alloc(lanes * 4),
-                                    lane_params: alloc(
-                                        lanes
-                                            * ::std::mem::size_of::<
-                                                ::scratchy_target_metal::dflash2::DraftLaneParams,
-                                            >() as u64,
+                                let (retained, outputs) = METAL_INPUT_SET.draft_outputs(&mut alloc);
+                                ::scratchy_target_metal::interpreter::metal::DraftBindings {
+                                    persistent: ::scratchy_target_metal::interpreter::metal::DraftRuntimeBuffers {
+                                        ring_keys: keys.clone(),
+                                        ring_values: values.clone(),
+                                        windows: windows.clone(),
+                                        retained,
+                                        outputs,
+                                    },
+                                    // Its cycle inputs, sized for the largest bucket's lanes, in
+                                    // each set.
+                                    inputs: ::scratchy_target_metal::interpreter::metal::PerSet::new(
+                                        |_| METAL_INPUT_SET.draft_inputs(&mut alloc),
                                     ),
-                                    outputs: ::scratchy_target_metal::dflash2::DraftOutput::ALL
-                                        .map(|r| alloc(r.bytes(lanes))),
                                 }
                             }),
-                            written: ::std::default::Default::default(),
                         }
                     });
                 ::scratchy_target_metal::interpreter::metal::MetalWorkerPool::for_buckets(
@@ -2044,7 +2555,8 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     device.allocator.clone(),
                     &METAL_RUNGS,
                     factory,
-                    1,
+                    // One worker.
+                    ::core::num::NonZeroUsize::MIN,
                     // Target-reactive cap stashed on the device by the worker
                     // after `determine_available_memory`. Prunes the compiled
                     // ladder so the colored arena fits the KV budget.
@@ -2061,204 +2573,59 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     // its first forward), a head runs in its target's (its device's).
                     ::scratchy_target_metal::interpreter::metal::ArenaShare::of(
                         wm.metal_guest.get(),
-                        device.host.as_deref(),
+                        device.host.as_ref(),
                     ),
                     // Whether its owner reads the logits on the host (a draft model's seed).
                     device.terminal_reads,
+                    &METAL_OFF_TAPE.select_rows,
+                    // The most a deferred step stages, stashed by the worker that defers them.
+                    device.deferred_staging,
                 )
                 .expect("MetalWorkerPool::for_buckets: pool init failed")
             })
         }
 
-        /// Per-canonical metal forward dispatch. Lazy-inits
-        /// `weights.metal_pool` on the first call (factory closure
-        /// captures the per-layer `metal::Buffer` Arc-handles from
-        /// `ctx.kv_cache` and the `MAX_BLOCKS_PER_SEQ` block-table
-        /// stride from `<Weights as CanonicalParams>`); on every call
-        /// reads the runtime input slices off the host-visible
-        /// `ctx.<input>` `TensorView`s — under metal those raw_ptrs
-        /// are `metal::Buffer.contents()` so the slice borrow lives
-        /// as long as the call — hands them to
-        /// `MetalWorkerPool::forward`, and copies the tape_index's
-        /// terminal arena slot out as a fresh `OwnedTensor` of
-        /// `[num_tokens, vocab_size]` f16 logits.
-        #[cfg(scratchy_target = "metal")]
-        #[allow(clippy::too_many_arguments)]
-        pub unsafe fn forward(
-            wm: &Weights,
-            ctx: &crate::__gpu::ForwardCtx,
-            device: &mut crate::__gpu::GpuDevice,
-            num_tokens: u64,
-        ) -> crate::__gpu::OwnedTensor {
-            unsafe { forward_with_metal_followup(wm, ctx, device, num_tokens, None) }
-                .unwrap_or_else(|e| ::core::panic!("{e}"))
-        }
-
-        /// The runtime inputs `ctx` carries for a forward of `num_tokens` tokens, handed to `run`:
-        /// they borrow the host slices `ctx`'s views point at and the rows built here. Refused
-        /// when they name no rows to sample (`ForwardError::EmptySequence`).
+        /// The runtime inputs `ctx` carries for a forward on `pool` — a vision tower's of
+        /// `num_tokens` patch rows; a decoder's step names its own tokens — handed to `run`: they
+        /// borrow the host slices `ctx` holds and the recipes built here.
         ///
         /// # Safety
-        /// Every non-null view in `ctx` points at host-visible memory of its numel.
+        /// Every view in `ctx` (the vision, hidden-state and embed inputs) points at host-visible
+        /// memory of its size.
         #[cfg(scratchy_target = "metal")]
         unsafe fn with_forward_inputs<R>(
+            stride: ::scratchy_target_metal::interpreter::metal::TokenStride,
             ctx: &crate::__gpu::ForwardCtx,
             num_tokens: u64,
             run: impl FnOnce(&::scratchy_target_metal::interpreter::metal::ForwardInputs<'_>) -> R,
-        ) -> ::core::result::Result<R, ::scratchy_target_metal::interpreter::metal::ForwardError> {
-            // ── Read host-visible input slices off ctx ────────────
-            //
-            // Under metal, every `TensorView` in `ctx` resolves to a
-            // pointer inside a `StorageModeShared` `MTLBuffer.contents()`,
-            // so reading as `&[u32]` is a direct CPU borrow. The
-            // shared buffer keeps backing the slice until the worker
-            // memcopies through `write_runtime_inputs`.
-            let n = num_tokens as usize;
-            // Vision towers carry no token ids / positions — the tape
-            // consumes pixels / freqs / cu_seqlens instead, so the macro's
-            // ctx leaves these as `null_view`. `from_raw_parts(null, n)` is
-            // UB even for an unused read (and `write_runtime_inputs` only
-            // copies `len` bytes), so hand the worker an empty slice when
-            // the pointer is null — same null-guard shape as the optional
-            // decoder inputs (slot_mapping / cu_seqlens_q / …) just below.
-            let input_ids: &[u32] = if ctx.input_ids.as_raw().raw_ptr().is_null() {
-                &[]
-            } else {
-                ::std::slice::from_raw_parts(
-                    ctx.input_ids.as_raw().raw_ptr() as *const u32,
-                    n,
-                )
-            };
-            let positions: &[u32] = if ctx.positions.as_raw().raw_ptr().is_null() {
-                &[]
-            } else {
-                ::std::slice::from_raw_parts(
-                    ctx.positions.as_raw().raw_ptr() as *const u32,
-                    n,
-                )
-            };
-            let slot_mapping = if !ctx.slot_mapping.as_raw().raw_ptr().is_null() {
-                ::std::option::Option::Some(::std::slice::from_raw_parts(
-                    ctx.slot_mapping.as_raw().raw_ptr() as *const u32,
-                    n,
-                ))
-            } else {
-                ::std::option::Option::None
-            };
-            let cu_seqlens_q = if !ctx.cu_seqlens_q.as_raw().raw_ptr().is_null() {
-                let cu_n = ctx.cu_seqlens_q.as_raw().numel();
-                ::std::option::Option::Some(::std::slice::from_raw_parts(
-                    ctx.cu_seqlens_q.as_raw().raw_ptr() as *const u32,
-                    cu_n,
-                ))
-            } else {
-                ::std::option::Option::None
-            };
-            let seq_used_k = if !ctx.seqused_k.as_raw().raw_ptr().is_null() {
-                let su_n = ctx.seqused_k.as_raw().numel();
-                ::std::option::Option::Some(::std::slice::from_raw_parts(
-                    ctx.seqused_k.as_raw().raw_ptr() as *const u32,
-                    su_n,
-                ))
-            } else {
-                ::std::option::Option::None
-            };
-            let block_table = if !ctx.block_table.as_raw().raw_ptr().is_null() {
-                let bt_n = ctx.block_table.as_raw().numel();
-                ::std::option::Option::Some(::std::slice::from_raw_parts(
-                    ctx.block_table.as_raw().raw_ptr() as *const u32,
-                    bt_n,
-                ))
-            } else {
-                ::std::option::Option::None
-            };
-            // Sliding KV-cache GROUPS (gemma4 SWA): per sliding group, the
-            // per-token slot_mapping + per-block block table. Empty on non-SWA
-            // models. Group `s` here is KV-cache group `s + 1` (group 0 = full).
-            let sliding_slot_mappings: ::std::vec::Vec<&[u32]> = ctx
-                .sliding_slot_mappings
-                .iter()
-                .map(|v| ::std::slice::from_raw_parts(v.as_raw().raw_ptr() as *const u32, n))
-                .collect();
-            let sliding_block_tables: ::std::vec::Vec<&[u32]> = ctx
-                .sliding_block_tables
-                .iter()
-                .map(|v| {
-                    let sbt_n = v.as_raw().numel();
-                    ::std::slice::from_raw_parts(v.as_raw().raw_ptr() as *const u32, sbt_n)
-                })
-                .collect();
-
-            // The rows the forward samples (`None`: each sequence's last), resolved once here
-            // for every reader of the inputs: the lm_head leaves their logits at the front of
-            // its output, in order. A sequence of no rows has no last row: refused.
-            let last_rows;
-            let sampled_rows: &[u32] = match ctx.sampled_rows.as_ref() {
-                ::std::option::Option::Some(view) => {
-                    let raw = view.as_raw();
-                    ::std::slice::from_raw_parts(raw.raw_ptr() as *const u32, raw.numel())
+        ) -> R {
+            // The step's host input slices are ctx's: a decoder's step, cut to its shape at the
+            // pool's block-table stride, or a tower's patch rows and their per-image bounds.
+            let rows = match ctx.step {
+                ::scratchy_target_metal::interpreter::metal::StepInputs::Tokens(step) => {
+                    ::scratchy_target_metal::interpreter::metal::ForwardRows::Tokens(stride.tokens(step))
                 }
-                ::std::option::Option::None => {
-                    last_rows = ::scratchy_target_metal::interpreter::metal::ForwardInputs::last_rows(
-                        cu_seqlens_q,
-                        num_tokens as u32,
-                    )
-                    .map_err(::scratchy_target_metal::interpreter::metal::ForwardError::EmptySequence)?;
-                    last_rows.rows()
+                ::scratchy_target_metal::interpreter::metal::StepInputs::Patches { cu_seqlens } => {
+                    ::scratchy_target_metal::interpreter::metal::ForwardRows::Patches {
+                        rows: num_tokens as u32,
+                        cu_seqlens,
+                    }
                 }
             };
+            let cu_seqlens_q = rows.cu_seqlens_q();
 
-            // GDN per-forward indices (hybrid arches): read from ctx's
-            // host-visible TensorViews (a `GdnSeqSlots` record — 6 i32s —
-            // per seq, a step code per seq). `None` for non-hybrid arches
-            // (ctx fields are None).
-            let gdn_state_indices = ctx.recurrent_state_indices.map(|tv| {
-                ::std::slice::from_raw_parts(
-                    tv.as_raw().raw_ptr() as *const i32,
-                    tv.as_raw().numel(),
-                )
-            });
-            let gdn_is_fresh = ctx.recurrent_is_fresh.map(|tv| {
-                ::std::slice::from_raw_parts(
-                    tv.as_raw().raw_ptr() as *const u32,
-                    tv.as_raw().numel(),
-                )
-            });
-            // Vision externs (vision towers): read as raw bytes from the
-            // ctx TensorViews. `freqs` is f32, `pixels` is the model
-            // dtype; the worker copies bytes verbatim. `None` for text.
-            let vision_rope_freqs = ctx.vision_rope_freqs.map(|tv| {
-                ::std::slice::from_raw_parts(
-                    tv.as_raw().raw_ptr() as *const u8,
-                    tv.as_raw().size_bytes(),
-                )
-            });
-            let pixels = ctx.pixels.map(|tv| {
-                ::std::slice::from_raw_parts(
-                    tv.as_raw().raw_ptr() as *const u8,
-                    tv.as_raw().size_bytes(),
-                )
-            });
-            let pos_embeds = ctx.pos_embeds.map(|tv| {
-                ::std::slice::from_raw_parts(
-                    tv.as_raw().raw_ptr() as *const u8,
-                    tv.as_raw().size_bytes(),
-                )
-            });
-            let target_hidden = ctx.target_hidden.map(|tv| {
-                ::std::slice::from_raw_parts(
-                    tv.as_raw().raw_ptr() as *const u8,
-                    tv.as_raw().size_bytes(),
-                )
-            });
+            // The rows the forward samples, as its caller names them: the lm_head leaves their
+            // logits at the front of its output, in order.
+            let sampled_rows: &[u32] = ctx.sampled_rows;
+
+            // GDN per-forward indices (hybrid arches): a `GdnSeqSlots` record — 6 i32s — per
+            // seq, a step code per seq. `None` for non-hybrid arches.
+            let gdn_state_indices = ctx.recurrent_state_indices;
+            let gdn_is_fresh = ctx.recurrent_is_fresh;
             // Qwen2.5-VL windowed-attention externs (i32/u32 byte
             // views; `None` on non-windowed towers and text bodies).
-            let vision_cu_seqlens_full = ctx.vision_cu_seqlens_full.map(|tv| {
-                ::std::slice::from_raw_parts(
-                    tv.as_raw().raw_ptr() as *const u8,
-                    tv.as_raw().size_bytes(),
-                )
-            });
+            // A windowed tower's full-attention layers segment by its own `cu_seqlens_q`.
+            let vision_cu_seqlens_full = ctx.vision_cu_seqlens_window.map(|_| cu_seqlens_q);
             let vision_cu_seqlens_window = ctx.vision_cu_seqlens_window.map(|tv| {
                 ::std::slice::from_raw_parts(
                     tv.as_raw().raw_ptr() as *const u8,
@@ -2283,406 +2650,39 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     tv.as_raw().size_bytes(),
                 )
             });
-            // Multimodal splice: vision embeddings (bytes) + a per-source-
-            // row destination map built from `embed_patches`. Text-only
-            // batches leave `embed_patches` empty → both `None` (no-op).
-            let mm_embeds = ctx.mm_embeds.map(|tv| {
-                ::std::slice::from_raw_parts(
-                    tv.as_raw().raw_ptr() as *const u8,
-                    tv.as_raw().size_bytes(),
-                )
-            });
-            // ALWAYS materialized (all-`u32::MAX` for text-only batches):
-            // the splice command sits in every decoder tape, so the kernel
-            // must read `MAX` (= skip) for non-image rows — an unwritten
-            // placeholder buffer would scatter garbage into the residual.
-            let __mm_dst_rows_vec: ::std::vec::Vec<u32> = {
-                let mut __v = ::std::vec![u32::MAX; n];
-                let mut __src: usize = 0;
-                for __p in ctx.embed_patches {
-                    for __k in 0..(__p.length as usize) {
-                        if __src < __v.len() {
-                            __v[__src] = __p.token_offset + __k as u32;
-                        }
-                        __src += 1;
-                    }
-                }
-                __v
-            };
-            let mm_dst_rows = ::core::option::Option::Some(__mm_dst_rows_vec.as_slice());
             // MRoPE (Qwen3.5-VL) only: build the per-token cos/sin override
-            // table + identity positions (shadows `positions`); a no-op
-            // `let mrope_cos_sin = None;` on 1D-rope arches.
+            // table and read the tokens at identity positions; `None` (the tokens
+            // as they are) on 1D-rope arches.
             #mrope_runtime_block
             let inputs = ::scratchy_target_metal::interpreter::metal::ForwardInputs {
-                num_tokens: num_tokens as u32,
-                input_ids,
-                positions,
-                // Per-KV-cache-group slot_mappings / block tables (vLLM hybrid
-                // layout): group 0 = full, then the sliding group(s). On non-SWA
-                // models `sliding_*` are `None`, so this is a single-element vec
-                // == the pre-hybrid single table (byte-identical). Stage 6
-                // widens `ForwardCtx` to carry all N sliding groups.
-                slot_mappings: slot_mapping
-                    .into_iter()
-                    .chain(sliding_slot_mappings)
-                    .collect(),
-                cu_seqlens_q,
-                seq_used_k,
+                rows,
                 // Block-diagonal span labels — wired from the request's block
                 // annotations via ForwardCtx; `None` until that path is
                 // populated (buffer stays zeroed ⇒ span mask inert).
-                span_ids: ctx.span_ids.as_deref(),
-                block_tables: block_table
-                    .into_iter()
-                    .chain(sliding_block_tables)
-                    .collect(),
+                span_ids: ctx.span_ids,
                 sampled_rows,
                 gdn_state_indices,
                 gdn_is_fresh,
-                vision_rope_freqs,
-                pixels,
-                pos_embeds,
-                target_hidden,
+                // The row inputs: each the model's set holds room for, `None` of each it holds
+                // none of ([`RowInputs::forward_fields`]).
+                #row_input_fields
                 vision_cu_seqlens_full,
                 vision_cu_seqlens_window,
                 vision_window_index,
                 vision_reverse_indices,
                 vision_position_ids,
-                mm_embeds,
-                mm_dst_rows,
-                mrope_cos_sin,
                 draft: ctx.draft,
                 device_inputs: ctx.device_inputs,
                 deferred: ctx.deferred,
                 reads: ctx.reads,
                 backbone_rows: ctx.backbone_rows,
             };
-            ::core::result::Result::Ok(run(&inputs))
+            run(&inputs)
         }
 
-        #metal_rope_rows_fn
+        #metal_rope_recipe_fn
 
-        /// Same as [`forward`] but takes an optional encoder-tail hook
-        /// that's invoked on the same MTL4 compute encoder used to
-        /// encode the forward, AFTER the bucket dispatches and BEFORE
-        /// `endEncoding`. Lets the caller (the executor's argmax
-        /// dispatch, today) append its own dispatches onto the same
-        /// CB so forward + tail share one commit and one host wait.
-        #[cfg(scratchy_target = "metal")]
-        #[allow(clippy::too_many_arguments)]
-        pub unsafe fn forward_with_metal_followup(
-            wm: &Weights,
-            ctx: &crate::__gpu::ForwardCtx,
-            device: &mut crate::__gpu::GpuDevice,
-            num_tokens: u64,
-            followup: ::core::option::Option<::scratchy_target_metal::model::MetalForwardFollowup<'_>>,
-        ) -> ::core::result::Result<crate::__gpu::OwnedTensor, ::scratchy_target_metal::model::GpuExecutionFailed> {
-            let pool = resident_metal_pool(wm, ctx, device);
-            // A guest's slots are its host's, which may be sparse: the host reads none of them.
-            assert!(
-                ctx.hidden_out.is_none()
-                    || pool.role() != ::scratchy_target_metal::interpreter::metal::ArenaRole::Guest,
-                "a forward asked the host for hidden rows of a pool that runs in another's arena \
-                 (an MTP head's)"
-            );
-            let n = num_tokens as usize;
-
-            // ── Run forward + copy logits out ─────────────────────
-            //
-            // The pool picks the tape_index from `num_tokens`, runs
-            // `executeCommandsInBuffer` (interleaved with MPS GEMMs
-            // on <M4 hardware), waits for completion, then invokes
-            // the closure with `&MetalWorker` + `bucket_idx`. The
-            // tape_index's terminal arena slot holds the lm_head output —
-            // the logits of the rows the step samples, at its front;
-            // we wrap that buffer in a fresh `OwnedTensor` (Arc-
-            // handle clone — no copy) so the caller can read
-            // `[sampled rows, vocab_size]` f16 logits without taking
-            // ownership of the worker's arena.
-            with_forward_inputs(ctx, num_tokens, |inputs| {
-                let rows = #terminal_rows;
-                // Adapter: pool's tail receives `(encoder, worker, runtime, bucket)`
-                // and returns `Result<(), ForwardError>`. The public hook
-                // is `(encoder, FollowupOutputs) -> Result<(), String>`.
-                // Resolve the outputs from the worker's arena, its runtime bindings and the
-                // canonical's compile-time vocab; map error variants.
-                let tail_adapter = followup.map(|f| {
-                    move |enc: &::scratchy_target_metal::model::ProtocolObject<
-                              dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
-                          >,
-                          worker: &::scratchy_target_metal::interpreter::metal::MetalWorker<Weights>,
-                          #captured_runtime: &::scratchy_target_metal::interpreter::metal::RuntimeBindings,
-                          bucket: &__buckets::Bucket|
-                          -> ::core::result::Result<
-                        (),
-                        ::scratchy_target_metal::interpreter::metal::ForwardError,
-                    > {
-                        let spec = ::scratchy_target_metal::interpreter::metal::Buckets::row(bucket);
-                        let outputs = ::scratchy_target_metal::model::FollowupOutputs {
-                            logits: &worker.arena[spec.terminal_slot as usize],
-                            hidden: &worker.arena[spec.backbone_slot as usize],
-                            // A DFlash2 head's target's captured rows.
-                            captured: #captured_rows,
-                            rows: rows as u32,
-                            vocab: METAL_VOCAB_SIZE as u32,
-                        };
-                        f(enc, outputs).map_err(
-                            ::scratchy_target_metal::interpreter::metal::ForwardError::Followup,
-                        )
-                    }
-                });
-                pool.forward_with_tail(
-                    inputs,
-                    |worker, bucket| {
-                        let spec = ::scratchy_target_metal::interpreter::metal::Buckets::row(bucket);
-                        use ::scratchy_target_metal::interpreter::metal::__re::MTLBuffer as _;
-                        // The caller's rows of the final hidden states (an MTP head's next input),
-                        // before the worker goes back to the pool and its arena is reused.
-                        if let Some(h) = ctx.hidden_out {
-                            let row_bytes =
-                                <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS.hidden().get() * 2;
-                            let hidden = worker.arena[spec.backbone_slot as usize].contents();
-                            let mut out = h.out.borrow_mut();
-                            out.clear();
-                            for &row in h.rows {
-                                assert!((row as usize) < n, "hidden row {row} past the forward's {n} rows");
-                                // SAFETY: the backbone slot holds `[n, HIDDEN_SIZE]` 2-byte rows (the
-                                // bucket's arena is sized for at least `n`), and `row < n`.
-                                out.extend_from_slice(unsafe {
-                                    ::std::slice::from_raw_parts(
-                                        (hidden.as_ptr() as *const u8).add(row as usize * row_bytes),
-                                        row_bytes,
-                                    )
-                                });
-                            }
-                        }
-                        let buf = worker.arena[spec.terminal_slot as usize].clone();
-                        let vocab = METAL_VOCAB_SIZE as usize;
-                        let shape = [rows, vocab];
-                        let bytes = rows * vocab * 2; // bf16/f16 — both 2 bytes
-                        let dtype = match <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS.act_dtype() {
-                            ::scratchy_target_metal::interpreter::metal::MetalDtype::F16 =>
-                                crate::__gpu::dtype::DType::F16,
-                            ::scratchy_target_metal::interpreter::metal::MetalDtype::Bf16 =>
-                                crate::__gpu::dtype::DType::BF16,
-                        };
-                        // Null where the logits are a sparse (private) slot the host cannot read:
-                        // the GPU's argmax and sampler bind the buffer, and a pool whose owner
-                        // reads them on the host keeps the slot shared (`TerminalReads::Host`).
-                        let inner = crate::__gpu::tensor::GpuTensor::new(
-                            ::scratchy_target_metal::sparse_arena::host_ptr(&buf),
-                            &shape,
-                            dtype,
-                        );
-                        crate::__gpu::owned_from_metal_buffer(inner, buf, bytes)
-                    },
-                    tail_adapter,
-                )
-            })
-            .and_then(::core::convert::identity)
-            // A command buffer the GPU failed (an out-of-memory, say) fails this step, not the
-            // worker thread: the executor fails its requests and schedules again. Any other error
-            // is an invariant the forward broke (no bucket fits, a block table of the wrong width,
-            // KV not mapped), which still stops the server.
-            .map_err(|e| match e {
-                ::scratchy_target_metal::interpreter::metal::ForwardError::ExecutionFailed(_) => {
-                    ::scratchy_target_metal::model::GpuExecutionFailed(e.to_string())
-                }
-                // Its `Display` names `MetalWorkerPool::forward` already.
-                other => ::core::panic!("{other}"),
-            })
-        }
-
-        /// One forward encoded onto `encoder` — another model's command buffer, after that model's
-        /// forward, whose outputs `ctx.device_inputs` read — with its input writes at its head
-        /// (`MetalWorkerPool::forward_onto`). Its worker stays out of the pool until the returned
-        /// forward drops, once that command buffer is done.
-        ///
-        /// # Safety
-        /// Same as [`forward`].
-        #[cfg(scratchy_target = "metal")]
-        pub unsafe fn forward_onto<'w>(
-            wm: &'w Weights,
-            ctx: &crate::__gpu::ForwardCtx,
-            device: &mut crate::__gpu::GpuDevice,
-            num_tokens: u64,
-            encoder: &::scratchy_target_metal::model::ProtocolObject<
-                dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
-            >,
-        ) -> ::core::result::Result<
-            ::std::boxed::Box<dyn ::scratchy_target_metal::model::MetalForwardOnto + 'w>,
-            ::std::string::String,
-        > {
-            struct Onto<'p>(::scratchy_target_metal::interpreter::metal::Onto<'p, Weights>);
-            impl ::scratchy_target_metal::model::MetalForwardOnto for Onto<'_> {
-                unsafe fn then(
-                    &mut self,
-                    ctx: crate::__gpu::ForwardCtxHandle<'_>,
-                    num_tokens: u64,
-                    encoder: &::scratchy_target_metal::model::ProtocolObject<
-                        dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
-                    >,
-                ) -> ::core::result::Result<(), ::std::string::String> {
-                    let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
-                    with_forward_inputs(ctx, num_tokens, |inputs| self.0.then(inputs, encoder))
-                        .and_then(::core::convert::identity)
-                        .map_err(|e| format!("Onto::then: {e}"))
-                }
-
-                fn hidden(
-                    &self,
-                ) -> &::scratchy_target_metal::model::ProtocolObject<
-                    dyn ::scratchy_target_metal::model::MTLBuffer,
-                > {
-                    let row = ::scratchy_target_metal::interpreter::metal::Buckets::row(self.0.bucket());
-                    &self.0.worker().arena[row.backbone_slot as usize]
-                }
-
-                fn logits(
-                    &self,
-                ) -> &::scratchy_target_metal::model::ProtocolObject<
-                    dyn ::scratchy_target_metal::model::MTLBuffer,
-                > {
-                    let row = ::scratchy_target_metal::interpreter::metal::Buckets::row(self.0.bucket());
-                    &self.0.worker().arena[row.terminal_slot as usize]
-                }
-
-                fn draft_selection(
-                    &self,
-                ) -> ::core::option::Option<::scratchy_target_metal::model::DraftSelection<'_>> {
-                    use ::scratchy_target_metal::dflash2::DraftOutput as O;
-                    (self.0.runtime().draft.as_ref()).map(|d| {
-                        ::scratchy_target_metal::model::DraftSelection {
-                            tokens: d.output(O::Tokens),
-                            candidates: d.output(O::Candidates),
-                            q_probs: d.output(O::QProbs),
-                            confidence: d.output(O::Confidence),
-                            verify_rows: d.output(O::VerifyRows),
-                        }
-                    })
-                }
-
-                fn vocab(&self) -> u32 {
-                    METAL_VOCAB_SIZE as u32
-                }
-            }
-            let pool = resident_metal_pool(wm, ctx, device);
-            with_forward_inputs(ctx, num_tokens, |inputs| pool.forward_onto(inputs, encoder))
-                .and_then(::core::convert::identity)
-                .map(|onto| ::std::boxed::Box::new(Onto(onto))
-                    as ::std::boxed::Box<dyn ::scratchy_target_metal::model::MetalForwardOnto + 'w>)
-                .map_err(|e| format!("MetalWorkerPool::forward_onto: {e}"))
-        }
-
-        /// Phase 6 chain entry point. Opens ONE MTL4 cmdbuf on the
-        /// pool's MTL4 queue and invokes `body` with a
-        /// [`ChainStepHandle`] adapter + the worker's runtime + the
-        /// chain encoder. Caller drives K bucket forwards + per-iter
-        /// argmax + chain_advance dispatches onto the same encoder;
-        /// pool owns CB lifecycle (one commit, one host wait for
-        /// the entire chain). Falls back to a clear error string when
-        /// the bucket pick fails for the iter shape.
-        ///
-        /// `num_tokens` is the shape of EACH forward iter (constant
-        /// across iters because the K-step decode shape is fixed).
-        ///
-        /// [`ChainStepHandle`]: ::scratchy_target_metal::model::ChainStepHandle
-        #[cfg(scratchy_target = "metal")]
-        #[allow(clippy::too_many_arguments)]
-        pub unsafe fn forward_chain_with_encoder(
-            wm: &Weights,
-            ctx: &crate::__gpu::ForwardCtx,
-            device: &mut crate::__gpu::GpuDevice,
-            num_tokens: u64,
-            body: ::scratchy_target_metal::model::MetalChainBody<'_>,
-        ) -> ::core::result::Result<(), ::std::string::String> {
-            let pool = resident_metal_pool(wm, ctx, device);
-            with_forward_inputs(ctx, num_tokens, |inputs| {
-                // The bucket of iter 0's tokens, at the door. The chain's shape is constant across
-                // iters, so every iter plays it, at its tokens.
-                let bucket = pool
-                    .bucket_for(inputs)
-                    .map_err(|e| format!("MetalWorkerPool::bucket_for: {e}"))?;
-                let terminal_slot =
-                    ::scratchy_target_metal::interpreter::metal::Buckets::row(&bucket).terminal_slot
-                        as usize;
-                let vocab = METAL_VOCAB_SIZE as u32;
-
-                pool.with_chain_encoder(
-                    inputs,
-                    |worker, runtime, enc| {
-                        // Concrete adapter that satisfies the non-generic
-                        // `ChainStepHandle` trait. Holds the worker
-                        // borrow + the bucket; calls
-                        // `worker.run_bucket_mtl4` to encode one iter onto
-                        // the encoder.
-                        struct Adapter<'a, W: ::scratchy_forward_compiler::CanonicalParams
-                            + ::scratchy_target_metal::interpreter::metal::BakedBuckets>
-                        {
-                            worker: &'a ::scratchy_target_metal::interpreter::metal::MetalWorker<W>,
-                            bucket: W::Bucket,
-                            terminal_slot: usize,
-                            vocab: u32,
-                        }
-                        impl<W: ::scratchy_forward_compiler::CanonicalParams
-                            + ::scratchy_target_metal::interpreter::metal::BakedBuckets>
-                            ::scratchy_target_metal::model::ChainStepHandle for Adapter<'_, W>
-                        {
-                            fn run_forward_step(
-                                &self,
-                                encoder: &::scratchy_target_metal::model::ProtocolObject<
-                                    dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
-                                >,
-                                num_seqs: u32,
-                                sampled_rows: ::scratchy_target_metal::model::SampledRowCount,
-                            ) -> ::core::result::Result<(), ::std::string::String> {
-                                self.worker
-                                    .run_bucket_mtl4(
-                                        &self.bucket,
-                                        num_seqs,
-                                        sampled_rows,
-                                        ::scratchy_target_metal::interpreter::metal::ForwardReads::Outputs,
-                                        encoder,
-                                    )
-                                    .map_err(|e| format!("run_bucket_mtl4: {e:?}"))
-                            }
-
-                            fn logits_buf(
-                                &self,
-                            ) -> &::scratchy_target_metal::model::ProtocolObject<
-                                dyn ::scratchy_target_metal::model::MTLBuffer,
-                            > {
-                                &self.worker.arena[self.terminal_slot]
-                            }
-
-                            fn vocab(&self) -> u32 { self.vocab }
-                        }
-                        let adapter = Adapter {
-                            worker,
-                            bucket,
-                            terminal_slot,
-                            vocab,
-                        };
-                        // Erase the metal-typed `&RuntimeBindings` behind the
-                        // neutral handle so `MetalChainBody` (defined in the
-                        // target-free compiler) names no metal-target type; the
-                        // worker's body closure recovers `&RuntimeBindings`.
-                        body(
-                            &adapter,
-                            ::scratchy_target_metal::model::MetalRuntimeHandle::new(runtime),
-                            enc,
-                        )
-                        .map_err(
-                            ::scratchy_target_metal::interpreter::metal::ForwardError::Followup,
-                        )
-                    },
-                )
-                .map_err(|e| format!("MetalWorkerPool::with_chain_encoder: {e}"))
-            })
-            .map_err(|e| format!("forward_chain_with_encoder: {e}"))
-            .and_then(::core::convert::identity)
-        }
+        #role_entries
     };
 
     let items = quote! {
@@ -2706,5 +2706,53 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     ModelEmission {
         weights: (weights, weights_packed_rows),
         items,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A forward writes a row input exactly when its model's input set holds room for it — its
+    /// write of each the set sizes, `None` of each it sizes none of — and the set's consts are the
+    /// same bytes, in `InputSetLayout::of`'s order.
+    #[test]
+    fn a_forward_writes_exactly_the_row_inputs_its_set_sizes() {
+        let bytes = RowInputs {
+            vision_rope_freqs: 0,
+            pixels: 2352,
+            pos_embeds: 0,
+            target_hidden: 0,
+            mm_embeds: 4096,
+            mm_dst_rows: 0,
+            mrope_cos_sin: 256,
+        };
+        let write = |name: &str| {
+            let name = format_ident!("write_{name}");
+            quote!(#name())
+        };
+        let writes = RowInputs {
+            vision_rope_freqs: write("vision_rope_freqs"),
+            pixels: write("pixels"),
+            pos_embeds: write("pos_embeds"),
+            target_hidden: write("target_hidden"),
+            mm_embeds: write("mm_embeds"),
+            mm_dst_rows: write("mm_dst_rows"),
+            mrope_cos_sin: write("mrope_cos_sin"),
+        };
+        let want = quote! {
+            vision_rope_freqs: ::core::option::Option::None,
+            pixels: write_pixels(),
+            pos_embeds: ::core::option::Option::None,
+            target_hidden: ::core::option::Option::None,
+            mm_embeds: write_mm_embeds(),
+            mm_dst_rows: ::core::option::Option::None,
+            mrope_cos_sin: write_mrope_cos_sin(),
+        };
+        assert_eq!(bytes.forward_fields(writes).to_string(), want.to_string());
+        assert_eq!(
+            bytes.layout_args().to_string(),
+            quote!(0, 2352, 0, 0, 4096, 0, 256,).to_string()
+        );
     }
 }

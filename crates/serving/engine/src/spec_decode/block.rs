@@ -31,12 +31,14 @@
 //! commits, so a sequence's ring never has a hole: drafting resumes as soon as a step is back
 //! within the budget.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use scratchy_core_common::RequestId;
+use scratchy_core_common::{RequestId, StepRun};
+
+use crate::executor::{DraftRows, StepTokens};
 
 use super::backend::ForwardArgmaxRequest;
-use super::draft_context::{DraftContextError, DraftContextPlan};
+use super::draft_context::{DraftContextError, DraftContextPlan, DraftWindow};
 use super::mtp::{DraftBudget, StepRows};
 
 /// A block drafter's passes over one step (module docs), run by the worker that ran it.
@@ -65,25 +67,62 @@ pub struct SequenceContext<'a> {
     pub saves: &'a [u32],
 }
 
-/// The drafter's passes over a step (module docs).
-#[derive(Debug, PartialEq)]
+/// ⭐ THE DRAFTER'S PASSES OVER A STEP (module docs), held by the worker and replanned in place
+/// each step ([`BlockDrafter::passes`]): every column, and the plan each sequence's rows are cut
+/// by, is refilled in the room the steps before it grew, so a steady step plans its passes
+/// without allocating.
+#[derive(Debug, Default)]
 pub struct BlockPasses {
     /// The rings restored this step, rebuilt from their context windows before any commit
     /// (Splash `addDraftRebuild`, runtime/model/Runtime.cpp:1556-1564, 1694-1701).
-    pub rebuild: Option<Rebuild>,
-    /// The step's commit, cut at each position whose snapshot the step saves. Each commit holds
-    /// a sequence's rows up to its next cut, so a snapshot's window is copied out of its
-    /// sequence's once the commit ending at it has run, before any row past it overwrites a
-    /// position the snapshot keeps ([`Commit::saves`]). This is Splash's window capture of a
-    /// state's rows below its boundary (`addDraftContext`, Runtime.cpp:1570-1606).
-    pub commits: Vec<Commit>,
-    /// The block draft, when the step drafts.
-    pub block: Option<Block>,
+    rebuild: Rebuild,
+    /// The step's commit, cut at each position whose snapshot the step saves: the first `live`.
+    /// Each commit holds a sequence's rows up to its next cut, so a snapshot's window is copied
+    /// out of its sequence's once the commit ending at it has run, before any row past it
+    /// overwrites a position the snapshot keeps ([`Commit::saves`]). This is Splash's window
+    /// capture of a state's rows below its boundary (`addDraftContext`, Runtime.cpp:1570-1606).
+    commits: Vec<Commit>,
+    live: usize,
+    /// The block draft, when the step drafts or its commit is a cycle's (`drafts_or_cycle`).
+    block: Block,
+    drafts_or_cycle: bool,
+    /// The sequence being planned's prompt context plan, and the rows it keeps.
+    plan: DraftContextPlan,
+    kept: Vec<(u32, u32)>,
+}
+
+impl BlockPasses {
+    /// The rebuild, when the step restores a ring.
+    pub fn rebuild(&self) -> Option<&Rebuild> {
+        (!self.rebuild.steps.is_empty()).then_some(&self.rebuild)
+    }
+
+    /// The step's commits, in order.
+    pub fn commits(&self) -> &[Commit] {
+        &self.commits[..self.live]
+    }
+
+    /// The block draft, when the step drafts or its commit is a cycle's.
+    pub fn block(&self) -> Option<&Block> {
+        self.drafts_or_cycle.then_some(&self.block)
+    }
+
+    /// Commit `k`, opened empty if the step has none that far yet.
+    fn commit(&mut self, k: usize) -> &mut Commit {
+        while self.live <= k {
+            match self.commits.get_mut(self.live) {
+                Some(c) => c.clear(),
+                None => self.commits.push(Commit::default()),
+            }
+            self.live += 1;
+        }
+        &mut self.commits[k]
+    }
 }
 
 /// The drafter's rebuild play over the restored sequences' windows: each one's last positions
 /// before its resume, as many as its rings hold.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rebuild {
     /// Placeholders: a rebuild reads its rows out of the window, not the target.
     pub input_ids: Vec<u32>,
@@ -142,7 +181,7 @@ impl Rebuild {
 
 /// The drafter's cache-writes play over the planned sequences' rows of a step: their host inputs,
 /// and the target's captured rows the device copies in.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Commit {
     pub input_ids: Vec<u32>,
     pub positions: Vec<u32>,
@@ -150,9 +189,9 @@ pub struct Commit {
     pub slot_mapping: Vec<u32>,
     pub cu_seqlens_q: Vec<u32>,
     pub seqused_k: Vec<u32>,
-    /// `(row, step row, rows)`: each sequence's rows, reading the target's captured rows at its
-    /// rows of the step.
-    pub hidden_rows: Vec<(u32, u32, u32)>,
+    /// `(row, step rows)`: each sequence's rows from `row`, reading the target's captured rows at
+    /// its rows of the step.
+    pub hidden_rows: Vec<(u32, StepRun)>,
     /// Each sequence's index in the step: whose ring it commits to.
     pub steps: Vec<usize>,
     /// Every sequence verifies a block, a lane of [`BlockPasses`]'s acceptance each in order: each
@@ -163,8 +202,8 @@ pub struct Commit {
     pub saves: Vec<(usize, u32)>,
 }
 
-impl Commit {
-    fn empty() -> Self {
+impl Default for Commit {
+    fn default() -> Self {
         Self {
             input_ids: Vec::new(),
             positions: Vec::new(),
@@ -177,6 +216,34 @@ impl Commit {
             saves: Vec::new(),
         }
     }
+}
+
+impl Commit {
+    /// Empty, as [`Self::default`], its room kept: every column named, so a column added fails
+    /// this build until its refill is stated.
+    fn clear(&mut self) {
+        let Self {
+            input_ids,
+            positions,
+            slot_mapping,
+            cu_seqlens_q,
+            seqused_k,
+            hidden_rows,
+            steps,
+            cycle,
+            saves,
+        } = self;
+        input_ids.clear();
+        positions.clear();
+        slot_mapping.clear();
+        cu_seqlens_q.clear();
+        cu_seqlens_q.push(0);
+        seqused_k.clear();
+        hidden_rows.clear();
+        steps.clear();
+        *cycle = false;
+        saves.clear();
+    }
 
     /// Commit `positions` of sequence `i`: its rows from `step_row`, the step's.
     fn push(&mut self, step: &StepRows<'_>, i: usize, step_row: usize, positions: (u32, u32)) {
@@ -188,7 +255,10 @@ impl Commit {
         self.slot_mapping.extend(rows.map(|_| u32::MAX));
         self.cu_seqlens_q.push(self.input_ids.len() as u32);
         self.seqused_k.push(positions.1);
-        self.hidden_rows.push((start, step_row as u32, n as u32));
+        self.hidden_rows.push((
+            start,
+            StepRun::within(step.input_ids, step_row..step_row + n),
+        ));
         self.steps.push(i);
     }
 }
@@ -208,7 +278,7 @@ pub struct BlockLane {
 }
 
 /// The acceptance's lanes and the drafter's result play over their next blocks.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Block {
     pub lanes: Vec<BlockLane>,
     /// `[lanes][budget drafts]`: the drafts each lane's verify carried, zero past its own.
@@ -285,32 +355,35 @@ fn request<'a>(
 impl BlockDrafter {
     /// The drafter's passes over the rows of `step` that the requests in `plan` run, each sequence's
     /// prompt context by `contexts` (by its index in the step; a sequence past them resumed at 0 and
-    /// snapshots nothing). `None` when none is planned.
+    /// snapshots nothing), planned into `out`. `false` when none is planned, or none commits or
+    /// rebuilds anything: `out` then holds nothing to read.
     pub fn passes(
         &self,
         step: &StepRows<'_>,
         plan: &HashSet<RequestId>,
         contexts: &[SequenceContext<'_>],
-    ) -> Result<Option<BlockPasses>, DraftContextError> {
-        let seqs: Vec<usize> = (0..step.req_ids.len())
-            .filter(|&i| plan.contains(&step.req_ids[i]))
-            .collect();
-        if seqs.is_empty() {
-            return Ok(None);
+        out: &mut BlockPasses,
+    ) -> Result<bool, DraftContextError> {
+        let planned = |i: &usize| plan.contains(&step.req_ids[*i]);
+        out.live = 0;
+        out.drafts_or_cycle = false;
+        out.rebuild.input_ids.clear();
+        out.rebuild.positions.clear();
+        out.rebuild.slot_mapping.clear();
+        out.rebuild.cu_seqlens_q.clear();
+        out.rebuild.seqused_k.clear();
+        out.rebuild.steps.clear();
+        out.block.lanes.clear();
+        if !(0..step.req_ids.len()).any(|i| planned(&i)) {
+            return Ok(false);
         }
         let rows_of = |i: usize| step.cu_seqlens_q[i] as usize..step.cu_seqlens_q[i + 1] as usize;
         let window = self.window as u32;
-        let mut commits = vec![Commit {
-            cycle: true,
-            ..Commit::empty()
-        }];
-        let mut rebuild = Rebuild {
-            cu_seqlens_q: vec![0],
-            ..Rebuild::default()
-        };
+        let rings = DraftWindow::new(window);
+        out.commit(0).cycle = true;
+        out.rebuild.cu_seqlens_q.push(0);
         let block_rows = self.budget.drafts + 1;
-        let mut lanes = Vec::new();
-        for &i in &seqs {
+        for i in (0..step.req_ids.len()).filter(planned) {
             let rows = rows_of(i);
             let context = contexts.get(i).copied().unwrap_or_default();
             // Splash's draft context plan (runtime/model/DraftContextPlan.cpp:7-80
@@ -320,12 +393,12 @@ impl BlockDrafter {
             // that end, a decode step's, are all kept.
             let end = step.history_lens[i];
             let resume = context.resume.min(end);
-            let boundaries: Vec<u32> = (context.save_points.iter().copied())
-                .filter(|&b| b > resume && b <= end)
-                .collect();
-            let prompt = DraftContextPlan::of(resume, end, &boundaries, window)?;
-            if context.restored && prompt.restores_draft_state {
+            // The save points are ascending: those in `(resume, end]` are one run of them.
+            let boundaries = within(context.save_points, resume, end);
+            out.plan.plan(resume..end, boundaries, rings)?;
+            if context.restored && out.plan.restores_draft_state {
                 let n = resume.min(window);
+                let rebuild = &mut out.rebuild;
                 rebuild.input_ids.extend((0..n).map(|_| 0));
                 rebuild.positions.extend(resume - n..resume);
                 rebuild.slot_mapping.extend((0..n).map(|_| u32::MAX));
@@ -335,82 +408,79 @@ impl BlockDrafter {
             }
             let (first, last) = (step.positions[rows.start], step.positions[rows.end - 1] + 1);
             let reaches_end = last >= end;
-            let mut kept: Vec<(u32, u32)> = Vec::new();
+            out.kept.clear();
             let (from, to) = (first.max(resume), last.min(end));
             if from < to {
-                kept.extend((prompt.dispatch(from, to)?.iter()).map(|c| (c.begin, c.end)));
+                let dispatch = out.plan.dispatch(from, to)?;
+                out.kept.extend(dispatch.map(|c| (c.begin, c.end)));
             }
             let past = first.max(end);
             if past < last {
-                match kept.last_mut() {
+                match out.kept.last_mut() {
                     Some(k) if k.1 == past => k.1 = last,
-                    _ => kept.push((past, last)),
+                    _ => out.kept.push((past, last)),
                 }
             }
-            // Cut at each snapshot the step saves: a commit a cut.
-            let saves: Vec<u32> = (context.saves.iter().copied())
-                .filter(|&p| p > first && p <= last)
-                .collect();
+            // Cut at each snapshot the step saves: a commit a cut. The saves are ascending: those
+            // in `(first, last]` are one run of them.
+            let saves = within(context.saves, first, last);
             for (n, &at) in saves.iter().enumerate() {
-                if commits.len() <= n {
-                    commits.push(Commit::empty());
-                }
-                commits[n].saves.push((i, at));
+                out.commit(n).saves.push((i, at));
             }
-            if kept.is_empty() {
-                continue;
-            }
-            for (begin, end) in kept {
+            for k in 0..out.kept.len() {
+                let (begin, end) = out.kept[k];
                 let mut at = begin;
                 for cut in (saves.iter().copied())
                     .filter(|&c| c > begin && c < end)
                     .chain([end])
                 {
-                    let k = saves.iter().filter(|&&c| c <= at).count();
-                    if commits.len() <= k {
-                        commits.push(Commit::empty());
-                    }
+                    let n = saves.iter().filter(|&&c| c <= at).count();
                     let step_row = rows.start + (at - first) as usize;
-                    commits[k].push(step, i, step_row, (at, cut));
+                    out.commit(n).push(step, i, step_row, (at, cut));
                     at = cut;
                 }
+            }
+            if out.kept.is_empty() {
+                continue;
             }
             // A sequence the target samples every row of verifies them; one it samples the last
             // row of gets that row's token; one it samples none of runs a prompt chunk short of
             // its end.
             let sampled = |r: usize| step.sampled.index(i, r as u32);
             let verifies = rows.len() > 1 && rows.clone().all(|r| sampled(r).is_some());
-            commits[0].cycle &= verifies && saves.is_empty();
+            out.commits[0].cycle &= verifies && saves.is_empty();
             let first_row = match verifies {
                 true => rows.start,
                 false => rows.end - 1,
             };
             if let Some(at) = sampled(first_row).filter(|_| reaches_end) {
-                lanes.push(BlockLane {
+                out.block.lanes.push(BlockLane {
                     step: i,
-                    sampled: at as u32,
+                    sampled: usize::from(at) as u32,
                     drafts: (rows.end - 1 - first_row) as u32,
                     position: step.positions[first_row],
                 });
             }
         }
-        let rebuild = (!rebuild.steps.is_empty()).then_some(rebuild);
-        let commits_anything = (commits.iter()).any(|c| !c.steps.is_empty() || !c.saves.is_empty());
-        if !commits_anything && rebuild.is_none() {
-            return Ok(None);
+        let commits_anything = (out.commits())
+            .iter()
+            .any(|c| !c.steps.is_empty() || !c.saves.is_empty());
+        if !commits_anything && out.rebuild().is_none() {
+            return Ok(false);
         }
         // A cycle's commit reads a retained count a lane: every sequence is one, in one commit.
-        commits[0].cycle &= commits.len() == 1 && lanes.len() == commits[0].steps.len();
-        let cycle = commits[0].cycle;
+        let lanes = &out.block.lanes;
+        let one_commit = out.live == 1 && lanes.len() == out.commits[0].steps.len();
+        out.commits[0].cycle &= one_commit;
+        let cycle = out.commits[0].cycle;
         let drafts = self.budget.drafts_at(step.req_ids.len()) > 0
             && (lanes.iter()).all(|l| self.fits(l, block_rows))
             && !lanes.is_empty();
-        let block = (drafts || cycle).then(|| self.block(step, lanes, drafts));
-        Ok(Some(BlockPasses {
-            rebuild,
-            commits,
-            block,
-        }))
+        out.drafts_or_cycle = drafts || cycle;
+        if out.drafts_or_cycle {
+            self.block(step, &mut out.block, drafts);
+        }
+        Ok(true)
     }
 
     /// Whether `lane`'s next block, after the most rows it can retain, lands within the context.
@@ -419,65 +489,149 @@ impl BlockDrafter {
         next + block_rows <= self.max_model_len
     }
 
-    fn block(&self, step: &StepRows<'_>, lanes: Vec<BlockLane>, drafts: bool) -> Block {
+    /// `block`'s play over its lanes' next blocks, refilled in place.
+    fn block(&self, step: &StepRows<'_>, block: &mut Block, drafts: bool) {
         let (k, rows) = (self.budget.drafts, self.budget.drafts + 1);
-        let mut drafted = vec![0; lanes.len() * k];
+        let Block {
+            lanes,
+            drafted,
+            input_ids,
+            positions,
+            slot_mapping,
+            cu_seqlens_q,
+            seqused_k,
+            drafts: block_drafts,
+        } = block;
+        drafted.clear();
+        drafted.resize(lanes.len() * k, 0);
         for (lane, l) in lanes.iter().enumerate() {
             let first = step.sampled.rows()[l.sampled as usize] as usize;
             for d in 0..l.drafts as usize {
                 drafted[lane * k + d] = step.input_ids[first + 1 + d];
             }
         }
-        let positions: Vec<u32> = (lanes.iter())
-            .flat_map(|l| (0..rows as u32).map(move |r| l.position + l.drafts + 1 + r))
-            .collect();
-        Block {
-            drafted,
-            input_ids: vec![0; lanes.len() * rows],
-            slot_mapping: vec![u32::MAX; lanes.len() * rows],
-            seqused_k: (lanes.iter())
-                .map(|l| l.position + l.drafts + 1 + rows as u32)
-                .collect(),
-            positions,
-            cu_seqlens_q: (0..=lanes.len()).map(|l| (l * rows) as u32).collect(),
-            lanes,
-            drafts,
-        }
+        positions.clear();
+        positions.extend(
+            (lanes.iter())
+                .flat_map(|l| (0..rows as u32).map(move |r| l.position + l.drafts + 1 + r)),
+        );
+        input_ids.clear();
+        input_ids.resize(lanes.len() * rows, 0);
+        slot_mapping.clear();
+        slot_mapping.resize(lanes.len() * rows, u32::MAX);
+        seqused_k.clear();
+        seqused_k.extend((lanes.iter()).map(|l| l.position + l.drafts + 1 + rows as u32));
+        cu_seqlens_q.clear();
+        cu_seqlens_q.extend((0..=lanes.len()).map(|l| (l * rows) as u32));
+        *block_drafts = drafts;
     }
 
-    /// The drafts after the block draft ran: `tokens`, its lanes' proposals read back, as many of
-    /// each lane's as its next verify checks — `verify_rows`, its anchor's row and its proposals'
-    /// (Splash's `draft_verify_rows`) — for the requests of `step` that produced `produced` (per
-    /// request, in step order); none for a prompt chunk short of its end.
+    /// The drafts after the block draft ran, written into `out` (the step drafted): `tokens`, its
+    /// lanes' proposals read back, as many of each lane's as its next verify checks — `verify_rows`,
+    /// its anchor's row and its proposals' (Splash's `draft_verify_rows`) — for the requests of
+    /// `step` that produced `produced` (a row per request, in step order); none for a prompt chunk
+    /// short of its end.
     pub fn drafts(
         &self,
         block: &Block,
         tokens: &[u32],
         verify_rows: &[u32],
         step: &StepRows<'_>,
-        produced: &[Vec<u32>],
-    ) -> HashMap<RequestId, Vec<u32>> {
+        produced: &StepTokens,
+        out: &mut DraftRows,
+    ) {
         let k = self.budget.drafts;
-        (block.lanes.iter().enumerate())
-            .filter(|(_, l)| !produced[l.step].is_empty())
-            .map(|(lane, l)| {
-                let verified = (verify_rows[lane] as usize).saturating_sub(1).min(k);
-                let d = tokens[lane * k..lane * k + verified].to_vec();
-                tracing::debug!(
-                    "DFlash2 drafts for {} after position {}: {d:?}",
-                    step.req_ids[l.step],
-                    l.position + l.drafts
-                );
-                (step.req_ids[l.step], d)
-            })
-            .collect()
+        out.mark_drafted();
+        for (lane, l) in block.lanes.iter().enumerate() {
+            if produced[l.step].is_empty() {
+                continue;
+            }
+            let verified = (verify_rows[lane] as usize).saturating_sub(1).min(k);
+            let d = &tokens[lane * k..lane * k + verified];
+            tracing::debug!(
+                "DFlash2 drafts for {} after position {}: {d:?}",
+                step.req_ids[l.step],
+                l.position + l.drafts
+            );
+            out.put(step.req_ids[l.step], d);
+        }
     }
+}
+
+/// The run of ascending `points` in `(after, through]`.
+fn within(points: &[u32], after: u32, through: u32) -> &[u32] {
+    let from = points.partition_point(|&p| p <= after);
+    let to = points.partition_point(|&p| p <= through).max(from);
+    &points[from..to]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::spec_decode::SampledRows;
+
+    /// `(row, step rows)` each.
+    fn runs(rows: &[(u32, StepRun)]) -> Vec<(u32, std::ops::Range<usize>)> {
+        rows.iter().map(|&(row, run)| (row, run.into())).collect()
+    }
+
+    /// A step's passes, read whole out of the planner's arena.
+    #[derive(Debug, PartialEq)]
+    struct Passes {
+        rebuild: Option<Rebuild>,
+        commits: Vec<Commit>,
+        block: Option<Block>,
+    }
+
+    impl Passes {
+        fn of(arena: &BlockPasses) -> Self {
+            Self {
+                rebuild: arena.rebuild().cloned(),
+                commits: arena.commits().to_vec(),
+                block: arena.block().cloned(),
+            }
+        }
+    }
+
+    /// A step's blocks, which no block drafter's pass reads.
+    static NO_BLOCKS: std::sync::LazyLock<scratchy_core_common::RaggedRows<usize>> =
+        std::sync::LazyLock::new(|| crate::spec_decode::mtp::tests::block_rows(&[]));
+
+    thread_local! {
+        /// One arena every step of a test is planned into, in turn: what each leaves in it is what
+        /// the next is replanned over.
+        static ARENA: std::cell::RefCell<BlockPasses> = std::cell::RefCell::default();
+    }
+
+    trait Planned {
+        /// `passes`, planned into the arena the test's steps before it left (and into a fresh one,
+        /// which plans the same).
+        fn planned(
+            &self,
+            step: &StepRows<'_>,
+            plan: &HashSet<RequestId>,
+            contexts: &[SequenceContext<'_>],
+        ) -> Result<Option<Passes>, DraftContextError>;
+    }
+
+    impl Planned for BlockDrafter {
+        fn planned(
+            &self,
+            step: &StepRows<'_>,
+            plan: &HashSet<RequestId>,
+            contexts: &[SequenceContext<'_>],
+        ) -> Result<Option<Passes>, DraftContextError> {
+            let mut fresh = BlockPasses::default();
+            let fresh =
+                (self.passes(step, plan, contexts, &mut fresh)?).then(|| Passes::of(&fresh));
+            let reused = ARENA.with_borrow_mut(|arena| {
+                let planned = self.passes(step, plan, contexts, arena);
+                planned.map(|p| p.then(|| Passes::of(arena)))
+            })?;
+            assert_eq!(reused, fresh, "a replanned arena plans as a fresh one");
+            Ok(fresh)
+        }
+    }
 
     const DRAFTER: BlockDrafter = BlockDrafter {
         budget: DraftBudget {
@@ -509,7 +663,7 @@ mod tests {
                 seqused_k: &[],
                 block_table: &[],
                 block_table_stride: 0,
-                block_ids: &[],
+                block_ids: &NO_BLOCKS,
                 block_size: scratchy_core_common::KvBlockTokens::new(16).expect("16 > 0"),
                 prompt_lens: &[],
                 history_lens: &self.history,
@@ -536,11 +690,11 @@ mod tests {
             sampled: SampledRows::of(&[0, 8], |_| true).expect("rows"),
         };
         let passes = DRAFTER
-            .passes(&step.rows(), &plan(&["a"]), &[])
+            .planned(&step.rows(), &plan(&["a"]), &[])
             .expect("a valid plan")
             .expect("planned");
         assert!(passes.commits[0].cycle);
-        assert_eq!(passes.commits[0].hidden_rows, [(0, 0, 8)]);
+        assert_eq!(runs(&passes.commits[0].hidden_rows), [(0, 0..8)]);
         let block = passes.block.expect("drafts");
         assert!(block.drafts);
         let lane = BlockLane {
@@ -554,20 +708,37 @@ mod tests {
         assert_eq!(block.positions, (48..56).collect::<Vec<_>>());
         assert_eq!(block.cu_seqlens_q, [0, 8]);
         let proposals: Vec<u32> = (900..907).collect();
-        let drafts = DRAFTER.drafts(&block, &proposals, &[8], &step.rows(), &[vec![1]]);
-        assert_eq!(drafts[&RequestId::named("a")], proposals);
-        let budgeted = DRAFTER.drafts(&block, &proposals, &[3], &step.rows(), &[vec![1]]);
+        let drafts = |verify_rows: u32, produced: &[u32]| {
+            let produced = StepTokens::of(&[produced], 7);
+            let mut out = DraftRows::with_room(crate::executor::OutputBound::new(
+                scratchy_core_common::Bound::new(1),
+                scratchy_core_common::Bound::new(7),
+            ));
+            let rows = step.rows();
+            DRAFTER.drafts(
+                &block,
+                &proposals,
+                &[verify_rows],
+                &rows,
+                &produced,
+                &mut out,
+            );
+            assert!(out.drafted());
+            out.to_map()
+        };
+        assert_eq!(drafts(8, &[1])[&RequestId::named("a")], proposals);
+        let budgeted = drafts(3, &[1]);
         assert_eq!(
             budgeted[&RequestId::named("a")],
             [900, 901],
             "a verify of 3 rows checks 2 proposals"
         );
-        let anchor = DRAFTER.drafts(&block, &proposals, &[1], &step.rows(), &[vec![1]]);
+        let anchor = drafts(1, &[1]);
         assert!(
             anchor[&RequestId::named("a")].is_empty(),
             "a verify of its anchor alone checks none"
         );
-        let chunk = DRAFTER.drafts(&block, &proposals, &[8], &step.rows(), &[vec![]]);
+        let chunk = drafts(8, &[]);
         assert!(
             chunk.is_empty(),
             "a step that produced no token drafts nothing"
@@ -594,23 +765,23 @@ mod tests {
         };
         assert_eq!(
             drafter
-                .passes(&chunk(0, 16).rows(), &plan(&["a"]), &[])
+                .planned(&chunk(0, 16).rows(), &plan(&["a"]), &[])
                 .expect("a valid plan"),
             None
         );
         let middle = (drafter
-            .passes(&chunk(16, 32).rows(), &plan(&["a"]), &[])
+            .planned(&chunk(16, 32).rows(), &plan(&["a"]), &[])
             .expect("a valid plan"))
         .expect("commits");
         assert_eq!(middle.commits[0].positions, (24..32).collect::<Vec<_>>());
         assert_eq!(middle.commits[0].input_ids, (124..132).collect::<Vec<_>>());
-        assert_eq!(middle.commits[0].hidden_rows, [(0, 8, 8)]);
+        assert_eq!(runs(&middle.commits[0].hidden_rows), [(0, 8..16)]);
         assert_eq!(
             middle.block, None,
             "a chunk short of its end drafts nothing"
         );
         let last = (drafter
-            .passes(&chunk(32, 40).rows(), &plan(&["a"]), &[])
+            .planned(&chunk(32, 40).rows(), &plan(&["a"]), &[])
             .expect("a valid plan"))
         .expect("commits");
         assert_eq!(last.commits[0].positions, (32..40).collect::<Vec<_>>());
@@ -631,11 +802,11 @@ mod tests {
             sampled: SampledRows::of(&[0, 3], |_| true).expect("rows"),
         };
         let passes = DRAFTER
-            .passes(&step.rows(), &plan(&["a"]), &[])
+            .planned(&step.rows(), &plan(&["a"]), &[])
             .expect("a valid plan")
             .expect("planned");
         assert!(passes.commits[0].cycle);
-        assert_eq!(passes.commits[0].hidden_rows, [(0, 0, 3)]);
+        assert_eq!(runs(&passes.commits[0].hidden_rows), [(0, 0..3)]);
         let block = passes.block.expect("drafts");
         assert_eq!(block.drafted[..2], [501, 502]);
         assert_eq!(block.positions, (43..51).collect::<Vec<_>>());
@@ -654,7 +825,7 @@ mod tests {
             sampled: SampledRows::of(&[0, 5], |_| false).expect("rows"),
         };
         let passes = DRAFTER
-            .passes(&last.rows(), &plan(&["a"]), &[])
+            .planned(&last.rows(), &plan(&["a"]), &[])
             .expect("a valid plan")
             .expect("planned");
         assert!(!passes.commits[0].cycle);
@@ -677,7 +848,7 @@ mod tests {
             sampled: SampledRows::of(&[0, 1, 2], |_| false).expect("rows"),
         };
         let passes = (DRAFTER
-            .passes(&decoding.rows(), &plan(&["a", "b"]), &[])
+            .planned(&decoding.rows(), &plan(&["a", "b"]), &[])
             .expect("a valid plan"))
         .expect("planned");
         assert!(!passes.commits[0].cycle, "a decode step commits every row");
@@ -721,7 +892,7 @@ mod tests {
         };
         assert_eq!(
             (DRAFTER
-                .passes(&wide.rows(), &five.iter().copied().collect(), &[])
+                .planned(&wide.rows(), &five.iter().copied().collect(), &[])
                 .expect("a valid plan"))
             .and_then(|p| p.block),
             None,
@@ -729,7 +900,7 @@ mod tests {
         );
         assert_eq!(
             DRAFTER
-                .passes(&decoding.rows(), &plan(&[]), &[])
+                .planned(&decoding.rows(), &plan(&[]), &[])
                 .expect("a valid plan"),
             None
         );
@@ -758,7 +929,7 @@ mod tests {
             ..SequenceContext::default()
         }];
         let short = resumed(40);
-        let passes = (drafter.passes(&short.rows(), &plan(&["a"]), &restored))
+        let passes = (drafter.planned(&short.rows(), &plan(&["a"]), &restored))
             .expect("a valid plan")
             .expect("planned");
         let rebuild = passes.rebuild.expect("rebuilds");
@@ -770,7 +941,7 @@ mod tests {
         assert_eq!(passes.commits.len(), 1);
         assert_eq!(passes.commits[0].positions, (32..40).collect::<Vec<_>>());
         let long = resumed(48);
-        let passes = (drafter.passes(&long.rows(), &plan(&["a"]), &restored))
+        let passes = (drafter.planned(&long.rows(), &plan(&["a"]), &restored))
             .expect("a valid plan")
             .expect("planned");
         assert_eq!(
@@ -829,15 +1000,15 @@ mod tests {
             saves: &saves,
             ..SequenceContext::default()
         }];
-        let passes = (drafter.passes(&prompt.rows(), &plan(&["a"]), &context))
+        let passes = (drafter.planned(&prompt.rows(), &plan(&["a"]), &context))
             .expect("a valid plan")
             .expect("planned");
         assert_eq!(passes.commits.len(), 2);
         assert_eq!(passes.commits[0].positions, (16..32).collect::<Vec<_>>());
-        assert_eq!(passes.commits[0].hidden_rows, [(0, 16, 16)]);
+        assert_eq!(runs(&passes.commits[0].hidden_rows), [(0, 16..32)]);
         assert_eq!(passes.commits[0].saves, [(0, 32)]);
         assert_eq!(passes.commits[1].positions, (32..40).collect::<Vec<_>>());
-        assert_eq!(passes.commits[1].hidden_rows, [(0, 32, 8)]);
+        assert_eq!(runs(&passes.commits[1].hidden_rows), [(0, 32..40)]);
         assert!(passes.commits[1].saves.is_empty());
         assert!(passes.block.expect("drafts at its end").drafts);
     }

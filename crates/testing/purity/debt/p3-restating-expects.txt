@@ -2,7 +2,7 @@
 1	backends/metal/crates/metal/src/interpreter/metal/pool.rs	<WorkerGuard as Deref>::deref
 1	backends/metal/crates/metal/src/interpreter/metal/pool.rs	<WorkerGuard as DerefMut>::deref_mut
 1	backends/metal/crates/metal/src/tape/lowering.rs	close_spans
-3	backends/metal/crates/worker/src/gpu_worker.rs	<MetalWorker as Worker>::execute_model
+1	backends/metal/crates/worker/src/gpu_worker.rs	<MetalWorker as Worker>::execute_model
 1	backends/spyre-hw/crates/card/src/superdsc_exec.rs	Executor::d2h_seg_clamped
 1	backends/spyre-hw/crates/worker/src/spyre_exec.rs	<SpyreWorker as Worker>::execute_model
 2	backends/spyre/crates/ktir/ktir-superdsc/src/emit/lower_ktir_to_superdsc.rs	pointwise_tile_op_df

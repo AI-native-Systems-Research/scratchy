@@ -9,9 +9,6 @@
 1	backends/metal/crates/compiler/src/steps_from_tape.rs	proves
 1	backends/metal/crates/metal/src/interpreter/metal/pool.rs	host_guest
 1	backends/metal/crates/metal/src/model.rs	ChainStepHandle::run_forward_step
-1	backends/metal/crates/metal/src/model.rs	MetalForwardOnto::then
-1	backends/metal/crates/metal/src/model.rs	MetalWeights::metal_chain_with_encoder
-1	backends/metal/crates/metal/src/model.rs	MetalWeights::metal_forward_onto
 1	backends/metal/crates/metal/src/model.rs	MetalWeights::metal_host
 1	backends/metal/crates/metal/src/shader_cache.rs	load_baked_library
 1	backends/metal/crates/metal/src/shader_cache.rs	load_library_from_bytes
@@ -33,16 +30,12 @@
 1	backends/metal/crates/metal/src/weights.rs	MetalWeights::load_safetensors
 1	backends/metal/crates/metal/src/weights.rs	MetalWeights::parse_header
 1	backends/metal/crates/power-sampler/src/main.rs	read_channel
-1	backends/metal/crates/worker/src/gpu_worker.rs	BlockPassesEncoder::buffer
 1	backends/metal/crates/worker/src/gpu_worker.rs	BlockPassesEncoder::encode
 1	backends/metal/crates/worker/src/gpu_worker.rs	BlockPassesEncoder::play
 1	backends/metal/crates/worker/src/gpu_worker.rs	HeadEncoder::encode
 1	backends/metal/crates/worker/src/gpu_worker.rs	HeadPassesEncoder::encode
 1	backends/metal/crates/worker/src/gpu_worker.rs	HeadPassesEncoder::encode_pass
-1	backends/metal/crates/worker/src/gpu_worker.rs	LogprobsPass::encode
 1	backends/metal/crates/worker/src/gpu_worker.rs	RingSlots::of
-1	backends/metal/crates/worker/src/gpu_worker.rs	argument_table
-1	backends/metal/crates/worker/src/gpu_worker.rs	argument_table_on
 1	backends/metal/crates/worker/src/gpu_worker.rs	metal_chain_dispatch
 1	backends/metal/crates/worker/src/gpu_worker.rs	vocab_suffix_draft
 1	backends/metal/crates/worker/src/snapshot_disk.rs	SnapshotDisk::finish_read

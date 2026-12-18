@@ -18,7 +18,7 @@ use ::objc2_metal::{MTL4ArgumentTable, MTLBuffer};
 
 use super::__re::{ComputePipelineState, Device, MTL4ArgumentTableDescriptor, MTLDevice, MTLSize};
 use super::lowered::Fence;
-use super::worker::BucketStep;
+use super::worker::{Bind, BucketStep};
 
 /// MTL4 argument-table buffer-binding slot cap. The Metal runtime
 /// enforces 31; we exit baking with `None` if any kernel asks for
@@ -33,13 +33,13 @@ pub const MTL4_MAX_BUFFER_BINDS: usize = 31;
 /// dispatch — `tables.len() == dispatches.len()` and matches the
 /// inner length of the corresponding `direct_bindings` /
 /// `direct_dispatch` in the source `BucketStep::Dispatch`.
-pub struct Mtl4Step {
+pub struct Mtl4Step<K: super::SetRole> {
     /// Kernel id of this step's dispatches (one kernel per Dispatch step;
     /// coalescing requires same pipeline = same kernel). Used for
     /// the per-dispatch timing print label.
     pub kernel: super::lowered::StepKernel,
     pub pipeline: ComputePipelineState,
-    pub tables: Vec<Retained<ProtocolObject<dyn MTL4ArgumentTable>>>,
+    pub tables: Vec<Tables<K>>,
     pub dispatches: Vec<(MTLSize, MTLSize)>,
     /// Parallel to `dispatches`: optional per-dispatch m-axis scaling
     /// hint. When `Some`, the runtime patches the named axis of
@@ -64,12 +64,29 @@ pub struct Mtl4Step {
     pub runtime_gate: Vec<Option<super::lowered::RuntimeGate>>,
 }
 
+/// One dispatch's argument tables: one, or — a dispatch binding a step input — one a step input
+/// set ([`super::runtime::InputSets`]), each binding that set's buffer.
+pub enum Tables<K: super::SetRole> {
+    One(Retained<ProtocolObject<dyn MTL4ArgumentTable>>),
+    PerSet(super::runtime::PerSet<K, Retained<ProtocolObject<dyn MTL4ArgumentTable>>>),
+}
+
+impl<K: super::SetRole> Tables<K> {
+    /// The table a forward reading the step inputs of `set` binds.
+    pub fn get(&self, set: super::SetIx<K>) -> &ProtocolObject<dyn MTL4ArgumentTable> {
+        match self {
+            Self::One(table) => table,
+            Self::PerSet(tables) => tables.get(set),
+        }
+    }
+}
+
 // Mtl4Step holds `Retained<ProtocolObject<dyn MTL4ArgumentTable>>`s,
 // which aren't `Send`/`Sync` by default (Apple objc objects). The pool
 // checks each worker out under a mutex (see `MetalWorkerPool::checkout`)
 // and the argument tables outlive every forward via Apple ARC.
-unsafe impl Send for Mtl4Step {}
-unsafe impl Sync for Mtl4Step {}
+unsafe impl<K: super::SetRole> Send for Mtl4Step<K> {}
+unsafe impl<K: super::SetRole> Sync for Mtl4Step<K> {}
 
 /// Per-dispatch GPU timestamp probe (`SCRATCHY_METAL_KERNEL_TIME`).
 ///
@@ -110,6 +127,19 @@ pub struct KernelTimeHeap {
     /// Registration label ("heap 0", "heap 1", ...), so a print names which
     /// worker's — and so which model's — tape it is.
     label: String,
+    /// What a print lists besides its timings (`SCRATCHY_METAL_KERNEL_TIME=order`, read once where
+    /// the heap is built).
+    print: KernelTimePrint,
+}
+
+/// What a [`KernelTimeHeap`]'s print lists besides its kernels' timings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelTimePrint {
+    /// Its timings alone.
+    Timings,
+    /// Also the window's dispatches in order, `|` where a barrier precedes one: which run between
+    /// the same barriers.
+    Order,
 }
 
 // Same ARC-handles story as `Mtl4Step` above.
@@ -123,7 +153,7 @@ impl KernelTimeHeap {
     /// the cap and wraps logically past it.
     const CAPACITY: usize = 4096;
 
-    pub fn new(device: &super::__re::Device, label: String) -> Self {
+    pub fn new(device: &super::__re::Device, label: String, print: KernelTimePrint) -> Self {
         use ::objc2_metal::MTL4CounterHeapType;
         let desc = ::objc2_metal::MTL4CounterHeapDescriptor::new();
         desc.setType(MTL4CounterHeapType::Timestamp);
@@ -143,6 +173,7 @@ impl KernelTimeHeap {
             tick_hz,
             entries: std::sync::Mutex::new(Vec::new()),
             label,
+            print,
         }
     }
 
@@ -249,8 +280,8 @@ impl KernelTimeHeap {
         // Per (kernel, grid@threadgroup) aggregates, for the occupancy question: (count, ticks).
         let mut shapes: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
         // The window's dispatches in order, `|` where a barrier precedes one
-        // (`SCRATCHY_METAL_KERNEL_TIME=order`): which run between the same barriers.
-        let order = std::env::var_os("SCRATCHY_METAL_KERNEL_TIME").is_some_and(|v| v == "order");
+        // ([`KernelTimePrint::Order`]): which run between the same barriers.
+        let order = self.print == KernelTimePrint::Order;
         let mut sequence = String::new();
         {
             let entries = self.entries.lock().expect("kernel-time entries mutex");
@@ -344,10 +375,11 @@ pub fn kernel_time_cursors() -> Vec<(std::sync::Arc<KernelTimeHeap>, u64)> {
 /// order — the label names which worker's (so which model's) tape a print is.
 pub fn new_registered_kernel_time_heap(
     device: &super::__re::Device,
+    print: KernelTimePrint,
 ) -> std::sync::Arc<KernelTimeHeap> {
     let mut heaps = heaps().lock().expect("kernel-time heaps mutex");
     let label = format!("heap {}", heaps.len());
-    let heap = std::sync::Arc::new(KernelTimeHeap::new(device, label));
+    let heap = std::sync::Arc::new(KernelTimeHeap::new(device, label, print));
     heaps.push(heap.clone());
     heap
 }
@@ -356,7 +388,10 @@ pub fn new_registered_kernel_time_heap(
 /// step is a `Gemm` (MPS) or any kernel exceeds the argument-table
 /// binding cap — such a bucket has no MTL4 plan (the pool asserts
 /// `mtl4_steps.is_some()` at forward time).
-pub fn bake_mtl4_steps(steps: &[BucketStep], device: &Device) -> Option<Vec<Mtl4Step>> {
+pub fn bake_mtl4_steps<K: super::SetRole>(
+    steps: &[BucketStep<K>],
+    device: &Device,
+) -> Option<Vec<Mtl4Step<K>>> {
     let mut out = Vec::with_capacity(steps.len());
     for step in steps {
         match step {
@@ -418,19 +453,33 @@ pub fn bake_mtl4_steps(steps: &[BucketStep], device: &Device) -> Option<Vec<Mtl4
                     if max_idx + 1 > MTL4_MAX_BUFFER_BINDS {
                         return None;
                     }
-                    let desc = MTL4ArgumentTableDescriptor::new();
-                    desc.setMaxBufferBindCount(max_idx + 1);
-                    let table = device.newArgumentTableWithDescriptor_error(&desc).ok()?;
-                    for (buf, off, idx) in cmd_bindings {
-                        // GPU virtual address + caller-supplied byte
-                        // offset, bound directly into the argument
-                        // table.
-                        let addr = buf.gpuAddress() + *off;
-                        unsafe {
-                            table.setAddress_atIndex(addr, *idx as usize);
+                    // The table of the dispatch reading step input set `set` (any, where it binds
+                    // no step input).
+                    let table = |set: usize| {
+                        let desc = MTL4ArgumentTableDescriptor::new();
+                        desc.setMaxBufferBindCount(max_idx + 1);
+                        let table = device.newArgumentTableWithDescriptor_error(&desc).ok()?;
+                        for (bind, off, idx) in cmd_bindings {
+                            let buf = match bind {
+                                Bind::One(buf) => buf,
+                                Bind::PerSet(bufs) => &bufs.as_slice()[set],
+                            };
+                            // GPU virtual address + caller-supplied byte
+                            // offset, bound directly into the argument
+                            // table.
+                            let addr = buf.gpuAddress() + *off;
+                            unsafe {
+                                table.setAddress_atIndex(addr, *idx as usize);
+                            }
                         }
-                    }
-                    tables.push(table);
+                        Some(table)
+                    };
+                    // A table a set where the dispatch binds a step input, of its worker's role.
+                    let per_set = (cmd_bindings.iter()).any(|(b, ..)| matches!(b, Bind::PerSet(_)));
+                    tables.push(match per_set {
+                        true => Tables::PerSet(super::runtime::PerSet::try_new(table)?),
+                        false => Tables::One(table(0)?),
+                    });
                 }
                 out.push(Mtl4Step {
                     kernel: *kernel,

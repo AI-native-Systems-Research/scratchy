@@ -8,12 +8,16 @@
 use objc2::runtime::ProtocolObject;
 use objc2_metal::MTLSize;
 
+use crate::kernel_bindings::MTP_CHAIN;
 use crate::off_tape::{OffTapeKernels, OffTapePipeline};
 use crate::shader_cache::Device;
 use crate::stream::MetalStreamError;
 
 pub struct MtpChainKernel {
-    pub pipeline: OffTapePipeline,
+    pub pipeline: OffTapePipeline<MTP_CHAIN>,
+    /// Its bindings — the pass's picks and hidden states, the target's tokens, and the chain
+    /// buffer's sections, consts and rope rows — bound again for each pass.
+    table: crate::mtl4_dispatch::StepTable<MTP_CHAIN>,
 }
 
 impl MtpChainKernel {
@@ -26,6 +30,8 @@ impl MtpChainKernel {
             .map(|k| {
                 Ok(Self {
                     pipeline: OffTapePipeline::new(device, k)?,
+                    table: crate::mtl4_dispatch::StepTable::new(device)
+                        .map_err(MetalStreamError::ArgumentTable)?,
                 })
             })
             .transpose()
@@ -35,21 +41,17 @@ impl MtpChainKernel {
 /// Encode the chain after a head pass onto `encoder`, one threadgroup for each of `num_seqs`
 /// drafting sequences, behind a barrier on everything before it (the pass, its argmax).
 pub fn encode_mtp_chain_into_mtl4(
-    kernel: &MtpChainKernel,
+    kernel: &mut MtpChainKernel,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    arg_table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
+    bindings: &[u64; MTP_CHAIN],
     num_seqs: u32,
 ) {
-    use objc2_metal::{
-        MTL4CommandEncoder as _, MTL4ComputeCommandEncoder as _, MTL4VisibilityOptions, MTLStages,
-    };
+    use objc2_metal::{MTL4CommandEncoder as _, MTL4VisibilityOptions, MTLStages};
     encoder.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
         MTLStages::Dispatch,
         MTLStages::Dispatch,
         MTL4VisibilityOptions::Device,
     );
-    encoder.setComputePipelineState(&kernel.pipeline);
-    encoder.setArgumentTable(Some(arg_table));
     let threadgroups = MTLSize {
         width: num_seqs as usize,
         height: 1,
@@ -60,5 +62,5 @@ pub fn encode_mtp_chain_into_mtl4(
         height: 1,
         depth: 1,
     };
-    encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads);
+    (kernel.table).dispatch(encoder, &kernel.pipeline, bindings, threadgroups, threads);
 }

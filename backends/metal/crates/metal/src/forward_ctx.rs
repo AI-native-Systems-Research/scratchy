@@ -15,6 +15,7 @@
 //! field (metal is single-device).
 
 use crate::TensorView;
+use crate::interpreter::metal::StepInputs;
 use crate::kv_cache::KvCachePool;
 use scratchy_state_decoder_gdn::pool::GdnStatePool;
 
@@ -34,31 +35,17 @@ pub struct HiddenRowsOut<'a> {
 /// fields, which is the extension point. RoPE caches live on the emitted
 /// per-arch `Weights` struct (built inside `Weights::load`), not threaded here.
 pub struct ForwardCtx<'a> {
-    pub input_ids: TensorView<'a>,
-    /// Positions tensor. Text arches: `[n_tokens]` u32. MRoPE arches
-    /// (Qwen2-VL etc.): `[3, n_tokens]` u32 — rows are (T, H, W) coordinates.
-    /// Set up by whoever constructs the `ForwardCtx` (the metal worker).
-    pub positions: TensorView<'a>,
-    pub slot_mapping: TensorView<'a>,
-    pub cu_seqlens_q: TensorView<'a>,
-    pub seqused_k: TensorView<'a>,
+    /// The forward's rows, whole as the caller holds them: a paged decoder's step inputs and the
+    /// KV tables they address — which the pool that runs it cuts to the step's shape
+    /// ([`crate::interpreter::metal::MetalWorkerPool::tokens`]) — or a vision tower's patch rows'
+    /// per-image bounds (it consumes pixels / freqs instead).
+    pub step: StepInputs<'a>,
     /// Per-TOKEN SPAN LABEL for block-diagonal span attention (`0` =
     /// shared/query — attends everything; `first_token+1` = a Relocatable span —
     /// attends only `[first_token, q_pos]`). One entry per token (NOT per block),
-    /// so a span may begin/end mid-block with no cropping. Owned, built
-    /// per-forward from the request's `block_annotations` via
-    /// `span_ids_per_token`. `None` ⇒ no spans ⇒ the kernel's span mask is
-    /// inert (byte-identical to the legacy path).
-    pub span_ids: Option<Vec<u32>>,
-    pub block_table: TensorView<'a>,
-    /// Sliding KV-cache groups (gemma4 SWA): per SLIDING group, the
-    /// slot_mapping + block table for that group's local layers. vLLM's
-    /// group-shared layout has N sliding groups (gemma4: 5); group 0 (full)
-    /// uses [`Self::slot_mapping`] / [`Self::block_table`]. Empty on non-SWA
-    /// models (the macro emits a single-group `ForwardInputs`). Index `s` here
-    /// is KV-cache group `s + 1`.
-    pub sliding_slot_mappings: Vec<TensorView<'a>>,
-    pub sliding_block_tables: Vec<TensorView<'a>>,
+    /// so a span may begin/end mid-block with no cropping. Borrowed from the
+    /// request. `None` ⇒ no spans ⇒ the kernel's span mask is inert.
+    pub span_ids: Option<&'a [u32]>,
     pub max_seqlen_q: usize,
     pub max_seqlen_k: usize,
     pub kv_cache: &'a KvCachePool,
@@ -72,10 +59,10 @@ pub struct ForwardCtx<'a> {
     /// [`GdnSeqSlots`](scratchy_state_decoder_gdn::pool::GdnSeqSlots) a sequence flattened to
     /// `GdnSeqSlots::WORDS` i32s (`[num_seqs * 6]` elements, read whole). `None` for non-hybrid
     /// arches.
-    pub recurrent_state_indices: Option<TensorView<'a>>,
+    pub recurrent_state_indices: Option<&'a [i32]>,
     /// Per-sequence GDN fresh flags, shape `[num_seqs]` u32 — 1 on a
     /// sequence's first (fresh) forward. `None` for non-hybrid arches.
-    pub recurrent_is_fresh: Option<TensorView<'a>>,
+    pub recurrent_is_fresh: Option<&'a [u32]>,
     /// A DFlash2 drafter's rings, the sibling of `recurrent_state`. `None` for every other model.
     pub draft_ring: Option<&'a crate::dflash2::DraftRingPool>,
     /// A DFlash2 drafter's per-forward inputs. `None` for every other model's forward.
@@ -111,13 +98,11 @@ pub struct ForwardCtx<'a> {
     /// Rows of this forward's final hidden states to copy out — the next input of an MTP head.
     /// `None` for every forward no head reads.
     pub hidden_out: Option<HiddenRowsOut<'a>>,
-    /// Qwen2.5-VL: cu_seqlens for the per-image full-frame segmentation.
-    /// `None` outside windowed-attention vision arches.
-    pub vision_cu_seqlens_full: Option<TensorView<'a>>,
-    /// Qwen2.5-VL: cu_seqlens for the per-window segmentation. Same `None`
-    /// semantics as [`Self::vision_cu_seqlens_full`].
+    /// Qwen2.5-VL: cu_seqlens for the per-window segmentation. `None` outside
+    /// windowed-attention vision arches; `Some`, the tower's full-attention layers read the
+    /// per-image segmentation, its [`StepInputs::Patches`] bounds.
     pub vision_cu_seqlens_window: Option<TensorView<'a>>,
-    /// Qwen2.5-VL: max segment length under [`Self::vision_cu_seqlens_full`].
+    /// Qwen2.5-VL: max segment length under its per-image bounds, on a windowed tower.
     pub vision_max_seqlen_full: Option<usize>,
     /// Qwen2.5-VL: max segment length under [`Self::vision_cu_seqlens_window`].
     pub vision_max_seqlen_window: Option<usize>,
@@ -132,8 +117,9 @@ pub struct ForwardCtx<'a> {
     pub vision_position_ids: Option<TensorView<'a>>,
     /// The rows the forward samples, `[num_sample_rows]` u32 ascending: each
     /// sequence's last, every row of a sequence verifying drafts. Their logits
-    /// lead the forward's logits, in order. `None`: each sequence's last row.
-    pub sampled_rows: Option<TensorView<'a>>,
+    /// lead the forward's logits, in order. Every caller names them
+    /// ([`scratchy_core_common::sampled_rows::SampledRows`]).
+    pub sampled_rows: &'a [u32],
     /// Bytes earlier forwards wrote on the device, for this one's runtime inputs.
     pub device_inputs: &'a [crate::interpreter::metal::DeviceInput],
     /// `Some`: the host does not wait for this forward
@@ -144,6 +130,80 @@ pub struct ForwardCtx<'a> {
     /// An lm_head play's input (`ForwardReads::LmHead`): final hidden states, row-major in the
     /// model dtype, written into the bucket's backbone slot before it plays. `None` elsewhere.
     pub backbone_rows: Option<&'a [u8]>,
+}
+
+/// What a forward played onto another's command buffer reads ([`crate::interpreter::metal::Onto`]):
+/// a step's tokens and the KV tables they address, the rows it samples, the bytes earlier forwards
+/// wrote on the device, and a block drafter's rings and inputs. Nothing else of a [`ForwardCtx`]
+/// — no host rows of a target's hidden states, no vision, multimodal, recurrent-state or span
+/// inputs — which only a forward of a command buffer of its own reads: what one stages for the
+/// device is bounded by what this holds
+/// ([`InputSetLayout::onto_staging`](crate::interpreter::metal::InputSetLayout::onto_staging)).
+pub struct OntoCtx<'a>(ForwardCtx<'a>);
+
+impl<'a> OntoCtx<'a> {
+    /// A forward over `step`'s tokens, reading `kv_cache` (its KV, or none), sampling
+    /// `sampled_rows`, with `device_inputs` written over its host inputs first, the caller reading
+    /// `reads` of it.
+    pub fn new(
+        step: crate::interpreter::metal::StepTokens<'a>,
+        (max_seqlen_q, max_seqlen_k): (usize, usize),
+        kv_cache: &'a KvCachePool,
+        sampled_rows: &'a [u32],
+        device_inputs: &'a [crate::interpreter::metal::DeviceInput],
+        reads: crate::interpreter::metal::ForwardReads,
+    ) -> Self {
+        Self(ForwardCtx {
+            step: StepInputs::Tokens(step),
+            span_ids: None,
+            max_seqlen_q,
+            max_seqlen_k,
+            kv_cache,
+            mm_embeds: None,
+            embed_patches: &[],
+            vision_rope_cos: None,
+            vision_rope_sin: None,
+            vision_rope_freqs: None,
+            pixels: None,
+            pos_embeds: None,
+            target_hidden: None,
+            hidden_out: None,
+            vision_cu_seqlens_window: None,
+            vision_max_seqlen_full: None,
+            vision_max_seqlen_window: None,
+            vision_window_index: None,
+            vision_reverse_indices: None,
+            vision_position_ids: None,
+            recurrent_state: None,
+            recurrent_state_indices: None,
+            recurrent_is_fresh: None,
+            draft_ring: None,
+            draft: None,
+            sampled_rows,
+            device_inputs,
+            deferred: None,
+            reads,
+            backbone_rows: None,
+        })
+    }
+
+    /// The forward a block drafter plays over its rings `ring`, by `draft`.
+    pub fn with_draft(
+        self,
+        ring: &'a crate::dflash2::DraftRingPool,
+        draft: crate::interpreter::metal::DraftInputs<'a>,
+    ) -> Self {
+        Self(ForwardCtx {
+            draft_ring: Some(ring),
+            draft: Some(draft),
+            ..self.0
+        })
+    }
+
+    /// The forward's context, as every forward's inputs are built from one.
+    pub fn ctx(&self) -> &ForwardCtx<'a> {
+        &self.0
+    }
 }
 
 // `EmbedPatch` (the multimodal embed-splice descriptor) is a cfg-free type in

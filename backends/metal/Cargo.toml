@@ -48,6 +48,7 @@ tokio = "1"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 hf-hub-downloader = { package = "scratchy-hf-hub-downloader", path = "../../crates/core/hf-hub-downloader" }
+scratchy-alloc-count = { path = "../../crates/testing/alloc-count" }
 scratchy-cli = { path = "../../crates/cli/scr", default-features = false }
 scratchy-core-common = { path = "../../crates/core/common" }
 scratchy-core-config = { path = "../../crates/core/config" }

@@ -178,7 +178,7 @@ mod tests {
 
         let host = shared_zeroed(&device, 4 * tile);
         let gpu = |body: &dyn Fn(&ProtocolObject<dyn MTL4ComputeCommandEncoder>)| {
-            let batch = Mtl4DispatchBatch::begin(&device).expect("MTL4 queue");
+            let mut batch = Mtl4DispatchBatch::begin(&device).expect("MTL4 queue");
             batch.declare(&residency);
             let _host = batch.residency().pin(host.clone());
             body(batch.encoder());

@@ -16,7 +16,10 @@ use tracing::info;
 
 use crate::engine_core::{EngineCore, EngineCoreConfig, StepOutcome, StepOutputs};
 use crate::error::{EngineError, EngineResult};
-use crate::executor::{Executor, ModelRunnerOutput, Pumped, StepCarrier, drain_knock};
+use crate::executor::{
+    Executor, ModelRunnerOutput, OutputBound, Pumped, SettledStep, StepCarrier, StepFailed,
+    drain_knock,
+};
 
 // ---------------------------------------------------------------------------
 // EngineCoreClient trait
@@ -116,6 +119,10 @@ pub trait EngineCoreClient {
     /// ([`EngineCore::schedule_next_into`]).
     fn schedule_next_into(&mut self, sched: &mut SchedulerOutput) -> EngineResult<bool>;
 
+    /// The room every step's output takes ([`EngineCore::output_bound`]): what a step loop makes
+    /// its carriers with ([`StepCarrier::new`]).
+    fn output_bound(&self) -> OutputBound;
+
     /// A step the executor failed, never to be finalized: it leads no more and its requests are
     /// aborted, with any a step behind it admitted onto the KV it was to write
     /// ([`EngineCore::abandon_step`]). Returns every request aborted. No default: the server's
@@ -152,15 +159,190 @@ pub struct InprocClient {
 struct PipelineState {
     sched_tx: std::sync::mpsc::SyncSender<PipelineMsg>,
     result_rx: std::sync::mpsc::Receiver<PipelineResult>,
-    /// Number of batches currently in-flight on the executor thread.
-    gpu_in_flight: usize,
-    /// The last batch queued drafts or verifies, and is in flight: nothing is queued behind it
-    /// ([`SchedulerOutput::is_speculative`]).
-    awaits_step: bool,
-    /// The last finalized step's carriers, spent ([`StepCarrier`]): the next step sent rides back
-    /// in this box, with this output for the executor to answer a later step with.
-    spent: Option<Box<StepCarrier>>,
+    /// The steps on the executor thread, and what may go out behind them.
+    steps: StepPipeline,
     _thread: std::thread::JoinHandle<()>,
+}
+
+/// ⭐ EVERY STEP LOOP'S RULES, IN ONE PLACE: up to [`STEPS_IN_FLIGHT`] steps go out ahead of the
+/// one finalized; none goes out behind a step that drafts or verifies until that step comes back
+/// ([`SchedulerOutput::is_speculative`]: the next step's positions depend on it); and a finalized
+/// step's box carries the next step ([`StepCarrier`]: a steady step allocates no carrier). The
+/// server's serve loop, the pipelined client ([`InprocClient`]) and the allocation meters
+/// ([`SerialServeLoop`]) each move steps to and from their executor their own way, and ask this
+/// alone what goes out and when.
+#[derive(Debug)]
+pub struct StepPipeline {
+    /// Steps sent that have not come back.
+    in_flight: usize,
+    /// The last step sent drafts or verifies, and is in flight: nothing goes out behind it.
+    awaits_step: bool,
+    /// The last finalized (or failed) step's box: the next step sent rides in it.
+    spent: Option<Box<StepCarrier>>,
+    /// The room a fresh box's output takes, before any step has come back.
+    output_bound: OutputBound,
+}
+
+impl StepPipeline {
+    /// No step in flight; boxes of `output_bound`'s room ([`EngineCore::output_bound`]).
+    pub fn new(output_bound: OutputBound) -> Self {
+        Self {
+            in_flight: 0,
+            awaits_step: false,
+            spent: None,
+            output_bound,
+        }
+    }
+
+    /// Whether a step sent has not come back.
+    pub fn any_in_flight(&self) -> bool {
+        self.in_flight > 0
+    }
+
+    /// Whether the last step sent drafts or verifies and is in flight.
+    pub fn awaits_step(&self) -> bool {
+        self.awaits_step
+    }
+
+    /// The next step to send, `schedule` writing it over the box the last finalized step left: a
+    /// step returned is in flight from here, for the caller to send. None once [`STEPS_IN_FLIGHT`]
+    /// are out or a step that drafts or verifies is, or when `schedule` places nothing (the box
+    /// kept for the next); `schedule`'s error, the box kept too.
+    pub fn next_step<E>(
+        &mut self,
+        schedule: impl FnOnce(&mut SchedulerOutput) -> Result<bool, E>,
+    ) -> Result<Option<Box<StepCarrier>>, E> {
+        if self.in_flight >= STEPS_IN_FLIGHT.get() || self.awaits_step {
+            return Ok(None);
+        }
+        let mut carrier = StepCarrier::reuse(self.spent.take(), self.output_bound);
+        match schedule(&mut carrier.sched) {
+            Ok(true) => {
+                self.in_flight += 1;
+                self.awaits_step =
+                    carrier.sched.is_speculative() && !carrier.sched.spec_pipeline.leads;
+                Ok(Some(carrier))
+            }
+            Ok(false) => {
+                self.spent = Some(carrier);
+                Ok(None)
+            }
+            Err(e) => {
+                self.spent = Some(carrier);
+                Err(e)
+            }
+        }
+    }
+
+    /// A step sent came back, settled or failed. Once none is in flight the last one sent has, so
+    /// nothing is left to wait on: here, not at finalize, as a failed step is never finalized and
+    /// a wait it set would hold every step behind it for good (#477).
+    pub fn came_back(&mut self) {
+        self.in_flight -= 1;
+        self.awaits_step &= self.in_flight > 0;
+    }
+
+    /// Finalize `step` with `finalize`, then keep its box for the next step.
+    pub fn finalize<R>(
+        &mut self,
+        step: SettledStep,
+        finalize: impl FnOnce(&SchedulerOutput, &ModelRunnerOutput) -> R,
+    ) -> R {
+        let finalized = finalize(step.sched(), step.output());
+        self.spent = Some(step.spend());
+        finalized
+    }
+
+    /// Keep a failed step's box for the next step.
+    pub fn keep(&mut self, carrier: Box<StepCarrier>) {
+        self.spent = Some(carrier);
+    }
+}
+
+/// ⭐ THE SERVE LOOP'S ORDER, ON ONE THREAD: each turn finalizes the step that came back the turn
+/// before, sends what the [`StepPipeline`] lets go out, and takes back the oldest, resolved and
+/// settled — the order `EngineService`'s serve loop keeps. Its executor runs each step as it is
+/// sent, before the step ahead of it is resolved, as the serve loop's executor thread runs it
+/// while the loop waits. What the allocation meters step an engine with: no tokio, no thread.
+pub struct SerialServeLoop {
+    steps: StepPipeline,
+    executor: Box<dyn Executor>,
+    /// The steps sent, executed, oldest first.
+    sent: std::collections::VecDeque<Box<StepCarrier>>,
+    /// The step taken back last turn, for this turn to finalize.
+    came_back: Option<SettledStep>,
+    /// The outputs each finalized step is written over.
+    outputs: EngineCoreOutputs,
+}
+
+/// The step a [`SerialServeLoop`] turn finalized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Finalized {
+    /// The requests it decoded a token for.
+    pub decoded: Decoded,
+    /// Whether it verified drafts.
+    pub speculative: bool,
+}
+
+/// How many requests a finalized step decoded a token for: counted off the step's outputs, and
+/// compared with the count a caller expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decoded(usize);
+
+impl PartialEq<usize> for Decoded {
+    fn eq(&self, requests: &usize) -> bool {
+        self.0 == *requests
+    }
+}
+
+impl SerialServeLoop {
+    /// The loop over `engine`'s executor, taken out of it; none if it was taken already.
+    pub fn new(engine: &mut EngineCore) -> Option<Self> {
+        let executor = engine.take_executor()?;
+        Some(Self {
+            steps: StepPipeline::new(engine.output_bound()),
+            executor,
+            sent: std::collections::VecDeque::with_capacity(STEPS_IN_FLIGHT.get()),
+            came_back: None,
+            outputs: EngineCoreOutputs::default(),
+        })
+    }
+
+    /// One turn: the step it finalized, none on the first; the step taken back failed instead,
+    /// abandoned in `engine` ([`EngineCore::abandon_step`]), on the turn after it came back.
+    pub fn turn(&mut self, engine: &mut EngineCore) -> Result<Option<Finalized>, StepFailed> {
+        let finalized = match self.came_back.take() {
+            Some(step) => Some(self.steps.finalize(step, |sched, output| {
+                let decoded = (engine.finalize_step_into(sched, output, &mut self.outputs))
+                    .map_or(0, |outputs| outputs.outputs.len());
+                Finalized {
+                    decoded: Decoded(decoded),
+                    speculative: sched.is_speculative(),
+                }
+            })),
+            None => None,
+        };
+        while let Ok(Some(mut carrier)) = self
+            .steps
+            .next_step(|sched| Ok::<_, std::convert::Infallible>(engine.schedule_next_into(sched)))
+        {
+            carrier.execute(&mut *self.executor);
+            self.sent.push_back(carrier);
+        }
+        if let Some(mut carrier) = self.sent.pop_front() {
+            self.steps.came_back();
+            carrier.resolve();
+            match carrier.settle() {
+                Ok(settled) => self.came_back = Some(settled),
+                Err((failed, carrier)) => {
+                    engine.abandon_step(&carrier.sched);
+                    self.steps.keep(carrier);
+                    return Err(failed);
+                }
+            }
+        }
+        Ok(finalized)
+    }
 }
 
 /// A cloneable, Send+Sync handle for computing embeddings via the
@@ -268,8 +450,12 @@ impl DrainDoor {
 
 /// Results from the background executor thread.
 enum PipelineResult {
-    Step(Box<StepCarrier>, EngineResult<ModelRunnerOutput>),
+    /// The step's carrier, its output written — or its failure — in place.
+    Step(Box<StepCarrier>),
 }
+
+// A step's result crosses the channel as one pointer: its carrier, never its output.
+const _: () = assert!(std::mem::size_of::<PipelineResult>() == std::mem::size_of::<usize>());
 
 /// ⭐ ONE DISPATCH, BOTH CALLERS OF IT. Every `PipelineMsg` this channel can
 /// carry is handled here, once — the loop's own `recv` and the knock's pump
@@ -285,8 +471,8 @@ fn dispatch_pipeline_msg(
 ) -> Pumped {
     match msg {
         PipelineMsg::Step(mut carrier) => {
-            let result = carrier.execute(executor);
-            if tx.send(PipelineResult::Step(carrier, result)).is_err() {
+            carrier.execute(executor);
+            if tx.send(PipelineResult::Step(carrier)).is_err() {
                 // The client is gone: the loop's own exit tail runs the
                 // shutdown drain.
                 return Pumped::Stop;
@@ -419,9 +605,7 @@ impl InprocClient {
             self.pipeline = Some(PipelineState {
                 sched_tx,
                 result_rx,
-                gpu_in_flight: 0,
-                awaits_step: false,
-                spent: None,
+                steps: StepPipeline::new(self.engine.output_bound()),
                 _thread: thread,
             });
         }
@@ -446,7 +630,7 @@ impl InprocClient {
             return true;
         }
         if let Some(ref pipeline) = self.pipeline
-            && pipeline.gpu_in_flight > 0
+            && pipeline.steps.any_in_flight()
         {
             return true;
         }
@@ -504,58 +688,49 @@ impl InprocClient {
         if pipe_trace {
             eprintln!(
                 "[pipe-trace] call gif={} awaits={}",
-                pipeline.gpu_in_flight, pipeline.awaits_step
+                pipeline.steps.in_flight,
+                pipeline.steps.awaits_step()
             );
         }
-        while pipeline.gpu_in_flight < STEPS_IN_FLIGHT.get() && !pipeline.awaits_step {
-            let mut carrier = StepCarrier::reuse(pipeline.spent.take());
-            if engine.schedule_next_into(&mut carrier.sched) {
-                let speculative =
-                    carrier.sched.is_speculative() && !carrier.sched.spec_pipeline.leads;
-                if pipeline.sched_tx.send(PipelineMsg::Step(carrier)).is_err() {
-                    return Err(EngineError::Executor("executor thread exited".into()));
-                }
-                pipeline.gpu_in_flight += 1;
-                pipeline.awaits_step = speculative;
-                if pipe_trace {
-                    eprintln!("[pipe-trace]   sent gif={}", pipeline.gpu_in_flight);
-                }
-            } else {
-                pipeline.spent = Some(carrier);
-                if pipe_trace {
-                    eprintln!(
-                        "[pipe-trace]   schedule_next=None gif={}",
-                        pipeline.gpu_in_flight
-                    );
-                }
-                break;
+        while let Some(carrier) = (pipeline.steps)
+            .next_step(|sched| Ok::<_, std::convert::Infallible>(engine.schedule_next_into(sched)))
+            .unwrap_or_else(|never| match never {})
+        {
+            if pipeline.sched_tx.send(PipelineMsg::Step(carrier)).is_err() {
+                return Err(EngineError::Executor("executor thread exited".into()));
             }
+            if pipe_trace {
+                eprintln!("[pipe-trace]   sent gif={}", pipeline.steps.in_flight);
+            }
+        }
+        if pipe_trace {
+            eprintln!(
+                "[pipe-trace]   none more gif={} awaits={}",
+                pipeline.steps.in_flight,
+                pipeline.steps.awaits_step()
+            );
         }
 
         // 2. Block on the oldest batch. A deferred output resolves here: its
         //    device work is done, and the batch behind it is already queued.
-        if pipeline.gpu_in_flight > 0 {
-            let PipelineResult::Step(mut carrier, result) = pipeline
+        if pipeline.steps.any_in_flight() {
+            let PipelineResult::Step(mut carrier) = pipeline
                 .result_rx
                 .recv()
                 .map_err(|_| EngineError::Executor("executor thread exited".into()))?;
-            pipeline.gpu_in_flight -= 1;
-            // The last batch queued is finalized here once none is in flight.
-            pipeline.awaits_step &= pipeline.gpu_in_flight > 0;
-            let resolved = result.and_then(|mut output| {
-                output.resolve().map_err(EngineError::Executor)?;
-                Ok(output)
-            });
-            let model_output = match resolved {
-                Ok(output) => output,
-                Err(e) => {
+            pipeline.steps.came_back();
+            carrier.resolve();
+            let settled = match carrier.settle() {
+                Ok(settled) => settled,
+                Err((failed, carrier)) => {
                     engine.abandon_step(&carrier.sched);
-                    return Err(e);
+                    pipeline.steps.keep(carrier);
+                    return Err(failed.into());
                 }
             };
-            let outputs = engine.finalize_step(&carrier.sched, &model_output);
-            carrier.spent = Some(model_output);
-            pipeline.spent = Some(carrier);
+            let outputs = pipeline
+                .steps
+                .finalize(settled, |sched, output| engine.finalize_step(sched, output));
             return Ok(StepOutcome::Progressed {
                 outputs,
                 model_executed: true,
@@ -703,6 +878,10 @@ impl EngineCoreClient for InprocClient {
 
     fn schedule_next_into(&mut self, sched: &mut SchedulerOutput) -> EngineResult<bool> {
         Ok(self.engine.schedule_next_into(sched))
+    }
+
+    fn output_bound(&self) -> OutputBound {
+        self.engine.output_bound()
     }
 
     fn abandon_step(&mut self, sched: &SchedulerOutput) -> Vec<RequestId> {
@@ -930,17 +1109,24 @@ mod tests {
             true
         }
 
-        fn execute_model(&mut self, sched: &SchedulerOutput) -> EngineResult<ModelRunnerOutput> {
+        fn execute_model(
+            &mut self,
+            sched: &SchedulerOutput,
+            out: &mut crate::executor::StepOutput,
+        ) -> EngineResult<()> {
             self.steps += 1;
             if self.steps == self.fail_at {
                 return Err(EngineError::Executor(
                     "simulated forward pass failure".into(),
                 ));
             }
-            let mut output = self.inner.execute_model(sched)?;
-            let drafts = sched.draft_req_ids.iter().map(|&r| (r, vec![7, 8]));
-            output.draft_token_ids = Some(drafts.collect());
-            Ok(output)
+            self.inner.execute_model(sched, out)?;
+            let drafts = out.drafts_mut();
+            drafts.mark_drafted();
+            for &r in &sched.draft_req_ids {
+                drafts.put(r, &[7, 8]);
+            }
+            Ok(())
         }
 
         fn initialize_cache(&mut self, gpu: usize, cpu: usize) -> EngineResult<()> {

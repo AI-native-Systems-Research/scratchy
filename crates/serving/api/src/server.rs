@@ -895,20 +895,18 @@ struct UsageTotals {
     completion_tokens: u32,
 }
 
-/// What every chunk of an OpenAI stream names, and the usage chunk it sends after its last
-/// delta.
-struct OpenAiStream {
-    id: String,
-    model: String,
+/// What every chunk of an OpenAI stream names, encoded once ([`protocol::ChunkHead`]), and the
+/// usage chunk it sends after its last delta.
+struct OpenAiStream<R: protocol::StreamChunk> {
+    head: protocol::ChunkHead<R>,
     /// The counts the usage chunk sends: `None` when the request asked for no usage chunk.
     usage: Option<ChoiceUsage>,
 }
 
-impl OpenAiStream {
-    fn new(id: String, model: String, include_usage: bool) -> Self {
+impl<R: protocol::StreamChunk> OpenAiStream<R> {
+    fn new(id: &str, model: &str, include_usage: bool) -> Self {
         Self {
-            id,
-            model,
+            head: protocol::ChunkHead::new(id, model),
             usage: include_usage.then(ChoiceUsage::default),
         }
     }
@@ -923,7 +921,7 @@ impl OpenAiStream {
 /// A chat completion stream's events: a chunk a delta, then the usage chunk if asked, then
 /// `[DONE]`.
 struct ChatEvents {
-    stream: OpenAiStream,
+    stream: OpenAiStream<protocol::ChatCompletionStreamResponse<'static>>,
     /// The choices that have sent a tool-call delta. The engine sends a tool call's finish as a
     /// delta of its own, with no tool-call pieces, so the finish reason reads the whole stream, as
     /// `/v1/messages` does. Only a call the model finished is `tool_calls`: one cut off by
@@ -940,7 +938,7 @@ fn stream_chat_response(
     include_usage: bool,
 ) -> Sse<Deltas<ChatEvents>> {
     let events = ChatEvents {
-        stream: OpenAiStream::new(format!("chatcmpl-{}", request_id), model, include_usage),
+        stream: OpenAiStream::new(&format!("chatcmpl-{}", request_id), &model, include_usage),
         called_tools: std::collections::HashSet::new(),
     };
     Sse::deltas(rx, events)
@@ -1018,7 +1016,7 @@ impl DeltaEvents for ChatEvents {
             delta: protocol::DeltaMessage {
                 role: None,
                 content,
-                reasoning: delta.reasoning,
+                reasoning: delta.reasoning.as_deref().map(std::borrow::Cow::Borrowed),
                 tool_calls,
             },
             logprobs: delta.logprobs.as_ref().map(|lps| {
@@ -1049,20 +1047,15 @@ impl DeltaEvents for ChatEvents {
             finish_reason: finish_reason_str,
             stop_reason: delta.stop_reason.map(stop_reason_json),
         }];
-        out.json(
-            None,
-            &protocol::ChatCompletionStreamResponse::new(&stream.id, &stream.model, &choice),
-        );
+        out.chunk(&stream.head, &choice, None);
     }
 
     fn finish(&mut self, out: &mut SseWriter<'_>) {
         let stream = &self.stream;
         if let Some(usage) = &stream.usage {
             // OpenAI's shape: a final chunk with no choices.
-            let mut chunk =
-                protocol::ChatCompletionStreamResponse::new(&stream.id, &stream.model, &[]);
-            chunk.usage = Some(usage.chat_usage());
-            out.json(None, &chunk);
+            let none: [protocol::ChatCompletionResponseStreamChoice<'_>; 0] = [];
+            out.chunk(&stream.head, &none, Some(&usage.chat_usage()));
         }
         out.done();
     }
@@ -1078,13 +1071,13 @@ pub(crate) fn stop_reason_json(reason: scratchy_core_common::StopReason) -> serd
 
 /// A text completion stream's events: a chunk a delta, then the usage chunk if asked, then
 /// `[DONE]`.
-pub(crate) struct CompletionEvents(OpenAiStream);
+pub(crate) struct CompletionEvents(OpenAiStream<protocol::CompletionStreamResponse<'static>>);
 
 impl CompletionEvents {
     /// The events of request `request_id`'s stream from `model`.
     pub(crate) fn new(request_id: RequestId, model: String, include_usage: bool) -> Self {
         let id = format!("cmpl-{}", request_id);
-        Self(OpenAiStream::new(id, model, include_usage))
+        Self(OpenAiStream::new(&id, &model, include_usage))
     }
 }
 
@@ -1111,18 +1104,14 @@ impl DeltaEvents for CompletionEvents {
             finish_reason: delta.finish_reason.map(|r| r.to_string()),
             stop_reason: delta.stop_reason.map(stop_reason_json),
         }];
-        out.json(
-            None,
-            &protocol::CompletionStreamResponse::new(&stream.id, &stream.model, &choice),
-        );
+        out.chunk(&stream.head, &choice, None);
     }
 
     fn finish(&mut self, out: &mut SseWriter<'_>) {
         let stream = &self.0;
         if let Some(usage) = &stream.usage {
-            let mut chunk = protocol::CompletionStreamResponse::new(&stream.id, &stream.model, &[]);
-            chunk.usage = Some(usage.completion_usage());
-            out.json(None, &chunk);
+            let none: [protocol::CompletionResponseStreamChoice<'_>; 0] = [];
+            out.chunk(&stream.head, &none, Some(&usage.completion_usage()));
         }
         out.done();
     }
@@ -2649,7 +2638,7 @@ mod tests {
             stop_reason: None,
             logprobs: None,
             tool_call_deltas: None,
-            reasoning: Some("We".into()),
+            reasoning: Some(Arc::<crate::engine::TextLender>::default().lend("We")),
             usage: Default::default(),
         })
         .unwrap();

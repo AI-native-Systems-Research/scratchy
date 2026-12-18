@@ -23,8 +23,8 @@ use crate::specialized_pipeline_cache::{
 use crate::stream::MetalStreamError;
 use crate::tape::constants::TapeVariant;
 use crate::tape::lowered::{
-    BakedDictionary, BakedKernel, BakedMetallib, Gemm, LoweredMetalTape, MetalDtype, TapeCommand,
-    baked,
+    BakedDictionary, BakedKernel, BakedMetallib, BakedNamespace, Gemm, LoweredMetalTape,
+    MetalDtype, TapeCommand, baked,
 };
 
 /// A library whose kernels compile only in the bake ([`bake`]).
@@ -152,14 +152,14 @@ pub fn bake_keys<L: crate::tape::lowered::SourceLayer>(
         TapeCommand::Gemm(Gemm { dims, .. }) => GemmBody::ALL
             .into_iter()
             .filter_map(|body| gemm_pipeline(dtype, *dims, body).ok())
-            .map(|(key, _)| key)
+            .map(|(key, _)| key.key())
             .collect(),
         TapeCommand::Dispatch(cmd) => {
             let constants = cmd.constants.iter().map(|c| c.resolve(variant)).collect();
             vec![PipelineKey::new(cmd.library, cmd.function, constants)]
         }
     };
-    keys.retain(|key| baked_library(key.library_name).is_some());
+    keys.retain(|key| baked_library(key.library_name()).is_some());
     keys.dedup();
     keys
 }
@@ -168,7 +168,7 @@ pub fn bake_keys<L: crate::tape::lowered::SourceLayer>(
 #[derive(Clone)]
 pub struct BakedEntry {
     pub metallib: Arc<[u8]>,
-    pub entry: String,
+    pub namespace: BakedNamespace,
 }
 
 /// What one [`bake`] compiled.
@@ -193,14 +193,14 @@ pub fn bake(keys: &[PipelineKey]) -> Bake {
     type Cell = Arc<OnceLock<Arc<[u8]>>>;
     static BAKED: OnceLock<Mutex<HashMap<u64, Cell>>> = OnceLock::new();
     let mut order: Vec<(&PipelineKey, Macros)> = keys.iter().map(|k| (k, macros(k))).collect();
-    order.sort_by(|(a, x), (b, y)| (a.library_name, x).cmp(&(b.library_name, y)));
-    order.dedup_by(|(a, x), (b, y)| (a.library_name, &*x) == (b.library_name, &*y));
-    let runs = order.chunk_by(|(a, _), (b, _)| a.library_name == b.library_name);
+    order.sort_by(|(a, x), (b, y)| (a.library_name(), x).cmp(&(b.library_name(), y)));
+    order.dedup_by(|(a, x), (b, y)| (a.library_name(), &*x) == (b.library_name(), &*y));
+    let runs = order.chunk_by(|(a, _), (b, _)| a.library_name() == b.library_name());
     let batches: Vec<&[(&PipelineKey, Macros)]> = runs.flat_map(|r| r.chunks(BATCH)).collect();
     let compiled = AtomicUsize::new(0);
     let baked: Vec<Vec<(&PipelineKey, BakedEntry)>> = (batches.par_iter())
         .map(|batch| {
-            let library = batch[0].0.library_name;
+            let library = batch[0].0.library_name();
             let lib =
                 baked_library(library).unwrap_or_else(|| panic!("bake: `{library}` is not baked"));
             let source = batch_source(library, batch);
@@ -220,14 +220,21 @@ pub fn bake(keys: &[PipelineKey]) -> Bake {
                 kept_compile(hash, library, &source, &flags).into()
             });
             let entries = batch.iter().enumerate().map(|(i, (key, _))| {
-                let entry = format!("k{i}::{}", key.kernel_name);
+                let namespace = BakedNamespace::nth(i);
+                let entry = namespace.entry(key.kernel_name());
                 let named = metallib.windows(entry.len()).any(|w| w == entry.as_bytes());
                 assert!(
                     named || metallib.is_empty(),
                     "bake: no instantiation of `{library}.metal` is named `{entry}`"
                 );
                 let metallib = metallib.clone();
-                (*key, BakedEntry { metallib, entry })
+                (
+                    *key,
+                    BakedEntry {
+                        metallib,
+                        namespace,
+                    },
+                )
             });
             entries.collect()
         })
@@ -246,14 +253,14 @@ type Macros = Vec<(String, String)>;
 /// `key`'s [`Macros`].
 fn macros(key: &PipelineKey) -> Macros {
     let set = || "~, 1".to_owned();
-    let constants = key.constants.iter().flat_map(|c| {
+    let constants = key.constants().iter().flat_map(|c| {
         let slot = c.index;
         [
             (format!("SCRATCHY_CONSTANT_{slot}"), msl_literal(c)),
             (format!("SCRATCHY_SET_{slot}"), set()),
         ]
     });
-    let kernel = (format!("SCRATCHY_KERNEL_{}", key.kernel_name), set());
+    let kernel = (format!("SCRATCHY_KERNEL_{}", key.kernel_name()), set());
     constants.chain([kernel]).collect()
 }
 
@@ -265,7 +272,8 @@ fn batch_source(library: &str, batch: &[(&PipelineKey, Macros)]) -> String {
         .map(|h| format!("#include {h}\n"))
         .collect();
     for (i, (_, macros)) in batch.iter().enumerate() {
-        let ns = ("SCRATCHY_NS".to_owned(), format!("k{i}"));
+        let namespace = BakedNamespace::nth(i);
+        let ns = ("SCRATCHY_NS".to_owned(), namespace.to_string());
         let macros = || macros.iter().chain([&ns]);
         source.extend(macros().map(|(name, value)| format!("#define {name} {value}\n")));
         source += &format!("namespace SCRATCHY_NS {{\n#include \"{library}.metal\"\n}}\n");
@@ -388,11 +396,11 @@ pub fn baked_kernels(keys: &[PipelineKey]) -> Vec<BakedKernel> {
     let kernels = keys.iter().zip(bake.kernels);
     kernels
         .map(|(key, kernel)| BakedKernel {
-            library: key.library_name,
-            function: key.kernel_name,
-            constants: baked(key.constants.clone()),
+            library: key.library_name(),
+            function: key.kernel_name(),
+            constants: baked(key.constants().to_vec()),
             metallib: by_ptr[&Arc::as_ptr(&kernel.metallib).cast::<u8>()],
-            entry: Box::leak(kernel.entry.into_boxed_str()),
+            namespace: kernel.namespace,
         })
         .collect()
 }
@@ -420,7 +428,7 @@ pub fn baked_build(
     cache: &SpecializedPipelineCache,
     key: &PipelineKey,
 ) -> Result<ComputePipelineState, MetalStreamError> {
-    if baked_library(key.library_name).is_some() {
+    if baked_library(key.library_name()).is_some() {
         cache.register_baked(&baked_kernels(std::slice::from_ref(key)));
     }
     cache.get_or_build(key)

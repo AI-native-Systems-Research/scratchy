@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! METAL'S LOADED-MODEL SURFACE FOR ONE ARCH: the dispatching forward entry points over the arch's
-//! `Weights` enum, its `MetalWeights` impl, its metal registry rows, and its `scr model info`
-//! dump registration.
+//! METAL'S LOADED-MODEL SURFACE FOR ONE ARCH: the arch's `Weights` enum's `MetalWeights` impl —
+//! each variant's entry points as its role has them (`MetalWeights::forwards`) — its metal
+//! registry rows, and its `scr model info` dump registration.
 
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -62,71 +62,27 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
         .collect();
     let kv_cache_layers_arms = canonical_const_arms(quote! { KV_CACHE_LAYERS });
 
-    let forward_arms: Vec<proc_macro2::TokenStream> = arms
-        .iter()
-        .map(|a| {
-            let variant_ident = a.variant_ident.clone();
-            let model_ident = &a.model_ident;
-            quote! {
-                Weights::#variant_ident(w) => unsafe {
-                    #model_ident::forward(w, ctx, device, num_tokens)
-                },
-            }
-        })
-        .collect();
-
-    // Per-variant dispatch arms for `forward_with_metal_followup`.
-    let forward_with_followup_arms: Vec<proc_macro2::TokenStream> = arms
-        .iter()
-        .map(|a| {
-            let variant_ident = a.variant_ident.clone();
-            let model_ident = &a.model_ident;
-            quote! {
-                Weights::#variant_ident(w) => unsafe {
-                    #model_ident::forward_with_metal_followup(w, ctx, device, num_tokens, followup)
-                },
-            }
-        })
-        .collect();
-
-    // Per-variant dispatch arms for `forward_chain_with_encoder`.
-    // Phase 6 spec-decode K-step chain entry — each canonical's
-    // metal_emission emits its own `forward_chain_with_encoder` that
-    // wraps `pool.with_chain_encoder` with a per-canonical
-    // `ChainStepHandle` adapter.
-    let forward_chain_arms: Vec<proc_macro2::TokenStream> = arms
-        .iter()
-        .map(|a| {
-            let variant_ident = a.variant_ident.clone();
-            let model_ident = &a.model_ident;
-            quote! {
-                Weights::#variant_ident(w) => unsafe {
-                    #model_ident::forward_chain_with_encoder(w, ctx, device, num_tokens, body)
-                },
-            }
-        })
-        .collect();
-
     let metal_rope_rows_arms: Vec<proc_macro2::TokenStream> = arms
         .iter()
         .map(|a| {
             let variant_ident = a.variant_ident.clone();
             let model_ident = &a.model_ident;
             quote! {
-                Weights::#variant_ident(_) => #model_ident::metal_rope_rows(positions, positions.len()),
+                Weights::#variant_ident(_) => #model_ident::metal_rope_recipe(
+                    ::scratchy_target_metal::interpreter::metal::Positions::Flat(positions),
+                ),
             }
         })
         .collect();
 
-    let forward_onto_arms: Vec<proc_macro2::TokenStream> = arms
+    // Per-variant entry points, as each one's role has them: its module's `forwards`.
+    let forwards_arms: Vec<proc_macro2::TokenStream> = arms
         .iter()
         .map(|a| {
             let variant_ident = a.variant_ident.clone();
             let model_ident = &a.model_ident;
             quote! {
-                Weights::#variant_ident(w) => unsafe {
-                    #model_ident::forward_onto(w, ctx, device, num_tokens, encoder)
-                },
+                Weights::#variant_ident(w) => #model_ident::forwards(w),
             }
         })
         .collect();
@@ -153,20 +109,6 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
             let model_ident = &a.model_ident;
             quote! {
                 Weights::#variant_ident(_) => &#model_ident::METAL_OFF_TAPE,
-            }
-        })
-        .collect();
-
-    // Per-variant: what each model's resident pool shares with its guest.
-    let metal_hosted_arms: Vec<proc_macro2::TokenStream> = arms
-        .iter()
-        .map(|a| {
-            let variant_ident = a.variant_ident.clone();
-            quote! {
-                Weights::#variant_ident(w) => w.metal_pool.get().map(|p| {
-                    ::std::boxed::Box::new(p.hosted())
-                        as ::std::boxed::Box<dyn ::core::any::Any>
-                }),
             }
         })
         .collect();
@@ -200,6 +142,20 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
         .collect();
 
     // Per-variant `METAL_RUNGS` reads: each model's baked tape rungs.
+    let metal_inputs_arms: Vec<proc_macro2::TokenStream> = arms
+        .iter()
+        .map(|a| {
+            let variant_ident = a.variant_ident.clone();
+            let model_ident = &a.model_ident;
+            quote! {
+                Weights::#variant_ident(_) => (
+                    &#model_ident::METAL_INPUT_SET,
+                    #model_ident::metal_input_tables(bucket_cap, groups, stride, decode_rows),
+                ),
+            }
+        })
+        .collect();
+
     let metal_rungs_arms: Vec<proc_macro2::TokenStream> = arms
         .iter()
         .map(|a| {
@@ -251,93 +207,6 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
             .collect();
 
     quote! {
-        /// Dispatching forward. Matches the `Weights` variant and
-        /// calls the per-model specialized `forward`. Same body and
-        /// signature under both backends — the cfg-mutex'd
-        /// `GpuDevice` and `OwnedTensor` re-exports resolve to the
-        /// matching backend's struct, and per-canonical `forward`
-        /// fns now exist in both `cfg(cuda)` and `cfg(metal)` arms.
-        ///
-        /// # Safety
-        /// All tensors in `ctx` must be valid GPU memory; `device`
-        /// must be the live backend device.
-        #[cfg(scratchy_target = "metal")]
-        #[allow(clippy::too_many_arguments)]
-        pub unsafe fn forward(
-            w: &Weights,
-            ctx: &crate::__gpu::ForwardCtx,
-            device: &mut crate::__gpu::GpuDevice,
-            num_tokens: u64,
-        ) -> crate::__gpu::OwnedTensor {
-            match w {
-                #(#forward_arms)*
-            }
-        }
-
-        /// Same as [`forward`] but with an MTL4 encoder-tail hook.
-        /// See `MetalForwardFollowup` for semantics.
-        ///
-        /// # Safety
-        /// Same as [`forward`].
-        #[cfg(scratchy_target = "metal")]
-        #[allow(clippy::too_many_arguments)]
-        pub unsafe fn forward_with_metal_followup(
-            w: &Weights,
-            ctx: &crate::__gpu::ForwardCtx,
-            device: &mut crate::__gpu::GpuDevice,
-            num_tokens: u64,
-            followup: ::core::option::Option<::scratchy_target_metal::model::MetalForwardFollowup<'_>>,
-        ) -> ::core::result::Result<crate::__gpu::OwnedTensor, ::scratchy_target_metal::model::GpuExecutionFailed> {
-            match w {
-                #(#forward_with_followup_arms)*
-            }
-        }
-
-        /// One forward encoded onto another model's command buffer. See
-        /// `::scratchy_forward_compiler::ScratchyWeights::metal_forward_onto`.
-        ///
-        /// # Safety
-        /// Same as [`forward`].
-        #[cfg(scratchy_target = "metal")]
-        pub unsafe fn forward_onto<'w>(
-            w: &'w Weights,
-            ctx: &crate::__gpu::ForwardCtx,
-            device: &mut crate::__gpu::GpuDevice,
-            num_tokens: u64,
-            encoder: &::scratchy_target_metal::model::ProtocolObject<
-                dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
-            >,
-        ) -> ::core::result::Result<
-            ::std::boxed::Box<dyn ::scratchy_target_metal::model::MetalForwardOnto + 'w>,
-            ::std::string::String,
-        > {
-            match w {
-                #(#forward_onto_arms)*
-            }
-        }
-
-        /// Phase 6 spec-decode K-step chain dispatcher. One MTL4 CB,
-        /// caller drives K bucket forwards + per-iter argmax +
-        /// chain_advance from inside `body`. See
-        /// `::scratchy_target_metal::model::MetalChainBody` for the body signature.
-        ///
-        /// # Safety
-        /// Same as [`forward`]; additionally, `body` must not retain
-        /// any references to the encoder past its return.
-        #[cfg(scratchy_target = "metal")]
-        #[allow(clippy::too_many_arguments)]
-        pub unsafe fn forward_chain_with_encoder(
-            w: &Weights,
-            ctx: &crate::__gpu::ForwardCtx,
-            device: &mut crate::__gpu::GpuDevice,
-            num_tokens: u64,
-            body: ::scratchy_target_metal::model::MetalChainBody<'_>,
-        ) -> ::core::result::Result<(), ::std::string::String> {
-            match w {
-                #(#forward_chain_arms)*
-            }
-        }
-
         #[cfg(scratchy_target = "metal")]
         impl ::scratchy_target_metal::MetalWeights for Weights {
             fn kv_codec(&self) -> ::scratchy_target_metal::MetalKvCodec {
@@ -350,20 +219,6 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
                 match self {
                     #(#kv_cache_layers_arms)*
                 }
-            }
-
-            // The trait takes the neutral `ForwardCtxHandle` / `ForwardDeviceHandle`; recover
-            // the concrete `&ForwardCtx` / `&mut GpuDevice` here before delegating to the
-            // per-arch free fns, which keep concrete types.
-            unsafe fn forward(
-                &self,
-                ctx: crate::__gpu::ForwardCtxHandle<'_>,
-                device: crate::__gpu::ForwardDeviceHandle<'_>,
-                num_tokens: u64,
-            ) -> crate::__gpu::OwnedTensor {
-                let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
-                let device: &mut crate::__gpu::GpuDevice = unsafe { device.as_mut() };
-                unsafe { forward(self, ctx, device, num_tokens) }
             }
 
             unsafe fn forward_backbone(
@@ -404,9 +259,18 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
                 }
             }
 
-            fn metal_hosted(&self) -> ::core::option::Option<::std::boxed::Box<dyn ::core::any::Any>> {
+            fn metal_inputs(
+                &self,
+                bucket_cap: ::core::option::Option<u32>,
+                groups: ::scratchy_target_metal::interpreter::metal::KvGroups,
+                stride: ::scratchy_target_metal::tape::ids::MaxBlocksPerSeq,
+                decode_rows: ::core::option::Option<::scratchy_target_metal::tape::ids::DecodeRows>,
+            ) -> (
+                &'static ::scratchy_target_metal::interpreter::metal::InputSetLayout,
+                ::scratchy_target_metal::interpreter::metal::InputTables,
+            ) {
                 match self {
-                    #(#metal_hosted_arms)*
+                    #(#metal_inputs_arms)*
                 }
             }
 
@@ -430,51 +294,19 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
                 }
             }
 
-            unsafe fn forward_with_metal_followup(
+            fn metal_rope_rows<'p>(
                 &self,
-                ctx: crate::__gpu::ForwardCtxHandle<'_>,
-                device: crate::__gpu::ForwardDeviceHandle<'_>,
-                num_tokens: u64,
-                followup: ::core::option::Option<::scratchy_target_metal::model::MetalForwardFollowup<'_>>,
-            ) -> ::core::result::Result<crate::__gpu::OwnedTensor, ::scratchy_target_metal::model::GpuExecutionFailed> {
-                let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
-                let device: &mut crate::__gpu::GpuDevice = unsafe { device.as_mut() };
-                unsafe { forward_with_metal_followup(self, ctx, device, num_tokens, followup) }
-            }
-
-            fn metal_rope_rows(&self, positions: &[u32]) -> ::core::option::Option<::std::vec::Vec<u8>> {
+                positions: &'p [u32],
+            ) -> ::core::option::Option<::scratchy_target_metal::interpreter::metal::RopeRows<'p>> {
                 match self {
                     #(#metal_rope_rows_arms)*
                 }
             }
 
-            unsafe fn metal_forward_onto<'w>(
-                &'w self,
-                ctx: crate::__gpu::ForwardCtxHandle<'_>,
-                device: crate::__gpu::ForwardDeviceHandle<'_>,
-                num_tokens: u64,
-                encoder: &::scratchy_target_metal::model::ProtocolObject<
-                    dyn ::scratchy_target_metal::model::MTL4ComputeCommandEncoder,
-                >,
-            ) -> ::core::result::Result<
-                ::std::boxed::Box<dyn ::scratchy_target_metal::model::MetalForwardOnto + 'w>,
-                ::std::string::String,
-            > {
-                let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
-                let device: &mut crate::__gpu::GpuDevice = unsafe { device.as_mut() };
-                unsafe { forward_onto(self, ctx, device, num_tokens, encoder) }
-            }
-
-            unsafe fn metal_chain_with_encoder(
-                &self,
-                ctx: crate::__gpu::ForwardCtxHandle<'_>,
-                device: crate::__gpu::ForwardDeviceHandle<'_>,
-                num_tokens: u64,
-                body: ::scratchy_target_metal::model::MetalChainBody<'_>,
-            ) -> ::core::result::Result<(), ::std::string::String> {
-                let ctx: &crate::__gpu::ForwardCtx = unsafe { ctx.as_ref() };
-                let device: &mut crate::__gpu::GpuDevice = unsafe { device.as_mut() };
-                unsafe { forward_chain_with_encoder(self, ctx, device, num_tokens, body) }
+            fn forwards(&self) -> ::scratchy_target_metal::Forwards<'_> {
+                match self {
+                    #(#forwards_arms)*
+                }
             }
         }
 

@@ -38,10 +38,21 @@ pub struct GpuDevice {
     /// lazy `MetalWorkerPool::for_buckets` builds this device's pool in (an MTP head's device: its
     /// target's). A host holds its guest's arena as a fact of its model, not of the device it
     /// shares with other models (`ScratchyWeights::metal_host`).
-    pub host: Option<Box<crate::interpreter::metal::HostArena>>,
+    pub host: Option<Arc<crate::interpreter::metal::HostArena>>,
     /// Whether this device's owner reads its logits on the host (a draft model's verify seed), so
     /// the lazy `MetalWorkerPool::for_buckets` keeps the terminal slots shared rather than sparse.
     pub terminal_reads: crate::interpreter::metal::TerminalReads,
+    /// What a K-step chain on this device writes beside its forwards, made by its first chain
+    /// ([`crate::chain_advance::ChainScratch::reserve`]); `None` before one.
+    pub chain: Option<crate::chain_advance::ChainScratch>,
+    /// The most one deferred step of this device's pool stages for its command buffer, stashed by
+    /// the worker that defers them: each of the lazy pool's ring slot regions' room. None for a
+    /// device whose steps are all waited for.
+    pub deferred_staging: crate::interpreter::metal::StagingBound,
+    /// How the forwards one `Onto` of this device's pool plays onto another's command buffer come
+    /// (a head's passes over a step), stashed by the worker that plays them: what each of the
+    /// lazy pool's onto regions holds. None for a device whose forwards commit their own.
+    pub onto_plays: crate::interpreter::metal::OntoPlays,
 }
 
 impl GpuDevice {
@@ -58,6 +69,9 @@ impl GpuDevice {
             max_decode_rows: None,
             host: None,
             terminal_reads: Default::default(),
+            chain: None,
+            deferred_staging: Default::default(),
+            onto_plays: Default::default(),
         }
     }
 

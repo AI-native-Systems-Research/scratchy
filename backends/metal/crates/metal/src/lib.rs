@@ -14,6 +14,15 @@
 // is allowed for the same shader-table lookup return tuples.
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
+/// Each kernel the host binds through a table of its own, read by `build.rs` from its `.metal`
+/// source: its binding count, and its kind ([`off_tape::TabledKernel`]) — its shader and the
+/// symbols it is baked under — which is [`off_tape::Tabled`] of that count. A baked kernel is typed
+/// by its kind ([`off_tape::Baked`]), and its pipeline takes its kind's count
+/// ([`off_tape::OffTapePipeline`]), so a kernel's slots are stated once, in its source.
+pub mod kernel_bindings {
+    include!(concat!(env!("OUT_DIR"), "/kernel_bindings_generated.rs"));
+}
+
 /// Compile-time-generated kernel instantiation tables. The
 /// `STEEL_PAGED_HEAD_DIMS` slice and `steel_paged_symbol()` lookup
 /// in here are emitted by `build.rs` from the same head-dim list
@@ -346,7 +355,10 @@ pub mod metal_mem;
 pub mod uncached_file;
 // A loaded model as metal runs it (`MetalWeights`), and the registry its loaders live in.
 pub mod model;
-pub use model::{MetalArchRegistration, MetalKvCodec, MetalWeights, try_load};
+pub use model::{
+    Forwards, Loaded, MetalArchRegistration, MetalKvCodec, MetalWeights, OntoForwards, OntoModel,
+    RingForwards, RingModel, try_load,
+};
 pub mod kv_int8;
 pub mod kv_int8_heads;
 pub mod mtl4_dispatch;
@@ -466,8 +478,10 @@ pub mod forward_ctx;
 pub mod mm_dispatch;
 #[cfg(feature = "vision")]
 pub mod vision_arch;
-pub use forward_ctx::{EmbedPatch, ForwardCtx, HiddenRowsOut};
-pub use interpreter::metal::ForwardReads;
+pub use forward_ctx::{EmbedPatch, ForwardCtx, HiddenRowsOut, OntoCtx};
+pub use interpreter::metal::{
+    ForwardReads, ForwardRows, KvSlots, Positions, StepInputs, StepTokens, TokenInputs,
+};
 #[cfg(feature = "vision")]
 pub use mm_dispatch::{MultimodalForward, PixelInput};
 #[cfg(feature = "vision")]
@@ -509,6 +523,14 @@ impl MetalBuffer {
     pub fn metal_buffer(&self) -> &Retained<ProtocolObject<dyn MTLBuffer>> {
         &self.buffer
     }
+}
+
+/// The allocations the code under a unit test makes on its thread: this crate's tests run on the
+/// counting system allocator ([`scratchy_alloc_count`]), so a test can state that a warm commit
+/// and a steady step allocate nothing.
+#[cfg(test)]
+mod alloc_count {
+    scratchy_alloc_count::install!(thread pub(crate) fn allocations);
 }
 
 #[cfg(test)]

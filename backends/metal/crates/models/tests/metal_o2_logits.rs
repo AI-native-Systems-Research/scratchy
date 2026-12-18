@@ -41,8 +41,8 @@ use scratchy_target_metal::kv_cache::{BlockElems, KvCachePool};
 use scratchy_target_metal::sparse_kv::{KvMapper, SparseStores};
 use scratchy_target_metal::weights::GpuWeights;
 use scratchy_target_metal::{
-    DType, ForwardCtx, ForwardCtxHandle, ForwardDeviceHandle, GpuDevice, GpuTensor, MetalAllocator,
-    MetalMem, PoolMem, TensorView, detect_device,
+    DType, ForwardCtx, ForwardCtxHandle, ForwardDeviceHandle, GpuDevice, KvSlots, MetalAllocator,
+    MetalMem, PoolMem, Positions, StepTokens, detect_device,
 };
 use scratchy_target_metal::{MetalWeights, try_load};
 use sha2::{Digest, Sha256};
@@ -52,7 +52,7 @@ use sha2::{Digest, Sha256};
 /// prompts and required to give identical bytes.
 #[derive(Clone, Copy, Debug)]
 enum ExecPath {
-    /// One MTL4 dispatch per tape command (`MetalWeights::forward_with_metal_followup`).
+    /// One MTL4 dispatch per tape command (`RingForwards::forward_with_metal_followup`).
     Dispatch,
 }
 
@@ -486,10 +486,6 @@ fn step_inputs(
     }
 }
 
-fn view<'a, T>(v: &'a [T], shape: &[usize], dtype: DType) -> TensorView<'a> {
-    unsafe { TensorView::from_raw(GpuTensor::new(v.as_ptr() as *mut u8, shape, dtype)) }
-}
-
 /// Run one step; return the terminal slot's `[n, width]` bytes (bf16/f16 raw) and `width`.
 fn run_step(l: &mut Loaded, path: ExecPath, s: &StepInputs) -> (Vec<u8>, usize) {
     // the int8 stores hold every group's blocks: map them through the step's last, as
@@ -503,24 +499,26 @@ fn run_step(l: &mut Loaded, path: ExecPath, s: &StepInputs) -> (Vec<u8>, usize) 
         .reach(reach, &l.mapper);
     reached.expect("int8 KV grow");
     let n = s.ids.len();
-    let stride = l.kv.max_blocks_per_seq;
-    let u32t = DType::U32;
+    let sliding_slot_mappings: Vec<&[u32]> =
+        s.slot_mappings[1..].iter().map(Vec::as_slice).collect();
+    let sliding_block_tables: Vec<&[u32]> = s.block_tables[1..].iter().map(Vec::as_slice).collect();
+    let kv_slots = KvSlots {
+        slot_mapping: &s.slot_mappings[0],
+        seqused_k: &s.seqused_k,
+        // One sequence: its row is the whole table.
+        block_table: &s.block_tables[0],
+        sliding_slot_mappings: &sliding_slot_mappings,
+        sliding_block_tables: &sliding_block_tables,
+    };
     let ctx = ForwardCtx {
-        input_ids: view(&s.ids, &[n], u32t),
-        positions: view(&s.positions, &[n], u32t),
-        slot_mapping: view(&s.slot_mappings[0], &[n], u32t),
-        cu_seqlens_q: view(&s.cu_seqlens_q, &[2], u32t),
-        seqused_k: view(&s.seqused_k, &[1], u32t),
+        step: scratchy_target_metal::StepInputs::Tokens(StepTokens {
+            num_tokens: scratchy_target_metal::tape::ids::NumTokens(n as u32),
+            input_ids: &s.ids,
+            positions: Positions::Flat(&s.positions),
+            cu_seqlens_q: &s.cu_seqlens_q,
+            kv: kv_slots,
+        }),
         span_ids: None,
-        block_table: view(&s.block_tables[0], &[1, stride], u32t),
-        sliding_slot_mappings: s.slot_mappings[1..]
-            .iter()
-            .map(|v| view(v, &[n], u32t))
-            .collect(),
-        sliding_block_tables: s.block_tables[1..]
-            .iter()
-            .map(|v| view(v, &[1, stride], u32t))
-            .collect(),
         max_seqlen_q: n,
         max_seqlen_k: s.seqused_k[0] as usize,
         kv_cache: &l.kv,
@@ -533,7 +531,6 @@ fn run_step(l: &mut Loaded, path: ExecPath, s: &StepInputs) -> (Vec<u8>, usize) 
         pos_embeds: None,
         target_hidden: None,
         hidden_out: None,
-        vision_cu_seqlens_full: None,
         vision_cu_seqlens_window: None,
         vision_max_seqlen_full: None,
         vision_max_seqlen_window: None,
@@ -541,39 +538,36 @@ fn run_step(l: &mut Loaded, path: ExecPath, s: &StepInputs) -> (Vec<u8>, usize) 
         vision_reverse_indices: None,
         vision_position_ids: None,
         recurrent_state: l.gdn.as_ref(),
-        recurrent_state_indices: l
-            .gdn
-            .as_ref()
-            .map(|_| view(&s.gdn_indices, &[s.gdn_indices.len()], DType::I32)),
-        recurrent_is_fresh: l.gdn.as_ref().map(|_| view(&s.gdn_fresh, &[1], u32t)),
+        recurrent_state_indices: l.gdn.as_ref().map(|_| s.gdn_indices.as_slice()),
+        recurrent_is_fresh: l.gdn.as_ref().map(|_| s.gdn_fresh.as_slice()),
         draft_ring: None,
         draft: None,
-        sampled_rows: Some(view(&s.sampled_rows, &[1], u32t)),
+        sampled_rows: &s.sampled_rows,
         device_inputs: &[],
         deferred: None,
         reads: scratchy_target_metal::ForwardReads::Outputs,
         backbone_rows: None,
     };
+    let scratchy_target_metal::Forwards::Ring(forwards) = l.model.forwards() else {
+        panic!("a head runs only beside its target");
+    };
     let out = match path {
         ExecPath::Dispatch => unsafe {
-            l.model.forward_with_metal_followup(
+            forwards.forward_with_metal_followup(
                 ForwardCtxHandle::new(&ctx),
                 ForwardDeviceHandle::new(&mut l.gpu),
-                n as u64,
+                scratchy_target_metal::tape::ids::NumTokens(n as u32),
                 None,
             )
         }
         .expect("forward"),
     };
-    let t = out.as_gpu_tensor();
-    let shape = t.shape().to_vec();
-    assert_eq!(
-        shape.len(),
-        2,
-        "terminal slot is not [rows, width]: {shape:?}"
-    );
-    let (rows, width) = (shape[0] as usize, shape[1] as usize);
-    let bytes = unsafe { std::slice::from_raw_parts(t.raw_ptr() as *const u8, rows * width * 2) };
+    let at = out.host_ptr();
+    assert!(!at.is_null(), "the terminal slot is host-readable");
+    let owned = out.into_owned();
+    let slot = owned.as_gpu_tensor();
+    let (rows, width) = (slot.shape()[0] as usize, slot.shape()[1] as usize);
+    let bytes = unsafe { std::slice::from_raw_parts(at.cast_const(), rows * width * 2) };
     (bytes.to_vec(), width)
 }
 

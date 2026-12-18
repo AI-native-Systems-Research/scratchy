@@ -2554,6 +2554,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "scratchy-alloc-count"
+version = "0.1.0"
+
+[[package]]
 name = "scratchy-bench"
 version = "0.1.0"
 dependencies = [
@@ -2665,8 +2669,11 @@ dependencies = [
  "base64 0.23.1",
  "reqwest",
  "safetensors",
+ "scratchy-alloc-count",
  "scratchy-core-common",
+ "scratchy-golden-hash",
  "scratchy-serving-api",
+ "scratchy-serving-engine",
  "scratchy-target-metal",
  "scratchy-target-metal-worker",
  "scratchy-tls-provider",
@@ -2956,6 +2963,7 @@ dependencies = [
  "rand",
  "rayon",
  "safetensors",
+ "scratchy-alloc-count",
  "scratchy-core-common",
  "scratchy-forward-compiler",
  "scratchy-ir",

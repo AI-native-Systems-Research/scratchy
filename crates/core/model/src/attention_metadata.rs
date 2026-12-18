@@ -7,13 +7,28 @@
 //! tensors while all other ops (embedding, projections, norms, MLP, lm_head)
 //! run on the full batched tensor.
 
-use scratchy_core_common::RequestId;
+use scratchy_core_common::{Bounded, RaggedRows, RequestId};
+
+/// One request of a batch, as [`AttentionMetadata::push`] lays it.
+#[derive(Clone, Debug)]
+pub struct BatchedRequest<'a> {
+    pub req_id: RequestId,
+    /// The positions of its tokens this step: those before `start` are already in the block pool,
+    /// and it runs `len()` of them.
+    pub tokens: std::ops::Range<usize>,
+    pub is_prefill: bool,
+    /// Its full group's blocks.
+    pub blocks: &'a [usize],
+}
 
 /// Metadata describing a batch of requests packed into flat tensors.
 ///
 /// All token IDs and positions are concatenated in request order:
 /// `[req_0_tokens..., req_1_tokens..., ...]`. The `query_start_loc` offsets
 /// let attention layers narrow to per-request slices.
+///
+/// A batch keeps one and relays it each step ([`Self::clear`], [`Self::push`]): every column is
+/// refilled in the room the steps before it grew.
 #[derive(Debug, Clone)]
 pub struct AttentionMetadata {
     /// Number of requests in this batch.
@@ -28,13 +43,14 @@ pub struct AttentionMetadata {
     pub q_lens: Vec<usize>,
     /// Total context length per request (cached + new tokens).
     pub seq_lens: Vec<usize>,
-    /// Per-request paged block IDs for the FULL/global KV-cache group (group 0).
-    pub block_ids: Vec<Vec<usize>>,
+    /// Per-request paged block IDs for the FULL/global KV-cache group (group 0), a row each,
+    /// refilled each step in the room the steps before it grew.
+    pub block_ids: RaggedRows<usize>,
     /// Per-SLIDING-GROUP, per-request paged block IDs (vLLM group-shared
     /// layout): `sliding_groups[s][req][logical]`. gemma4 has N sliding groups
     /// (group `s` here = KV-cache group `s + 1`); group 0 = full uses
     /// [`Self::block_ids`]. Empty on non-SWA models (every layer → group 0).
-    pub sliding_groups: Vec<Vec<Vec<usize>>>,
+    pub sliding_groups: Vec<RaggedRows<usize>>,
     /// Tokens already in block pool per request.
     pub tokens_before: Vec<usize>,
     /// Whether each request is prefill vs decode.
@@ -43,39 +59,67 @@ pub struct AttentionMetadata {
     pub req_ids: Vec<RequestId>,
 }
 
-impl AttentionMetadata {
-    /// Create a new `AttentionMetadata`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        num_reqs: usize,
-        total_tokens: usize,
-        query_start_loc: Vec<usize>,
-        q_lens: Vec<usize>,
-        seq_lens: Vec<usize>,
-        block_ids: Vec<Vec<usize>>,
-        tokens_before: Vec<usize>,
-        is_prefill: Vec<bool>,
-        req_ids: Vec<RequestId>,
-    ) -> Self {
+impl Default for AttentionMetadata {
+    fn default() -> Self {
         Self {
+            num_reqs: 0,
+            total_tokens: 0,
+            query_start_loc: vec![0],
+            q_lens: Vec::new(),
+            seq_lens: Vec::new(),
+            block_ids: RaggedRows::default(),
+            sliding_groups: Vec::new(),
+            tokens_before: Vec::new(),
+            is_prefill: Vec::new(),
+            req_ids: Vec::new(),
+        }
+    }
+}
+
+impl AttentionMetadata {
+    /// No request yet, with a table for each of `sliding_groups` — the sliding groups of the
+    /// request that has the most — each empty: every column named, so a column added fails this
+    /// build until its refill is stated. The room stays.
+    pub fn clear(&mut self, sliding_groups: &[Bounded<usize>]) {
+        let Self {
             num_reqs,
             total_tokens,
             query_start_loc,
             q_lens,
             seq_lens,
             block_ids,
-            sliding_groups: Vec::new(),
+            sliding_groups: sliding,
             tokens_before,
             is_prefill,
             req_ids,
-        }
+        } = self;
+        *num_reqs = 0;
+        *total_tokens = 0;
+        query_start_loc.clear();
+        query_start_loc.push(0);
+        q_lens.clear();
+        seq_lens.clear();
+        block_ids.clear();
+        sliding.resize_with(sliding_groups.len(), RaggedRows::default);
+        sliding.iter_mut().for_each(RaggedRows::clear);
+        tokens_before.clear();
+        is_prefill.clear();
+        req_ids.clear();
     }
 
-    /// Attach the sliding KV-cache groups' per-request block tables (gemma4
-    /// SWA): `sliding[s][req][block]`. Empty keeps the single-group behavior.
-    pub fn with_sliding_groups(mut self, sliding: Vec<Vec<Vec<usize>>>) -> Self {
-        self.sliding_groups = sliding;
-        self
+    /// Appends `r`, its tokens after the batch's so far. Its sliding groups' rows are the caller's
+    /// to append, a row each group.
+    pub fn push(&mut self, r: BatchedRequest<'_>) {
+        let q_len = r.tokens.len();
+        self.num_reqs += 1;
+        self.total_tokens += q_len;
+        self.query_start_loc.push(self.total_tokens);
+        self.q_lens.push(q_len);
+        self.seq_lens.push(r.tokens.end);
+        self.block_ids.push_row(r.blocks.iter().copied());
+        self.tokens_before.push(r.tokens.start);
+        self.is_prefill.push(r.is_prefill);
+        self.req_ids.push(r.req_id);
     }
 
     /// Returns `(start_offset, q_len)` for request `req_idx` in the flat tensor.
@@ -113,19 +157,62 @@ impl AttentionMetadata {
 mod tests {
     use super::*;
 
+    /// A batch of `requests`: `(tokens_before, q_len, is_prefill, blocks)` each.
+    fn batch(requests: &[(usize, usize, bool, &[usize])]) -> AttentionMetadata {
+        let mut meta = AttentionMetadata::default();
+        meta.clear(&[]);
+        for &(tokens_before, q_len, is_prefill, blocks) in requests {
+            meta.push(BatchedRequest {
+                req_id: RequestId::mint(),
+                tokens: tokens_before..tokens_before + q_len,
+                is_prefill,
+                blocks,
+            });
+        }
+        meta
+    }
+
     fn sample_metadata() -> AttentionMetadata {
         // Batch: req0 is prefill with 5 tokens, req1 is decode with 1 token.
-        AttentionMetadata::new(
-            2,
-            6,
-            vec![0, 5, 6],
-            vec![5, 1],
-            vec![5, 10],
-            vec![vec![0, 1], vec![2, 3]],
-            vec![0, 9],
-            vec![true, false],
-            vec![RequestId::mint(), RequestId::mint()],
-        )
+        batch(&[(0, 5, true, &[0, 1]), (9, 1, false, &[2, 3])])
+    }
+
+    /// A batch relaid in place is the batch laid fresh.
+    #[test]
+    fn a_relaid_batch_is_a_fresh_one() {
+        let mut meta = sample_metadata();
+        meta.clear(&[]);
+        meta.push(BatchedRequest {
+            req_id: RequestId::mint(),
+            tokens: 3..5,
+            is_prefill: false,
+            blocks: &[7],
+        });
+        let fresh = batch(&[(3, 2, false, &[7])]);
+        assert_eq!(
+            (
+                meta.num_reqs,
+                meta.total_tokens,
+                &meta.query_start_loc,
+                &meta.q_lens
+            ),
+            (
+                fresh.num_reqs,
+                fresh.total_tokens,
+                &fresh.query_start_loc,
+                &fresh.q_lens
+            )
+        );
+        assert_eq!(
+            (&meta.seq_lens, &meta.block_ids),
+            (&fresh.seq_lens, &fresh.block_ids)
+        );
+        assert_eq!(
+            (&meta.tokens_before, &meta.is_prefill),
+            (&fresh.tokens_before, &fresh.is_prefill)
+        );
+        assert_eq!(&meta.block_ids[0], &[7]);
+        assert_eq!(meta.seq_lens, [5]);
     }
 
     #[test]
@@ -140,17 +227,7 @@ mod tests {
         let meta = sample_metadata();
         assert!(!meta.is_all_decode());
 
-        let all_decode = AttentionMetadata::new(
-            2,
-            2,
-            vec![0, 1, 2],
-            vec![1, 1],
-            vec![10, 20],
-            vec![vec![0], vec![1]],
-            vec![9, 19],
-            vec![false, false],
-            vec![RequestId::mint(), RequestId::mint()],
-        );
+        let all_decode = batch(&[(9, 1, false, &[0]), (19, 1, false, &[1])]);
         assert!(all_decode.is_all_decode());
     }
 

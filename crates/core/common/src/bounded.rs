@@ -61,6 +61,30 @@ impl<T: Copy> Bounded<T> {
     pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
         self.slots.retain(keep);
     }
+
+    /// Holds `values`, written from the first element where it differs from them: a list that
+    /// already starts with them writes only what follows, and one that holds them writes nothing.
+    pub fn write_over(&mut self, values: &[T])
+    where
+        T: PartialEq,
+    {
+        let same = (self.slots.iter().zip(values))
+            .take_while(|(held, value)| held == value)
+            .count();
+        self.slots.truncate(same);
+        if same < values.len() {
+            self.extend_from_slice(&values[same..]);
+        }
+    }
+
+    /// Holds `values` and nothing else, in order: how many is the iterator's own length, never a
+    /// count beside it.
+    pub fn refill(&mut self, values: impl ExactSizeIterator<Item = T>) {
+        self.slots.clear();
+        // As `extend_from_slice`: the slots they land in come from the room not yet written.
+        let _ = &self.slots.spare_capacity_mut()[..values.len()];
+        self.slots.extend(values);
+    }
 }
 
 impl<T> Bounded<T> {
@@ -150,9 +174,127 @@ impl<'a, T> IntoIterator for &'a Bounded<T> {
     }
 }
 
+/// A run of a step's rows — of its tokens, positions and the hidden rows its forward leaves, one a
+/// row — minted only inside the step's rows ([`Self::within`]): every buffer of a step's rows is
+/// sized for its bucket, which holds them all, so the run lies in each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepRun {
+    start: u32,
+    len: u32,
+}
+
+impl StepRun {
+    /// Rows `rows` of `step`, one of the step's row arrays (its positions, its tokens): past its
+    /// end a slice-index panic, the same as any read of them past it.
+    pub fn within<T>(step: &[T], rows: std::ops::Range<usize>) -> Self {
+        let run = &step[rows.clone()];
+        Self {
+            start: rows.start as u32,
+            len: run.len() as u32,
+        }
+    }
+}
+
+/// Its rows.
+impl From<StepRun> for std::ops::Range<usize> {
+    fn from(run: StepRun) -> Self {
+        run.start as usize..(run.start + run.len) as usize
+    }
+}
+
+/// ⭐ THE ONE RAGGED TABLE: every row's elements end to end in one store, and where each row ends
+/// in another, their room grown by the rows that need it and kept after. A row is appended whole
+/// and read as a slice, and a table refilled every step keeps its room, so it grows only past the
+/// most any step before it held.
+#[derive(Clone)]
+pub struct RaggedRows<T: Copy> {
+    elements: Vec<T>,
+    ends: Vec<usize>,
+}
+
+impl<T: Copy> Default for RaggedRows<T> {
+    /// An empty table, its room grown by the rows it is given.
+    fn default() -> Self {
+        Self {
+            elements: Vec::new(),
+            ends: Vec::new(),
+        }
+    }
+}
+
+impl<T: Copy> RaggedRows<T> {
+    /// Appends a row holding `values`, in order.
+    pub fn push_row(&mut self, values: impl IntoIterator<Item = T>) {
+        self.elements.extend(values);
+        self.ends.push(self.elements.len());
+    }
+
+    /// Removes every row. The room stays.
+    pub fn clear(&mut self) {
+        self.elements.clear();
+        self.ends.clear();
+    }
+
+    /// Whether it holds no row.
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// Its rows, in order: how many is the iterator's own length.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[T]> + '_ {
+        (0..self.ends.len()).map(|i| &self[i])
+    }
+}
+
+/// Row `i`: past the rows it holds, a slice-index panic.
+impl<T: Copy> std::ops::Index<usize> for RaggedRows<T> {
+    type Output = [T];
+
+    fn index(&self, i: usize) -> &[T] {
+        let start = i.checked_sub(1).map_or(0, |p| self.ends[p]);
+        &self.elements[start..self.ends[i]]
+    }
+}
+
+impl<T: Copy + fmt::Debug> fmt::Debug for RaggedRows<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// Tables are equal when they hold the same rows, whatever their room.
+impl<T: Copy + PartialEq> PartialEq for RaggedRows<T> {
+    fn eq(&self, other: &Self) -> bool {
+        *self.ends == *other.ends && *self.elements == *other.elements
+    }
+}
+
+impl<T: Copy + Eq> Eq for RaggedRows<T> {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table appends whole rows and reads them back, and keeps its room when emptied.
+    #[test]
+    fn a_table_appends_whole_rows_and_reads_them_back() {
+        let mut t = RaggedRows::<u32>::default();
+        t.push_row([1, 2]);
+        t.push_row([]);
+        t.push_row([3, 4]);
+        assert_eq!(t.iter().len(), 3);
+        assert_eq!(
+            t.iter().collect::<Vec<_>>(),
+            vec![&[1, 2][..], &[], &[3, 4]]
+        );
+        assert_eq!(t.iter().nth(3), None);
+        let room = t.elements.capacity();
+        t.clear();
+        assert!(t.is_empty());
+        assert_eq!(t.elements.capacity(), room);
+        t.push_row([9]);
+        assert_eq!(&t[0], &[9]);
+    }
 
     #[test]
     fn a_list_writes_within_its_room_and_keeps_it() {
@@ -164,10 +306,32 @@ mod tests {
         assert_eq!(list, vec![2, 4]);
         list.truncate(1);
         assert_eq!(list, vec![2]);
+        list.refill(std::iter::repeat_n(9, 3));
+        assert_eq!(list, vec![9, 9, 9]);
+        list.refill(std::iter::repeat_n(0, 1));
+        assert_eq!(list, vec![0]);
         list.clear();
         assert!(list.is_empty());
         assert_eq!(list.bound(), Bound::new(4));
         assert_eq!(list.clone().bound(), Bound::new(4));
+    }
+
+    /// A list written over holds exactly what it is given, grown, shrunk, replaced or the same.
+    #[test]
+    fn a_list_written_over_holds_what_it_is_given() {
+        let mut list = Bounded::<u32>::new(Bound::new(4));
+        for values in [
+            &[1, 2][..],
+            &[1, 2],
+            &[1, 2, 3],
+            &[1, 5],
+            &[7, 8, 9, 10],
+            &[],
+        ] {
+            list.write_over(values);
+            assert_eq!(list, values.to_vec());
+        }
+        assert_eq!(list.bound(), Bound::new(4));
     }
 
     /// A list of a type with no default holds only what it was given, even after it shrinks past
@@ -187,6 +351,13 @@ mod tests {
             (clone.bound(), clone.as_slice()),
             (Bound::new(3), &[Page(7)][..])
         );
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_refill_past_the_bound_is_a_slice_index_panic() {
+        let mut list = Bounded::<u32>::new(Bound::new(2));
+        list.refill(std::iter::repeat_n(0, 3));
     }
 
     #[test]

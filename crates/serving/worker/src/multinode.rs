@@ -10,7 +10,7 @@
 
 use anyhow::Context;
 use scratchy_serving_engine::error::{EngineError, EngineResult};
-use scratchy_serving_engine::executor::{Executor, ModelRunnerOutput};
+use scratchy_serving_engine::executor::{Executor, StepOutput};
 use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 use scratchy_serving_transport::{TcpControlChannel, codec};
 use serde::{Deserialize, Serialize};
@@ -84,12 +84,13 @@ impl Executor for MultiNodeExecutor {
     fn execute_model(
         &mut self,
         scheduler_output: &SchedulerOutput,
-    ) -> EngineResult<ModelRunnerOutput> {
+        out: &mut StepOutput,
+    ) -> EngineResult<()> {
         // Broadcast to all followers so they start their forward pass.
         let msg = ControlMessage::ExecuteModel(Box::new(scheduler_output.clone()));
         self.broadcast_msg(&msg)?;
         // Execute locally.
-        self.inner.execute_model(scheduler_output)
+        self.inner.execute_model(scheduler_output, out)
     }
 
     fn max_concurrent_batches(&self) -> usize {

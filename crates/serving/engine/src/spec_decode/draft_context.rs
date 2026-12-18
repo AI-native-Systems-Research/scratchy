@@ -52,8 +52,10 @@ pub struct DispatchCapture {
     pub materialization_rows: u32,
 }
 
-/// What a prefill over rows `[replay_begin, replay_end)` captures (Splash `DraftContextPlan`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What a prefill over rows `[replay_begin, replay_end)` captures (Splash `DraftContextPlan`). A
+/// drafter keeps one and replans it in place each sequence ([`Self::plan`]): its spans and
+/// boundaries keep their room.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DraftContextPlan {
     pub replay_begin: u32,
     pub replay_end: u32,
@@ -82,16 +84,32 @@ pub enum DraftContextError {
     },
 }
 
+/// HOW MANY POSITIONS A BLOCK DRAFTER'S RINGS HOLD: the last window of rows a boundary captures.
+/// Minted by the drafter that keeps the rings, from its own window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DraftWindow(u32);
+
+impl DraftWindow {
+    /// Rings of `positions` positions.
+    pub(crate) const fn new(positions: u32) -> Self {
+        Self(positions)
+    }
+}
+
 impl DraftContextPlan {
-    /// The plan for a prefill over `[replay_begin, replay_end)` that snapshots its state at each of
-    /// `materializations` (ascending, each inside `(replay_begin, replay_end]`), for rings of
-    /// `window` positions (Splash `planDraftContext`, DraftContextPlan.cpp:7-80).
-    pub fn of(
-        replay_begin: u32,
-        replay_end: u32,
+    /// Replanned, in place, for a prefill over rows `replay` that snapshots its state at each of
+    /// `materializations` (ascending, each inside `(replay.start, replay.end]`), for rings of
+    /// `window` (Splash `planDraftContext`, DraftContextPlan.cpp:7-80). On `Err` the plan holds
+    /// nothing to read.
+    pub fn plan(
+        &mut self,
+        replay: std::ops::Range<u32>,
         materializations: &[u32],
-        window: u32,
-    ) -> Result<Self, DraftContextError> {
+        window: DraftWindow,
+    ) -> Result<(), DraftContextError> {
+        let (replay_begin, replay_end, DraftWindow(window)) = (replay.start, replay.end, window);
+        self.spans.clear();
+        self.boundaries.clear();
         if replay_end < replay_begin {
             return Err(DraftContextError::Reversed {
                 begin: replay_begin,
@@ -112,13 +130,9 @@ impl DraftContextPlan {
             }
             previous = Some(boundary);
         }
-        let mut plan = Self {
-            replay_begin,
-            replay_end,
-            spans: Vec::new(),
-            boundaries: Vec::new(),
-            restores_draft_state: false,
-        };
+        let plan = self;
+        plan.replay_begin = replay_begin;
+        plan.replay_end = replay_end;
         let mut state = replay_begin;
         let mut have_state = replay_begin != 0;
         // A snapshot at the prefill's end is its active state itself: planned once, as that.
@@ -160,7 +174,7 @@ impl DraftContextPlan {
             .filter(|&b| b < replay_end)
             .unwrap_or(replay_end);
         plan.restores_draft_state = replay_begin != 0 && first - replay_begin < window;
-        Ok(plan)
+        Ok(())
     }
 
     /// The rows the plan captures in all (Splash `draftContextRows`).
@@ -169,12 +183,12 @@ impl DraftContextPlan {
     }
 
     /// The captures of a dispatch over rows `[begin, end)` (Splash `draftCaptureSpansForDispatch`,
-    /// DraftContextPlan.cpp:82-121), in row order.
+    /// DraftContextPlan.cpp:82-121), in row order, read off the plan as they are taken.
     pub fn dispatch(
         &self,
         begin: u32,
         end: u32,
-    ) -> Result<Vec<DispatchCapture>, DraftContextError> {
+    ) -> Result<impl Iterator<Item = DispatchCapture> + '_, DraftContextError> {
         if end < begin || begin < self.replay_begin || end > self.replay_end {
             return Err(DraftContextError::Dispatch {
                 begin,
@@ -183,17 +197,14 @@ impl DraftContextPlan {
                 replay_end: self.replay_end,
             });
         }
-        let mut captures = Vec::new();
-        let mut compact_row = 0;
-        for span in &self.spans {
-            let (from, to) = (span.begin.max(begin), span.end.min(end));
-            if from >= to {
-                continue;
-            }
+        let spans = (self.spans.iter())
+            .map(move |span| (span, span.begin.max(begin), span.end.min(end)))
+            .filter(|&(_, from, to)| from < to);
+        Ok(spans.scan(0, |compact_row, (span, from, to)| {
             let mut capture = DispatchCapture {
                 begin: from,
                 end: to,
-                compact_row,
+                compact_row: *compact_row,
                 reset: span.reset && from == span.begin,
                 active_rows: 0,
                 materialization_rows: 0,
@@ -214,10 +225,9 @@ impl DraftContextPlan {
                 to - from,
                 "every captured row is some boundary's"
             );
-            captures.push(capture);
-            compact_row += to - from;
-        }
-        Ok(captures)
+            *compact_row += to - from;
+            Some(capture)
+        }))
     }
 }
 
@@ -229,12 +239,39 @@ mod tests {
 
     const W: u32 = 2048;
 
+    /// A fresh plan, planned once.
+    fn of(
+        begin: u32,
+        end: u32,
+        boundaries: &[u32],
+        window: u32,
+    ) -> Result<DraftContextPlan, DraftContextError> {
+        let mut plan = DraftContextPlan::default();
+        plan.plan(begin..end, boundaries, DraftWindow::new(window))?;
+        Ok(plan)
+    }
+
+    /// A plan replanned in place is the plan planned fresh.
+    #[test]
+    fn a_replanned_plan_is_a_fresh_one() {
+        let mut plan = of(0, 12321, &[4096, 8192, 12288, 12320], W).expect("a valid plan");
+        for (begin, end, boundaries) in [
+            (8192, 14337, &[8224, 10272, 14336][..]),
+            (0, 65, &[32, 64]),
+            (4096, 9000, &[4096 + W]),
+            (0, 7000, &[4096]),
+        ] {
+            (plan.plan(begin..end, boundaries, DraftWindow::new(W))).expect("a valid plan");
+            assert_eq!(plan, of(begin, end, boundaries, W).expect("a valid plan"));
+        }
+    }
+
     fn active(begin: u32, end: u32) -> DraftContextPlan {
-        DraftContextPlan::of(begin, end, &[], W).expect("a valid plan")
+        of(begin, end, &[], W).expect("a valid plan")
     }
 
     fn cached(begin: u32, end: u32, boundaries: &[u32]) -> DraftContextPlan {
-        DraftContextPlan::of(begin, end, boundaries, W).expect("a valid plan")
+        of(begin, end, boundaries, W).expect("a valid plan")
     }
 
     fn purpose_rows(plan: &DraftContextPlan, purpose: BoundaryPurpose) -> u32 {
@@ -330,7 +367,7 @@ mod tests {
     #[test]
     fn a_dispatch_takes_each_span_it_meets_with_its_accounting() {
         let plan = cached(0, 7000, &[4096]);
-        let first = plan.dispatch(2000, 4000).expect("inside");
+        let first: Vec<_> = plan.dispatch(2000, 4000).expect("inside").collect();
         let capture =
             |begin, end, compact_row, reset, active_rows, materialization_rows| DispatchCapture {
                 begin,
@@ -341,7 +378,7 @@ mod tests {
                 materialization_rows,
             };
         assert_eq!(first, [capture(2048, 4000, 0, true, 0, 1952)]);
-        let middle = plan.dispatch(4000, 6048).expect("inside");
+        let middle: Vec<_> = plan.dispatch(4000, 6048).expect("inside").collect();
         assert_eq!(
             middle,
             [
@@ -441,11 +478,11 @@ mod tests {
     fn invalid_inputs_are_refused() {
         let plan = active(0, 4096);
         assert!(matches!(
-            plan.dispatch(0, 4097),
+            plan.dispatch(0, 4097).map(|_| ()),
             Err(DraftContextError::Dispatch { .. })
         ));
         assert_eq!(
-            DraftContextPlan::of(0, 4096, &[2048, 1024], W),
+            of(0, 4096, &[2048, 1024], W),
             Err(DraftContextError::Unsorted {
                 previous: 2048,
                 boundary: 1024

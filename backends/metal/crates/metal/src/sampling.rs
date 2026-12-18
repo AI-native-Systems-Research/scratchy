@@ -21,18 +21,24 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer as _, MTLComputePipelineState, MTLDevice, MTLSize};
 use scratchy_core_common::RequestId;
 
-use crate::mtl4_dispatch::{Buffer, shared_zeroed};
-use crate::off_tape::OffTapePipeline;
+use crate::kernel_bindings::{
+    SAMPLE_COUNT_COMPACT, SAMPLE_DESCENT_ROUND, SAMPLE_SOFTMAX_MATERIALIZE, SAMPLE_SOFTMAX_REDUCE,
+};
+use crate::mtl4_dispatch::{Buffer, StepTable};
+use crate::off_tape::{Baked, Binary, OffTapePipeline, SamplerFinalize, SamplerStages, Tabled};
 use crate::residency::{MetalResidencySet, Pinned};
-use crate::specialized_pipeline_cache::PipelineKey;
 use crate::stream::MetalStreamError;
 use crate::tape::ids::LogitsWidth;
-use crate::tape::kernel_constants::SamplerConstants;
-use crate::tape::lowered::BakedKernel;
 
 pub type ComputePipelineState = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 pub type Device = Retained<ProtocolObject<dyn MTLDevice>>;
-type ArgumentTable = Retained<ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>>;
+
+/// The finalize's binding slots: with its telemetry spill under `sampler-telemetry`, as
+/// [`SamplerFinalize`] (its kind, which [`Stage::new`] holds it to) is.
+#[cfg(not(feature = "sampler-telemetry"))]
+const SAMPLE_FINALIZE: usize = crate::kernel_bindings::SAMPLE_FINALIZE;
+#[cfg(feature = "sampler-telemetry")]
+const SAMPLE_FINALIZE: usize = crate::kernel_bindings::SAMPLE_FINALIZE_SAMPLER_TELEMETRY;
 
 /// Threads per threadgroup — MUST equal `SAMPLING_BLOCK_SIZE` in
 /// `shaders/sampling.metal` (the kernels stride the vocab axis by exactly this
@@ -58,59 +64,64 @@ pub enum CastDtype {
     F32,
 }
 
-/// A stage of the sampler pipeline (see `shaders/sampling.metal` for the
-/// dispatch order and binding table).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SamplerStage {
-    SoftmaxReduce,
-    SoftmaxMaterialize,
-    DescentRound1,
-    DescentRound2,
-    CountCompact,
-    Finalize,
+/// A sampler stage's kernel of `N` binding slots, and the table it binds them through, bound
+/// again for each step it samples.
+struct Stage<const N: usize> {
+    pipeline: OffTapePipeline<N>,
+    table: StepTable<N>,
 }
 
-impl SamplerStage {
-    pub const COUNT: usize = 6;
-    pub const ALL: [Self; Self::COUNT] = [
-        Self::SoftmaxReduce,
-        Self::SoftmaxMaterialize,
-        Self::DescentRound1,
-        Self::DescentRound2,
-        Self::CountCompact,
-        Self::Finalize,
-    ];
-
-    fn function(self, cast: CastDtype) -> &'static str {
-        match (self, cast) {
-            (Self::SoftmaxReduce, CastDtype::F16) => "sample_softmax_reduce_f16",
-            (Self::SoftmaxReduce, CastDtype::Bf16) => "sample_softmax_reduce_bf16",
-            (Self::SoftmaxReduce, CastDtype::F32) => "sample_softmax_reduce_f32",
-            (Self::SoftmaxMaterialize, _) => "sample_softmax_materialize",
-            (Self::DescentRound1, _) => "sample_descent_round_1",
-            (Self::DescentRound2, _) => "sample_descent_round_2",
-            (Self::CountCompact, _) => "sample_count_compact",
-            (Self::Finalize, _) => "sample_finalize",
-        }
+impl<const N: usize> Stage<N> {
+    fn new<M: Tabled<N>>(device: &Device, kernel: &Baked<M>) -> Result<Self, MetalStreamError> {
+        Ok(Self {
+            pipeline: OffTapePipeline::new(device, kernel)?,
+            table: StepTable::new(device).map_err(MetalStreamError::ArgumentTable)?,
+        })
     }
 
-    /// The key this stage's kernel is baked under for logits `vocab` wide,
-    /// cast from `cast`; the stages that spill telemetry carry `telemetry`.
-    pub fn key(self, vocab: LogitsWidth, cast: CastDtype, telemetry: bool) -> PipelineKey {
-        let spills = matches!(self, Self::SoftmaxMaterialize | Self::Finalize);
-        let telemetry = spills.then_some(telemetry);
-        let constants = SamplerConstants { vocab, telemetry };
-        PipelineKey::new("sampling", self.function(cast), constants.into())
+    /// Encode the stage over `threadgroups` onto an EXISTING MTL4 compute encoder — the
+    /// forward's own, so the sampler rides the forward's command buffer (one commit, one host
+    /// wait) — reading `addresses`, behind a `Device`-visibility barrier: every stage reads what
+    /// a prior same-encoder dispatch wrote (the forward's or the grammar mask's logits, the
+    /// stage before's scratch), and MTL4 compute encoders do NOT serialize same-encoder dispatches.
+    fn dispatch(
+        &mut self,
+        encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
+        addresses: &[u64; N],
+        threadgroups: u32,
+    ) {
+        use objc2_metal::{MTL4CommandEncoder as _, MTL4VisibilityOptions, MTLStages};
+        encoder.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+            MTLStages::Dispatch,
+            MTLStages::Dispatch,
+            MTL4VisibilityOptions::Device,
+        );
+        let tg = |n: usize| MTLSize {
+            width: n,
+            height: 1,
+            depth: 1,
+        };
+        (self.table).dispatch(
+            encoder,
+            &self.pipeline,
+            addresses,
+            tg(threadgroups as usize),
+            tg(SAMPLER_TG_SIZE),
+        );
     }
 }
 
-/// The sampler pipeline's kernels, built once per worker at model load (like
-/// `ArgmaxKernels`).
+/// The sampler pipeline's kernels, each with its argument table, built once per worker at model
+/// load (like `ArgmaxKernels`).
 pub struct SamplerKernels {
     vocab: LogitsWidth,
     slicing: SliceTarget,
-    /// One per [`SamplerStage`], in its order.
-    stages: Vec<OffTapePipeline>,
+    softmax_reduce: Stage<SAMPLE_SOFTMAX_REDUCE>,
+    softmax_materialize: Stage<SAMPLE_SOFTMAX_MATERIALIZE>,
+    /// Descent rounds 1 and 2.
+    descent: [Stage<SAMPLE_DESCENT_ROUND>; 2],
+    count_compact: Stage<SAMPLE_COUNT_COMPACT>,
+    finalize: Stage<SAMPLE_FINALIZE>,
 }
 
 impl SamplerKernels {
@@ -119,17 +130,20 @@ impl SamplerKernels {
     pub fn new(
         device: &Device,
         vocab: LogitsWidth,
-        stages: &[BakedKernel; SamplerStage::COUNT],
+        stages: &SamplerStages<Binary, SamplerFinalize>,
     ) -> Result<Self, MetalStreamError> {
         let slicing = SliceTarget::of(device)?;
-        let stages = stages
-            .iter()
-            .map(|k| OffTapePipeline::new(device, k))
-            .collect::<Result<Vec<_>, _>>()?;
         let kernels = Self {
             vocab,
             slicing,
-            stages,
+            softmax_reduce: Stage::new(device, &stages.softmax_reduce)?,
+            softmax_materialize: Stage::new(device, &stages.softmax_materialize)?,
+            descent: [
+                Stage::new(device, &stages.descent[0])?,
+                Stage::new(device, &stages.descent[1])?,
+            ],
+            count_compact: Stage::new(device, &stages.count_compact)?,
+            finalize: Stage::new(device, &stages.finalize)?,
         };
 
         // Fence the one runtime assumption the shaders cannot check themselves:
@@ -138,9 +152,7 @@ impl SamplerKernels {
         // device could in principle report a different execution width, which
         // would make `warp_buf` indexing / the shuffle reductions wrong. Refuse
         // to load loudly instead of silently sampling wrong tokens.
-        let width = kernels
-            .stage(SamplerStage::SoftmaxReduce)
-            .threadExecutionWidth();
+        let width = kernels.softmax_reduce.pipeline.threadExecutionWidth();
         if width != SAMPLER_WARP_SIZE {
             return Err(MetalStreamError::ShaderCompilationFailed(format!(
                 "the sampler's block reductions require a {SAMPLER_WARP_SIZE}-lane simdgroup, \
@@ -150,67 +162,16 @@ impl SamplerKernels {
         }
         Ok(kernels)
     }
-
-    fn stage(&self, stage: SamplerStage) -> &ComputePipelineState {
-        &self.stages[stage as usize]
-    }
-}
-
-fn tg(n: u32) -> MTLSize {
-    MTLSize {
-        width: n as usize,
-        height: 1,
-        depth: 1,
-    }
-}
-
-/// Encode one sampler pipeline stage onto an EXISTING MTL4 compute encoder —
-/// the forward's own encoder — so the sampler rides the forward's command
-/// buffer (one commit, one host wait) instead of a second
-/// [`Mtl4DispatchBatch`]. Mirrors `argmax::encode_argmax_*_into_mtl4`.
-///
-/// Emits a `Device`-visibility barrier first: every stage reads what a prior
-/// same-encoder dispatch wrote (cast reads the forward/grammar-mask logits;
-/// every later stage reads the previous stage's scratch) and MTL4 compute
-/// encoders do NOT auto-serialize same-encoder dispatches. Then
-/// set-pipeline / set-arg-table / dispatch.
-pub fn encode_sampler_stage_into_mtl4(
-    encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    pipeline: &ComputePipelineState,
-    arg_table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
-    threadgroups: u32,
-) {
-    use objc2_metal::{
-        MTL4CommandEncoder as _, MTL4ComputeCommandEncoder as _, MTL4VisibilityOptions, MTLStages,
-    };
-    encoder.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
-        MTLStages::Dispatch,
-        MTLStages::Dispatch,
-        MTL4VisibilityOptions::Device,
-    );
-    encoder.setComputePipelineState(pipeline);
-    encoder.setArgumentTable(Some(arg_table));
-    encoder
-        .dispatchThreadgroups_threadsPerThreadgroup(tg(threadgroups), tg(SAMPLER_TG_SIZE as u32));
 }
 
 /// Assemble one step's non-greedy sampler inputs into the [`GpuSampleParams`]
-/// layout the metal sampler ([`PendingSampler::prepare`]) consumes — sampling
-/// params + per-request uniforms + (optional) penalty token histories for the
+/// layout the metal sampler ([`SamplerArena::prepare_step`]) consumes — each row's policy
+/// ([`gather_row_policy`]) + (optional) penalty coefficients and token histories for the
 /// rows in `jobs` = `[(result_index, logits_row)]`. cuda packs its own
 /// contiguous H2D layout in `cuda_worker`, so this FORMAT is metal-only (which is
 /// why this lives in the metal crate).
 ///
-/// The per-request SEED is the one thing that must NOT differ between backends,
-/// so it comes from the shared [`fnv_seed`] / [`seed_to_uniform`]: a seeded
-/// request draws from its `StdRng`, an unseeded one hashes
-/// `(req_id, generated-token-count)` — `generated`, which counts the tokens
-/// still on the device too. `cuda_worker` derives its seed the same way, so an
-/// unseeded request gets the identical uniform on either backend.
-///
 /// [`GpuSampleParams`]: scratchy_core_common::GpuSampleParams
-/// [`fnv_seed`]: scratchy_core_common::fnv_seed
-/// [`seed_to_uniform`]: scratchy_core_common::seed_to_uniform
 pub fn gather_gpu_sample_params<'h>(
     jobs: &[(usize, u32)],
     req_ids: &[RequestId],
@@ -223,62 +184,55 @@ pub fn gather_gpu_sample_params<'h>(
     generated: impl Fn(RequestId) -> usize,
     vocab: u32,
 ) -> scratchy_core_common::GpuSampleParams {
-    use rand::Rng;
-
     let njobs = jobs.len();
-    let mut params = scratchy_core_common::GpuSampleParams {
-        row_indices: Vec::with_capacity(njobs),
-        temperatures: Vec::with_capacity(njobs),
-        top_ks: Vec::with_capacity(njobs),
-        top_ps: Vec::with_capacity(njobs),
-        min_ps: Vec::with_capacity(njobs),
-        uniforms: Vec::with_capacity(njobs),
-        rep_penalties: Vec::with_capacity(njobs),
-        freq_penalties: Vec::with_capacity(njobs),
-        pres_penalties: Vec::with_capacity(njobs),
-        ..Default::default()
-    };
-
-    for (n, &(i, row)) in jobs.iter().enumerate() {
-        let req_id = req_ids[i];
-        let (t, k, tp, mp, rep, freq, pres) = sampling_params_map.get(&req_id).map_or(
-            (1.0f32, 0i32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32),
-            |p| {
+    let (mut reps, mut freqs, mut press) = (
+        Vec::with_capacity(njobs),
+        Vec::with_capacity(njobs),
+        Vec::with_capacity(njobs),
+    );
+    let mut any_penalty = false;
+    let RowPolicy {
+        row_indices,
+        temperatures,
+        top_ks,
+        top_ps,
+        min_ps,
+        uniforms,
+    } = gather_rows(
+        jobs,
+        req_ids,
+        sampling_params_map,
+        seeded_rngs,
+        generated,
+        |p| {
+            let (rep, freq, pres) = p.map_or((1.0, 0.0, 0.0), |p| {
                 (
-                    p.temperature.max(1e-7) as f32,
-                    p.top_k,
-                    p.top_p as f32,
-                    p.min_p as f32,
                     p.repetition_penalty as f32,
                     p.frequency_penalty as f32,
                     p.presence_penalty as f32,
                 )
-            },
-        );
-        params.row_indices.push(row);
-        params.temperatures.push(t);
-        params.top_ks.push(k);
-        params.top_ps.push(tp);
-        params.min_ps.push(mp);
-        params.rep_penalties.push(rep);
-        params.freq_penalties.push(freq);
-        params.pres_penalties.push(pres);
-        if (rep - 1.0).abs() > f32::EPSILON || freq != 0.0 || pres != 0.0 {
-            params.any_penalty = true;
-        }
-        let seed = if let Some(rng) = seeded_rngs.get_mut(&req_id) {
-            rng.random::<u32>()
-        } else {
-            // Generated-token count + the request's earlier rows (a verify step's) = the row's
-            // decode position; advances each step so the seed varies. Shared with cuda_worker.
-            let ahead = jobs[..n].iter().filter(|&&(j, _)| j == i).count();
-            let position = (generated(req_id) + ahead) as u32;
-            scratchy_core_common::fnv_seed(req_id, position)
-        };
-        params
-            .uniforms
-            .push(scratchy_core_common::seed_to_uniform(seed));
-    }
+            });
+            reps.push(rep);
+            freqs.push(freq);
+            press.push(pres);
+            if (rep - 1.0).abs() > f32::EPSILON || freq != 0.0 || pres != 0.0 {
+                any_penalty = true;
+            }
+        },
+    );
+    let mut params = scratchy_core_common::GpuSampleParams {
+        row_indices,
+        temperatures,
+        top_ks,
+        top_ps,
+        min_ps,
+        uniforms,
+        rep_penalties: reps,
+        freq_penalties: freqs,
+        pres_penalties: press,
+        any_penalty,
+        ..Default::default()
+    };
 
     // Penalty token histories (only when a row uses penalties): the request's
     // prompt and generated tokens; both arrays are row-major `njobs * max_*`
@@ -311,6 +265,109 @@ pub fn gather_gpu_sample_params<'h>(
     params
 }
 
+/// Each row's policy of a step whose sampler reads no history: what a step the host does not wait
+/// for samples by ([`SamplerArena::defer_step`]). Its requests' penalties are never read — the
+/// type a deferred step's sampler inputs are holds none, as a step reading history is never
+/// deferred.
+pub fn gather_row_policy(
+    jobs: &[(usize, u32)],
+    req_ids: &[RequestId],
+    sampling_params_map: &std::collections::HashMap<
+        RequestId,
+        scratchy_core_common::SamplingParams,
+    >,
+    seeded_rngs: &mut std::collections::HashMap<RequestId, rand::rngs::StdRng>,
+    generated: impl Fn(RequestId) -> usize,
+) -> RowPolicy {
+    gather_rows(
+        jobs,
+        req_ids,
+        sampling_params_map,
+        seeded_rngs,
+        generated,
+        |_| {},
+    )
+}
+
+/// Each row's policy for the rows in `jobs`, `penalties` handed each row's request's sampling
+/// params (`None`: the defaults) in row order.
+///
+/// The per-request SEED is the one thing that must NOT differ between backends,
+/// so it comes from the shared [`fnv_seed`] / [`seed_to_uniform`]: a seeded
+/// request draws from its `StdRng`, an unseeded one hashes
+/// `(req_id, generated-token-count)` — `generated`, which counts the tokens
+/// still on the device too. `cuda_worker` derives its seed the same way, so an
+/// unseeded request gets the identical uniform on either backend.
+///
+/// [`fnv_seed`]: scratchy_core_common::fnv_seed
+/// [`seed_to_uniform`]: scratchy_core_common::seed_to_uniform
+fn gather_rows(
+    jobs: &[(usize, u32)],
+    req_ids: &[RequestId],
+    sampling_params_map: &std::collections::HashMap<
+        RequestId,
+        scratchy_core_common::SamplingParams,
+    >,
+    seeded_rngs: &mut std::collections::HashMap<RequestId, rand::rngs::StdRng>,
+    generated: impl Fn(RequestId) -> usize,
+    mut penalties: impl FnMut(Option<&scratchy_core_common::SamplingParams>),
+) -> RowPolicy {
+    use rand::Rng;
+
+    let njobs = jobs.len();
+    let mut rows = RowPolicy {
+        row_indices: Vec::with_capacity(njobs),
+        temperatures: Vec::with_capacity(njobs),
+        top_ks: Vec::with_capacity(njobs),
+        top_ps: Vec::with_capacity(njobs),
+        min_ps: Vec::with_capacity(njobs),
+        uniforms: Vec::with_capacity(njobs),
+    };
+
+    for (n, &(i, row)) in jobs.iter().enumerate() {
+        let req_id = req_ids[i];
+        let params = sampling_params_map.get(&req_id);
+        let (t, k, tp, mp) = params.map_or((1.0f32, 0i32, 1.0f32, 0.0f32), |p| {
+            (
+                p.temperature.max(1e-7) as f32,
+                p.top_k,
+                p.top_p as f32,
+                p.min_p as f32,
+            )
+        });
+        rows.row_indices.push(row);
+        rows.temperatures.push(t);
+        rows.top_ks.push(k);
+        rows.top_ps.push(tp);
+        rows.min_ps.push(mp);
+        penalties(params);
+        let seed = if let Some(rng) = seeded_rngs.get_mut(&req_id) {
+            rng.random::<u32>()
+        } else {
+            // Generated-token count + the request's earlier rows (a verify step's) = the row's
+            // decode position; advances each step so the seed varies. Shared with cuda_worker.
+            let ahead = jobs[..n].iter().filter(|&&(j, _)| j == i).count();
+            let position = (generated(req_id) + ahead) as u32;
+            scratchy_core_common::fnv_seed(req_id, position)
+        };
+        rows.uniforms
+            .push(scratchy_core_common::seed_to_uniform(seed));
+    }
+    rows
+}
+
+/// A step's per-row sampler policy: each row's logits row, temperature, top-k, top-p, min-p and
+/// uniform draw. Every step writes it; a step the host does not wait for writes nothing else
+/// ([`DeferredParams`]).
+pub struct RowPolicy {
+    pub row_indices: Vec<u32>,
+    pub temperatures: Vec<f32>,
+    pub top_ks: Vec<i32>,
+    pub top_ps: Vec<f32>,
+    pub min_ps: Vec<f32>,
+    pub uniforms: Vec<f32>,
+}
+
 /// Number of top candidates the sampler spills for the live "soul" panel when
 /// [`SamplerTelemetry`](scratchy_core_common::sampler_telemetry::SamplerTelemetry)
 /// is enabled.
@@ -327,8 +384,8 @@ const UNIFORM_WORD: usize = 6;
 /// `DESCENT_ROUNDS * DESCENT_BUCKETS` in `shaders/sampling.metal`.
 const DESCENT_HIST_LEN: usize = 3 * 2048;
 
-/// The sampler's persistent GPU state: every buffer and argument table the
-/// pipeline needs, allocated and bound ONCE (at model load, like
+/// The sampler's persistent GPU state: every buffer the pipeline needs,
+/// allocated ONCE (at model load, like
 /// `RuntimeBindings` — vocab, max rows and history bounds are compile-time
 /// facts of the loaded config, so per-step allocation was pure waste).
 /// Buffers live in the worker's own (already-committed) residency set, so
@@ -347,22 +404,20 @@ pub struct SamplerArena {
     /// [`SliceTarget::sliced_max`]); sliced buffers are indexed `[row * nslices +
     /// slice]` with the CURRENT step's nslices, so they must cover this.
     sliced_max: usize,
-    /// Persistent pins: dropped only when the arena drops (worker teardown).
+    /// Persistent pins: dropped only when the arena drops (worker teardown). They hold every
+    /// buffer below, and the ones only the kernels read and write — the f32 logits that become
+    /// probability bits `[max_rows, vocab]`, the penalty counts `[max_rows, vocab]` (zero between
+    /// steps), the slice partials `[sliced_max, 3]`, the descent histograms `[max_rows,
+    /// DESCENT_HIST_LEN]`, the counts `[sliced_max, 4]` and the staging `[sliced_max, 4 *
+    /// MAX_CANDIDATES]` — bound by their addresses ([`ArenaAddresses`]).
     _pins: Vec<Pinned>,
-    scratch_f32: Buffer, // f32 logits → prob bits, [max_rows, vocab]
     row_idx_buf: Buffer, // [max_rows]
     out_ids_buf: Buffer, // penalties histories, [max_rows, max_hist]
     prompt_ids_buf: Buffer,
     reps_buf: Buffer, // [max_rows] f32 each
     freqs_buf: Buffer,
     press_buf: Buffer,
-    // Penalty history counts, [max_rows, vocab]; all zero between steps.
-    penalty_counts_buf: Buffer,
     row_state_buf: Buffer, // [max_rows, ROW_STATE_LEN]
-    partials_buf: Buffer,  // [sliced_max, 3]
-    hist_buf: Buffer,      // [max_rows, DESCENT_HIST_LEN]
-    counts_buf: Buffer,    // [sliced_max, 4]
-    staging_buf: Buffer,   // [sliced_max, 4 * MAX_CANDIDATES]
     consts_buf: Buffer,    // (nslices, nrows, max_out, max_prompt)
     max_hist: u32,
     // Sampler-telemetry spill (only compiled under `sampler-telemetry`).
@@ -374,16 +429,115 @@ pub struct SamplerArena {
     stats_buf: Buffer,
     #[cfg(feature = "sampler-telemetry")]
     telem_consts_buf: Buffer,
-    // Per-stage argument tables: MTL4 binds buffer attributes by signature
-    // position; each kernel's buffers sit at contiguous 0..k-1, so each stage
-    // has its own table. Built + fully bound once here; the forward's logits
-    // (the reduce's slot 1) and tokens (the finalize's slot 5) are bound per
-    // forward by [`PendingSampler::encode_into`].
-    softmax_reduce_at: ArgumentTable,
-    softmax_materialize_at: ArgumentTable,
-    descent_at: ArgumentTable,
-    count_compact_at: ArgumentTable,
-    finalize_at: ArgumentTable,
+    /// The buffers' addresses, read once.
+    at: ArenaAddresses,
+}
+
+/// The [`SamplerArena`]'s buffers' GPU addresses, from which each stage's bindings are laid out
+/// in its kernel's signature order.
+#[derive(Clone, Copy)]
+struct ArenaAddresses {
+    scratch: u64,
+    row_idx: u64,
+    out_ids: u64,
+    prompt_ids: u64,
+    reps: u64,
+    freqs: u64,
+    press: u64,
+    penalty_counts: u64,
+    row_state: u64,
+    partials: u64,
+    hist: u64,
+    counts: u64,
+    staging: u64,
+    consts: u64,
+    #[cfg(feature = "sampler-telemetry")]
+    topk_probs: u64,
+    #[cfg(feature = "sampler-telemetry")]
+    topk_indices: u64,
+    #[cfg(feature = "sampler-telemetry")]
+    stats: u64,
+    #[cfg(feature = "sampler-telemetry")]
+    telem_consts: u64,
+}
+
+impl ArenaAddresses {
+    /// The reduce's bindings, reading a step's logits at `logits`.
+    fn reduce(&self, logits: u64) -> [u64; SAMPLE_SOFTMAX_REDUCE] {
+        [
+            self.scratch,
+            logits,
+            self.row_idx,
+            self.out_ids,
+            self.prompt_ids,
+            self.reps,
+            self.freqs,
+            self.press,
+            self.row_state,
+            self.partials,
+            self.consts,
+            self.hist,
+            self.penalty_counts,
+        ]
+    }
+
+    fn materialize(&self) -> [u64; SAMPLE_SOFTMAX_MATERIALIZE] {
+        [
+            self.scratch,
+            self.partials,
+            self.row_state,
+            self.hist,
+            self.consts,
+        ]
+    }
+
+    fn descent(&self) -> [u64; SAMPLE_DESCENT_ROUND] {
+        [self.scratch, self.hist, self.row_state, self.consts]
+    }
+
+    fn count_compact(&self) -> [u64; SAMPLE_COUNT_COMPACT] {
+        [
+            self.scratch,
+            self.hist,
+            self.counts,
+            self.staging,
+            self.row_state,
+            self.consts,
+        ]
+    }
+
+    /// The finalize's bindings, writing a step's tokens at `tokens`.
+    #[cfg(not(feature = "sampler-telemetry"))]
+    fn finalize(&self, tokens: u64) -> [u64; SAMPLE_FINALIZE] {
+        [
+            self.staging,
+            self.counts,
+            self.row_state,
+            self.scratch,
+            self.row_idx,
+            tokens,
+            self.consts,
+        ]
+    }
+
+    /// The finalize's bindings, writing a step's tokens at `tokens`, its telemetry spill after.
+    #[cfg(feature = "sampler-telemetry")]
+    fn finalize(&self, tokens: u64) -> [u64; SAMPLE_FINALIZE] {
+        [
+            self.staging,
+            self.counts,
+            self.row_state,
+            self.scratch,
+            self.row_idx,
+            tokens,
+            self.consts,
+            self.partials,
+            self.topk_probs,
+            self.topk_indices,
+            self.stats,
+            self.telem_consts,
+        ]
+    }
 }
 
 // SAFETY: the Retained Metal handles are created + only touched on the worker
@@ -531,31 +685,38 @@ impl SamplerArena {
             )
         };
 
-        // Per-stage argument tables, each bound in full by `bind_stage_tables`.
-        let mk_table = |count: usize| -> ArgumentTable {
-            let desc = objc2_metal::MTL4ArgumentTableDescriptor::new();
-            desc.setMaxBufferBindCount(count);
-            device
-                .newArgumentTableWithDescriptor_error(&desc)
-                .expect("sampler arg table alloc")
+        let a = |b: &Buffer| b.gpuAddress();
+        let at = ArenaAddresses {
+            scratch: a(&scratch_f32),
+            row_idx: a(&row_idx_buf),
+            out_ids: a(&out_ids_buf),
+            prompt_ids: a(&prompt_ids_buf),
+            reps: a(&reps_buf),
+            freqs: a(&freqs_buf),
+            press: a(&press_buf),
+            penalty_counts: a(&penalty_counts_buf),
+            row_state: a(&row_state_buf),
+            partials: a(&partials_buf),
+            hist: a(&hist_buf),
+            counts: a(&counts_buf),
+            staging: a(&staging_buf),
+            consts: a(&consts_buf),
+            #[cfg(feature = "sampler-telemetry")]
+            topk_probs: a(&topk_probs_buf),
+            #[cfg(feature = "sampler-telemetry")]
+            topk_indices: a(&topk_indices_buf),
+            #[cfg(feature = "sampler-telemetry")]
+            stats: a(&stats_buf),
+            #[cfg(feature = "sampler-telemetry")]
+            telem_consts: a(&telem_consts_buf),
         };
-        let softmax_reduce_at = mk_table(13);
-        let softmax_materialize_at = mk_table(5);
-        let descent_at = mk_table(4);
-        let count_compact_at = mk_table(6);
-        let finalize_at = mk_table(if cfg!(feature = "sampler-telemetry") {
-            12
-        } else {
-            7
-        });
 
-        let arena = std::sync::Arc::new(Self {
+        std::sync::Arc::new(Self {
             max_rows,
             vocab,
             slicing,
             sliced_max,
             _pins: pins,
-            scratch_f32,
             row_idx_buf,
             out_ids_buf,
             prompt_ids_buf,
@@ -563,11 +724,6 @@ impl SamplerArena {
             freqs_buf,
             press_buf,
             row_state_buf,
-            partials_buf,
-            hist_buf,
-            penalty_counts_buf,
-            counts_buf,
-            staging_buf,
             consts_buf,
             max_hist,
             #[cfg(feature = "sampler-telemetry")]
@@ -578,221 +734,349 @@ impl SamplerArena {
             stats_buf,
             #[cfg(feature = "sampler-telemetry")]
             telem_consts_buf,
-            softmax_reduce_at,
-            softmax_materialize_at,
-            descent_at,
-            count_compact_at,
-            finalize_at,
-        });
-        arena.bind_stage_tables(device);
-        arena
+            at,
+        })
     }
 
-    /// Bind every stage's buffers into its argument table, in its kernel's
-    /// signature order, reading the owning fields. Called once at
-    /// construction; the bindings never change because the buffers are
-    /// arena-persistent. The forward's logits and tokens hold a zero buffer
-    /// until [`PendingSampler::encode_into`] binds them.
-    fn bind_stage_tables(&self, device: &Device) {
-        use objc2_metal::{MTL4ArgumentTable as _, MTLBuffer as _};
-        let a = |b: &Buffer| b.gpuAddress();
-        let (scratch, row_idx, row_state) = (
-            a(&self.scratch_f32),
-            a(&self.row_idx_buf),
-            a(&self.row_state_buf),
-        );
-        let (partials, hist, consts) = (
-            a(&self.partials_buf),
-            a(&self.hist_buf),
-            a(&self.consts_buf),
-        );
-        let (counts, staging) = (a(&self.counts_buf), a(&self.staging_buf));
-        let forward = shared_zeroed(device, 16).gpuAddress();
-        let reduce = [
-            scratch,
-            forward,
-            row_idx,
-            a(&self.out_ids_buf),
-            a(&self.prompt_ids_buf),
-            a(&self.reps_buf),
-            a(&self.freqs_buf),
-            a(&self.press_buf),
-            row_state,
-            partials,
-            consts,
-            hist,
-            a(&self.penalty_counts_buf),
-        ];
-        let finalize = [
-            staging, counts, row_state, scratch, row_idx, forward, consts,
-        ];
-        #[cfg(feature = "sampler-telemetry")]
-        let finalize = [
-            &finalize[..],
-            &[
-                partials,
-                a(&self.topk_probs_buf),
-                a(&self.topk_indices_buf),
-                a(&self.stats_buf),
-                a(&self.telem_consts_buf),
-            ],
-        ]
-        .concat();
-        let tables: [(&ArgumentTable, &[u64]); 5] = [
-            (&self.softmax_reduce_at, &reduce),
-            (
-                &self.softmax_materialize_at,
-                &[scratch, partials, row_state, hist, consts],
-            ),
-            (&self.descent_at, &[scratch, hist, row_state, consts]),
-            (
-                &self.count_compact_at,
-                &[scratch, hist, counts, staging, row_state, consts],
-            ),
-            (&self.finalize_at, &finalize[..]),
-        ];
-        for (table, addrs) in tables {
-            for (i, &addr) in addrs.iter().enumerate() {
-                unsafe { table.setAddress_atIndex(addr, i) };
-            }
-        }
+    /// Where job `job`'s uniform lives: its word of the row-state buffer, which holds a row each
+    /// of the arena's jobs.
+    pub fn uniform_slot(&self, job: usize) -> crate::select_rows::DeviceSpan {
+        let word = UniformWord {
+            buffer: &self.row_state_buf,
+            at: (job * ROW_STATE_LEN + UNIFORM_WORD) * size_of::<u32>(),
+        };
+        crate::select_rows::DeviceSpan::uniform(&word)
     }
 
-    /// Where job `job`'s uniform lives: the row-state buffer and the word's byte offset.
-    pub fn uniform_slot(&self, job: usize) -> (Buffer, usize) {
-        let word = job * ROW_STATE_LEN + UNIFORM_WORD;
-        (self.row_state_buf.clone(), word * size_of::<u32>())
-    }
-
-    /// Fill the arena's shared buffers with THIS step's sampler inputs and
-    /// return the lightweight handle the forward followup encodes. Pure host
-    /// memcpy — no Metal calls, no allocation. `any_penalty` gates the
-    /// penalties' coefficients and histories; a step without them reads empty
-    /// histories.
-    pub fn prepare_step(
-        self: &std::sync::Arc<Self>,
-        params: &scratchy_core_common::GpuSampleParams,
-        njobs: u32,
-        mut record: Option<&mut Vec<(Buffer, Vec<u8>)>>,
-    ) -> PendingSampler {
+    /// The rows and slices of a step of `njobs` rows, held to the arena's room (a worker-config
+    /// fact: more is a config violation, not data).
+    fn shape(&self, njobs: u32) -> u32 {
         assert!(
             njobs <= self.max_rows,
             "sampler step rows ({njobs}) exceed arena max_rows ({})",
             self.max_rows
         );
-        let n = njobs as usize;
         let nslices = self.slicing.nslices(njobs);
         assert!(
-            (n * nslices as usize) <= self.sliced_max,
-            "sampler step sliced extent ({n} * {nslices}) exceeds arena ({})",
+            (njobs as usize * nslices as usize) <= self.sliced_max,
+            "sampler step sliced extent ({njobs} * {nslices}) exceeds arena ({})",
             self.sliced_max
         );
+        nslices
+    }
 
-        // Shared-storage contents are plain host memory: fill via memcpy — or,
-        // while an earlier command buffer may still be sampling from them,
-        // `record` the writes for the device to make at the head of this step's.
-        let mut write = |buf: &Buffer, bytes: &[u8]| match record.as_deref_mut() {
-            Some(record) => record.push((buf.clone(), bytes.to_vec())),
-            None => {
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut(buf.contents().as_ptr() as *mut u8, bytes.len())
-                };
-                dst.copy_from_slice(bytes);
-            }
-        };
-        let u32s = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-        let f32s = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-
-        write(&self.row_idx_buf, &u32s(&params.row_indices));
-
-        // row_state: host words (temperature, top_k, top_p, min_p, uniform,
-        // cap). The kernels write the GPU words (max, sum, the descent's
-        // thresholds and survivors) every step before any reads them, so
-        // stale words never leak into a step.
-        let mut row_state: Vec<u32> = vec![0; n * ROW_STATE_LEN];
-        for r in 0..n {
-            let s = &mut row_state[r * ROW_STATE_LEN..(r + 1) * ROW_STATE_LEN];
-            s[0] = params.temperatures[r].to_bits();
-            s[3] = params.top_ks[r].max(0) as u32;
-            s[4] = params.top_ps[r].to_bits();
-            s[5] = params.min_ps[r].to_bits();
-            s[UNIFORM_WORD] = params.uniforms[r].to_bits();
-            // cap = effective k; top_k == 0 → MAX_CANDIDATES (the shader's
-            // `effective_k` fallback, computed host-side so the descent's
-            // `pick` kernel never needs vocab).
-            let k = if params.top_ks[r] > 0 {
-                (params.top_ks[r] as u32).min(self.vocab)
-            } else {
-                1024u32.min(self.vocab)
-            };
-            s[8] = k;
-        }
-        write(&self.row_state_buf, &u32s(&row_state));
-
-        // Penalties: only a step with a penalized row writes them — the
-        // coefficients and the histories, row-major [njobs, max_*] padded with
-        // `vocab` (never a real index). Every other step reads empty histories,
-        // which leave each logit as it is. The arena's max_hist bound is a
-        // worker-config fact; a longer history is a config violation, not data.
-        let (max_out, max_prompt) = if params.any_penalty {
-            let max_out = params.max_output_len.max(1);
-            let max_prompt = params.max_prompt_len.max(1);
+    /// THIS step's sampler inputs, written into the arena's shared buffers at once, in place — the
+    /// step waits for every command buffer before it, so none still samples from them — and the
+    /// lightweight handle the forward followup encodes. No allocation. `any_penalty` gates the
+    /// penalties' coefficients and histories; a step without them reads empty histories.
+    pub fn prepare_step(
+        self: &std::sync::Arc<Self>,
+        params: scratchy_core_common::GpuSampleParams,
+        njobs: u32,
+    ) -> PendingSampler {
+        let nslices = self.shape(njobs);
+        if params.any_penalty {
+            let (max_out, max_prompt) =
+                (params.max_output_len.max(1), params.max_prompt_len.max(1));
+            // The arena's max_hist bound is a worker-config fact; a longer history is a config
+            // violation, not data.
             assert!(
                 max_out <= self.max_hist && max_prompt <= self.max_hist,
                 "sampler history ({max_out}/{max_prompt}) exceeds arena max_hist ({})",
                 self.max_hist
             );
-            write(&self.reps_buf, &f32s(&params.rep_penalties));
-            write(&self.freqs_buf, &f32s(&params.freq_penalties));
-            write(&self.press_buf, &f32s(&params.pres_penalties));
-            let pad = self.vocab as i32;
-            let i32s = |v: &[i32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-            let mut flat_out = vec![pad; n * max_out as usize];
-            let mut flat_prompt = vec![pad; n * max_prompt as usize];
-            // Re-key the gatherer's own [njobs, its_max_*] layout into this
-            // step's strides (equal in practice; kept general).
-            for r in 0..n {
-                let src = params
-                    .output_token_ids
-                    .chunks_exact(params.max_output_len.max(1) as usize)
-                    .nth(r)
-                    .map(|c| c.to_vec())
-                    .unwrap_or_default();
-                flat_out[r * max_out as usize..r * max_out as usize + src.len()]
-                    .copy_from_slice(&src);
-                let src = params
-                    .prompt_token_ids
-                    .chunks_exact(params.max_prompt_len.max(1) as usize)
-                    .nth(r)
-                    .map(|c| c.to_vec())
-                    .unwrap_or_default();
-                flat_prompt[r * max_prompt as usize..r * max_prompt as usize + src.len()]
-                    .copy_from_slice(&src);
-            }
-            write(&self.out_ids_buf, &i32s(&flat_out));
-            write(&self.prompt_ids_buf, &i32s(&flat_prompt));
-            (max_out, max_prompt)
-        } else {
-            (0, 0)
+        }
+        let pending = PendingSampler {
+            arena: self.clone(),
+            njobs,
+            nslices,
+            rows: params.row_indices.clone(),
         };
-        write(
+        let rows = Rows {
+            row_indices: &params.row_indices,
+            temperatures: &params.temperatures,
+            top_ks: &params.top_ks,
+            top_ps: &params.top_ps,
+            min_ps: &params.min_ps,
+            uniforms: &params.uniforms,
+        };
+        let sink = &mut InPlace;
+        let (max_out, max_prompt) = self.write_penalties(sink, &params, njobs as usize);
+        self.write_rows(sink, rows, (nslices, njobs), (max_out, max_prompt));
+        pending
+    }
+
+    /// THIS step's sampler inputs, of rows that read no history ([`RowPolicy`]), and the handle
+    /// the forward followup encodes: an earlier command buffer may still be sampling from the
+    /// arena's buffers, so they are left for the step's commit to have the device write at the
+    /// head of its command buffer ([`DeferredParams::write`]). No allocation. Its jobs are its
+    /// rows', one a row.
+    pub fn defer_step(
+        self: &std::sync::Arc<Self>,
+        rows: RowPolicy,
+    ) -> (PendingSampler, DeferredParams) {
+        let njobs = rows.row_indices.len() as u32;
+        let nslices = self.shape(njobs);
+        let pending = PendingSampler {
+            arena: self.clone(),
+            njobs,
+            nslices,
+            rows: rows.row_indices.clone(),
+        };
+        let params = DeferredParams {
+            arena: self.clone(),
+            rows,
+            njobs,
+            nslices,
+        };
+        (pending, params)
+    }
+
+    /// The most a deferred step stages ([`DeferredParams::write`]): its rows' indices and host
+    /// state, and the constants — all a [`DeferredParams`] holds.
+    pub fn deferred_staging(&self) -> crate::interpreter::metal::StagingBound {
+        let n = self.max_rows as usize;
+        let consts = [n * 4, n * ROW_STATE_LEN * 4, 4 * 4];
+        #[cfg(feature = "sampler-telemetry")]
+        let consts = [consts[0], consts[1], consts[2], 2 * 4];
+        crate::interpreter::metal::StagingBound::of(consts, 0)
+    }
+
+    /// Write a step's penalty coefficients and histories through `sink` when a row of it has a
+    /// penalty: the coefficients and the histories, row-major `[njobs, max_*]` padded with
+    /// `vocab` (never a real index). Returns the histories' widths, `(0, 0)` for a step without
+    /// one: it reads empty histories, which leave each logit as it is.
+    fn write_penalties(
+        &self,
+        sink: &mut impl crate::interpreter::metal::Put,
+        params: &scratchy_core_common::GpuSampleParams,
+        n: usize,
+    ) -> (u32, u32) {
+        if !params.any_penalty {
+            return (0, 0);
+        }
+        let max_out = params.max_output_len.max(1);
+        let max_prompt = params.max_prompt_len.max(1);
+        words(
+            sink,
+            &self.reps_buf,
+            &params.rep_penalties,
+            f32::to_le_bytes,
+        );
+        words(
+            sink,
+            &self.freqs_buf,
+            &params.freq_penalties,
+            f32::to_le_bytes,
+        );
+        words(
+            sink,
+            &self.press_buf,
+            &params.pres_penalties,
+            f32::to_le_bytes,
+        );
+        // Re-key the gatherer's own [njobs, its_max_*] layout into this
+        // step's strides (equal in practice; kept general).
+        // Each row's history, `max` ids from the gatherer's row of `its`, padded.
+        fn history(
+            sink: &mut impl crate::interpreter::metal::Put,
+            to: &Buffer,
+            (ids, its): (&[i32], u32),
+            (rows, max): (usize, u32),
+            pad: [u8; 4],
+        ) {
+            let (its, max) = (its.max(1) as usize, max as usize);
+            sink.put(head(to, rows * max * 4), 0, |out| {
+                let out = out.as_chunks_mut::<4>().0.chunks_mut(max);
+                for (r, row) in out.enumerate() {
+                    let src = ids.chunks_exact(its).nth(r).unwrap_or(&[]);
+                    for (i, out) in row.iter_mut().enumerate() {
+                        *out = src.get(i).map_or(pad, |id| id.to_le_bytes());
+                    }
+                }
+            });
+        }
+        let pad = (self.vocab as i32).to_le_bytes();
+        let out_ids = (&params.output_token_ids[..], params.max_output_len);
+        history(sink, &self.out_ids_buf, out_ids, (n, max_out), pad);
+        let prompt_ids = (&params.prompt_token_ids[..], params.max_prompt_len);
+        history(sink, &self.prompt_ids_buf, prompt_ids, (n, max_prompt), pad);
+        (max_out, max_prompt)
+    }
+
+    /// Write a step's rows' indices and host state, and the constants, through `sink`, each built
+    /// in place: every step's, and all of a deferred one's.
+    fn write_rows(
+        &self,
+        sink: &mut impl crate::interpreter::metal::Put,
+        rows: Rows<'_>,
+        (nslices, njobs): (u32, u32),
+        (max_out, max_prompt): (u32, u32),
+    ) {
+        let n = njobs as usize;
+        words(sink, &self.row_idx_buf, rows.row_indices, u32::to_le_bytes);
+        // row_state: host words (temperature, top_k, top_p, min_p, uniform,
+        // cap). The kernels write the GPU words (max, sum, the descent's
+        // thresholds and survivors) every step before any reads them, so
+        // stale words never leak into a step.
+        let vocab = self.vocab;
+        sink.put(head(&self.row_state_buf, n * ROW_STATE_LEN * 4), 0, |out| {
+            out.fill(0);
+            for (r, s) in out
+                .as_chunks_mut::<{ ROW_STATE_LEN * 4 }>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let s = s.as_chunks_mut::<4>().0;
+                s[0] = rows.temperatures[r].to_le_bytes();
+                s[3] = (rows.top_ks[r].max(0) as u32).to_le_bytes();
+                s[4] = rows.top_ps[r].to_le_bytes();
+                s[5] = rows.min_ps[r].to_le_bytes();
+                s[UNIFORM_WORD] = rows.uniforms[r].to_le_bytes();
+                // cap = effective k; top_k == 0 → MAX_CANDIDATES (the shader's
+                // `effective_k` fallback, computed host-side so the descent's
+                // `pick` kernel never needs vocab).
+                let k = if rows.top_ks[r] > 0 {
+                    (rows.top_ks[r] as u32).min(vocab)
+                } else {
+                    1024u32.min(vocab)
+                };
+                s[8] = k.to_le_bytes();
+            }
+        });
+        words(
+            sink,
             &self.consts_buf,
-            &u32s(&[nslices, njobs, max_out, max_prompt]),
+            &[nslices, njobs, max_out, max_prompt],
+            u32::to_le_bytes,
         );
         #[cfg(feature = "sampler-telemetry")]
         {
             let telem_on = u32::from(
                 scratchy_core_common::sampler_telemetry::SamplerTelemetry::global().is_enabled(),
             );
-            write(&self.telem_consts_buf, &u32s(&[telem_on, SAMPLER_TELEM_K]));
+            words(
+                sink,
+                &self.telem_consts_buf,
+                &[telem_on, SAMPLER_TELEM_K],
+                u32::to_le_bytes,
+            );
         }
+    }
+}
 
-        PendingSampler {
-            arena: self.clone(),
+/// The head `len` bytes of `to`, one of the arena's buffers, a step writes: of a step its shape
+/// held to the arena's room ([`SamplerArena::shape`], [`SamplerArena::prepare_step`]).
+fn head(to: &Buffer, len: usize) -> crate::interpreter::metal::Covered<'_> {
+    crate::interpreter::metal::Covered::Arena(ArenaHead { buffer: to, len })
+}
+
+/// The head of one of a sampler arena's buffers a step writes ([`head`]): minted only by the
+/// arena's writes, each of a step its shape held to the arena's room, so it lies inside its
+/// buffer.
+pub(crate) struct ArenaHead<'a> {
+    buffer: &'a Buffer,
+    len: usize,
+}
+
+impl<'a> ArenaHead<'a> {
+    /// Its buffer, and its length in bytes.
+    pub(crate) fn parts(&self) -> (&'a Buffer, usize) {
+        (self.buffer, self.len)
+    }
+}
+
+/// A job's uniform in its arena's row state ([`SamplerArena::uniform_slot`]): minted only by the
+/// arena, of a job of its rows.
+pub(crate) struct UniformWord<'a> {
+    buffer: &'a Buffer,
+    at: usize,
+}
+
+impl<'a> UniformWord<'a> {
+    /// Its buffer, and its byte there.
+    pub(crate) fn parts(&self) -> (&'a Buffer, usize) {
+        (self.buffer, self.at)
+    }
+}
+
+/// `src`'s words, little-endian, at the head of `to`.
+fn words<T: Copy>(
+    sink: &mut impl crate::interpreter::metal::Put,
+    to: &Buffer,
+    src: &[T],
+    word: impl Fn(T) -> [u8; 4],
+) {
+    sink.put(head(to, 4 * src.len()), 0, |out| {
+        for (out, &x) in out.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+            *out = word(x);
+        }
+    });
+}
+
+/// A step's per-row policy as the sampler writes it ([`SamplerArena::write_rows`]).
+#[derive(Clone, Copy)]
+struct Rows<'a> {
+    row_indices: &'a [u32],
+    temperatures: &'a [f32],
+    top_ks: &'a [i32],
+    top_ps: &'a [f32],
+    min_ps: &'a [f32],
+    uniforms: &'a [f32],
+}
+
+/// The sampler inputs of a step the host does not wait for, written into its arena's shared
+/// buffers on the device at the head of the step's command buffer ([`Self::write`]): its rows'
+/// policy and nothing else. A step whose sampler reads penalties or history is never deferred, so
+/// its type holds none, and what it stages is bounded by its fields
+/// ([`SamplerArena::deferred_staging`]).
+pub struct DeferredParams {
+    arena: std::sync::Arc<SamplerArena>,
+    rows: RowPolicy,
+    njobs: u32,
+    nslices: u32,
+}
+
+impl DeferredParams {
+    /// Write the step's inputs into the arena's buffers through `sink`, each built in place.
+    pub(crate) fn write(&self, sink: &mut impl crate::interpreter::metal::Put) {
+        let Self {
+            arena,
+            rows,
             njobs,
             nslices,
-            rows: params.row_indices.clone(),
-        }
+        } = self;
+        let rows = Rows {
+            row_indices: &rows.row_indices,
+            temperatures: &rows.temperatures,
+            top_ks: &rows.top_ks,
+            top_ps: &rows.top_ps,
+            min_ps: &rows.min_ps,
+            uniforms: &rows.uniforms,
+        };
+        arena.write_rows(sink, rows, (*nslices, *njobs), (0, 0));
+    }
+}
+
+/// The arena's buffers, written by the host at once: no command buffer reads them (the step
+/// waited for every one before it).
+struct InPlace;
+
+impl crate::interpreter::metal::Put for InPlace {
+    fn put(
+        &mut self,
+        to: crate::interpreter::metal::Covered<'_>,
+        _byte: u8,
+        fill: impl FnOnce(&mut [u8]),
+    ) {
+        let (to, at, len) = to.parts();
+        // SAFETY: a shared buffer of the arena's, at least `at + len` bytes (sized for its max rows
+        // and histories, checked by `prepare_step`), which no command buffer reads.
+        fill(unsafe {
+            let to = to.contents().as_ptr().cast::<u8>().add(at);
+            std::slice::from_raw_parts_mut(to, len)
+        });
     }
 }
 
@@ -802,39 +1086,26 @@ impl PendingSampler {
     /// row and its slice partials) → materialize (row stats, probabilities,
     /// descent round 0) → descent rounds 1 and 2 (each picking the round
     /// before) → count/compact (round 2's pick, strict and tied candidates) → finalize
-    /// (tie quotas, sort, top-p, draw). Every stage rides its own
-    /// (arena-persistent) argument table; the forward's logits and `tokens` —
-    /// the step's argmax output, one per logits row, which each job's sampled
-    /// token overwrites at its row — are bound first.
+    /// (tie quotas, sort, top-p, draw). Every stage binds its arena buffers, the forward's
+    /// logits (the reduce's) and `tokens` (the finalize's: the step's argmax output, one per
+    /// logits row, which each job's sampled token overwrites at its row) through its kernel's
+    /// table ([`SamplerKernels`]).
     pub fn encode_into(
         &self,
         enc: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
         logits_addr: u64,
         tokens: &Buffer,
-        kernels: &SamplerKernels,
+        kernels: &mut SamplerKernels,
     ) {
-        use objc2_metal::MTL4ArgumentTable;
-        let a = &self.arena;
-        unsafe {
-            a.softmax_reduce_at.setAddress_atIndex(logits_addr, 1);
-            a.finalize_at.setAddress_atIndex(tokens.gpuAddress(), 5);
-        }
+        let at = &self.arena.at;
         let (rows, sliced) = (self.njobs, self.njobs * self.nslices);
-        let stages = [
-            (SamplerStage::SoftmaxReduce, &a.softmax_reduce_at, sliced),
-            (
-                SamplerStage::SoftmaxMaterialize,
-                &a.softmax_materialize_at,
-                sliced,
-            ),
-            (SamplerStage::DescentRound1, &a.descent_at, sliced),
-            (SamplerStage::DescentRound2, &a.descent_at, sliced),
-            (SamplerStage::CountCompact, &a.count_compact_at, sliced),
-            (SamplerStage::Finalize, &a.finalize_at, rows),
-        ];
-        for (stage, table, threadgroups) in stages {
-            encode_sampler_stage_into_mtl4(enc, kernels.stage(stage), table, threadgroups);
+        (kernels.softmax_reduce).dispatch(enc, &at.reduce(logits_addr), sliced);
+        (kernels.softmax_materialize).dispatch(enc, &at.materialize(), sliced);
+        for round in &mut kernels.descent {
+            round.dispatch(enc, &at.descent(), sliced);
         }
+        (kernels.count_compact).dispatch(enc, &at.count_compact(), sliced);
+        (kernels.finalize).dispatch(enc, &at.finalize(tokens.gpuAddress()), rows);
     }
 
     /// Each job's logits row.
@@ -862,6 +1133,7 @@ impl PendingSampler {
 mod tests {
     use super::*;
     use crate::mtl4_dispatch::{Mtl4DispatchBatch, read_slice, shared_slice};
+    use crate::off_tape::Keys;
 
     /// A verify step samples a request's every row: each row draws at its own position (the
     /// first at the request's generated count, as a decode step's row does), so the rows' draws
@@ -899,15 +1171,18 @@ mod tests {
         assert_eq!(gather(&[(0, 0)]), [at("a", 7)]);
     }
 
+    /// The arena's buffer at `at`: one it holds pinned, read by no field of its own (the
+    /// device's scratch: the kernels alone read it).
+    fn pinned(arena: &SamplerArena, at: u64) -> Buffer {
+        let pin = (arena._pins.iter()).find(|p| p.gpuAddress() == at);
+        (**pin.expect("the arena pins its buffers")).clone()
+    }
+
     /// The sampler's kernels baked for logits `vocab` wide of `dtype`, as a
     /// model's are.
     fn baked(device: &Device, vocab: usize, dtype: CastDtype) -> SamplerKernels {
         let vocab = LogitsWidth(vocab as u32);
-        let telemetry = cfg!(feature = "sampler-telemetry");
-        let keys = SamplerStage::ALL.map(|s| s.key(vocab, dtype, telemetry));
-        let stages: [BakedKernel; SamplerStage::COUNT] = crate::aot::baked_kernels(&keys)
-            .try_into()
-            .unwrap_or_else(|_| panic!("one baked kernel per stage"));
+        let stages = SamplerStages::<Keys, SamplerFinalize>::keys(vocab, dtype).bake();
         SamplerKernels::new(device, vocab, &stages).expect("sampler kernels")
     }
 
@@ -923,7 +1198,7 @@ mod tests {
         min_p: f32,
         uniform: f32,
     ) -> Option<u32> {
-        let kernels = baked(device, logits.len(), CastDtype::F32);
+        let mut kernels = baked(device, logits.len(), CastDtype::F32);
         let params = scratchy_core_common::GpuSampleParams {
             row_indices: vec![0],
             temperatures: vec![temp],
@@ -936,7 +1211,7 @@ mod tests {
             pres_penalties: vec![0.0],
             ..Default::default()
         };
-        run_pipeline(device, &kernels, &params, logits, 1).map(|(t, _)| t)
+        run_pipeline(device, &mut kernels, &params, logits, 1).map(|(t, _)| t)
     }
 
     /// Prepare + run the pipeline on one command buffer; read back the sampled
@@ -945,7 +1220,7 @@ mod tests {
     /// picks the row(s).
     fn run_pipeline<T: Copy>(
         device: &Device,
-        kernels: &SamplerKernels,
+        kernels: &mut SamplerKernels,
         params: &scratchy_core_common::GpuSampleParams,
         logits: &[T],
         njobs: u32,
@@ -968,7 +1243,7 @@ mod tests {
             let res = batch.residency();
             let max_hist = params.max_output_len.max(params.max_prompt_len).max(1);
             let arena = SamplerArena::new(device, res, njobs, kernels, max_hist);
-            let pending = arena.prepare_step(params, njobs, None);
+            let pending = arena.prepare_step(params.clone(), njobs);
             (
                 pending,
                 [res.pin(logits_buf.clone()), res.pin(tokens.clone())],
@@ -1537,12 +1812,12 @@ mod tests {
         njobs: u32,
         vocab: u32,
     ) -> Option<Vec<f32>> {
-        let kernels = baked(device, vocab as usize, CastDtype::F32);
+        let mut kernels = baked(device, vocab as usize, CastDtype::F32);
         let set = MetalResidencySet::new(device);
         let max_hist = params.max_output_len.max(params.max_prompt_len).max(1);
         let arena = SamplerArena::new(device, &set, njobs, &kernels, max_hist);
         set.commit();
-        reduce_step(device, &kernels, &arena, &set, params, logits, njobs)
+        reduce_step(device, &mut kernels, &arena, &set, params, logits, njobs)
     }
 
     /// One step's reduce stage on `arena` (resident through `set`, as a
@@ -1551,30 +1826,25 @@ mod tests {
     /// scratch, so stop after the reduce.
     fn reduce_step(
         device: &Device,
-        kernels: &SamplerKernels,
+        kernels: &mut SamplerKernels,
         arena: &std::sync::Arc<SamplerArena>,
         set: &MetalResidencySet,
         params: &scratchy_core_common::GpuSampleParams,
         logits: &[f32],
         njobs: u32,
     ) -> Option<Vec<f32>> {
-        use objc2_metal::{MTL4ArgumentTable as _, MTLBuffer as _};
+        use objc2_metal::MTLBuffer as _;
         let logits_buf = shared_slice(device, logits);
-        let batch = Mtl4DispatchBatch::begin(device)?;
+        let mut batch = Mtl4DispatchBatch::begin(device)?;
         batch.declare(set);
         let _logits_pin = batch.residency().pin(logits_buf.clone());
-        let pending = arena.prepare_step(params, njobs, None);
-        // Bind the logits into the reduce's table (the arena's tables are
-        // already fully bound otherwise).
-        unsafe {
-            (arena.softmax_reduce_at).setAddress_atIndex(logits_buf.gpuAddress(), 1);
-        }
+        let pending = arena.prepare_step(params.clone(), njobs);
         let sliced = njobs * pending.nslices;
-        let reduce = kernels.stage(SamplerStage::SoftmaxReduce);
-        encode_sampler_stage_into_mtl4(batch.encoder(), reduce, &arena.softmax_reduce_at, sliced);
+        let reduce = arena.at.reduce(logits_buf.gpuAddress());
+        (kernels.softmax_reduce).dispatch(batch.encoder(), &reduce, sliced);
         batch.commit(true);
         let rows = njobs as usize * arena.vocab as usize;
-        Some(read_slice::<f32>(&arena.scratch_f32, rows))
+        Some(read_slice::<f32>(&pinned(arena, arena.at.scratch), rows))
     }
 
     #[test]
@@ -1808,7 +2078,7 @@ mod tests {
         let first = step([&[5, 5, 300], &[900]], [&[5, 640], &[17, 900, 1023]]);
         let second = step([&[77], &[5, 5]], [&[512, 77], &[]]);
 
-        let kernels = baked(&device, vocab, CastDtype::F32);
+        let mut kernels = baked(&device, vocab, CastDtype::F32);
         let arena = |set: &MetalResidencySet| {
             let arena = SamplerArena::new(&device, set, njobs, &kernels, 8);
             set.commit();
@@ -1819,8 +2089,9 @@ mod tests {
             MetalResidencySet::new(&device),
         );
         let (used, fresh) = (arena(&used_set), arena(&fresh_set));
-        let run = |arena, set, params| {
-            reduce_step(&device, &kernels, arena, set, params, &logits, njobs).expect("MTL4 queue")
+        let mut run = |arena, set, params| {
+            reduce_step(&device, &mut kernels, arena, set, params, &logits, njobs)
+                .expect("MTL4 queue")
         };
 
         let penalized = run(&used, &used_set, &first);
@@ -1864,7 +2135,7 @@ mod tests {
             return;
         }
         let (vocab, hist) = (248_320usize, 16_384usize);
-        let kernels = baked(&device, vocab, CastDtype::F32);
+        let mut kernels = baked(&device, vocab, CastDtype::F32);
         let mut rng = Rng(0xC0_0047_5EED);
         for njobs in [1u32, 8] {
             let n = njobs as usize;
@@ -1900,7 +2171,7 @@ mod tests {
                     uniforms: vec![0.5; n],
                     ..Default::default()
                 };
-                let got = reduce_step(&device, &kernels, &arena, &set, &params, &logits, njobs)
+                let got = reduce_step(&device, &mut kernels, &arena, &set, &params, &logits, njobs)
                     .expect("MTL4 queue");
                 let mut bad = 0usize;
                 for r in 0..n {
@@ -2045,7 +2316,7 @@ mod tests {
     /// One pipeline on `logits` (job j samples row j of it) with `kernels`' slicing.
     fn run_formed<T: Copy>(
         device: &Device,
-        kernels: &SamplerKernels,
+        kernels: &mut SamplerKernels,
         params: &scratchy_core_common::GpuSampleParams,
         logits: &[T],
     ) -> Vec<Formed> {
@@ -2058,15 +2329,15 @@ mod tests {
         let res = batch.residency();
         let max_hist = params.max_output_len.max(params.max_prompt_len).max(1);
         let arena = SamplerArena::new(device, res, n as u32, kernels, max_hist);
-        let pending = arena.prepare_step(params, n as u32, None);
+        let pending = arena.prepare_step(params.clone(), n as u32);
         let pins = [res.pin(logits_buf.clone()), res.pin(tokens.clone())];
         pending.encode_into(batch.encoder(), logits_buf.gpuAddress(), &tokens, kernels);
         batch.commit(true);
         drop(pins);
         let ns = pending.nslices as usize;
-        let partials = read_slice::<f32>(&arena.partials_buf, n * ns * 3);
+        let partials = read_slice::<f32>(&pinned(&arena, arena.at.partials), n * ns * 3);
         let state = read_slice::<u32>(&arena.row_state_buf, n * ROW_STATE_LEN);
-        let probs = read_slice::<u32>(&arena.scratch_f32, n * vocab);
+        let probs = read_slice::<u32>(&pinned(&arena, arena.at.scratch), n * vocab);
         let tokens = read_slice::<u32>(&tokens, n);
         (0..n)
             .map(|j| {
@@ -2403,7 +2674,7 @@ mod tests {
             (248_320, CastDtype::Bf16),
             (248_320, CastDtype::F32),
         ] {
-            let kernels = baked(&device, vocab, dtype);
+            let mut kernels = baked(&device, vocab, dtype);
             let mut wide = baked(&device, vocab, dtype);
             wide.slicing = SliceTarget(64);
             let quant = dtype == CastDtype::Bf16;
@@ -2453,7 +2724,7 @@ mod tests {
                             ..Default::default()
                         }
                     };
-                    let run = |kernels: &SamplerKernels, us: &[f32]| -> Vec<Formed> {
+                    let run = |kernels: &mut SamplerKernels, us: &[f32]| -> Vec<Formed> {
                         let rows: Vec<f32> = logits.repeat(us.len());
                         match dtype {
                             CastDtype::F32 => run_formed(&device, kernels, &params(us), &rows),
@@ -2467,16 +2738,16 @@ mod tests {
                     // One row on the device's slices and on 32; then the cumsum
                     // boundaries as a batch (one slice a row) and four rows.
                     let u = rng.unit();
-                    let one = run(&kernels, &[u]).remove(0);
+                    let one = run(&mut kernels, &[u]).remove(0);
                     check(&one, &logits, exact, d, u, &tag);
                     let u = rng.unit();
-                    check(&run(&wide, &[u]).remove(0), &logits, exact, d, u, &tag);
+                    check(&run(&mut wide, &[u]).remove(0), &logits, exact, d, u, &tag);
                     let us = boundary_uniforms(&one, d);
-                    for (f, &u) in run(&kernels, &us).iter().zip(&us) {
+                    for (f, &u) in run(&mut kernels, &us).iter().zip(&us) {
                         check(f, &logits, exact, d, u, &tag);
                     }
                     let us: Vec<f32> = (0..4).map(|_| rng.unit()).collect();
-                    for (f, &u) in run(&kernels, &us).iter().zip(&us) {
+                    for (f, &u) in run(&mut kernels, &us).iter().zip(&us) {
                         check(f, &logits, exact, d, u, &tag);
                     }
                 }
@@ -2528,7 +2799,7 @@ mod tests {
             })
             .map(half::bf16::from_f32)
             .collect();
-        let kernels = baked(&device, vocab as usize, CastDtype::Bf16);
+        let mut kernels = baked(&device, vocab as usize, CastDtype::Bf16);
 
         // `prompt`: the length of each row's prompt, whose distinct tokens a
         // repetition penalty of 1.05 reshapes; 0 = no penalty.
@@ -2563,7 +2834,7 @@ mod tests {
             let (warm, reps) = (3, 10);
             let mut us = Vec::with_capacity(reps);
             for r in 0..warm + reps {
-                let Some((_, wait)) = run_pipeline(&device, &kernels, &params, &logits, njobs)
+                let Some((_, wait)) = run_pipeline(&device, &mut kernels, &params, &logits, njobs)
                 else {
                     eprintln!("skipping: no MTL4 queue");
                     return;

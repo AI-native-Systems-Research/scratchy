@@ -120,3 +120,5 @@ tempfile = { workspace = true }
 scratchy-serving-transport = { workspace = true }
 # `RequestId::named`: the tests name their requests.
 scratchy-core-common = { workspace = true, features = ["test-support"] }
+# The counting allocator the steady-step tests run on (`alloc_count`).
+scratchy-alloc-count = { workspace = true }

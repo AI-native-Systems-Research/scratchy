@@ -1,0 +1,13 @@
+[package]
+name = "scratchy-alloc-count"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Test support: the heap allocations a piece of code makes on the thread running it, counted by the test binary's own global allocator"
+
+[lib]
+
+# A dev-dependency of every allocation lock: the serving API's steady-step tests, the metal pool's
+# warm-commit and steady-step tests, and the metal e2e crate's pinned per-step workloads. One
+# counting allocator, installed by `install!`, which is the only door to a count.
+[dependencies]

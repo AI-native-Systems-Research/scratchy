@@ -26,7 +26,10 @@
 use half::bf16;
 use objc2_metal::MTLCreateSystemDefaultDevice;
 use scratchy_target_metal::kv_cache::KvCachePool;
-use scratchy_target_metal::{DType, ForwardCtx, GpuDevice, GpuWeights, MetalAllocator};
+use scratchy_target_metal::{
+    DType, ForwardCtx, GpuDevice, GpuWeights, KvSlots, MetalAllocator, Positions, StepInputs,
+    StepTokens,
+};
 use std::sync::Arc;
 
 const SNAPSHOT: &str = concat!(
@@ -185,48 +188,33 @@ fn qwen3_py_carrier_parity() {
     // addresses and the logits are garbage.
     kv.fill_chunk_tables(|m| m.gpu_address());
 
-    // ── Input buffers (shared storage → host-visible views) ─────────
+    // ── Step inputs: host slices, as the worker passes its request's ─────────
     let n = n_tokens;
     let cu_seqlens: Vec<u32> = vec![0, n as u32];
     let seqused_k: Vec<u32> = vec![n as u32];
-    let ids_buf = device.alloc_gpu_tensor_from_host(&[n], DType::U32, unsafe {
-        std::slice::from_raw_parts(ids.as_ptr() as *const u8, n * 4)
-    });
-    let pos_buf = device.alloc_gpu_tensor_from_host(&[n], DType::U32, unsafe {
-        std::slice::from_raw_parts(pos.as_ptr() as *const u8, n * 4)
-    });
-    let sm_buf = device.alloc_gpu_tensor_from_host(&[n], DType::U32, unsafe {
-        std::slice::from_raw_parts(slot_mapping.as_ptr() as *const u8, n * 4)
-    });
-    let cu_buf = device.alloc_gpu_tensor_from_host(&[cu_seqlens.len()], DType::U32, unsafe {
-        std::slice::from_raw_parts(cu_seqlens.as_ptr() as *const u8, cu_seqlens.len() * 4)
-    });
-    let su_buf = device.alloc_gpu_tensor_from_host(&[seqused_k.len()], DType::U32, unsafe {
-        std::slice::from_raw_parts(seqused_k.as_ptr() as *const u8, seqused_k.len() * 4)
-    });
-    let bt_buf = device.alloc_gpu_tensor_from_host(&[1, NUM_BLOCKS], DType::U32, unsafe {
-        std::slice::from_raw_parts(block_table.as_ptr() as *const u8, NUM_BLOCKS * 4)
-    });
     // The rows the step samples, as the worker passes them: one sequence's
     // last, `[n-1]`. The forward leaves their logits at the front of its
     // logits buffer — row 0 here, the last token's, the row production
     // samples from.
     let lti: Vec<u32> = vec![n as u32 - 1];
-    let lti_buf = device.alloc_gpu_tensor_from_host(&[1], DType::U32, unsafe {
-        std::slice::from_raw_parts(lti.as_ptr() as *const u8, 4)
-    });
 
-    let null_view = unsafe { scratchy_target_metal::GpuTensor::null(DType::U32).as_view() };
+    let kv_slots = KvSlots {
+        slot_mapping: &slot_mapping,
+        seqused_k: &seqused_k,
+        // One sequence: its row is the whole table.
+        block_table: &block_table,
+        sliding_slot_mappings: &[],
+        sliding_block_tables: &[],
+    };
     let ctx = ForwardCtx {
-        input_ids: unsafe { ids_buf.as_view() },
-        positions: unsafe { pos_buf.as_view() },
-        slot_mapping: unsafe { sm_buf.as_view() },
-        cu_seqlens_q: unsafe { cu_buf.as_view() },
-        seqused_k: unsafe { su_buf.as_view() },
+        step: StepInputs::Tokens(StepTokens {
+            num_tokens: scratchy_target_metal::tape::ids::NumTokens(n as u32),
+            input_ids: &ids,
+            positions: Positions::Flat(&pos),
+            cu_seqlens_q: &cu_seqlens,
+            kv: kv_slots,
+        }),
         span_ids: None,
-        block_table: unsafe { bt_buf.as_view() },
-        sliding_slot_mappings: Vec::new(),
-        sliding_block_tables: Vec::new(),
         max_seqlen_q: n,
         max_seqlen_k: n,
         kv_cache: &kv,
@@ -244,20 +232,18 @@ fn qwen3_py_carrier_parity() {
         pos_embeds: None,
         target_hidden: None,
         hidden_out: None,
-        vision_cu_seqlens_full: None,
         vision_cu_seqlens_window: None,
         vision_max_seqlen_full: None,
         vision_max_seqlen_window: None,
         vision_window_index: None,
         vision_reverse_indices: None,
         vision_position_ids: None,
-        sampled_rows: Some(unsafe { lti_buf.as_view() }),
+        sampled_rows: &lti,
         device_inputs: &[],
         deferred: None,
         reads: scratchy_target_metal::ForwardReads::Outputs,
         backbone_rows: None,
     };
-    let _ = null_view; // completeness placeholder, unused fields are None
 
     // ── RUN the compiled forward (the tape from the .py carrier) ──
     let out = unsafe {

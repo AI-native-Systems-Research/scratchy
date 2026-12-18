@@ -25,6 +25,8 @@ use std::collections::HashMap;
 
 use scratchy_core_common::RequestId;
 
+use crate::executor::{DraftRows, StepTokens};
+
 use super::backend::{ForwardArgmaxRequest, KvPoolHandle, ModelHandle, SpecDecodeBackend};
 use super::{DraftModelProposerConfig, NgramProposer};
 
@@ -153,7 +155,7 @@ impl Sampled {
 /// the shape both impls need without coupling the trait to either
 /// `Scheduler` or `ModelRunnerOutput` directly — `EngineCore` packs the
 /// few projections each impl needs into refs/closures here.
-pub struct ProposerStepCtx<'a> {
+pub struct ProposerStepCtx<'a, 'w> {
     /// Request IDs scheduled this step (the keys of
     /// `SchedulerOutput::num_scheduled_tokens`).
     pub scheduled_req_ids: &'a [RequestId],
@@ -162,11 +164,11 @@ pub struct ProposerStepCtx<'a> {
     /// from the scheduler or has no tokens yet — proposer skips it.
     /// Boxed-as-closure rather than a generic so the trait stays
     /// object-safe.
-    pub get_all_tokens: &'a dyn Fn(RequestId) -> Option<Vec<u32>>,
+    pub get_all_tokens: &'a dyn Fn(RequestId) -> Option<&'a [u32]>,
     /// Worker-side drafts (from `ModelRunnerOutput.draft_token_ids`).
     /// `None` when the worker didn't run a draft chain this step.
-    /// [`DraftModelProposer`] reads this; [`NgramProposer`] ignores it.
-    pub worker_drafts: Option<&'a HashMap<RequestId, Vec<u32>>>,
+    /// [`MtpProposer`](super::MtpProposer) lends these; [`NgramProposer`] ignores them.
+    pub worker_drafts: Option<&'w DraftRows>,
     /// Mutable handle to the GPU backend, for proposers that need to
     /// issue forward+argmax calls (e.g. [`DraftModelProposer`] runs
     /// the lockstep prefill + K-step chain through it). `None` when
@@ -181,7 +183,7 @@ pub struct ProposerStepCtx<'a> {
     /// (= `ModelRunnerOutput.sampled_token_ids`, paired index-wise
     /// with `draft_seed.req_ids`). The K-step chain seeds each req
     /// from this req's last accepted token.
-    pub sampled_token_ids: Option<&'a [Vec<u32>]>,
+    pub sampled_token_ids: Option<&'a StepTokens>,
     /// Whether a request takes drafts. A verify step keeps a draft while the target's token at its
     /// row — argmax, or sampled for a sampled request — equals it: rejection sampling of one-token
     /// drafts. A request whose sampling reads its token history (penalties) runs undrafted: a
@@ -202,12 +204,15 @@ pub trait Proposer {
     /// The requests a worker-side draft head runs for in the step `sched` scheduled
     /// (`SchedulerOutput::draft_req_ids`), of those `takes_drafts` admits — its pass 1 on every
     /// one, chained drafts only within its gate. A proposer that drafts on the host plans none.
-    fn plan(
+    ///
+    /// Written over `out`, the step's own set (`SchedulerOutput::draft_req_ids`), in its room.
+    fn plan_into(
         &mut self,
         _sched: &scratchy_serving_scheduler::scheduler::output::SchedulerOutput,
         _takes_drafts: &dyn Fn(RequestId) -> bool,
-    ) -> std::collections::HashSet<RequestId> {
-        std::collections::HashSet::new()
+        out: &mut std::collections::HashSet<RequestId>,
+    ) {
+        out.clear();
     }
 
     /// The most sequences a step drafts for, when a worker-side head drafts: a step of more runs
@@ -217,12 +222,23 @@ pub trait Proposer {
         None
     }
 
-    fn propose_for_step(&mut self, ctx: &mut ProposerStepCtx<'_>) -> HashMap<RequestId, Vec<u32>>;
+    /// The drafts for the step `ctx` finalizes, a row a request that drafts: written over `out`
+    /// (the engine's, in its room) by a proposer that drafts on the host, or the worker's own
+    /// ([`ProposerStepCtx::worker_drafts`]), lent as they are.
+    fn propose_for_step<'w>(
+        &mut self,
+        ctx: &mut ProposerStepCtx<'_, 'w>,
+        out: &'w mut DraftRows,
+    ) -> &'w DraftRows;
 }
 
 impl Proposer for NgramProposer {
-    fn propose_for_step(&mut self, ctx: &mut ProposerStepCtx<'_>) -> HashMap<RequestId, Vec<u32>> {
-        let mut out = HashMap::with_capacity(ctx.scheduled_req_ids.len());
+    fn propose_for_step<'w>(
+        &mut self,
+        ctx: &mut ProposerStepCtx<'_, 'w>,
+        out: &'w mut DraftRows,
+    ) -> &'w DraftRows {
+        out.clear();
         for &req_id in ctx.scheduled_req_ids {
             let Some(history) = (ctx.get_all_tokens)(req_id) else {
                 continue;
@@ -230,9 +246,9 @@ impl Proposer for NgramProposer {
             if history.is_empty() {
                 continue;
             }
-            let drafts = self.propose(&history);
+            let drafts = self.propose(history);
             if !drafts.is_empty() {
-                out.insert(req_id, drafts);
+                out.put(req_id, drafts);
             }
         }
         out
@@ -293,7 +309,7 @@ impl DraftModelProposer {
     fn propose_lockstep_k(
         &self,
         seed: &DraftSeedInputs,
-        sampled: &[Vec<u32>],
+        sampled: &StepTokens,
         backend: &mut dyn SpecDecodeBackend,
         k: usize,
         num_reqs: usize,
@@ -331,7 +347,7 @@ impl DraftModelProposer {
         // A request partway through its prompt sampled no token this step: it has nothing to
         // draft from, and the lockstep above already mirrored its chunk into the draft's KV. The
         // chain drafts for the others, if any.
-        let sampled: Vec<Option<Sampled>> = sampled.iter().map(|t| Sampled::of(t)).collect();
+        let sampled: Vec<Option<Sampled>> = sampled.iter().map(Sampled::of).collect();
         let drafting: Vec<usize> = (0..num_reqs).filter(|&i| sampled[i].is_some()).collect();
         let rows: Vec<Sampled> = drafting.iter().filter_map(|&i| sampled[i]).collect();
         if drafting.is_empty() {
@@ -575,28 +591,31 @@ impl DraftModelProposer {
 }
 
 impl Proposer for DraftModelProposer {
-    fn propose_for_step(&mut self, ctx: &mut ProposerStepCtx<'_>) -> HashMap<RequestId, Vec<u32>> {
-        let Some(seed) = ctx.draft_seed else {
-            return HashMap::new();
-        };
-        let Some(sampled) = ctx.sampled_token_ids else {
-            return HashMap::new();
-        };
-        let Some(backend) = ctx.backend.as_deref_mut() else {
-            return HashMap::new();
+    fn propose_for_step<'w>(
+        &mut self,
+        ctx: &mut ProposerStepCtx<'_, 'w>,
+        out: &'w mut DraftRows,
+    ) -> &'w DraftRows {
+        out.clear();
+        let (Some(seed), Some(sampled), Some(backend)) = (
+            ctx.draft_seed,
+            ctx.sampled_token_ids,
+            ctx.backend.as_deref_mut(),
+        ) else {
+            return out;
         };
         let k = self.config.num_speculative_tokens;
-        if k == 0 {
-            return HashMap::new();
-        }
         let num_reqs = seed.req_ids.len();
-        if num_reqs == 0 || sampled.len() != num_reqs {
-            return HashMap::new();
+        if k == 0 || num_reqs == 0 || sampled.len() != num_reqs {
+            return out;
         }
 
         // Lockstep+K (Phase 8 friendly — lockstep can overlap with
         // target verify on a separate device queue).
-        self.propose_lockstep_k(seed, sampled, backend, k, num_reqs)
+        for (req_id, drafts) in self.propose_lockstep_k(seed, sampled, backend, k, num_reqs) {
+            out.put(req_id, &drafts);
+        }
+        out
     }
 }
 
@@ -684,7 +703,17 @@ mod tests {
 
     /// The drafts for `sampled` (index-wise with [`seed`]'s requests), and the forwards the draft
     /// ran for them.
-    fn propose(sampled: &[Vec<u32>]) -> (HashMap<RequestId, Vec<u32>>, Vec<Forward>) {
+    fn propose(rows: &[Vec<u32>]) -> (HashMap<RequestId, Vec<u32>>, Vec<Forward>) {
+        let bound = crate::executor::OutputBound::new(
+            scratchy_core_common::Bound::new(rows.len()),
+            scratchy_core_common::Bound::new(2),
+        );
+        let mut sampled = StepTokens::with_room(bound);
+        sampled.lay(rows.len());
+        for (row, tokens) in sampled.rows_mut().iter_mut().zip(rows) {
+            row.extend_from_slice(tokens);
+        }
+        let mut out = DraftRows::with_room(bound);
         let mut proposer = DraftModelProposer::new(DraftModelProposerConfig {
             model: "draft".into(),
             num_speculative_tokens: 2,
@@ -693,15 +722,19 @@ mod tests {
         });
         let seed = seed();
         let mut draft = Draft::default();
-        let drafts = proposer.propose_for_step(&mut ProposerStepCtx {
-            scheduled_req_ids: &["a", "b", "c"].map(RequestId::named),
-            get_all_tokens: &|_| None,
-            worker_drafts: None,
-            backend: Some(&mut draft),
-            draft_seed: Some(&seed),
-            sampled_token_ids: Some(sampled),
-            takes_drafts: &|_| true,
-        });
+        proposer.propose_for_step(
+            &mut ProposerStepCtx {
+                scheduled_req_ids: &["a", "b", "c"].map(RequestId::named),
+                get_all_tokens: &|_| None,
+                worker_drafts: None,
+                backend: Some(&mut draft),
+                draft_seed: Some(&seed),
+                sampled_token_ids: Some(&sampled),
+                takes_drafts: &|_| true,
+            },
+            &mut out,
+        );
+        let drafts = out.iter().map(|(id, d)| (id, d.to_vec())).collect();
         (drafts, draft.forwards)
     }
 

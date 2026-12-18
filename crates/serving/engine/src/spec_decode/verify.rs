@@ -32,35 +32,21 @@ pub struct RejectionResult {
 /// - `target_ids[i]` = argmax at draft[i-1] position (verifies draft[i])
 /// - `target_ids[K]` = bonus token (only used if all K drafts accepted)
 pub fn greedy_rejection_sample(target_ids: &[u32], draft_token_ids: &[u32]) -> RejectionResult {
-    if draft_token_ids.is_empty() {
-        // Normal request: no drafts, just 1 token.
-        return RejectionResult {
-            accepted_tokens: vec![target_ids[0]],
-            num_accepted_drafts: 0,
-        };
-    }
-
-    let mut accepted = Vec::with_capacity(draft_token_ids.len() + 1);
-
-    for i in 0..draft_token_ids.len() {
-        let target = target_ids[i];
-        accepted.push(target);
-        if target != draft_token_ids[i] {
-            // Mismatch: target is the recovered token. Stop.
-            return RejectionResult {
-                num_accepted_drafts: i,
-                accepted_tokens: accepted,
-            };
-        }
-    }
-
-    // All drafts accepted — append bonus token from the last logit position.
-    let bonus = target_ids[draft_token_ids.len()];
-    accepted.push(bonus);
+    let accepted = greedy_accepted(target_ids, draft_token_ids);
     RejectionResult {
-        num_accepted_drafts: draft_token_ids.len(),
-        accepted_tokens: accepted,
+        accepted_tokens: accepted.to_vec(),
+        num_accepted_drafts: accepted.len() - 1,
     }
+}
+
+/// The tokens greedy rejection sampling accepts, read in place: `target_ids` up to and including
+/// the first past the longest prefix of `draft_token_ids` they match — one more than the drafts
+/// accepted.
+pub fn greedy_accepted<'t>(target_ids: &'t [u32], draft_token_ids: &[u32]) -> &'t [u32] {
+    let n = (draft_token_ids.iter().zip(target_ids))
+        .take_while(|(d, t)| d == t)
+        .count();
+    &target_ids[..=n]
 }
 
 #[cfg(test)]

@@ -118,7 +118,7 @@ impl<B: BakedBucket> Fits<B> {
     }
 }
 
-/// The rows and the request a door call checks: what [`Buckets::fitting`] asks of each bucket.
+/// The rows and the request a door call checks: what [`Buckets::smallest`] asks of each bucket.
 pub struct Door<'a> {
     kept: &'a [&'static MetalBucketSpec],
     tokens: NonZeroU32,
@@ -148,8 +148,9 @@ impl Door<'_> {
 
 /// A model's buckets, one variant a baked row, each holding its [`Fits`] ([`baked_buckets!`]).
 pub trait Buckets: Copy + Sized + 'static {
-    /// Each bucket the door finds the request fits, in the model's row order.
-    fn fitting(door: &Door<'_>) -> impl Iterator<Item = Self>;
+    /// The smallest bucket the door finds the request fits — the first in the model's row order
+    /// among buckets of equal rows — or `None` where it fits none.
+    fn smallest(door: &Door<'_>) -> Option<Self>;
 
     /// What this bucket's proof proves.
     fn picked(&self) -> &Picked;
@@ -165,9 +166,15 @@ pub trait Buckets: Copy + Sized + 'static {
     }
 }
 
-/// A model whose forwards play baked buckets: its bucket enum.
+/// A model whose forwards play baked buckets: its bucket enum, and how its forwards reach the
+/// device ([`super::SetRole`]) — which step input sets its pool's workers hold and which of its
+/// pool's entry points exist.
 pub trait BakedBuckets {
     type Bucket: Buckets;
+    type Sets: super::SetRole;
+    /// A row of the rows its forward captures for a DFlash2 drafter, in bytes: 0 on a model no
+    /// drafter reads.
+    const CAPTURED_ROW_BYTES: usize;
 }
 
 /// ⭐ THE DOOR: the bucket a request of `num_tokens` runs, of the rows `kept` — the smallest whose
@@ -178,7 +185,7 @@ pub fn bucket<K: Buckets>(
 ) -> Result<K, ForwardError> {
     let tokens = NonZeroU32::new(num_tokens).ok_or(ForwardError::ZeroTokens)?;
     let door = Door { kept, tokens };
-    (K::fitting(&door).min_by_key(|b| b.row().bucket_m)).ok_or_else(|| ForwardError::NoBucketFits {
+    K::smallest(&door).ok_or_else(|| ForwardError::NoBucketFits {
         num_tokens,
         max_bucket: kept.iter().map(|r| r.bucket_m).max().unwrap_or(0),
     })
@@ -215,10 +222,21 @@ macro_rules! baked_buckets {
             $($b($crate::interpreter::metal::Fits<$b>)),*
         }
         impl $crate::interpreter::metal::Buckets for $name {
-            fn fitting(
-                door: &$crate::interpreter::metal::Door<'_>,
-            ) -> impl ::core::iter::Iterator<Item = Self> {
-                [$(door.fits::<$b>().map(Self::$b)),*].into_iter().flatten()
+            fn smallest(door: &$crate::interpreter::metal::Door<'_>) -> ::core::option::Option<Self> {
+                let mut smallest: ::core::option::Option<Self> = ::core::option::Option::None;
+                $(
+                    if let ::core::option::Option::Some(fits) = door.fits::<$b>() {
+                        let found = Self::$b(fits);
+                        // Strictly smaller only: among equal rows the first in row order stays.
+                        if smallest.is_none_or(|kept| {
+                            $crate::interpreter::metal::Buckets::row(&found).bucket_m
+                                < $crate::interpreter::metal::Buckets::row(&kept).bucket_m
+                        }) {
+                            smallest = ::core::option::Option::Some(found);
+                        }
+                    }
+                )*
+                smallest
             }
 
             fn picked(&self) -> &$crate::interpreter::metal::Picked {

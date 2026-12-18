@@ -14,6 +14,10 @@ sampler-telemetry = ["scratchy-target-metal/sampler-telemetry", "scratchy-core-c
 # Multimodal capability, forwarded from `scr`'s `multimodal` feature.
 vision = ["scratchy-target-metal/vision", "scratchy-target-metal-models/vision"]
 guided-decoding = ["scratchy-serving-engine/guided-decoding", "scratchy-serving-worker/guided-decoding"]
+# The metal target's diagnostic printouts, forwarded from `scr`.
+metal-trace = ["scratchy-target-metal/metal-trace"]
+metal-dump-arena = ["scratchy-target-metal/metal-dump-arena"]
+metal-dump-arena-bf16 = ["scratchy-target-metal/metal-dump-arena-bf16"]
 
 [dependencies]
 scratchy-target-metal = { path = "../metal" }

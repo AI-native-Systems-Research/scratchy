@@ -22,10 +22,10 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLSize};
 
-use crate::off_tape::OffTapePipeline;
-use crate::shader_cache::{ComputePipelineState, Device};
+use crate::kernel_bindings::{self as kb, GRAMMAR_MASK};
+use crate::off_tape::{Baked, OffTapePipeline};
+use crate::shader_cache::Device;
 use crate::stream::MetalStreamError;
-use crate::tape::lowered::BakedKernel;
 
 pub type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
@@ -34,14 +34,18 @@ pub type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 pub const GRAMMAR_MASK_TG_SIZE: usize = 256;
 
 pub struct GrammarMaskKernels {
-    pub mask: OffTapePipeline,
+    pub mask: OffTapePipeline<GRAMMAR_MASK>,
+    /// Its bindings, bound again for each step it masks.
+    table: crate::mtl4_dispatch::StepTable<GRAMMAR_MASK>,
 }
 
 impl GrammarMaskKernels {
     /// `kernel`: a model's [`OffTapeKernels::grammar_mask`](crate::off_tape::OffTape::grammar_mask).
-    pub fn new(device: &Device, kernel: &BakedKernel) -> Result<Self, MetalStreamError> {
+    pub fn new(device: &Device, kernel: &Baked<kb::GrammarMask>) -> Result<Self, MetalStreamError> {
         Ok(Self {
             mask: OffTapePipeline::new(device, kernel)?,
+            table: crate::mtl4_dispatch::StepTable::new(device)
+                .map_err(MetalStreamError::ArgumentTable)?,
         })
     }
 }
@@ -60,33 +64,21 @@ pub fn words_per_row(vocab: u32) -> u32 {
 /// encoder used to encode the forward, so the mask runs inside the
 /// forward CB right before the fused argmax (one commit, one host wait).
 ///
-/// The argument table must be pre-built with:
+/// `bindings`, in order:
 /// - index 0: logits GPU address        (`[total_n, vocab]`, in/out)
 /// - index 1: allow_bits GPU address    (`[num_rows * words_per_row]` u32)
 /// - index 2: rows GPU address          (`[num_rows]` u32; grammar row -> logits row)
 pub fn encode_grammar_mask_into_mtl4(
-    kernels: &GrammarMaskKernels,
+    kernels: &mut GrammarMaskKernels,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    arg_table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
+    bindings: &[u64; GRAMMAR_MASK],
     num_rows: u32,
 ) -> Result<(), MetalStreamError> {
-    encode_grammar_mask_into_mtl4_inner(&kernels.mask, encoder, arg_table, num_rows, "grammar_mask")
-}
-
-fn encode_grammar_mask_into_mtl4_inner(
-    pipeline: &ComputePipelineState,
-    encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    arg_table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
-    num_rows: u32,
-    name: &'static str,
-) -> Result<(), MetalStreamError> {
-    use objc2_metal::{
-        MTL4CommandEncoder as _, MTL4ComputeCommandEncoder as _, MTL4VisibilityOptions, MTLStages,
-    };
+    use objc2_metal::{MTL4CommandEncoder as _, MTL4VisibilityOptions, MTLStages};
     if num_rows == 0 {
-        return Err(MetalStreamError::ShaderCompilationFailed(format!(
-            "{name} encode: num_rows=0"
-        )));
+        return Err(MetalStreamError::ShaderCompilationFailed(
+            "grammar_mask encode: num_rows=0".into(),
+        ));
     }
     // **Barrier before the mask** — this kernel reads+writes the lm_head
     // output (the forward encoder's last write). MTL4 compute encoders do
@@ -96,14 +88,12 @@ fn encode_grammar_mask_into_mtl4_inner(
     // pre-barrier, which then orders mask-write -> argmax-read. `Device`
     // visibility (cache-coherent) mirrors the argmax path: the forward's
     // last store may live in L2 only and the mask loads from `device`
-    // address space. See `argmax::encode_argmax_into_mtl4_inner`.
+    // address space. See `argmax::argmax_groups`.
     encoder.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
         MTLStages::Dispatch,
         MTLStages::Dispatch,
         MTL4VisibilityOptions::Device,
     );
-    encoder.setComputePipelineState(pipeline);
-    encoder.setArgumentTable(Some(arg_table));
     let threadgroups = MTLSize {
         width: num_rows as usize,
         height: 1,
@@ -114,7 +104,8 @@ fn encode_grammar_mask_into_mtl4_inner(
         height: 1,
         depth: 1,
     };
-    encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
+    let GrammarMaskKernels { mask, table } = kernels;
+    table.dispatch(encoder, mask, bindings, threadgroups, threads_per_tg);
     Ok(())
 }
 

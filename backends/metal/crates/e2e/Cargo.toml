@@ -51,7 +51,19 @@ scratchy-target-metal-worker = { workspace = true, optional = true }
 spnl-core = { workspace = true, optional = true, features = ["rag"] }
 
 [dev-dependencies]
+# tests/e_steady_step_allocs.rs: the counting allocator its process runs on, the engine step it
+# drives in the server's order, and the golden its per-workload counts are pinned in.
+scratchy-alloc-count = { workspace = true }
+scratchy-serving-engine = { workspace = true }
+scratchy-golden-hash = { path = "../../../../crates/testing/golden-hash" }
 tokio = { workspace = true, features = ["test-util", "macros"] }
 safetensors = { workspace = true }
 tempfile = { workspace = true }
 base64 = "0.23"
+
+# The steady-step allocation meter owns its process: no libtest thread allocates beside its
+# process-wide count.
+[[test]]
+name = "e_steady_step_allocs"
+harness = false
+required-features = ["e2e", "metal"]

@@ -13,6 +13,7 @@ use objc2_metal::{
     MTLSize, MTLStages,
 };
 
+use crate::kernel_bindings::LOGPROBS_TOPK;
 use crate::mtl4_dispatch::{Buffer, Device};
 use crate::off_tape::{OffTapeKernels, OffTapePipeline};
 use crate::stream::MetalStreamError;
@@ -26,14 +27,18 @@ pub const SLOTS: usize = TOP + 1;
 pub const THREADS: usize = 1024;
 
 pub struct LogprobsKernels {
-    pipeline: OffTapePipeline,
+    pipeline: OffTapePipeline<LOGPROBS_TOPK>,
     row_bytes: u64,
+    /// Its bindings ([`LogprobsLayout::addresses`]), bound again for each pass.
+    table: crate::mtl4_dispatch::StepTable<LOGPROBS_TOPK>,
 }
 
 impl LogprobsKernels {
     pub fn new(device: &Device, kernels: &OffTapeKernels) -> Result<Self, MetalStreamError> {
         Ok(Self {
             pipeline: OffTapePipeline::new(device, &kernels.logprobs)?,
+            table: crate::mtl4_dispatch::StepTable::new(device)
+                .map_err(MetalStreamError::ArgumentTable)?,
             // The kernel's logits are the model's 16-bit activations (`logprobs_topk_{f16,bf16}`).
             row_bytes: u64::from(kernels.vocab.get()) * 2,
         })
@@ -126,7 +131,7 @@ impl LogprobsLayout {
 
     /// The argument table's addresses in `buffer` at `base`, with the logits rows and the tokens
     /// emitted from them (one a row): the kernel's bindings 0-6.
-    pub fn addresses(&self, base: u64, logits: u64, tokens: u64) -> [u64; 7] {
+    pub fn addresses(&self, base: u64, logits: u64, tokens: u64) -> [u64; LOGPROBS_TOPK] {
         [
             logits,
             base + self.rows,
@@ -198,13 +203,13 @@ pub struct Scored {
     pub top: Vec<TokenScore>,
 }
 
-/// Encode the scoring of `entries` entries onto `encoder`, whose argument table holds
-/// [`LogprobsLayout::addresses`]. A Device-visible barrier first: the logits and the tokens are
-/// the step's last writes.
+/// Encode the scoring of `entries` entries onto `encoder`, its argument table bound to
+/// `addresses` ([`LogprobsLayout::addresses`]). A Device-visible barrier first: the logits and the
+/// tokens are the step's last writes.
 pub fn encode(
-    kernels: &LogprobsKernels,
+    kernels: &mut LogprobsKernels,
     encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-    table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
+    addresses: &[u64; LOGPROBS_TOPK],
     entries: usize,
 ) {
     if entries == 0 {
@@ -215,9 +220,10 @@ pub fn encode(
         MTLStages::Dispatch,
         MTL4VisibilityOptions::Device,
     );
-    encoder.setComputePipelineState(&kernels.pipeline);
-    encoder.setArgumentTable(Some(table));
-    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+    kernels.table.dispatch(
+        encoder,
+        &kernels.pipeline,
+        addresses,
         MTLSize {
             width: entries,
             height: 1,

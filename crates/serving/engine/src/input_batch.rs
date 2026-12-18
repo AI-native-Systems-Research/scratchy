@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 
 use scratchy_core_common::{Bound, Bounded, KvBlockTokens, RequestId, TokenBound};
-use scratchy_core_model::AttentionMetadata;
+use scratchy_core_model::{AttentionMetadata, BatchedRequest};
 use scratchy_serving_scheduler::scheduler::output::{NewRequestData, SchedulerOutput};
 
 // ---------------------------------------------------------------------------
@@ -196,20 +196,8 @@ pub struct InputBatch {
     sliding_blocks: Box<[KvBlockTokens]>,
 
     // --- Reusable per-step buffers (cleared + refilled each step) ---
-    flat_token_ids: Vec<u32>,
-    flat_positions: Vec<u32>,
     /// `(slot, num_computed_tokens, num_scheduled_tokens)` of this step's requests, in slot order.
     step_rows: Vec<(usize, usize, usize)>,
-
-    // --- Reusable output buffers (swapped out in prepare_inputs, swapped back via reclaim) ---
-    req_inputs_buf: Vec<ReqSlice>,
-    query_start_loc_buf: Vec<usize>,
-    q_lens_buf: Vec<usize>,
-    seq_lens_buf: Vec<usize>,
-    block_ids_buf: Vec<Vec<usize>>,
-    tokens_before_buf: Vec<usize>,
-    is_prefill_buf: Vec<bool>,
-    req_ids_buf: Vec<RequestId>,
 }
 
 impl InputBatch {
@@ -235,17 +223,7 @@ impl InputBatch {
             bound: Vec::new(),
             full_block: full,
             sliding_blocks: sliding.into_iter().collect(),
-            flat_token_ids: Vec::new(),
-            flat_positions: Vec::new(),
             step_rows: Vec::new(),
-            req_inputs_buf: Vec::new(),
-            query_start_loc_buf: Vec::new(),
-            q_lens_buf: Vec::new(),
-            seq_lens_buf: Vec::new(),
-            block_ids_buf: Vec::new(),
-            tokens_before_buf: Vec::new(),
-            is_prefill_buf: Vec::new(),
-            req_ids_buf: Vec::new(),
         }
     }
 
@@ -331,20 +309,22 @@ impl InputBatch {
     /// request whose last step opened and never committed was scheduled behind a step that failed:
     /// refused, naming it, with no slot changed.
     pub fn open_step(&mut self, sched: &SchedulerOutput) -> Result<(), FailedPredecessor> {
-        let slots: Vec<usize> = (sched.num_scheduled_tokens.iter())
-            .filter(|&(_, &n)| n > 0)
-            .filter_map(|(req_id, _)| self.req_id_to_slot.get(req_id).copied())
-            .collect();
-        if let Some(&slot) = slots.iter().find(|&&s| self.step[s] == StepState::Open) {
+        let to_slot = &self.req_id_to_slot;
+        let slots = || {
+            (sched.num_scheduled_tokens.iter())
+                .filter(|&(_, &n)| n > 0)
+                .filter_map(|(req_id, _)| to_slot.get(req_id).copied())
+        };
+        if let Some(slot) = slots().find(|&s| self.step[s] == StepState::Open) {
             let req_id = self.req_ids[slot];
-            for &s in &slots {
+            for s in slots() {
                 if self.step[s] != StepState::Open {
                     self.step[s] = StepState::Refused;
                 }
             }
             return Err(FailedPredecessor { req_id });
         }
-        for slot in slots {
+        for slot in slots() {
             if self.step[slot] != StepState::Refused {
                 self.step[slot] = StepState::Open;
             }
@@ -394,7 +374,8 @@ impl InputBatch {
     /// Update block table for a cached request that got new blocks. The
     /// scheduler ships the FULL table each step, so this REPLACES (not
     /// appends) — into the slot's own tables, slices of its [`TokenBound`], so a
-    /// request's decode replaces its table without allocating.
+    /// request's decode replaces its table without allocating, and writes only the blocks past
+    /// those it already holds ([`Bounded::write_over`]): none on a step that took no block.
     /// `sliding_new[s]` is sliding group `s`'s full table (empty on non-SWA
     /// models, leaving the slot's sliding tables untouched).
     pub fn update_blocks_hybrid(
@@ -404,19 +385,14 @@ impl InputBatch {
         sliding_new: &[Vec<usize>],
     ) {
         if let Some(&slot) = self.req_id_to_slot.get(&req_id) {
-            let full = &mut self.block_tables[slot];
-            full.clear();
-            full.extend_from_slice(new_block_ids);
+            self.block_tables[slot].write_over(new_block_ids);
             if !sliding_new.is_empty() {
                 let bound = self.bound[slot];
                 let groups = &mut self.sliding_groups[slot];
                 groups.truncate(sliding_new.len());
                 for (g, new) in sliding_new.iter().enumerate() {
                     match groups.get_mut(g) {
-                        Some(group) => {
-                            group.clear();
-                            group.extend_from_slice(new);
-                        }
+                        Some(group) => group.write_over(new),
                         None => groups.push(table(bound, self.sliding_blocks[g], new)),
                     }
                 }
@@ -516,10 +492,11 @@ impl InputBatch {
     /// # Panics
     /// If a scheduled request holds no slot, or its history is shorter than the chunk the scheduler
     /// scheduled — either means this batch lost track of a request the scheduler still runs.
-    pub fn prepare_inputs(&mut self, sched: &SchedulerOutput) -> PreparedInputs {
-        self.flat_token_ids.clear();
-        self.flat_positions.clear();
-
+    pub fn prepare_inputs<'h>(
+        &mut self,
+        sched: &SchedulerOutput,
+        home: &'h mut StepInputs,
+    ) -> PreparedInputs<'h> {
         let cached = &sched.scheduled_cached_reqs;
         let scheduled = sched
             .scheduled_new_reqs
@@ -545,28 +522,26 @@ impl InputBatch {
             ));
         }
         rows.sort_unstable_by_key(|&(slot, _, _)| slot);
-        let num_reqs = rows.len();
 
-        // Reuse pre-allocated buffers (retain capacity across steps).
-        let mut req_inputs = std::mem::take(&mut self.req_inputs_buf);
+        // Sliding KV-cache GROUPS (gemma4 SWA): per group, a row per request in the same row order
+        // as the full group's. None on non-SWA models.
+        let widest_sliding = (rows.iter())
+            .map(|&(slot, _, _)| &self.sliding_groups[slot][..])
+            .max_by_key(|groups| groups.len())
+            .unwrap_or_default();
+        // The step's inputs, refilled in their home, in the room the steps before it grew.
+        let StepInputs {
+            req_inputs,
+            flat_token_ids,
+            flat_positions,
+            attn_meta,
+            pending,
+        } = &mut *home;
         req_inputs.clear();
-        let mut query_start_loc = std::mem::take(&mut self.query_start_loc_buf);
-        query_start_loc.clear();
-        let mut q_lens = std::mem::take(&mut self.q_lens_buf);
-        q_lens.clear();
-        let mut seq_lens = std::mem::take(&mut self.seq_lens_buf);
-        seq_lens.clear();
-        let mut batch_block_ids = std::mem::take(&mut self.block_ids_buf);
-        batch_block_ids.clear();
-        let mut batch_tokens_before = std::mem::take(&mut self.tokens_before_buf);
-        batch_tokens_before.clear();
-        let mut is_prefill_vec = std::mem::take(&mut self.is_prefill_buf);
-        is_prefill_vec.clear();
-        let mut batch_req_ids = std::mem::take(&mut self.req_ids_buf);
-        batch_req_ids.clear();
-        let mut pending = Vec::new();
-
-        let mut offset = 0usize;
+        flat_token_ids.clear();
+        flat_positions.clear();
+        attn_meta.clear(widest_sliding);
+        pending.clear();
 
         for &(slot, num_computed, num_scheduled) in &rows {
             let req_id = self.req_ids[slot];
@@ -577,7 +552,7 @@ impl InputBatch {
             let num_real = num_scheduled - drafts.len();
             let (prompt, generated) = (&self.prompt[slot], &self.generated[slot]);
             let end = num_computed + num_real;
-            let token_start = self.flat_token_ids.len();
+            let token_start = flat_token_ids.len();
             // `prompt ++ generated` over `num_computed..end`, split at the prompt boundary; past the
             // known history, the in-flight tokens, which the device fills in. An index past those
             // panics: that chunk was never this batch's to run.
@@ -590,83 +565,43 @@ impl InputBatch {
             let in_prompt = num_computed.min(prompt.len())..end.min(prompt.len());
             let in_generated = num_computed.clamp(prompt.len(), known) - prompt.len()
                 ..end.clamp(prompt.len(), known) - prompt.len();
-            self.flat_token_ids.extend_from_slice(&prompt[in_prompt]);
-            self.flat_token_ids
-                .extend_from_slice(&generated[in_generated]);
+            flat_token_ids.extend_from_slice(&prompt[in_prompt]);
+            flat_token_ids.extend_from_slice(&generated[in_generated]);
             for position in num_computed.max(known)..end {
                 pending.push(PendingInput {
-                    flat_index: self.flat_token_ids.len(),
+                    flat_index: flat_token_ids.len(),
                     req_id,
                     position,
                 });
-                self.flat_token_ids.push(0);
+                flat_token_ids.push(0);
             }
-            self.flat_token_ids.extend_from_slice(drafts);
-            self.flat_positions
-                .extend(num_computed as u32..(num_computed + num_scheduled) as u32);
+            flat_token_ids.extend_from_slice(drafts);
+            flat_positions.extend(num_computed as u32..(num_computed + num_scheduled) as u32);
 
-            query_start_loc.push(offset);
-            q_lens.push(num_scheduled);
-            seq_lens.push(num_computed + num_scheduled);
-            batch_block_ids.push(self.block_tables[slot].to_vec());
-            batch_tokens_before.push(num_computed);
-            is_prefill_vec.push(num_computed < prompt.len());
-            batch_req_ids.push(req_id);
+            attn_meta.push(BatchedRequest {
+                req_id,
+                tokens: num_computed..num_computed + num_scheduled,
+                is_prefill: num_computed < prompt.len(),
+                blocks: &self.block_tables[slot],
+            });
+            for (g, group) in attn_meta.sliding_groups.iter_mut().enumerate() {
+                let blocks = self.sliding_groups[slot].get(g).map_or(&[][..], |t| t);
+                group.push_row(blocks.iter().copied());
+            }
             req_inputs.push(ReqSlice {
                 req_id,
                 token_start,
                 token_count: num_scheduled,
-                spec_token_ids: drafts.to_vec(),
+                num_drafts: drafts.len(),
                 // A chunk that stops short of the end of the history (a prefill chunk, or a resume
                 // re-prefilling what it had generated) samples nothing — Python's discard mask.
                 emits_token: end >= known + self.in_flight[slot],
             });
             self.tokens_in_pool[slot] = num_computed;
-            offset += num_scheduled;
         }
-        query_start_loc.push(offset);
-
-        // Sliding KV-cache GROUPS (gemma4 SWA): transpose the per-request,
-        // per-group tables to [sliding_group][req][block] in the same row
-        // order as `batch_block_ids`. Empty on non-SWA models.
-        let num_sliding_groups = rows
-            .iter()
-            .map(|&(slot, _, _)| self.sliding_groups[slot].len())
-            .max()
-            .unwrap_or(0);
-        let sliding_groups: Vec<Vec<Vec<usize>>> = (0..num_sliding_groups)
-            .map(|g| {
-                rows.iter()
-                    .map(|&(slot, _, _)| {
-                        self.sliding_groups[slot]
-                            .get(g)
-                            .map_or_else(Vec::new, |table| table.to_vec())
-                    })
-                    .collect::<Vec<Vec<usize>>>()
-            })
-            .collect();
         self.step_rows = rows;
 
-        let attn_meta = AttentionMetadata::new(
-            num_reqs,
-            offset,
-            query_start_loc,
-            q_lens,
-            seq_lens,
-            batch_block_ids,
-            batch_tokens_before,
-            is_prefill_vec,
-            batch_req_ids,
-        )
-        .with_sliding_groups(sliding_groups);
-
-        PreparedInputs {
-            req_inputs,
-            flat_token_ids: std::mem::take(&mut self.flat_token_ids),
-            flat_positions: std::mem::take(&mut self.flat_positions),
-            attn_meta,
-            pending,
-        }
+        PreparedInputs(home)
     }
 
     /// Commit step results after sampling: advance the pool cursor past the step's KV and append the
@@ -813,47 +748,66 @@ impl InputBatch {
             self.generated[slot].push(token_id);
         }
     }
-
-    /// Reclaim reusable buffers from a consumed `PreparedInputs`.
-    ///
-    /// Call this at the end of `execute_model` to return Vec capacity back to
-    /// `InputBatch`, avoiding heap allocations on the next `prepare_inputs`.
-    pub fn reclaim_buffers(&mut self, prepared: PreparedInputs) {
-        self.flat_token_ids = prepared.flat_token_ids;
-        self.flat_positions = prepared.flat_positions;
-        self.req_inputs_buf = prepared.req_inputs;
-        // Reclaim AttentionMetadata buffers.
-        let meta = prepared.attn_meta;
-        self.query_start_loc_buf = meta.query_start_loc;
-        self.q_lens_buf = meta.q_lens;
-        self.seq_lens_buf = meta.seq_lens;
-        self.block_ids_buf = meta.block_ids;
-        self.tokens_before_buf = meta.tokens_before;
-        self.is_prefill_buf = meta.is_prefill;
-        self.req_ids_buf = meta.req_ids;
-    }
 }
 
 // ---------------------------------------------------------------------------
 // PreparedInputs — output of prepare_inputs()
 // ---------------------------------------------------------------------------
 
-/// Output of `InputBatch::prepare_inputs()`.
+/// ⭐ A STEP'S INPUTS, PREPARED IN THEIR HOME ([`InputBatch::prepare_inputs`]): the caller's
+/// [`StepInputs`], borrowed for the step and refilled in place the next, so a steady step lays its
+/// inputs without allocating. The home is the caller's, not the batch's, so the caller can freely
+/// use the batch while reading the step's inputs, and a second step's cannot be prepared into a
+/// home whose last step still reads it:
 ///
-/// All data is owned so the caller can freely borrow other fields of the
-/// parent struct while using these results.
-pub struct PreparedInputs {
+/// ```compile_fail,E0499
+/// # use scratchy_serving_engine::input_batch::{InputBatch, StepInputs};
+/// # use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
+/// # fn two(batch: &mut InputBatch, s: &SchedulerOutput) {
+/// let mut home = StepInputs::default();
+/// let first = batch.prepare_inputs(s, &mut home);
+/// let second = batch.prepare_inputs(s, &mut home);
+/// let _ = (first.flat_token_ids.len(), second.flat_token_ids.len());
+/// # }
+/// ```
+pub struct PreparedInputs<'h>(&'h mut StepInputs);
+
+impl std::ops::Deref for PreparedInputs<'_> {
+    type Target = StepInputs;
+
+    fn deref(&self) -> &StepInputs {
+        self.0
+    }
+}
+
+impl std::ops::DerefMut for PreparedInputs<'_> {
+    fn deref_mut(&mut self) -> &mut StepInputs {
+        self.0
+    }
+}
+
+/// A step's flat model inputs, in the home they are refilled in each step ([`PreparedInputs`]).
+#[derive(Default)]
+pub struct StepInputs {
     /// Per-request slicing info.
     pub req_inputs: Vec<ReqSlice>,
-    /// Flat token IDs for all requests (moved from InputBatch).
+    /// Flat token IDs for all requests.
     pub flat_token_ids: Vec<u32>,
-    /// Flat positions for all requests (moved from InputBatch).
+    /// Flat positions for all requests.
     pub flat_positions: Vec<u32>,
     /// Attention metadata (also owns block_ids and tokens_before).
     pub attn_meta: AttentionMetadata,
     /// The input tokens still on the device, in flat order: their `flat_token_ids` entries are 0
     /// until the device writes each from the step that sampled it.
     pub pending: Vec<PendingInput>,
+}
+
+impl StepInputs {
+    /// Request `r`'s speculative drafts: the last of its tokens (empty for normal decode/prefill).
+    pub fn drafts(&self, r: &ReqSlice) -> &[u32] {
+        let end = r.token_start + r.token_count;
+        &self.flat_token_ids[end - r.num_drafts..end]
+    }
 }
 
 /// One input token a step reads before the host has it: sampled by a step still on the device.
@@ -874,11 +828,18 @@ pub struct ReqSlice {
     pub token_start: usize,
     /// Number of tokens for this request — its `num_scheduled_tokens`.
     pub token_count: usize,
-    /// Speculative decode draft tokens (empty for normal decode/prefill).
-    pub spec_token_ids: Vec<u32>,
+    /// How many of its tokens are speculative drafts, its last ([`StepInputs::drafts`]).
+    num_drafts: usize,
     /// Whether this step samples a token for the request: its chunk reaches the end of its history.
     /// False for a chunk of a longer prefill (or of a resume's re-prefill), whose sample is discarded.
     pub emits_token: bool,
+}
+
+impl ReqSlice {
+    /// Whether any of its tokens are speculative drafts ([`StepInputs::drafts`]).
+    pub fn has_drafts(&self) -> bool {
+        self.num_drafts > 0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1044,8 +1005,20 @@ mod tests {
         s
     }
 
+    /// A step's inputs prepared in a home of their own, kept for the test's life, so a test reads
+    /// any step's inputs beside the next's.
+    trait Prepare {
+        fn prepare(&mut self, s: &SchedulerOutput) -> PreparedInputs<'static>;
+    }
+
+    impl Prepare for InputBatch {
+        fn prepare(&mut self, s: &SchedulerOutput) -> PreparedInputs<'static> {
+            self.prepare_inputs(s, Box::leak(Box::default()))
+        }
+    }
+
     /// The row `req_id` was packed at.
-    fn row(p: &PreparedInputs, req_id: RequestId) -> usize {
+    fn row(p: &PreparedInputs<'_>, req_id: RequestId) -> usize {
         p.attn_meta
             .req_ids
             .iter()
@@ -1061,7 +1034,7 @@ mod tests {
         sampled: impl Fn(RequestId) -> Vec<u32>,
     ) -> Vec<(RequestId, Vec<u32>, Vec<u32>)> {
         b.update(s);
-        let p = b.prepare_inputs(s);
+        let p = b.prepare(s);
         let mut packed = Vec::new();
         for r in &p.req_inputs {
             let span = r.token_start..r.token_start + r.token_count;
@@ -1075,9 +1048,8 @@ mod tests {
             } else {
                 Vec::new()
             };
-            b.commit_step(r.req_id, &out, r.token_count, !r.spec_token_ids.is_empty());
+            b.commit_step(r.req_id, &out, r.token_count, r.has_drafts());
         }
-        b.reclaim_buffers(p);
         packed
     }
 
@@ -1314,12 +1286,11 @@ mod tests {
         );
 
         batch.update(&s);
-        let p = batch.prepare_inputs(&s);
+        let p = batch.prepare(&s);
         assert_eq!(p.attn_meta.total_tokens, s.total_num_scheduled_tokens);
         assert_eq!(p.attn_meta.req_ids, vec![rid("big")]);
         assert_eq!(p.flat_token_ids, big);
         assert_eq!(p.attn_meta.query_start_loc, vec![0, 4]);
-        batch.reclaim_buffers(p);
 
         // The skipped request is untouched: when it is scheduled again it decodes its last token.
         assert_eq!(batch.tokens_in_pool_for(rid("stale")), 2);
@@ -1346,7 +1317,7 @@ mod tests {
         ];
         for s in &schedules {
             batch.update(s);
-            let p = batch.prepare_inputs(s);
+            let p = batch.prepare(s);
             assert_eq!(p.attn_meta.total_tokens, s.total_num_scheduled_tokens);
             assert_eq!(p.flat_token_ids.len(), s.total_num_scheduled_tokens);
             assert_eq!(p.attn_meta.num_reqs, s.num_scheduled_tokens.len());
@@ -1362,7 +1333,6 @@ mod tests {
                 };
                 batch.commit_step(id, &out, q, false);
             }
-            batch.reclaim_buffers(p);
         }
     }
 
@@ -1374,7 +1344,7 @@ mod tests {
         for (i, id) in [rid("a"), rid("b"), rid("c")].into_iter().enumerate() {
             batch.add_request(id, &[1, 2], vec![i], 0);
         }
-        let p = batch.prepare_inputs(&step(&[
+        let p = batch.prepare(&step(&[
             (rid("c"), 0, 2),
             (rid("a"), 0, 2),
             (rid("b"), 0, 2),
@@ -1387,7 +1357,7 @@ mod tests {
     #[should_panic(expected = "holds no InputBatch slot")]
     fn a_scheduled_request_without_a_slot_panics() {
         let mut batch = InputBatch::new(blocks_of_four());
-        let _ = batch.prepare_inputs(&step(&[(rid("ghost"), 0, 1)]));
+        let _ = batch.prepare(&step(&[(rid("ghost"), 0, 1)]));
     }
 
     /// A chunk the history does not hold was never this batch's to run.
@@ -1396,7 +1366,7 @@ mod tests {
     fn a_chunk_past_the_history_panics() {
         let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], vec![0], 0);
-        let _ = batch.prepare_inputs(&step(&[(rid("r1"), 7, 10)]));
+        let _ = batch.prepare(&step(&[(rid("r1"), 7, 10)]));
     }
 
     /// `update_states` is the lifecycle: finished requests go, new ones come in with their whole
@@ -1428,7 +1398,7 @@ mod tests {
         assert_eq!(batch.block_table(rid("running")), Some(&[1, 7][..]));
         assert_eq!(batch.history(rid("new")), (&[5u32, 6, 7][..], &[][..]));
         assert_eq!(batch.tokens_in_pool_for(rid("new")), 1);
-        let p = batch.prepare_inputs(&s);
+        let p = batch.prepare(&s);
         assert_eq!(p.attn_meta.req_ids, vec![rid("running"), rid("new")]);
         assert_eq!(
             p.flat_token_ids,
@@ -1471,7 +1441,7 @@ mod tests {
         let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20, 30], vec![0, 1], 0);
 
-        let prepared = batch.prepare_inputs(&step(&[(rid("r1"), 0, 3)]));
+        let prepared = batch.prepare(&step(&[(rid("r1"), 0, 3)]));
 
         assert_eq!(prepared.flat_token_ids, &[10, 20, 30]);
         assert_eq!(prepared.flat_positions, &[0, 1, 2]);
@@ -1490,7 +1460,7 @@ mod tests {
         let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[1, 2, 3, 4, 5, 10, 20, 30], vec![0], 5);
 
-        let prepared = batch.prepare_inputs(&step(&[(rid("r1"), 5, 3)]));
+        let prepared = batch.prepare(&step(&[(rid("r1"), 5, 3)]));
 
         assert_eq!(prepared.flat_token_ids, &[10, 20, 30]);
         assert_eq!(prepared.flat_positions, &[5, 6, 7]);
@@ -1503,13 +1473,12 @@ mod tests {
         let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20, 30], vec![0, 1], 0);
 
-        let prepared = batch.prepare_inputs(&step(&[(rid("r1"), 0, 3)]));
+        let prepared = batch.prepare(&step(&[(rid("r1"), 0, 3)]));
         assert_eq!(prepared.req_inputs[0].token_count, 3);
         assert!(prepared.attn_meta.is_prefill[0]);
-        batch.reclaim_buffers(prepared);
         batch.commit_step(rid("r1"), &[99], 3, false);
 
-        let prepared = batch.prepare_inputs(&step(&[(rid("r1"), 3, 1)]));
+        let prepared = batch.prepare(&step(&[(rid("r1"), 3, 1)]));
         assert_eq!(prepared.flat_token_ids, &[99]);
         assert_eq!(prepared.req_inputs[0].token_count, 1);
         assert!(!prepared.attn_meta.is_prefill[0]);
@@ -1522,13 +1491,12 @@ mod tests {
     fn an_in_flight_token_is_a_pending_input_until_it_resolves() {
         let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20], vec![0], 0);
-        let p = batch.prepare_inputs(&step(&[(rid("r1"), 0, 2)]));
+        let p = batch.prepare(&step(&[(rid("r1"), 0, 2)]));
         assert!(p.pending.is_empty() && p.req_inputs[0].emits_token);
-        batch.reclaim_buffers(p);
         batch.commit_in_flight(rid("r1"), 2);
 
         // Position 2 is the prefill's token, still on the device.
-        let p = batch.prepare_inputs(&step(&[(rid("r1"), 2, 1)]));
+        let p = batch.prepare(&step(&[(rid("r1"), 2, 1)]));
         let at_2 = PendingInput {
             flat_index: 0,
             req_id: rid("r1"),
@@ -1540,16 +1508,14 @@ mod tests {
         );
         assert!(p.req_inputs[0].emits_token);
         assert_eq!(p.flat_positions, vec![2]);
-        batch.reclaim_buffers(p);
         batch.commit_in_flight(rid("r1"), 1);
 
         // Two in flight; the next step reads only the newer one, at position 3.
-        let p = batch.prepare_inputs(&step(&[(rid("r1"), 3, 1)]));
+        let p = batch.prepare(&step(&[(rid("r1"), 3, 1)]));
         assert_eq!(
             p.pending.iter().map(|x| x.position).collect::<Vec<_>>(),
             vec![3]
         );
-        batch.reclaim_buffers(p);
         // An unseeded sampler seeds from this count: in flight or resolved, the same.
         assert_eq!(batch.num_generated(rid("r1")), 2);
         batch.resolve(rid("r1"), 30);
@@ -1562,7 +1528,7 @@ mod tests {
         assert_eq!(batch.tokens_in_pool_for(rid("r1")), 3);
 
         // Resolved, the same step reads its token from the history.
-        let p = batch.prepare_inputs(&step(&[(rid("r1"), 3, 1)]));
+        let p = batch.prepare(&step(&[(rid("r1"), 3, 1)]));
         assert_eq!((p.flat_token_ids.clone(), p.pending.len()), (vec![40], 0));
     }
 
@@ -1573,7 +1539,7 @@ mod tests {
         let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20], vec![0], 0);
         batch.commit_in_flight(rid("r1"), 2);
-        let _ = batch.prepare_inputs(&step(&[(rid("r1"), 3, 1)]));
+        let _ = batch.prepare(&step(&[(rid("r1"), 3, 1)]));
     }
 
     /// The pipelined engine queues a request's decode behind its last prefill chunk, on the
@@ -1590,8 +1556,7 @@ mod tests {
         // First chunk: opens, runs, commits.
         let first = step(&[(rid("r1"), 0, 2)]);
         assert_eq!(batch.open_step(&first), Ok(()));
-        let p = batch.prepare_inputs(&first);
-        batch.reclaim_buffers(p);
+        let _ = batch.prepare(&first);
         batch.commit_step(rid("r1"), &[], 2, false);
 
         // Last chunk: opens, then fails before it prepares or commits.
@@ -1612,8 +1577,7 @@ mod tests {
         // The other request, alone, still runs — once, before its abort arrives.
         let other = step(&[(rid("r2"), 0, 1)]);
         assert_eq!(batch.open_step(&other), Ok(()));
-        let p = batch.prepare_inputs(&other);
-        batch.reclaim_buffers(p);
+        let _ = batch.prepare(&other);
         batch.commit_in_flight(rid("r2"), 1);
         assert!(!batch.refused(rid("r2")), "a step that ran clears it");
         assert_eq!(batch.open_step(&step(&[(rid("r2"), 1, 1)])), Ok(()));
@@ -1650,7 +1614,7 @@ mod tests {
             3,
         );
         batch.update(&s);
-        let prepared = batch.prepare_inputs(&s);
+        let prepared = batch.prepare(&s);
         assert_eq!(prepared.attn_meta.num_reqs, 2);
         assert_eq!(prepared.attn_meta.total_tokens, 4);
 
@@ -1669,19 +1633,18 @@ mod tests {
         let prompt: Vec<u32> = (0..10).collect();
         batch.add_request(rid("r1"), &prompt, vec![0, 1, 2], 0);
 
-        let p1 = batch.prepare_inputs(&step(&[(rid("r1"), 0, 5)]));
+        let p1 = batch.prepare(&step(&[(rid("r1"), 0, 5)]));
         assert_eq!(p1.flat_token_ids, &[0, 1, 2, 3, 4]);
         assert!(p1.attn_meta.is_prefill[0]);
         assert!(
             !p1.req_inputs[0].emits_token,
             "a mid-prompt chunk samples nothing"
         );
-        batch.reclaim_buffers(p1);
         batch.commit_step(rid("r1"), &[], 5, false);
         assert_eq!(batch.tokens_in_pool_for(rid("r1")), 5);
         assert_eq!(batch.token_count(rid("r1")), 10, "nothing was appended");
 
-        let p2 = batch.prepare_inputs(&step(&[(rid("r1"), 5, 5)]));
+        let p2 = batch.prepare(&step(&[(rid("r1"), 5, 5)]));
         assert_eq!(p2.flat_token_ids, &[5, 6, 7, 8, 9]);
         assert_eq!(p2.flat_positions, &[5, 6, 7, 8, 9]);
         assert!(p2.attn_meta.is_prefill[0]);
@@ -1690,10 +1653,9 @@ mod tests {
             "the final chunk samples the first token"
         );
         assert_eq!(p2.attn_meta.seq_lens[0], 10);
-        batch.reclaim_buffers(p2);
         batch.commit_step(rid("r1"), &[90], 5, false);
 
-        let pd = batch.prepare_inputs(&step(&[(rid("r1"), 10, 1)]));
+        let pd = batch.prepare(&step(&[(rid("r1"), 10, 1)]));
         assert!(!pd.attn_meta.is_prefill[0]);
         assert_eq!(pd.flat_token_ids, &[90]);
         assert_eq!(pd.attn_meta.q_lens[0], 1);
@@ -1724,7 +1686,7 @@ mod tests {
         let mut s = step(&[(rid("r1"), 4, 4)]);
         s.scheduled_cached_reqs.new_block_ids[0] = Some(vec![vec![0, 1]]);
         batch.update(&s);
-        let p2 = batch.prepare_inputs(&s);
+        let p2 = batch.prepare(&s);
         assert_eq!(p2.attn_meta.seq_lens[0], 8);
         assert!(
             p2.attn_meta.seq_lens[0] <= p2.attn_meta.block_ids[0].len() * block_size,
@@ -1736,12 +1698,11 @@ mod tests {
     fn test_seq_lens_formula_for_prefill() {
         let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[1, 2, 3, 4, 5], vec![0, 1], 0);
-        let p = batch.prepare_inputs(&step(&[(rid("r1"), 0, 5)]));
+        let p = batch.prepare(&step(&[(rid("r1"), 0, 5)]));
         assert_eq!(p.attn_meta.seq_lens[0], 5, "seq_lens = 0 + 5 = 5");
-        batch.reclaim_buffers(p);
 
         batch.add_request(rid("r2"), &[7, 8, 10, 20, 30], vec![2, 3], 2);
-        let p2 = batch.prepare_inputs(&step(&[(rid("r2"), 2, 3)]));
+        let p2 = batch.prepare(&step(&[(rid("r2"), 2, 3)]));
         assert_eq!(
             p2.attn_meta.seq_lens[row(&p2, rid("r2"))],
             5,
@@ -1755,7 +1716,7 @@ mod tests {
         batch.add_request(rid("r1"), &[10, 20], vec![0], 0);
         batch.add_request(rid("r2"), &[30, 40, 50], vec![1], 0);
 
-        let prepared = batch.prepare_inputs(&step(&[(rid("r1"), 0, 2), (rid("r2"), 0, 3)]));
+        let prepared = batch.prepare(&step(&[(rid("r1"), 0, 2), (rid("r2"), 0, 3)]));
         let meta = &prepared.attn_meta;
 
         assert_eq!(meta.query_start_loc.len(), meta.num_reqs + 1);
@@ -1777,7 +1738,7 @@ mod tests {
         batch.add_request(rid("r2"), &[10, 20, 30], vec![1, 2], 0);
         batch.add_request(rid("r3"), &[1, 2, 3, 4, 40, 50], vec![3, 4], 4);
 
-        let prepared = batch.prepare_inputs(&step(&[
+        let prepared = batch.prepare(&step(&[
             (rid("r1"), 2, 1),
             (rid("r2"), 0, 3),
             (rid("r3"), 4, 2),
@@ -1813,7 +1774,7 @@ mod tests {
         batch.add_request(rid("r1"), &prompt, vec![0, 1, 2], 0);
         run(&mut batch, &step(&[(rid("r1"), 0, 4)]), |_| vec![]);
         // Tokens 4..8 are credited (reused KV); the scheduler resumes the prefill at 8.
-        let p = batch.prepare_inputs(&step(&[(rid("r1"), 8, 4)]));
+        let p = batch.prepare(&step(&[(rid("r1"), 8, 4)]));
         assert_eq!(p.flat_token_ids, &[8, 9, 10, 11]);
         assert_eq!(p.attn_meta.tokens_before[0], 8);
         assert_eq!(batch.tokens_in_pool_for(rid("r1")), 8);
@@ -1826,9 +1787,38 @@ mod tests {
         batch.add_request_hybrid(rid("a"), &[1], vec![0], vec![vec![100]], 0);
         batch.add_request_hybrid(rid("b"), &[2], vec![1], vec![vec![200]], 0);
 
-        let prepared = batch.prepare_inputs(&step(&[(rid("b"), 0, 1)]));
+        let prepared = batch.prepare(&step(&[(rid("b"), 0, 1)]));
         assert_eq!(prepared.attn_meta.req_ids, vec![rid("b")]);
-        assert_eq!(prepared.attn_meta.sliding_groups, vec![vec![vec![200]]]);
+        let sliding: Vec<Vec<Vec<usize>>> = (prepared.attn_meta.sliding_groups.iter())
+            .map(|g| g.iter().map(<[usize]>::to_vec).collect())
+            .collect();
+        assert_eq!(sliding, vec![vec![vec![200]]]);
+    }
+
+    /// A step's inputs are refilled in their home: the next step prepared into it reuses the same
+    /// buffers. (A second step's cannot be prepared into a home the last step's still reads:
+    /// [`PreparedInputs`]' `compile_fail` example.)
+    #[test]
+    fn a_step_s_inputs_are_refilled_in_their_home() {
+        let mut batch = InputBatch::hybrid(blocks_of_four(), [blocks_of_four()]);
+        batch.add_request_hybrid(rid("a"), &[1, 2, 3], vec![0], vec![vec![100]], 0);
+        let mut home = StepInputs::default();
+        let first = batch.prepare_inputs(&step(&[(rid("a"), 0, 3)]), &mut home);
+        let (ids, blocks) = (
+            first.flat_token_ids.as_ptr(),
+            first.attn_meta.q_lens.as_ptr(),
+        );
+        let again = batch.prepare_inputs(&step(&[(rid("a"), 0, 2)]), &mut home);
+        assert_eq!(again.flat_token_ids, &[1, 2]);
+        assert_eq!(again.attn_meta.q_lens, [2]);
+        assert_eq!(
+            (
+                again.flat_token_ids.as_ptr(),
+                again.attn_meta.q_lens.as_ptr()
+            ),
+            (ids, blocks),
+            "the first step's buffers, refilled"
+        );
     }
 
     /// A hybrid row's groups keep their KV in blocks of their own sizes (gemma4: the full group's
@@ -1892,11 +1882,10 @@ mod tests {
         batch.add_request(rid("r1"), &[10], vec![0], 0);
         run(&mut batch, &step(&[(rid("r1"), 0, 1)]), |_| vec![20]);
 
-        let prepared =
-            batch.prepare_inputs(&drafted(step(&[(rid("r1"), 1, 3)]), rid("r1"), &[30, 40]));
+        let prepared = batch.prepare(&drafted(step(&[(rid("r1"), 1, 3)]), rid("r1"), &[30, 40]));
         // [last_token=20, draft_30, draft_40].
         assert_eq!(prepared.req_inputs[0].token_count, 3);
-        assert_eq!(prepared.req_inputs[0].spec_token_ids, vec![30, 40]);
+        assert_eq!(prepared.drafts(&prepared.req_inputs[0]), [30, 40]);
         assert_eq!(prepared.flat_token_ids, &[20, 30, 40]);
         assert_eq!(prepared.flat_positions, &[1, 2, 3]);
         assert!(prepared.req_inputs[0].emits_token);
@@ -2199,7 +2188,7 @@ mod tests {
         assert!(batch.contains(rid("r1")));
         assert_eq!(batch.history(rid("r1")).1, &[100, 101]);
 
-        let p = batch.prepare_inputs(&step(&[(rid("r2"), 0, 2)]));
+        let p = batch.prepare(&step(&[(rid("r2"), 0, 2)]));
         assert_eq!(p.attn_meta.req_ids, vec![rid("r2")]);
         assert_eq!(p.attn_meta.total_tokens, 2);
     }
@@ -2214,7 +2203,7 @@ mod tests {
         let s = resumed(step(&[(rid("r1"), 0, 5)]), rid("r1"), vec![5, 6]);
         batch.update(&s);
         assert_eq!(batch.block_table(rid("r1")), Some(&[5, 6][..]));
-        let p = batch.prepare_inputs(&s);
+        let p = batch.prepare(&s);
         assert_eq!(p.flat_token_ids, &[10, 20, 30, 100, 101]);
         assert_eq!(p.flat_positions, &[0, 1, 2, 3, 4]);
         assert!(p.attn_meta.is_prefill[0]);
@@ -2234,13 +2223,12 @@ mod tests {
 
         let s = resumed(step(&[(rid("r1"), 0, 3)]), rid("r1"), vec![0, 1]);
         batch.update(&s);
-        let p = batch.prepare_inputs(&s);
+        let _ = batch.prepare(&s);
         assert_eq!(
             batch.tokens_in_pool_for(rid("r1")),
             0,
             "resumed-from-scratch must have tokens_in_pool=0"
         );
-        batch.reclaim_buffers(p);
         batch.commit_step(rid("r1"), &[], 3, false);
         assert_eq!(batch.tokens_in_pool_for(rid("r1")), 3, "0 + 3, not 7 + 3");
     }
@@ -2253,7 +2241,7 @@ mod tests {
 
         let s = resumed(step(&[(rid("r1"), 2, 4)]), rid("r1"), vec![0, 1]);
         batch.update(&s);
-        let p = batch.prepare_inputs(&s);
+        let p = batch.prepare(&s);
         assert_eq!(p.flat_token_ids, &[30, 40, 100, 101]);
         assert_eq!(p.flat_positions, &[2, 3, 4, 5]);
         assert_eq!(p.attn_meta.tokens_before[0], 2);
@@ -2272,7 +2260,7 @@ mod tests {
         }
         let s = resumed(step(&[(rid("r1"), 0, 16)]), rid("r1"), vec![0]);
         batch.update(&s);
-        let p = batch.prepare_inputs(&s);
+        let p = batch.prepare(&s);
 
         assert_eq!(p.req_inputs[0].token_count, 16);
         assert_eq!(p.flat_token_ids, (0..16).collect::<Vec<u32>>());
@@ -2308,7 +2296,7 @@ mod tests {
         let mut s2 = step(&[(rid("r1"), 16, 24)]);
         s2.scheduled_cached_reqs.new_block_ids[0] = Some(vec![vec![0, 1, 2]]);
         batch.update(&s2);
-        let p2 = batch.prepare_inputs(&s2);
+        let p2 = batch.prepare(&s2);
         assert_eq!(p2.flat_token_ids, (16..40).collect::<Vec<u32>>());
         assert_eq!(p2.attn_meta.seq_lens[0], 16 + 24);
         assert!(blocks_cover(40, &p2.attn_meta.block_ids[0], block_size));
@@ -2323,7 +2311,7 @@ mod tests {
         batch.add_request(rid("r1"), &(0..1024).collect::<Vec<u32>>(), vec![0], 0);
         let s = resumed(step(&[(rid("r1"), 0, 128)]), rid("r1"), (0..8).collect());
         batch.update(&s);
-        let p = batch.prepare_inputs(&s);
+        let p = batch.prepare(&s);
         assert_eq!(p.flat_token_ids.len(), 128);
         assert_eq!(p.attn_meta.block_ids[0].len() * block_size, 128);
         assert!(blocks_cover(
@@ -2347,7 +2335,7 @@ mod tests {
             &[rid("r1")],
         );
         batch.update(&s);
-        let p = batch.prepare_inputs(&s);
+        let p = batch.prepare(&s);
         assert_eq!(p.flat_token_ids, &[10, 20]);
         assert!(p.attn_meta.is_prefill[0]);
         assert_eq!(batch.tokens_in_pool_for(rid("r1")), 0);
@@ -2376,7 +2364,7 @@ mod tests {
         // Second resumption: partial prefix cache, num_computed=6, one token left.
         let s = resumed(step(&[(rid("r1"), 6, 1)]), rid("r1"), vec![4, 5]);
         batch.update(&s);
-        let p = batch.prepare_inputs(&s);
+        let p = batch.prepare(&s);
         assert_eq!(p.flat_token_ids, &[12]);
         assert_eq!(p.flat_positions, &[6]);
         assert_eq!(p.attn_meta.seq_lens[0], 7);
@@ -2441,7 +2429,7 @@ mod tests {
         );
         batch.update(&s);
         assert_eq!(batch.num_active(), 3);
-        let prepared = batch.prepare_inputs(&s);
+        let prepared = batch.prepare(&s);
         assert_eq!(prepared.attn_meta.num_reqs, 3);
 
         let (r1, r2, r3) = (
@@ -2469,11 +2457,10 @@ mod tests {
     fn test_resumed_prefill_positions() {
         let mut batch = InputBatch::new(blocks_of_four());
         batch.add_request(rid("r1"), &[10, 20, 30, 40, 50, 60, 70], vec![0, 1], 0);
-        let p = batch.prepare_inputs(&resumed(step(&[(rid("r1"), 0, 3)]), rid("r1"), vec![0, 1]));
+        let p = batch.prepare(&resumed(step(&[(rid("r1"), 0, 3)]), rid("r1"), vec![0, 1]));
         assert_eq!(p.flat_positions, &[0, 1, 2]);
-        batch.reclaim_buffers(p);
 
-        let p2 = batch.prepare_inputs(&resumed(step(&[(rid("r1"), 4, 3)]), rid("r1"), vec![0, 1]));
+        let p2 = batch.prepare(&resumed(step(&[(rid("r1"), 4, 3)]), rid("r1"), vec![0, 1]));
         assert_eq!(
             p2.flat_positions,
             &[4, 5, 6],
@@ -2490,7 +2477,7 @@ mod tests {
         run(&mut batch, &step(&[(rid("r1"), 0, 2)]), |_| vec![99]);
         batch.add_request(rid("r2"), &[10, 20, 30, 40, 50], vec![1, 2, 3], 0);
 
-        let prepared = batch.prepare_inputs(&resumed(
+        let prepared = batch.prepare(&resumed(
             step(&[(rid("r1"), 2, 1), (rid("r2"), 0, 5)]),
             rid("r2"),
             vec![1, 2, 3],
@@ -2521,10 +2508,9 @@ mod tests {
         let s = preempting(step(&[]), &ids);
         batch.update(&s);
         assert_eq!(batch.num_active(), 6);
-        let p = batch.prepare_inputs(&s);
+        let p = batch.prepare(&s);
         assert_eq!(p.attn_meta.num_reqs, 0);
         assert_eq!(p.attn_meta.total_tokens, 0);
-        batch.reclaim_buffers(p);
 
         let resume: Vec<(RequestId, u32, usize)> = ids.iter().map(|&id| (id, 0, 3)).collect();
         let mut s = step(&resume);
@@ -2532,7 +2518,7 @@ mod tests {
             s = resumed(s, id, vec![10 + i, 20 + i]);
         }
         batch.update(&s);
-        let prepared = batch.prepare_inputs(&s);
+        let prepared = batch.prepare(&s);
         assert!(prepared.attn_meta.is_prefill.iter().all(|&p| p));
         assert!(prepared.req_inputs.iter().all(|r| r.emits_token));
         assert_eq!(prepared.attn_meta.total_tokens, 18);
@@ -2553,12 +2539,11 @@ mod tests {
             let s = resumed(step(&[(rid("r1"), 0, history)]), rid("r1"), blocks.clone());
             batch.update(&s);
             assert_eq!(batch.block_table(rid("r1")).unwrap(), blocks.as_slice());
-            let p = batch.prepare_inputs(&s);
+            let p = batch.prepare(&s);
             assert_eq!(batch.tokens_in_pool_for(rid("r1")), 0, "cycle {cycle}");
             assert_eq!(p.flat_token_ids.len(), history, "cycle {cycle}");
             assert_eq!(p.flat_token_ids[..8], prompt[..], "cycle {cycle}");
             assert!(p.req_inputs[0].emits_token);
-            batch.reclaim_buffers(p);
             batch.commit_step(rid("r1"), &[200 + cycle], history, false);
             assert_eq!(batch.tokens_in_pool_for(rid("r1")), history);
         }
@@ -2581,7 +2566,7 @@ mod tests {
             rid("r2"),
             vec![2, 3, 4],
         );
-        let prepared = batch.prepare_inputs(&s);
+        let prepared = batch.prepare(&s);
         assert_eq!(
             prepared.attn_meta.tokens_before[row(&prepared, rid("r1"))],
             0
@@ -2614,7 +2599,7 @@ mod tests {
 
         batch.update(&preempting(step(&[]), &[rid("r1")]));
         assert_eq!(batch.tokens_in_pool_for(rid("r2")), 3);
-        let prepared = batch.prepare_inputs(&step(&[(rid("r2"), 3, 1)]));
+        let prepared = batch.prepare(&step(&[(rid("r2"), 3, 1)]));
         assert_eq!(prepared.attn_meta.req_ids, vec![rid("r2")]);
         assert_eq!(prepared.flat_token_ids, &[21]);
         assert!(!prepared.attn_meta.is_prefill[0]);
@@ -2627,7 +2612,7 @@ mod tests {
         ran_then_preempted(&mut batch, rid("r1"), &[1, 2, 3, 4, 5], 100);
         assert_eq!(batch.tokens_in_pool_for(rid("r1")), 105);
 
-        let p = batch.prepare_inputs(&resumed(step(&[(rid("r1"), 0, 1)]), rid("r1"), vec![0]));
+        let p = batch.prepare(&resumed(step(&[(rid("r1"), 0, 1)]), rid("r1"), vec![0]));
         assert_eq!(p.attn_meta.seq_lens[0], 1);
         assert_eq!(p.flat_token_ids, &[1]);
         assert!(p.attn_meta.is_prefill[0]);
@@ -2728,7 +2713,7 @@ mod tests {
         b.add_request(rid("r"), &[10, 11, 12], vec![0], 0);
         b.push_generated(rid("r"), 90);
         b.push_generated(rid("r"), 91);
-        let p = b.prepare_inputs(&step(&[(rid("r"), 1, 3)]));
+        let p = b.prepare(&step(&[(rid("r"), 1, 3)]));
         assert_eq!(p.flat_token_ids, &[11, 12, 90]);
         assert!(
             !p.req_inputs[0].emits_token,

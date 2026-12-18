@@ -201,7 +201,8 @@ impl TargetEmitter for Metal {
         }
     }
 
-    /// What a shim shares with its canonical: its forward entry points and its baked tables —
+    /// What a shim shares with its canonical: its entry points (its role's, `forwards`) and its
+    /// baked tables —
     /// variant-specific differences (quant format, fingerprint) are load-time only, and the
     /// static bucket plans are byte-identical.
     fn shim_items(&self, canonical: &syn::Ident) -> TokenStream {
@@ -212,9 +213,8 @@ impl TargetEmitter for Metal {
 
             #[cfg(scratchy_target = "metal")]
             pub use super::#canonical::{
-                forward, forward_chain_with_encoder, forward_onto, forward_with_metal_followup,
-                metal_rope_rows,
-                METAL_BUCKETS, METAL_OFF_TAPE, METAL_RUNGS,
+                forwards, metal_input_tables, metal_rope_recipe,
+                METAL_BUCKETS, METAL_INPUT_SET, METAL_OFF_TAPE, METAL_RUNGS,
             };
         }
     }

@@ -6,6 +6,7 @@ members = [
     "crates/core/tp-world",
     "crates/testing/golden-hash",
     "crates/testing/purity",
+    "crates/testing/alloc-count",
     "crates/serving/scheduler",
     "crates/serving/engine",
     "crates/serving/api",
@@ -223,6 +224,7 @@ scratchy-core-config = { version = "0.1.0", path = "crates/core/config" }
 scratchy-serving-scheduler = { version = "0.1.0", path = "crates/serving/scheduler" }
 scratchy-serving-engine = { version = "0.1.0", path = "crates/serving/engine" }
 scratchy-serving-api = { version = "0.1.0", path = "crates/serving/api" }
+scratchy-alloc-count = { version = "0.1.0", path = "crates/testing/alloc-count" }
 scratchy-serving-worker = { version = "0.1.0", path = "crates/serving/worker" }
 scratchy-core-model = { version = "0.1.0", path = "crates/core/model" }
 scratchy-core-hub = { version = "0.1.0", path = "crates/core/hub" }

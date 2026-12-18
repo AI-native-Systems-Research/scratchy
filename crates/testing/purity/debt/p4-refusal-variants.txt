@@ -1,6 +1,6 @@
 2	backends/metal/crates/compiler/src/canonical.rs	CanonicalRefusal
 3	backends/metal/crates/metal/src/allocator.rs	AllocatorError
-11	backends/metal/crates/metal/src/interpreter/metal/forward.rs	ForwardError
+8	backends/metal/crates/metal/src/interpreter/metal/forward.rs	ForwardError
 1	backends/metal/crates/metal/src/interpreter/metal/pipelines.rs	PipelineLookupError
 7	backends/metal/crates/metal/src/interpreter/metal/pool.rs	PoolBuildError
 9	backends/metal/crates/metal/src/interpreter/metal/worker.rs	WorkerError

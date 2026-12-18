@@ -376,6 +376,52 @@ pub fn qmv_kernel_static_name(
     leaked
 }
 
+/// A qmv kernel as what picks it: `kernel` reading `dtype` activations and MLX-affine weights of
+/// `bits`-bit codes, a `scale`-typed scale and bias a `group` columns — its symbol
+/// [`qmv_kernel_static_name`]. Every value names one of the matvecs a vocabulary suffix holds
+/// (`kernel_bindings::SuffixQmv`), whose symbols it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QmvSymbol {
+    pub kernel: QmvKernel,
+    pub dtype: DequantDtype,
+    pub scale: ScaleDtype,
+    pub bits: PackedBits,
+    pub group: PackedGroupSize,
+}
+
+impl crate::off_tape::Symbol for QmvSymbol {
+    fn name(self) -> &'static str {
+        qmv_kernel_static_name(self.kernel, self.dtype, self.scale, self.bits, self.group)
+    }
+
+    fn path(self) -> String {
+        let q = "::scratchy_target_metal::tape::quantized";
+        let kernel = match self.kernel {
+            QmvKernel::Quad { d } => format!("Quad {{ d: {d} }}"),
+            QmvKernel::Fast => "Fast".to_owned(),
+            QmvKernel::FastFold => "FastFold".to_owned(),
+            QmvKernel::Generic => "Generic".to_owned(),
+            QmvKernel::Tiny => "Tiny".to_owned(),
+            QmvKernel::Wide { nv } => format!("Wide {{ nv: {nv} }}"),
+        };
+        let dtype = match self.dtype {
+            DequantDtype::F16 => "F16",
+            DequantDtype::Bf16 => "Bf16",
+        };
+        let scale = match self.scale {
+            ScaleDtype::F16 => "F16",
+            ScaleDtype::Bf16 => "Bf16",
+        };
+        let (bits, group) = (self.bits.get(), self.group.get());
+        format!(
+            "{q}::QmvSymbol {{ kernel: {q}::QmvKernel::{kernel}, dtype: {q}::DequantDtype::{dtype}, \
+             scale: {q}::ScaleDtype::{scale}, \
+             bits: ::scratchy_target_metal::tape::ids::PackedBits::of({bits}), \
+             group: ::scratchy_target_metal::tape::ids::PackedGroupSize::of({group}) }}"
+        )
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────
 // `get_qmv_batch_limit` — port of `quantized.cpp:84`. Decides where
 // the matvec / matmul boundary sits per arch generation. Used by

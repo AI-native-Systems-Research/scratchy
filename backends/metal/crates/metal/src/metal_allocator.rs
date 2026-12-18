@@ -400,8 +400,8 @@ impl Clone for MetalAllocator {
 /// mmap-backed, so pinning multi-GB of them for the whole process lifetime
 /// (`requestResidency`) is what drives Apple-Silicon wired-memory pressure
 /// and the OOM / beachball on large models. Un-wired weights are still
-/// declared to every command buffer via `useResidencySet:` — resident while
-/// a forward executes, pageable between forwards — which satisfies MTL4's
+/// held by every pool's MTL4 queue (`ResidentQueue`) — resident while
+/// its command buffers execute, pageable between them — which satisfies MTL4's
 /// explicit-residency requirement without pinning them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WeightResidency {
@@ -476,8 +476,8 @@ impl MetalAllocator {
 
     /// The residency set covering weight buffers. A distinct un-wired set
     /// by default ([`WeightResidency::Unwired`]); equal to [`Self::residency`]
-    /// under [`WeightResidency::Wired`]. Command buffers must declare this
-    /// set (via `useResidencySet:`) in addition to [`Self::residency`] so
+    /// under [`WeightResidency::Wired`]. A queue that runs forwards holds this
+    /// set ([`crate::residency::ResidentQueue`]) in addition to [`Self::residency`] so
     /// weights are resident while a forward executes.
     pub fn weights_residency(&self) -> &crate::residency::MetalResidencySet {
         &self.weights_residency

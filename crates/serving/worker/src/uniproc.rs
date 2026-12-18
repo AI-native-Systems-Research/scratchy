@@ -10,7 +10,7 @@
 //! Port of: `vllm/v1/executor/uniproc_executor.py::UniProcExecutor`
 
 use scratchy_serving_engine::error::EngineResult;
-use scratchy_serving_engine::executor::{Executor, ModelRunnerOutput};
+use scratchy_serving_engine::executor::{Executor, StepOutput};
 use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 use tracing::info;
 
@@ -99,17 +99,14 @@ impl Executor for UniProcExecutor {
     fn execute_model(
         &mut self,
         scheduler_output: &SchedulerOutput,
-    ) -> EngineResult<ModelRunnerOutput> {
-        let mut output = (self.worker)
-            .execute_model(scheduler_output)
+        out: &mut StepOutput,
+    ) -> EngineResult<()> {
+        (self.worker)
+            .execute_model(scheduler_output, out)
             .map_err(|e| scratchy_serving_engine::error::EngineError::Executor(e.to_string()))?;
         // The step has mapped what it names before returning, so what is backed now covers it.
-        output.kv_backed = self.worker.kv_backed();
-        Ok(output)
-    }
-
-    fn recycle_output(&mut self, spent: ModelRunnerOutput) {
-        self.worker.recycle_output(spent);
+        out.kv_backed = self.worker.kv_backed();
+        Ok(())
     }
 
     fn spec_decode_backend(
@@ -258,6 +255,7 @@ mod tests {
     use super::*;
     use crate::worker::NoopWorker;
     use scratchy_core_common::RequestId;
+    use scratchy_serving_engine::executor::{OutputBound, StepCarrier};
     use std::collections::HashMap;
 
     fn make_test_executor() -> UniProcExecutor {
@@ -307,7 +305,13 @@ mod tests {
             ..SchedulerOutput::make_empty()
         };
 
-        let output = exec.execute_model(&sched_output).unwrap();
+        let mut carrier = StepCarrier::new(OutputBound::new(
+            scratchy_core_common::Bound::new(4),
+            scratchy_core_common::Bound::new(0),
+        ));
+        exec.execute_model(&sched_output, carrier.output_mut())
+            .unwrap();
+        let output = carrier.output_mut();
         assert_eq!(output.num_requests(), 2);
         assert!(output.get_tokens(RequestId::named("req-1")).is_some());
         assert!(output.get_tokens(RequestId::named("req-2")).is_some());
@@ -389,11 +393,22 @@ mod tests {
             ..SchedulerOutput::make_empty()
         };
 
-        let out1 = exec.execute_model(&sched_output).unwrap();
-        let out2 = exec.execute_model(&sched_output).unwrap();
-
-        let t1 = out1.get_tokens(RequestId::named("req-1")).unwrap()[0];
-        let t2 = out2.get_tokens(RequestId::named("req-1")).unwrap()[0];
+        let mut carrier = StepCarrier::new(OutputBound::new(
+            scratchy_core_common::Bound::new(4),
+            scratchy_core_common::Bound::new(0),
+        ));
+        exec.execute_model(&sched_output, carrier.output_mut())
+            .unwrap();
+        let t1 = carrier
+            .output_mut()
+            .get_tokens(RequestId::named("req-1"))
+            .unwrap()[0];
+        exec.execute_model(&sched_output, carrier.output_mut())
+            .unwrap();
+        let t2 = carrier
+            .output_mut()
+            .get_tokens(RequestId::named("req-1"))
+            .unwrap()[0];
         assert_ne!(t1, t2);
         assert_eq!(t2, t1 + 1);
     }

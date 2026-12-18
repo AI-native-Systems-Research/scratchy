@@ -5,9 +5,11 @@
 //!
 //! Direct port of Python's FastIncrementalDetokenizer from vllm/v1/engine/detokenizer.py
 
+use std::ops::Range;
 use std::sync::Arc;
 
-use scratchy_core_common::{Bound, Bounded, SamplingParams};
+use scratchy_core_common::{Bound, SamplingParams};
+use scratchy_core_model::baked_tokenizer::pieces::{Joined, Next, Past, Specials};
 
 use crate::text_lender::{DeltaText, TextLender};
 use crate::tokenizer::Tokenizer;
@@ -24,17 +26,15 @@ pub struct IncrementalDetokenizer {
     /// Skip special tokens flag
     skip_special_tokens: bool,
 
-    /// All token IDs (prompt + generated), with room for the prompt and its completion.
-    token_ids: Bounded<u32>,
-
     /// Number of prompt tokens
     num_prompt_tokens: usize,
 
-    /// Accumulated output text, in a buffer the engine lends.
-    output_text: DeltaText,
+    /// Number of output tokens decoded so far.
+    num_output_tokens: usize,
 
-    /// Offset for delta mode
-    last_output_text_offset: usize,
+    /// Accumulated output text and the part of it emitted (delta mode), in a buffer the engine
+    /// lends.
+    text: StreamedText,
 
     // Stop string handling
     stop_strings: Vec<String>,
@@ -42,8 +42,13 @@ pub struct IncrementalDetokenizer {
     include_stop_str_in_output: bool,
     stop_buffer_length: usize,
 
+    /// How the stream decodes its next token ([`Decode`]).
+    decode: Decode,
+
     // DecodeStream state (from tokenizers library)
-    /// Buffer of token IDs for streaming decode
+    /// Buffer of token IDs for streaming decode: in [`Phase::Window`], the window; in
+    /// [`Phase::Past`], only the tokens since the last emission, which the window resumes from
+    /// when the stream goes back to it.
     stream_ids: Vec<u32>,
     /// Previously returned chunk that needs to be discarded
     stream_prefix: String,
@@ -58,6 +63,32 @@ pub struct IncrementalDetokenizer {
     render: String,
     /// [`Tokenizer::decode_into`]'s scratch.
     run: Vec<u8>,
+}
+
+/// ⭐ HOW A STREAM DECODES ITS NEXT TOKEN. Every stream starts in the window, `tokenizers`'
+/// `step_decode_stream`; on a piece table it leaves it at the first emission whose own render is
+/// a prefix that is not empty and does not end in U+FFFD, and from there copies each token's
+/// bytes once, into the text ([`Past`]), re-rendering no window. Only a piece table can be past
+/// the window, and one always holds the decode that is.
+enum Decode {
+    /// The tokenizer decodes through `tokenizers`: the window, always.
+    Window,
+    /// The tokenizer's piece table, with its decode past a whole-character prefix (whose room it
+    /// keeps across the stream's returns to the window), in `phase`.
+    Table {
+        joined: Joined<'static>,
+        past: Past,
+        phase: Phase,
+    },
+}
+
+/// Which of a piece table's two decodes the stream runs ([`Decode::Table`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// `step_decode_stream` over `stream_ids`: two renders of the window a token.
+    Window,
+    /// Past a whole-character prefix, on the piece table: no render.
+    Past,
 }
 
 /// The prompt's renders a stream's first delta starts past, when the prompt ends partway through
@@ -128,8 +159,6 @@ impl IncrementalDetokenizer {
             0
         };
 
-        let mut token_ids = Bounded::new(Bound::new(num_prompt_tokens + completion.get()));
-        token_ids.extend_from_slice(prompt_token_ids);
         // The stream's first renders are the prompt's, then each is its window's: every render
         // buffer takes the prompt's render and [`Self::WINDOW`] tokens' past it. A decode error
         // leaves them the room of what decoded, as `decode_next` ignores one.
@@ -137,7 +166,7 @@ impl IncrementalDetokenizer {
         stream_ids.extend_from_slice(prompt_token_ids);
         let (mut run, mut render) = (Vec::new(), String::new());
         let _ = tokenizer.decode_into(prompt_token_ids, skip_special_tokens, &mut run, &mut render);
-        let mut output_text = text.lend("");
+        let mut output_text = StreamedText::new(text.lend(""));
         // A tokenizer that decodes through `tokenizers` writes text that library made; only a piece
         // table's decode writes into these buffers. The output text holds the whole completion, each
         // token's text at most `longest` bytes, and once, in its first text, the prompt's tail a
@@ -147,6 +176,15 @@ impl IncrementalDetokenizer {
             render.reserve_exact(Self::WINDOW * longest);
             output_text.reserve(Bound::new((completion.get() + Self::WINDOW) * longest));
         }
+        // Past the window, a character not yet whole is at most a window's bytes.
+        let decode = (tokenizer.joined()).map_or(Decode::Window, |joined| {
+            let room = Self::WINDOW * tokenizer.longest_render().unwrap_or_default();
+            Decode::Table {
+                joined,
+                past: joined.past(Bound::new(room)),
+                phase: Phase::Window,
+            }
+        });
         let stream_prefix = String::with_capacity(render.capacity());
 
         // Python line 182-185: Initialize DecodeStream with prompt tokens
@@ -155,14 +193,14 @@ impl IncrementalDetokenizer {
         Self {
             tokenizer,
             skip_special_tokens,
-            token_ids,
             num_prompt_tokens,
-            output_text,
-            last_output_text_offset: 0,
+            num_output_tokens: 0,
+            text: output_text,
             stop_strings,
             min_tokens: params.min_tokens,
             include_stop_str_in_output,
             stop_buffer_length,
+            decode,
             // Initialize DecodeStream state with prompt tokens
             stream_ids,
             stream_prefix,
@@ -182,32 +220,32 @@ impl IncrementalDetokenizer {
         }
 
         // Python line 118: stop_check_offset = len(self.output_text)
-        let stop_check_offset = self.output_text.len();
+        let stop_check_offset = self.text.text().len();
 
         // Python line 119-121: Process each token
         let last = new_token_ids.len() - 1;
         for (i, &new_token_id) in new_token_ids.iter().enumerate() {
             // Python line 121: self.output_text += self.decode_next(new_token_id)
-            let len_before = self.output_text.len();
+            let len_before = self.text.text().len();
             self.decode_next(new_token_id);
             // The token that terminated generation (EOS / a stop token, e.g.
             // gemma's <end_of_turn>) must not surface as visible text.
             if stop_terminated && i == last {
-                self.output_text.truncate(len_before);
+                self.text.truncate(len_before);
             }
         }
 
         // Python line 132-143: Check stop strings
         if !self.stop_strings.is_empty() && self.num_output_tokens() as u32 > self.min_tokens {
-            let new_char_count = self.output_text.len() - stop_check_offset;
+            let new_char_count = self.text.text().len() - stop_check_offset;
             if let Some((stop_str, truncate_to)) = check_stop_strings(
-                &self.output_text,
+                self.text.text(),
                 new_char_count,
                 &self.stop_strings,
                 self.include_stop_str_in_output,
             ) {
                 if truncate_to != -1 {
-                    self.output_text.truncate(truncate_to as usize);
+                    self.text.truncate(truncate_to as usize);
                 }
                 return Some(stop_str);
             }
@@ -226,8 +264,31 @@ impl IncrementalDetokenizer {
     /// stream keeps ([`Tokenizer::decode_into`]), made with room for the stream's window
     /// ([`Self::WINDOW`]), so a token allocates nothing.
     fn decode_next(&mut self, next_token_id: u32) {
-        self.token_ids.push(next_token_id);
+        self.num_output_tokens += 1;
         let skip = self.skip_special_tokens;
+        let specials = self.specials();
+        if let Decode::Table {
+            joined,
+            past,
+            phase: phase @ Phase::Past,
+        } = &mut self.decode
+        {
+            self.stream_ids.push(next_token_id);
+            let stream_ids = &self.stream_ids;
+            let next = (self.text).append(|out| joined.next(past, stream_ids, specials, out));
+            match next {
+                Next::Held => {}
+                Next::Emitted => self.stream_ids.clear(),
+                // The window, as it stands after this emission: the emission's tokens, whose
+                // render is an empty prefix.
+                Next::Window => {
+                    self.stream_prefix.clear();
+                    self.stream_prefix_index = self.stream_ids.len();
+                    *phase = Phase::Window;
+                }
+            }
+            return;
+        }
 
         // EXACT implementation of step_decode_stream from tokenizers library
         // Line 1100-1106: Initialize prefix if empty and ids not empty. A decode error leaves the
@@ -289,7 +350,7 @@ impl IncrementalDetokenizer {
         }
 
         // Line 1119, 1124: the new text
-        self.output_text.push_str(&string[floor..]);
+        (self.text).append(|out| out.push_str(&string[floor..]));
         self.prompt_floor = None;
 
         // Line 1120-1123: Update state. A decode error keeps the old prefix: ignored, as during
@@ -303,6 +364,28 @@ impl IncrementalDetokenizer {
             &mut self.stream_prefix,
         );
         self.stream_prefix_index = new_prefix_index;
+
+        // A prefix that is a whole character's end: past it, the piece table follows the stream.
+        if let Decode::Table {
+            joined,
+            past,
+            phase,
+        } = &mut self.decode
+            && !self.stream_prefix.is_empty()
+            && !self.stream_prefix.ends_with('�')
+        {
+            joined.resume(past, &self.stream_ids, specials);
+            self.stream_ids.clear();
+            *phase = Phase::Past;
+        }
+    }
+
+    /// Whether a piece-table decode keeps the special tokens, as `skip_special_tokens` says.
+    fn specials(&self) -> Specials {
+        match self.skip_special_tokens {
+            true => Specials::Skipped,
+            false => Specials::Kept,
+        }
     }
 
     /// The render of the prompt (`stream_ids`, before the first output token) cut back to its
@@ -337,36 +420,173 @@ impl IncrementalDetokenizer {
         let buffer_length = if finished { 0 } else { self.stop_buffer_length };
 
         // ⛔ The holdback counts bytes (the stop strings' lengths), where Python's counts characters:
-        // the cut is rounded down to a character boundary, holding back at least as much. A cut
-        // inside a multi-byte character panicked the request's task and took the engine with it
-        // (#576).
-        let cut = self.output_text.len().saturating_sub(buffer_length);
-        let cut = self.output_text.floor_char_boundary(cut);
+        // the cut is rounded down to a character boundary, holding back at least as much
+        // ([`StreamedText::held_back`]). A cut inside a multi-byte character panicked the
+        // request's task and took the engine with it (#576).
         if !delta {
             // Python line 157-159: Return full text (the holdback is 0 once finished)
-            return &self.output_text[..cut];
+            return self.text.held_back(buffer_length);
         }
 
         // Python line 161-166: Delta mode
-        let length = cut;
-        let last_offset = self.last_output_text_offset;
-        if last_offset < length {
-            self.last_output_text_offset = length;
-            return &self.output_text[last_offset..length];
-        }
-        ""
+        let range = self.text.emit(buffer_length);
+        &self.text.emitted()[range]
     }
 
     pub fn num_output_tokens(&self) -> usize {
-        self.token_ids.len() - self.num_prompt_tokens
-    }
-
-    pub fn output_token_ids(&self) -> &[u32] {
-        &self.token_ids[self.num_prompt_tokens..]
+        self.num_output_tokens
     }
 
     pub fn output_text(&self) -> &str {
-        &self.output_text
+        self.text.text()
+    }
+
+    /// The text returned so far ([`Self::next_output_text`] in delta mode): every delta, in order.
+    pub fn emitted_text(&self) -> &str {
+        self.text.emitted()
+    }
+
+    /// The next delta ([`Self::next_output_text`] in delta mode), in a buffer `lender` lends,
+    /// beside the bytes of [`Self::emitted_text`] it is: from the end of the deltas before it to
+    /// the end of the emitted text as this one leaves it.
+    pub fn next_delta(&mut self, stream: StreamState, lender: &Arc<TextLender>) -> Emitted {
+        let start = self.text.emitted().len();
+        let finished = stream == StreamState::Finished;
+        let text = lender.lend(self.next_output_text(finished, true));
+        Emitted {
+            text,
+            range: start..self.text.emitted().len(),
+        }
+    }
+}
+
+/// ⭐ A DETOKENIZER'S OUTPUT TEXT AND THE PART OF IT EMITTED (its deltas, in order), ONE BUFFER
+/// WHOSE MUTATORS ALONE MOVE EITHER. The emitted text only grows: what a stream sent stays sent, so
+/// every [`Emitted::range`] is a range of [`Self::emitted`] for the detokenizer's life. The output
+/// text is cut back (a stop string, a stop token) with no regard for it: a cut below the emitted
+/// text's end — a stop string `min_tokens` held off, found in text already emitted — leaves the
+/// emitted bytes in place past the output text, and ends the text: nothing follows a stop.
+///
+/// Both ends are character boundaries of `buf`, and `buf` is the longer text whole: the output
+/// text, the emitted text its prefix (`emitted <= len == buf.len()`), or, once cut below the
+/// emitted text, the emitted text, the output text its prefix (`len < emitted == buf.len()`).
+struct StreamedText {
+    buf: DeltaText,
+    /// The output text's length.
+    len: usize,
+    /// The emitted text's length.
+    emitted: usize,
+}
+
+impl StreamedText {
+    /// `buf`'s text, none of it emitted.
+    fn new(buf: DeltaText) -> Self {
+        Self {
+            len: buf.len(),
+            emitted: 0,
+            buf,
+        }
+    }
+
+    /// Takes room for `room` bytes in all ([`DeltaText::reserve`]).
+    fn reserve(&mut self, room: Bound) {
+        self.buf.reserve(room);
+    }
+
+    /// The output text.
+    fn text(&self) -> &str {
+        &self.buf[..self.len]
+    }
+
+    /// The emitted text: every range [`Self::emit`] returned, in order.
+    fn emitted(&self) -> &str {
+        &self.buf[..self.emitted]
+    }
+
+    /// Appends what `write` appends to the `String` it is lent — `write` only appends — to the
+    /// output text: nothing, once a cut below the emitted text ended it.
+    fn append<R>(&mut self, write: impl FnOnce(&mut String) -> R) -> R {
+        let string = self.buf.as_mut_string();
+        let written = write(string);
+        match self.len < self.emitted {
+            true => string.truncate(self.emitted),
+            false => self.len = string.len(),
+        }
+        written
+    }
+
+    /// Keeps the output text's first `len` bytes, rounded down to a character boundary; the
+    /// emitted text stays whole.
+    fn truncate(&mut self, len: usize) {
+        self.len = self.text().floor_char_boundary(len);
+        self.buf.truncate(self.len.max(self.emitted));
+    }
+
+    /// The output text but its last `holdback` bytes, rounded down to a character boundary: a
+    /// holdback that counts bytes holds back whole characters, never part of one (#576).
+    fn held_back(&self, holdback: usize) -> &str {
+        let text = self.text();
+        &text[..text.floor_char_boundary(text.len().saturating_sub(holdback))]
+    }
+
+    /// Emits [`Self::held_back`]'s text past the emitted text: the range of [`Self::emitted`] it
+    /// adds, empty when it adds none.
+    fn emit(&mut self, holdback: usize) -> Range<usize> {
+        let start = self.emitted;
+        self.emitted = start.max(self.held_back(holdback).len());
+        start..self.emitted
+    }
+}
+
+/// Whether a detokenizer's text may still grow: an open stream holds back what a stop string may
+/// yet take, a finished one nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamState {
+    /// More tokens may come.
+    Open,
+    /// The request is finished: no token comes after these.
+    Finished,
+}
+
+/// ⭐ TEXT A DETOKENIZER EMITTED, AND WHERE IT LIES IN THAT DETOKENIZER'S
+/// [`IncrementalDetokenizer::emitted_text`]: a range minted with the text by
+/// [`IncrementalDetokenizer::next_delta`] and narrowed with it by [`Emitted::suffix`], so a holder
+/// reads the text's place off the range it carries, never off lengths. The emitted text only grows
+/// ([`StreamedText`]), even when a stop string cuts the output text below it: the range holds for
+/// the detokenizer's life.
+#[derive(Debug)]
+pub struct Emitted {
+    text: DeltaText,
+    range: Range<usize>,
+}
+
+impl Emitted {
+    /// The text.
+    pub fn text(&self) -> &DeltaText {
+        &self.text
+    }
+
+    /// The text, no longer known to be emitted.
+    pub fn into_text(self) -> DeltaText {
+        self.text
+    }
+
+    /// The bytes of its detokenizer's emitted text it is.
+    pub fn range(&self) -> Range<usize> {
+        self.range.clone()
+    }
+
+    /// Its bytes from `from` on, a character boundary, and their range: the whole moves, a part is
+    /// copied into a buffer `lender` lends.
+    pub(crate) fn suffix(self, from: usize, lender: &Arc<TextLender>) -> Self {
+        if from == 0 {
+            self
+        } else {
+            Emitted {
+                text: lender.lend(&self.text[from..]),
+                range: self.range.start + from..self.range.end,
+            }
+        }
     }
 }
 
@@ -425,7 +645,7 @@ impl std::fmt::Debug for IncrementalDetokenizer {
         f.debug_struct("IncrementalDetokenizer")
             .field("num_prompt_tokens", &self.num_prompt_tokens)
             .field("num_output_tokens", &self.num_output_tokens())
-            .field("output_text_len", &self.output_text.len())
+            .field("output_text_len", &self.text.text().len())
             .finish()
     }
 }
@@ -545,7 +765,6 @@ mod tests {
     fn test_detokenizer_initial_state() {
         let detok = make_detokenizer("Hello", vec![]);
         assert_eq!(detok.num_output_tokens(), 0);
-        assert!(detok.output_token_ids().is_empty());
         assert_eq!(detok.output_text(), "");
     }
 
@@ -695,21 +914,58 @@ mod tests {
     fn test_detokenizer_holdback_never_splits_a_character() {
         // "END" holds back 2 bytes; '—' is 3.
         let mut detok = make_detokenizer("X", vec!["END".to_string()]);
-        detok.output_text.push_str("ab—");
+        detok.text.append(|out| out.push_str("ab—"));
         assert_eq!(detok.get_next_output_text(false, false), "ab");
         let mut deltas = detok.get_next_output_text(false, true);
         assert_eq!(
             deltas, "ab",
             "the holdback ends inside '—': the cut is before it"
         );
-        detok.output_text.push_str("c");
+        detok.text.append(|out| out.push('c'));
         deltas += &detok.get_next_output_text(false, true);
         assert_eq!(deltas, "ab", "still inside '—'");
-        detok.output_text.push_str("de");
+        detok.text.append(|out| out.push_str("de"));
         deltas += &detok.get_next_output_text(false, true);
         assert_eq!(deltas, "ab—c");
         deltas += &detok.get_next_output_text(true, true);
         assert_eq!(deltas, "ab—cde");
+    }
+
+    /// A stop string `min_tokens` held off and found in text already emitted cuts the output text
+    /// below the emitted text: the output text is cut, the emitted text stays whole, and nothing
+    /// is emitted past it.
+    #[test]
+    fn a_stop_cut_below_the_emitted_text_keeps_the_emitted_text() {
+        let tok = Arc::new(make_test_tokenizer());
+        let prompt = tok.encode("Hi", false).unwrap();
+        // `中` (its three bytes' tokens), `x` and `y`: the stop string is checked at `y` alone.
+        let [zhong, x, y] = ["中", "x", "y"].map(|text| tok.encode(text, false).unwrap());
+        let params = SamplingParams {
+            stop: vec!["中".to_string()],
+            include_stop_str_in_output: true,
+            min_tokens: zhong.len() as u32 + 1,
+            skip_special_tokens: false,
+            ..SamplingParams::default()
+        };
+        let mut detok = IncrementalDetokenizer::new(
+            Arc::clone(&tok),
+            &prompt,
+            COMPLETION,
+            &Arc::default(),
+            &params,
+        );
+        assert_eq!(detok.update(&zhong, false), None);
+        assert_eq!(detok.get_next_output_text(false, true), "中");
+        assert_eq!(detok.update(&x, false), None);
+        assert_eq!(detok.get_next_output_text(false, true), "x");
+        assert_eq!(detok.update(&y, false).as_deref(), Some("中"));
+        assert_eq!(detok.get_next_output_text(true, true), "");
+        assert_eq!(detok.output_text(), "中");
+        assert_eq!(detok.emitted_text(), "中x");
+        // Nothing follows a stop: a later token adds to neither text.
+        detok.update(&y, false);
+        assert_eq!(detok.get_next_output_text(true, true), "");
+        assert_eq!((detok.output_text(), detok.emitted_text()), ("中", "中x"));
     }
 
     #[test]
@@ -1162,13 +1418,135 @@ mod tests {
                 });
                 assert_eq!(allocations, 0, "token {id}");
             }
-            assert_eq!(detok.output_token_ids(), [text, text].concat());
+            assert_eq!(detok.num_output_tokens(), 2 * text.len());
             detok.output_text().to_owned()
         };
         let earlier = detokenize();
         let once = &earlier[..earlier.len() / 2];
         assert_eq!(earlier, once.repeat(2));
         assert_eq!(detokenize(), earlier);
+    }
+
+    /// A small deterministic generator of test ids.
+    struct Ids(u64);
+
+    impl Ids {
+        fn below(&mut self, n: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % u64::from(n)) as u32
+        }
+
+        /// One of `pools`, each picked as often, then one id of it.
+        fn pick(&mut self, pools: &[&[u32]]) -> u32 {
+            let pool = pools[self.below(pools.len() as u32) as usize];
+            pool[self.below(pool.len() as u32) as usize]
+        }
+    }
+
+    /// ⭐ PAST A WHOLE CHARACTER, THE PIECE TABLE EMITS WHAT THE WINDOW DOES (`Phase::Past`). `json`'s
+    /// tokenizer baked (its piece table: the window, then past it) and parsed (`tokenizers`: the
+    /// window always) detokenize `streams` random streams of `pools`' ids, one token a step,
+    /// skipping special tokens and not, the last token stop-terminated and not, after `prompt`:
+    /// every step's delta is the same. And with no prompt, every step's delta is what
+    /// `tokenizers`' own `DecodeStream` returns, up to the step where it refuses the stream (an
+    /// invalid prefix, where the window, as its port, emits nothing again).
+    fn past_is_the_window(json: &serde_json::Value, prompt: &[u32], pools: &[&[u32]]) {
+        let baked = Arc::new(crate::tokenizer::make_baked_tokenizer(json));
+        assert!(
+            baked.joined().is_some(),
+            "the fixture decodes through its pieces"
+        );
+        let parsed = Arc::new(Tokenizer::from_hf_tokenizer(
+            json.to_string().parse().unwrap(),
+        ));
+        let oracle: tokenizers::Tokenizer = json.to_string().parse().unwrap();
+        let mut ids = Ids(0x9E37_79B9_7F4A_7C15);
+        // The streams that left the window: the test reads the piece table's decode in them.
+        let mut went_past = 0;
+        for stream in 0..400 {
+            let len = 1 + ids.below(48) as usize;
+            let tokens: Vec<u32> = (0..len).map(|_| ids.pick(pools)).collect();
+            let skip = stream % 2 == 0;
+            let stop_terminated = stream % 3 == 0;
+            let params = SamplingParams {
+                skip_special_tokens: skip,
+                ..SamplingParams::default()
+            };
+            for prompt in [prompt, &[][..]] {
+                let mut past = detokenizing(&baked, prompt, &params);
+                let mut window = detokenizing(&parsed, prompt, &params);
+                let mut decode_stream = oracle.decode_stream(skip);
+                let mut refused = !prompt.is_empty();
+                for (i, &id) in tokens.iter().enumerate() {
+                    let stop = stop_terminated && i + 1 == len;
+                    past.update(&[id], stop);
+                    window.update(&[id], stop);
+                    let delta = past.get_next_output_text(false, true);
+                    assert_eq!(
+                        delta,
+                        window.get_next_output_text(false, true),
+                        "stream {tokens:?} at {i}, skip {skip}, prompt {prompt:?}",
+                    );
+                    if refused || stop {
+                        continue;
+                    }
+                    match decode_stream.step(id) {
+                        Ok(text) => assert_eq!(
+                            delta,
+                            text.unwrap_or_default(),
+                            "DecodeStream: stream {tokens:?} at {i}, skip {skip}",
+                        ),
+                        Err(_) => refused = true,
+                    }
+                }
+                assert_eq!(past.output_text(), window.output_text());
+                went_past += usize::from(matches!(
+                    past.decode,
+                    Decode::Table {
+                        phase: Phase::Past,
+                        ..
+                    }
+                ));
+            }
+        }
+        assert!(
+            went_past > 200,
+            "{went_past} of 800 streams left the window"
+        );
+    }
+
+    #[test]
+    fn a_byte_level_stream_past_a_whole_character_is_the_window() {
+        let json = crate::tokenizer::test_tokenizer_with_added_json();
+        let tok = crate::tokenizer::make_baked_tokenizer(&json);
+        // Text: ASCII words, and characters of two, three and four bytes, whole.
+        let text = tok.encode(" the quick fox, é — 中文 🎉\n", false).unwrap();
+        // Any byte: lone continuation and lead bytes make runs that never become UTF-8.
+        let bytes: Vec<u32> = (0..256).collect();
+        // The special `<|endoftext|>`, the added `é` and `中`, and an id that names no token.
+        let added = [256, 257, 258, 259];
+        past_is_the_window(&json, &text[..2], &[&text, &text, &bytes, &added]);
+    }
+
+    #[test]
+    fn a_byte_fallback_stream_past_a_whole_character_is_the_window() {
+        use crate::tokenizer::{SENTENCEPIECE_WORDS, test_sentencepiece_json};
+        let words: Vec<u32> = (256..256 + SENTENCEPIECE_WORDS.len() as u32).collect();
+        let special = 256 + SENTENCEPIECE_WORDS.len() as u32;
+        // `<s>`, `<extra>` and an id that names no token.
+        let added = [special, special + 1, special + 2];
+        // Bytes of whole characters (中 E4 B8 AD, é C3 A9, 🎉 F0 9F 8E 89), spaces, and a stray
+        // continuation byte.
+        let utf8 = [
+            0xE4, 0xB8, 0xAD, 0xC3, 0xA9, 0xF0, 0x9F, 0x8E, 0x89, 0x20, 0x41, 0x80,
+        ];
+        let any: Vec<u32> = (0..256).collect();
+        for strip in [true, false] {
+            let json = test_sentencepiece_json(strip);
+            past_is_the_window(&json, &[special, words[1]], &[&words, &utf8, &any, &added]);
+        }
     }
 
     #[test]

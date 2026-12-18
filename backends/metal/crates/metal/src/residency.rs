@@ -15,7 +15,7 @@
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{Message, class, msg_send, sel};
-use objc2_metal::{MTLBuffer, MTLCommandQueue, MTLDevice};
+use objc2_metal::{MTL4CommandQueue, MTLBuffer, MTLCommandQueue, MTLDevice};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -34,7 +34,7 @@ struct Inner {
     /// Whether `requestResidency` was issued at construction. When false
     /// (an *un-wired* set, see [`MetalResidencySet::new_unwired`]) the set
     /// never persistently pins its allocations — members are made resident
-    /// only per-command-buffer via `useResidencySet:`. Teardown then skips
+    /// only while a command buffer of a queue holding it runs ([`ResidentQueue`]). Teardown then skips
     /// the `endResidency` half of the pair (unbalanced `endResidency` is
     /// undefined when no request was ever made).
     requested: bool,
@@ -95,8 +95,8 @@ impl MetalResidencySet {
     /// Build an **un-wired** residency set: the set is created and its
     /// allocations can be inserted/committed, but `requestResidency` is
     /// NOT issued. Members are therefore made resident only for the
-    /// lifetime of a command buffer that declares the set via
-    /// `useResidencySet:` — resident *while a forward executes*, pageable
+    /// lifetime of a command buffer committed to a queue that holds the set
+    /// ([`ResidentQueue`]) — resident *while a forward executes*, pageable
     /// between forwards. Correct for immutable, mmap-backed weights: MTL4
     /// still needs them declared (no implicit residency tracking), but
     /// pinning multi-GB of read-only weights permanently is what drives
@@ -195,22 +195,78 @@ impl MetalResidencySet {
         }
     }
 
-    /// Invoke `useResidencySet:` on a `MTL4CommandBuffer`. MTL4
-    /// command buffers declare residency per command buffer, so each
-    /// fresh `MTL4CommandBuffer` needs this call between
-    /// `beginCommandBufferWithAllocator` and `endCommandBuffer`.
-    /// Takes a raw `*mut AnyObject` rather than a typed reference so
-    /// the kernels crate can stay free of an `objc2-metal` MTL4 dep.
-    ///
-    /// # Safety
-    /// `cb_ptr` must be a non-null pointer to a live MTL4CommandBuffer
-    /// in the recording state.
-    pub unsafe fn attach_to_mtl4_command_buffer(&self, cb_ptr: *mut AnyObject) {
-        let inner = self.inner.lock().expect("residency set mutex");
-        if inner.set_ptr.is_null() || cb_ptr.is_null() {
+    /// The set's `MTLResidencySet*`: null on a host without one.
+    fn set_ptr(&self) -> *mut AnyObject {
+        self.inner.lock().expect("residency set mutex").set_ptr
+    }
+}
+
+/// An MTL4 command queue that keeps its residency sets resident while every command buffer
+/// committed to it runs (`addResidencySet:`), declared once, when the queue is made. Residency is
+/// never declared per command buffer: `useResidencySet:` on one grows the driver's table of its
+/// sets on every commit, and a command buffer begun again forgets the sets it declared. A set
+/// changes what it holds through its own [`MetalResidencySet::commit`], as before; the queue holds
+/// each set it was given until it drops, then takes it back out (`removeResidencySet:`). A set
+/// [`MetalResidencySet::shutdown`] ended (the worker's panic guard) holds nothing, so the queue
+/// holding it until then keeps nothing resident.
+pub struct ResidentQueue {
+    queue: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
+    /// The distinct sets the queue holds, each once.
+    sets: Vec<MetalResidencySet>,
+}
+
+// SAFETY: as for the pool that holds one: an MTL4 queue is made to be committed to from any thread
+// (every commit here is under its owner's lock), and a set is a mutex.
+unsafe impl Send for ResidentQueue {}
+unsafe impl Sync for ResidentQueue {}
+
+impl ResidentQueue {
+    /// `queue`, holding each of `sets` resident for its command buffers.
+    pub fn new(
+        queue: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
+        sets: &[&MetalResidencySet],
+    ) -> Self {
+        let mut resident = Self {
+            queue,
+            sets: Vec::with_capacity(sets.len()),
+        };
+        for set in sets {
+            resident.declare(set);
+        }
+        resident
+    }
+
+    /// Hold `set` resident for the queue's command buffers too. A set it holds already — one
+    /// object under two names, as a wired allocator's weights and working sets are — is held once.
+    pub fn declare(&mut self, set: &MetalResidencySet) {
+        let ptr = set.set_ptr();
+        if ptr.is_null() || self.sets.iter().any(|held| held.set_ptr() == ptr) {
             return;
         }
-        let _: () = msg_send![cb_ptr, useResidencySet: inner.set_ptr];
+        // SAFETY: `ptr` is a live `MTLResidencySet`, kept alive by the clone held below until the
+        // queue gives it back.
+        unsafe {
+            let _: () = msg_send![&*self.queue, addResidencySet: ptr];
+        }
+        self.sets.push(set.clone());
+    }
+}
+
+impl std::ops::Deref for ResidentQueue {
+    type Target = ProtocolObject<dyn MTL4CommandQueue>;
+    fn deref(&self) -> &Self::Target {
+        &self.queue
+    }
+}
+
+impl Drop for ResidentQueue {
+    fn drop(&mut self) {
+        for set in &self.sets {
+            // SAFETY: a set `declare` added, alive through `self.sets`.
+            unsafe {
+                let _: () = msg_send![&*self.queue, removeResidencySet: set.set_ptr()];
+            }
+        }
     }
 }
 
@@ -323,5 +379,38 @@ mod tests {
         drop(pinned_again);
         set.commit();
         assert_eq!(members(), 0);
+    }
+
+    /// A queue holds each distinct set once — a wired allocator's weights and working sets are one
+    /// object — and gives them back when it drops; a set its owner's panic guard ended first
+    /// (`shutdown`) is given back the same way.
+    #[test]
+    fn a_queue_holds_each_set_once_and_gives_them_back() {
+        let Some(device_info) = crate::detect_device() else {
+            eprintln!("skipping: no Metal device");
+            return;
+        };
+        let device = device_info.device.clone();
+        let Some(queue) = device.newMTL4CommandQueue() else {
+            eprintln!("skipping: no MTL4 queue");
+            return;
+        };
+        let (wired, unwired) = (
+            MetalResidencySet::new(&device),
+            MetalResidencySet::new_unwired(&device),
+        );
+        if !wired.is_active() {
+            eprintln!("skipping: no MTLResidencySet on this OS");
+            return;
+        }
+        let resident = ResidentQueue::new(queue.clone(), &[&wired, &wired]);
+        assert_eq!(resident.sets.len(), 1, "one object, held once");
+        drop(resident);
+        let mut resident = ResidentQueue::new(queue, &[&wired]);
+        resident.declare(&unwired);
+        resident.declare(&wired);
+        assert_eq!(resident.sets.len(), 2);
+        wired.shutdown();
+        drop(resident);
     }
 }

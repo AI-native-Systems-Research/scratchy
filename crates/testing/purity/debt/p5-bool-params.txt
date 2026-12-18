@@ -8,7 +8,6 @@
 1	backends/metal/crates/metal/src/off_tape.rs	OffTape::keys
 1	backends/metal/crates/metal/src/residency.rs	MetalResidencySet::build
 1	backends/metal/crates/metal/src/residency.rs	MetalResidencySet::update
-1	backends/metal/crates/metal/src/sampling.rs	SamplerStage::key
 1	backends/metal/crates/metal/src/tape/constants.rs	ConstantValue::boolean
 1	backends/metal/crates/metal/src/tape/lowering.rs	RowSources::table
 1	backends/metal/crates/metal/src/tape/lowering.rs	attention_blocks_per_chunk

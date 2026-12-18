@@ -358,7 +358,7 @@ fn copy(
             "a snapshot of {total} bytes in a disk tier of {slot_bytes}-byte slots"
         ));
     }
-    let batch = Mtl4DispatchBatch::begin(device).ok_or("no MTL4 command queue")?;
+    let mut batch = Mtl4DispatchBatch::begin(device).ok_or("no MTL4 command queue")?;
     batch.declare(residency);
     let _staging = batch.residency().pin(staging.clone());
     let mut at = 0;

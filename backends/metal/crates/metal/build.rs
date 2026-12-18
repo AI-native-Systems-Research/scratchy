@@ -214,6 +214,556 @@ fn refuse_function_constants(file: &Path) {
     );
 }
 
+/// The shaders whose kernels the host dispatches through an argument table of the kernel's own
+/// (`StepTable`, `src/mtl4_dispatch.rs`): the off-tape kernels and the matvecs a vocabulary
+/// suffix borrows. [`write_kernel_bindings_rs`] reads each kernel's binding count from them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabledShader {
+    Argmax,
+    ChainAdvance,
+    Dflash2Accept,
+    Dflash2TargetSampling,
+    GrammarMask,
+    Logprobs,
+    MtpChain,
+    QuantizedQmv,
+    Sampling,
+    SelectRows,
+}
+
+impl TabledShader {
+    /// Every one, in the order their kernels are generated.
+    const ALL: [Self; 10] = [
+        Self::Argmax,
+        Self::ChainAdvance,
+        Self::Dflash2Accept,
+        Self::Dflash2TargetSampling,
+        Self::GrammarMask,
+        Self::Logprobs,
+        Self::MtpChain,
+        Self::QuantizedQmv,
+        Self::Sampling,
+        Self::SelectRows,
+    ];
+
+    /// Its file's stem under `shaders/`.
+    fn stem(self) -> &'static str {
+        match self {
+            Self::Argmax => "argmax",
+            Self::ChainAdvance => "chain_advance",
+            Self::Dflash2Accept => "dflash2_accept",
+            Self::Dflash2TargetSampling => "dflash2_target_sampling",
+            Self::GrammarMask => "grammar_mask",
+            Self::Logprobs => "logprobs",
+            Self::MtpChain => "mtp_chain",
+            Self::QuantizedQmv => "quantized_qmv",
+            Self::Sampling => "sampling",
+            Self::SelectRows => "select_rows",
+        }
+    }
+}
+
+/// Every kernel `src` declares (`kernel void f(` or `[[kernel]] void f(`, outside `//` comments):
+/// its name and its parameter list.
+fn kernel_signatures(src: &str) -> Vec<(String, String)> {
+    let code: Vec<&str> = src
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(""))
+        .collect();
+    let code = code.join("\n");
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(void) = code[at..].find("void").map(|i| at + i) {
+        at = void + "void".len();
+        let before = code[..void].trim_end();
+        let qualified = before
+            .strip_suffix("[[kernel]]")
+            .or_else(|| before.strip_suffix("kernel"))
+            .is_some_and(|b| !b.ends_with(ident));
+        if !qualified || code[at..].starts_with(ident) {
+            continue;
+        }
+        let name_at = code[at..].trim_start();
+        let name_len = name_at.find(|c: char| !ident(c)).unwrap_or(name_at.len());
+        let (name, rest) = name_at.split_at(name_len);
+        let Some(params) = rest.trim_start().strip_prefix('(') else {
+            continue;
+        };
+        let mut depth = 1usize;
+        let end = params
+            .char_indices()
+            .find(|&(_, c)| {
+                depth = match c {
+                    '(' => depth + 1,
+                    ')' => depth - 1,
+                    _ => depth,
+                };
+                depth == 0
+            })
+            .map(|(i, _)| i)
+            .unwrap_or_else(|| panic!("kernel `{name}`: unclosed parameter list"));
+        found.push((name.to_owned(), params[..end].to_owned()));
+    }
+    found
+}
+
+/// `src` without its `//` and `/* */` comments, its `\`-continued lines joined.
+fn uncommented(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    loop {
+        let (line, block) = (rest.find("//"), rest.find("/*"));
+        match (line, block) {
+            (Some(l), b) if b.is_none_or(|b| l < b) => {
+                out.push_str(&rest[..l]);
+                rest = &rest[l..];
+                rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+            }
+            (_, Some(b)) => {
+                out.push_str(&rest[..b]);
+                let end = (rest[b + 2..].find("*/")).expect("`/*` closes") + b + 4;
+                out.push(' ');
+                rest = &rest[end..];
+            }
+            _ => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out.replace("\\\r\n", " ").replace("\\\n", " ")
+}
+
+/// The preprocessing tokens of `code`: identifiers and numbers, `##`, and each other
+/// non-blank character.
+fn pp_tokens(code: &str) -> Vec<String> {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut tokens = Vec::new();
+    let mut chars = code.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if ident(c) {
+            let mut end = i + c.len_utf8();
+            while let Some(&(j, d)) = chars.peek().filter(|&&(_, d)| ident(d)) {
+                end = j + d.len_utf8();
+                chars.next();
+            }
+            tokens.push(code[i..end].to_owned());
+        } else if c == '#' && chars.peek().is_some_and(|&(_, d)| d == '#') {
+            chars.next();
+            tokens.push("##".to_owned());
+        } else {
+            tokens.push(c.to_string());
+        }
+    }
+    tokens
+}
+
+/// The arguments of the invocation whose `(` is `tokens[open]`, split at its top-level commas,
+/// and the index past its `)`.
+fn pp_args(tokens: &[String], open: usize) -> (Vec<Vec<String>>, usize) {
+    let (mut args, mut depth) = (vec![Vec::new()], 0usize);
+    for (i, t) in tokens.iter().enumerate().skip(open + 1) {
+        match t.as_str() {
+            ")" if depth == 0 => return (args, i + 1),
+            "," if depth == 0 => args.push(Vec::new()),
+            "(" | ")" => {
+                depth = if t == "(" { depth + 1 } else { depth - 1 };
+                args.last_mut().unwrap().push(t.clone());
+            }
+            _ => args.last_mut().unwrap().push(t.clone()),
+        }
+    }
+    panic!("an unclosed macro invocation")
+}
+
+/// A function-like macro: its parameters and its body's tokens.
+type PpMacro = (Vec<String>, Vec<String>);
+
+/// Whether `args`, the arguments of an invocation of a macro its shader does not define, are an
+/// instantiation's (`baked.h`'s `(symbol, kernel<...>)`): a one-token symbol, then one of the
+/// shader's `kernels`. Its `(symbol, kernel)`, if so.
+fn instantiation(args: &[Vec<String>], kernels: &HashSet<String>) -> Option<(String, String)> {
+    match args {
+        [symbol, kernel, ..] if kernel.first().is_some_and(|k| kernels.contains(k)) => {
+            assert!(
+                symbol.len() == 1,
+                "the instantiation of `{}`: its symbol is one token: {symbol:?}",
+                kernel[0]
+            );
+            Some((symbol[0].clone(), kernel[0].clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Expand `tokens` through `macros` (function-like, `##` pasting), collecting each instantiation
+/// of one of `kernels` it reaches ([`instantiation`]) as `(symbol, kernel)` into `found`.
+fn pp_expand(
+    tokens: &[String],
+    macros: &std::collections::HashMap<String, PpMacro>,
+    kernels: &HashSet<String>,
+    found: &mut Vec<(String, String)>,
+) {
+    let mut i = 0;
+    while i < tokens.len() {
+        let invoked = tokens.get(i + 1).is_some_and(|t| t == "(");
+        let name = tokens[i].as_str();
+        let outside = invoked && !macros.contains_key(name);
+        if let Some((args, end)) = outside.then(|| pp_args(tokens, i + 1))
+            && let Some(one) = instantiation(&args, kernels)
+        {
+            found.push(one);
+            i = end;
+        } else if let Some((params, body)) = macros.get(name).filter(|_| invoked) {
+            let (args, end) = pp_args(tokens, i + 1);
+            assert_eq!(args.len(), params.len(), "macro `{name}`'s arguments");
+            let arg = |t: &String| {
+                (params.iter().position(|p| p == t))
+                    .map_or_else(|| vec![t.clone()], |p| args[p].clone())
+            };
+            let mut out: Vec<String> = Vec::new();
+            let mut body = body.iter();
+            while let Some(t) = body.next() {
+                if t == "##" {
+                    let right = arg(body.next().expect("`##` has a right operand"));
+                    let left = out.pop().expect("`##` has a left operand");
+                    out.push(left + &right[0]);
+                    out.extend_from_slice(&right[1..]);
+                } else {
+                    out.extend(arg(t));
+                }
+            }
+            pp_expand(&out, macros, kernels, found);
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Every instantiation of one of its `kernels` `src` makes ([`instantiation`]), directly or
+/// through its function-like `#define`s: `(symbol, kernel)`.
+fn kernel_instantiations(src: &str, kernels: &HashSet<String>) -> Vec<(String, String)> {
+    let code = uncommented(src);
+    let mut macros = std::collections::HashMap::new();
+    let mut tokens = Vec::new();
+    for line in code.lines() {
+        let line = line.trim_start();
+        if let Some(define) = line.strip_prefix("#define") {
+            let define = define.trim_start();
+            let name_len = (define.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')))
+                .unwrap_or(define.len());
+            let (name, rest) = define.split_at(name_len);
+            if let Some(rest) = rest.strip_prefix('(') {
+                let close = rest.find(')').expect("a macro's parameters close");
+                let params = (rest[..close].split(','))
+                    .map(|p| p.trim().to_owned())
+                    .collect();
+                macros.insert(name.to_owned(), (params, pp_tokens(&rest[close + 1..])));
+            }
+        } else if !line.starts_with('#') {
+            tokens.extend(pp_tokens(line));
+        }
+    }
+    let mut found = Vec::new();
+    pp_expand(&tokens, &macros, kernels, &mut found);
+    found
+}
+
+/// The constant slot `macro_name` is `#define`d as in `src`: `<i>` of the `baked.h` constant
+/// `<prefix>_<i>` it names.
+fn constant_slot(src: &str, macro_name: &str) -> u16 {
+    let code = uncommented(src);
+    let define = code
+        .lines()
+        .filter_map(|l| l.trim_start().strip_prefix("#define"))
+        .find_map(|d| {
+            let value = d.trim_start().strip_prefix(macro_name)?.trim();
+            value.rsplit_once('_').map(|(_, slot)| slot.to_owned())
+        })
+        .unwrap_or_else(|| {
+            panic!("`#if {macro_name}` names no `#define {macro_name}` of a `baked.h` constant")
+        });
+    define
+        .parse()
+        .unwrap_or_else(|e| panic!("`{macro_name}`'s slot `{define}`: {e}"))
+}
+
+/// The kernels the host binds as one: kernels of one shader that declare the same binding slots
+/// (`build.rs` holds them to it), any of which a host dispatch site may hold, and the type of a
+/// symbol of one of them — a value naming its kernel by what picks it, as every matvec
+/// `VocabSuffix::qmv_kernel` picks is named by its `QmvSymbol`. Each is generated as one kind
+/// ([`write_kernel_bindings_rs`]) under its name: a vocabulary suffix's matvec.
+struct TabledGroup {
+    /// The kind's name (`snake_case`).
+    name: &'static str,
+    /// The shader its kernels are of.
+    shader: TabledShader,
+    /// Its kernels, each declared by `shader`.
+    members: &'static [&'static str],
+    /// The type of its symbols, as a Rust path.
+    symbol: &'static str,
+}
+
+/// The tabled groups ([`TabledGroup`]): a vocabulary suffix's matvec.
+const TABLED_GROUPS: [TabledGroup; 1] = [TabledGroup {
+    name: "suffix_qmv",
+    shader: TabledShader::QuantizedQmv,
+    members: &[
+        "affine_qmv",
+        "affine_qmv_fast",
+        "affine_qmv_quad",
+        "affine_qmv_tiny",
+        "affine_qmv_wide",
+    ],
+    symbol: "crate::tape::quantized::QmvSymbol",
+}];
+
+/// `snake_case` as `CamelCase`.
+fn camel(snake: &str) -> String {
+    (snake.split('_'))
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map_or_else(String::new, |f| {
+                f.to_ascii_uppercase().to_string() + c.as_str()
+            })
+        })
+        .collect()
+}
+
+/// A kernel's `[[buffer(i)]]` slots ([`buffer_slots`]): those its signature always declares, and
+/// those it declares under `#if <macro>`.
+struct Slots {
+    always: Vec<usize>,
+    under: Option<(String, Vec<usize>)>,
+}
+
+/// The `[[buffer(i)]]` slots of kernel `name`'s parameter list `params` (at most one `#if` macro
+/// a signature, un-nested).
+fn buffer_slots(name: &str, params: &str) -> Slots {
+    let mut slots = Slots {
+        always: Vec::new(),
+        under: None,
+    };
+    let mut inside = false;
+    for line in params.lines() {
+        let line = line.trim();
+        if let Some(macro_name) = line.strip_prefix("#if ") {
+            let macro_name = macro_name.trim().to_owned();
+            assert!(
+                !inside && (slots.under.as_ref()).is_none_or(|(m, _)| *m == macro_name),
+                "kernel `{name}`: one un-nested `#if` macro in a signature"
+            );
+            slots.under.get_or_insert_with(|| (macro_name, Vec::new()));
+            inside = true;
+            continue;
+        }
+        if line.starts_with("#endif") {
+            inside = false;
+            continue;
+        }
+        assert!(
+            !line.starts_with('#'),
+            "kernel `{name}`: only `#if <macro>`/`#endif` in a signature, found `{line}`"
+        );
+        let mut rest = line;
+        while let Some(i) = rest.find("[[buffer(") {
+            rest = &rest[i + "[[buffer(".len()..];
+            let digits = &rest[..rest.find(')').expect("`[[buffer(i)]]` closes")];
+            let slot: usize = (digits.trim().parse())
+                .unwrap_or_else(|e| panic!("kernel `{name}`: slot `{digits}`: {e}"));
+            match (&mut slots.under, inside) {
+                (Some((_, under)), true) => under.push(slot),
+                _ => slots.always.push(slot),
+            }
+        }
+    }
+    slots
+}
+
+/// One kind of tabled kernel [`write_kernel_bindings_rs`] generates: its name (`snake_case`),
+/// its shader, its binding count, the type of the symbols it is baked under, and the
+/// function-constant slot (and whether it is set) that kind of it is compiled with, if its slots
+/// depend on one.
+struct Kind<'a> {
+    name: String,
+    stem: &'a str,
+    count: usize,
+    symbol: String,
+    when: Option<(u16, bool)>,
+}
+
+impl Kind<'_> {
+    /// Its `<NAME>` count, and its marker type with its [`TabledKernel`] facts and its
+    /// `Tabled<count>`.
+    fn rust(&self, doc: &str) -> String {
+        let (upper, ty) = (self.name.to_uppercase(), camel(&self.name));
+        let when = match self.when {
+            Some((slot, set)) => format!("Some(({slot}, {set}))"),
+            None => "None".to_owned(),
+        };
+        format!(
+            "/// {doc}: one past its highest `[[buffer(i)]]` slot.\n\
+             pub const {upper}: usize = {count};\n\
+             /// {doc}, as the type its baked kernels, pipelines and tables are of.\n\
+             #[derive(Clone, Copy, Debug)]\n\
+             pub struct {ty};\n\
+             impl crate::off_tape::TabledKernel for {ty} {{\n    \
+                 const SHADER: &'static str = {stem:?};\n    \
+                 type Symbol = {symbol};\n    \
+                 const WHEN: Option<(u16, bool)> = {when};\n\
+             }}\n\
+             impl crate::off_tape::Tabled<{count}> for {ty} {{}}\n",
+            count = self.count,
+            stem = self.stem,
+            symbol = self.symbol,
+        )
+    }
+}
+
+/// The symbol type of kernel `name` (`{doc}`), baked under `symbols`: `sym::<Kernel>`, whose
+/// values are its constants, one a symbol, named as the symbol in upper case — its one field
+/// private to `sym`, so no other value of it exists.
+fn symbol_type(name: &str, doc: &str, symbols: &[String]) -> String {
+    let ty = camel(name);
+    let mut consts = HashSet::new();
+    let values: String = (symbols.iter())
+        .map(|symbol| {
+            let upper = symbol.to_uppercase();
+            assert!(
+                consts.insert(upper.clone()),
+                "kernel `{name}`: two symbols `{upper}`"
+            );
+            format!(
+                "        /// `{symbol}`.\n        pub const {upper}: Self = Self({symbol:?});\n"
+            )
+        })
+        .collect();
+    format!(
+        "    /// A symbol {doc} is baked under.\n\
+         \x20   #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         \x20   pub struct {ty}(&'static str);\n\
+         \x20   impl {ty} {{\n{values}    }}\n\
+         \x20   impl crate::off_tape::Symbol for {ty} {{\n\
+         \x20       fn name(self) -> &'static str {{\n\
+         \x20           self.0\n\
+         \x20       }}\n\
+         \x20       fn path(self) -> String {{\n\
+         \x20           format!(\"::scratchy_target_metal::kernel_bindings::sym::{ty}::{{}}\", self.0.to_uppercase())\n\
+         \x20       }}\n\
+         \x20   }}\n"
+    )
+}
+
+/// `kernel_bindings_generated.rs`, included by `src/lib.rs` as `kernel_bindings`: for each kernel
+/// of [`TabledShader`] (and each group of [`TABLED_GROUPS`]), its binding count — one past the
+/// highest `[[buffer(i)]]` slot its signature declares, the slots an argument table of it holds —
+/// as `<KERNEL>` in upper case, and its kind as `<Kernel>` in camel case: a
+/// `off_tape::TabledKernel` naming its shader and the type of its symbols — `sym::<Kernel>`, whose
+/// values are the symbols its instantiations ([`instantiation`]) bake it under (itself, a kernel
+/// with none) — and `off_tape::Tabled<count>`. A kernel declaring slots under `#if <macro>`
+/// (`#define <macro>` of `baked.h`'s constant `i`) has `<KERNEL>_<MACRO>` / `<Kernel><Macro>` too — its
+/// kind with constant `i` set, the base kind with it unset, both of its symbols. A baked kernel of
+/// a kind is made from one of that kind's symbols (`off_tape::Baked::new`), so no kernel of another
+/// is one, and a pipeline of it has its kind's count (`OffTapePipeline::new`), so a host table
+/// binds every slot of the kernel it dispatches.
+fn write_kernel_bindings_rs(out_dir: &Path, shader_dir: &Path) {
+    let mut s = String::from(
+        "// SPDX-License-Identifier: Apache-2.0\n\
+         // Auto-generated by `scratchy-target-metal/build.rs` from the kernels' signatures.\n\n",
+    );
+    let mut seen = HashSet::new();
+    let mut kinds: Vec<Kind> = Vec::new();
+    let mut sym = String::from(
+        "/// The symbols each tabled kernel is baked under, one type a kernel: a kind's\n\
+         /// [`TabledKernel::Symbol`](crate::off_tape::TabledKernel::Symbol).\n\
+         pub mod sym {\n",
+    );
+    let count = |slots: &[usize]| slots.iter().max().map_or(0, |&m| m + 1);
+    for shader in TabledShader::ALL {
+        let stem = shader.stem();
+        let file = shader_dir.join(format!("{stem}.metal"));
+        let src = std::fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("read {} failed: {e}", file.display()));
+        let kernels = kernel_signatures(&src);
+        assert!(!kernels.is_empty(), "{stem}.metal declares no kernel");
+        let names: HashSet<String> = kernels.iter().map(|(name, _)| name.clone()).collect();
+        let instantiations = kernel_instantiations(&src, &names);
+        for (name, params) in kernels {
+            assert!(seen.insert(name.clone()), "kernel `{name}` declared twice");
+            let Slots { always, under } = buffer_slots(&name, &params);
+            let mut symbols: Vec<String> = (instantiations.iter())
+                .filter(|(_, kernel)| *kernel == name)
+                .map(|(symbol, _)| symbol.clone())
+                .collect();
+            if symbols.is_empty() {
+                symbols.push(name.clone());
+            }
+            let doc = format!("`{name}` (`{stem}.metal`)");
+            sym.push_str(&symbol_type(&name, &doc, &symbols));
+            let symbol = format!("sym::{}", camel(&name));
+            let slot = under.as_ref().map(|(m, _)| constant_slot(&src, m));
+            let kind = Kind {
+                name: name.clone(),
+                stem,
+                count: count(&always),
+                symbol: symbol.clone(),
+                when: slot.map(|slot| (slot, false)),
+            };
+            s.push_str(&kind.rust(&doc));
+            kinds.push(kind);
+            if let (Some((macro_name, slots)), Some(slot)) = (under, slot) {
+                let all: Vec<usize> = always.iter().chain(&slots).copied().collect();
+                let kind = Kind {
+                    name: format!("{name}_{}", macro_name.to_lowercase()),
+                    stem,
+                    count: count(&all),
+                    symbol,
+                    when: Some((slot, true)),
+                };
+                s.push_str(&kind.rust(&format!("{doc} with its slots under `#if {macro_name}`")));
+            }
+        }
+    }
+    for TabledGroup {
+        name: group,
+        shader,
+        members,
+        symbol,
+    } in TABLED_GROUPS
+    {
+        let stem = shader.stem();
+        let of: Vec<&Kind> = (members.iter())
+            .map(|m| {
+                (kinds.iter())
+                    .find(|k| k.name == *m && k.stem == stem)
+                    .unwrap_or_else(|| panic!("group `{group}`: no kernel `{m}` in {stem}.metal"))
+            })
+            .collect();
+        let count = of[0].count;
+        assert!(
+            of.iter().all(|k| k.count == count && k.when.is_none()),
+            "group `{group}`: every kernel declares the same binding slots, under no `#if`"
+        );
+        let kind = Kind {
+            name: group.to_owned(),
+            stem,
+            count,
+            symbol: symbol.to_owned(),
+            when: None,
+        };
+        s.push_str(&kind.rust(&format!("`{group}` (any of `{}`)", members.join("`, `"))));
+    }
+    sym.push_str("}\n");
+    s.push_str(&sym);
+    std::fs::write(out_dir.join("kernel_bindings_generated.rs"), s)
+        .expect("write kernel_bindings_generated.rs");
+}
+
 /// The bake's inputs (`baked_shaders_generated.rs`, included by `src/aot.rs`): one `BakedLibrary`
 /// per shader that includes `baked.h` — whether it reaches MPP —, the flags MPP shaders compile with,
 /// and every file the bake compiles from (those shaders and the headers they reach), by its path
@@ -289,6 +839,7 @@ fn main() {
     write_kv_int8_codec_h(&out_dir);
 
     let shader_dir = manifest_dir.join("shaders");
+    write_kernel_bindings_rs(&out_dir, &shader_dir);
 
     let mut entries: Vec<_> = std::fs::read_dir(&shader_dir)
         .unwrap_or_else(|e| panic!("read shaders/ failed: {e}"))

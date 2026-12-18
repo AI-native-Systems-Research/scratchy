@@ -53,7 +53,8 @@ mod imp {
     use scratchy_target_metal::kv_cache::KvCachePool;
     use scratchy_target_metal::try_load;
     use scratchy_target_metal::{
-        DType, ForwardCtx, GpuDevice, GpuTensor, GpuWeights, MetalAllocator, MetalMem, TensorView,
+        DType, ForwardCtx, GpuDevice, GpuWeights, KvSlots, MetalAllocator, MetalMem, Positions,
+        StepInputs, StepTokens,
     };
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -83,12 +84,6 @@ mod imp {
 
     fn load_bin_u32(path: &Path) -> Vec<u32> {
         load_bin_f32(path).into_iter().map(|v| v as u32).collect()
-    }
-
-    /// A ctx input over host memory — what the worker hands the forward,
-    /// which reads every input on the host into its own runtime buffers.
-    fn host_view<'a, T>(v: &'a [T], shape: &[usize], dtype: DType) -> TensorView<'a> {
-        unsafe { TensorView::from_raw(GpuTensor::new(v.as_ptr() as *mut u8, shape, dtype)) }
     }
 
     fn cosine(a: &[f32], b: &[f32]) -> f64 {
@@ -513,36 +508,36 @@ mod imp {
             // no-ops, leaving only stale arena at the last row.
             let lti = [len as u32 - 1];
             let fresh = [u32::from(start == 0)];
-            let u32t = DType::U32;
+            // Host slices, as the worker hands the forward its request's: it reads every input
+            // on the host into its own runtime buffers.
+            let step_sliding_sm: Vec<&[u32]> =
+                (sliding_sm.iter()).map(|sm| &sm[start..end]).collect();
+            let step_sliding_bt: Vec<&[u32]> = sliding_bt.iter().map(Vec::as_slice).collect();
+            let kv_slots = KvSlots {
+                slot_mapping: &slot_mapping[start..end],
+                seqused_k: &su,
+                // Rows of NUM_BLOCKS: the pool is built with
+                // `max_blocks_per_seq = NUM_BLOCKS.max(1)`, and its tapes read
+                // the tables at that rung — the stride it cuts them at.
+                block_table: &block_table,
+                sliding_slot_mappings: &step_sliding_sm,
+                sliding_block_tables: &step_sliding_bt,
+            };
             let ctx = ForwardCtx {
-                input_ids: host_view(&ids[start..end], &[len], u32t),
-                positions: host_view(&pos[start..end], &[len], u32t),
-                slot_mapping: host_view(&slot_mapping[start..end], &[len], u32t),
-                cu_seqlens_q: host_view(&cu, &[2], u32t),
-                seqused_k: host_view(&su, &[1], u32t),
+                step: StepInputs::Tokens(StepTokens {
+                    num_tokens: scratchy_target_metal::tape::ids::NumTokens(len as u32),
+                    input_ids: &ids[start..end],
+                    positions: Positions::Flat(&pos[start..end]),
+                    cu_seqlens_q: &cu,
+                    kv: kv_slots,
+                }),
                 span_ids: None,
-                // Row stride = NUM_BLOCKS: the pool is built with
-                // `max_blocks_per_seq = NUM_BLOCKS.max(1)`, and the macro
-                // bakes the kernel's MAX_BLOCKS_PER_SEQ from that same pool
-                // value — so host stride == kernel stride by construction
-                // (the worker's own rule).
-                block_table: host_view(&block_table, &[1, NUM_BLOCKS], u32t),
-                sliding_slot_mappings: sliding_sm
-                    .iter()
-                    .map(|sm| host_view(&sm[start..end], &[len], u32t))
-                    .collect(),
-                sliding_block_tables: sliding_bt
-                    .iter()
-                    .map(|bt| host_view(bt, &[1, NUM_BLOCKS], u32t))
-                    .collect(),
                 max_seqlen_q: len,
                 max_seqlen_k: end,
                 kv_cache: &kv,
                 recurrent_state: gdn_pool.as_ref(),
-                recurrent_state_indices: gdn_pool
-                    .as_ref()
-                    .map(|_| host_view(&gdn_idx, &[gdn_idx.len()], DType::I32)),
-                recurrent_is_fresh: gdn_pool.as_ref().map(|_| host_view(&fresh, &[1], u32t)),
+                recurrent_state_indices: gdn_pool.as_ref().map(|_| gdn_idx.as_slice()),
+                recurrent_is_fresh: gdn_pool.as_ref().map(|_| &fresh[..]),
                 draft_ring: None,
                 draft: None,
                 mm_embeds: None,
@@ -554,14 +549,13 @@ mod imp {
                 pos_embeds: None,
                 target_hidden: None,
                 hidden_out: None,
-                vision_cu_seqlens_full: None,
                 vision_cu_seqlens_window: None,
                 vision_max_seqlen_full: None,
                 vision_max_seqlen_window: None,
                 vision_window_index: None,
                 vision_reverse_indices: None,
                 vision_position_ids: None,
-                sampled_rows: Some(host_view(&lti, &[1], u32t)),
+                sampled_rows: &lti,
                 device_inputs: &[],
                 deferred: None,
                 reads: scratchy_target_metal::ForwardReads::Outputs,
@@ -571,7 +565,16 @@ mod imp {
             // ── RUN the compiled forward (the tape from the .py carrier) ──
             let ctx_h = scratchy_tensors::ForwardCtxHandle::new(&ctx);
             let dev_h = scratchy_tensors::ForwardDeviceHandle::new(&mut device);
-            let out = unsafe { model.forward(ctx_h, dev_h, len as u64) };
+            let scratchy_target_metal::Forwards::Ring(forwards) = model.forwards() else {
+                panic!("{}: a head runs only beside its target", case.stem);
+            };
+            let out = unsafe {
+                forwards.forward(
+                    ctx_h,
+                    dev_h,
+                    scratchy_target_metal::tape::ids::NumTokens(len as u32),
+                )
+            };
 
             // ── readback: logits bf16 [1, vocab], the one sampled row: the LAST token's ──
             let t = out.as_gpu_tensor();

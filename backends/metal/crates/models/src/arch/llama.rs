@@ -28,7 +28,9 @@ mod metal_emission_tests {
             ::std::sync::Arc<::scratchy_target_metal::interpreter::metal::__re::Device>,
             &super::tinyllama_1_1b::Weights,
             ::std::sync::Arc<::scratchy_target_metal::MetalAllocator>,
-            ::scratchy_target_metal::interpreter::metal::RuntimeFactory,
+            ::scratchy_target_metal::interpreter::metal::RuntimeFactory<
+                <super::tinyllama_1_1b::Weights as ::scratchy_target_metal::interpreter::metal::BakedBuckets>::Sets,
+            >,
             usize,
             usize,
         ) -> ::core::result::Result<

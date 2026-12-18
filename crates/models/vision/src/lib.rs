@@ -61,7 +61,7 @@ pub enum PosEmbInterp {
 /// `window_size`, …) live alongside this struct in the per-arch crate.
 ///
 /// All host-side helpers (`build_rope_cos_sin_bf16`,
-/// `build_cu_seqlens_i32`, `patches_from_normalized_chw`) hang off this
+/// `build_cu_seqlens`, `patches_from_normalized_chw`) hang off this
 /// struct as methods, mirroring the way the text path's [`#[forward]`]
 /// DSL hangs off a single `Weights`/`Config` surface.
 #[derive(Clone, Copy, Debug)]
@@ -434,15 +434,15 @@ impl VisionConfig {
 ///
 /// Free function (not a `VisionConfig` method) because cu_seqlens depends
 /// only on `grid_thw`; no config fields enter.
-pub fn build_cu_seqlens_i32(grid_thw: &[(u32, u32, u32)]) -> (Vec<i32>, usize) {
-    let mut cu = Vec::<i32>::with_capacity(grid_thw.len() + 1);
+pub fn build_cu_seqlens(grid_thw: &[(u32, u32, u32)]) -> (Vec<u32>, usize) {
+    let mut cu = Vec::<u32>::with_capacity(grid_thw.len() + 1);
     cu.push(0);
     let mut max_seqlen = 0usize;
-    let mut acc: i32 = 0;
+    let mut acc: u32 = 0;
     for &(t, h, w) in grid_thw {
         let seg = (h as usize) * (w as usize);
         for _ in 0..t {
-            acc += seg as i32;
+            acc += seg as u32;
             cu.push(acc);
             if seg > max_seqlen {
                 max_seqlen = seg;
@@ -582,7 +582,7 @@ pub fn f32_slice_as_bytes(s: &[f32]) -> &[u8] {
 /// segment lengths in TOKEN units (post-multiply by S²); `max_seqlen`
 /// is the max segment length in TOKEN units. The full-image
 /// (per-frame) cu_seqlens is built separately via
-/// [`build_cu_seqlens_i32`].
+/// [`build_cu_seqlens`].
 #[derive(Debug, Clone)]
 pub struct WindowDispatch {
     /// Per-merged-cell natural→window-grouped permutation, length `total_l / S²`.

@@ -1,59 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The heap allocations a piece of the serving stack makes, counted, so a test can state what a
-//! steady decode step costs (#1269): this crate's tests run on a system allocator that counts every
-//! allocation and reallocation on the thread making it.
+//! steady decode step costs (#1269): this crate's tests run on the counting system allocator
+//! ([`scratchy_alloc_count`]), which counts every allocation and reallocation on the thread making
+//! it.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-
-thread_local! {
-    /// This thread's allocations so far: `const`, with no destructor, so counting never allocates.
-    static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
-}
-
-/// The system allocator, counting.
-struct Counting;
-
-fn count() {
-    // A thread past its thread-locals' teardown has no count to add to.
-    let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
-}
-
-// SAFETY: every method is `System`'s, called with the caller's own arguments.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count();
-        // SAFETY: the caller upholds `alloc`'s contract.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        count();
-        // SAFETY: the caller upholds `alloc_zeroed`'s contract.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        count();
-        // SAFETY: the caller upholds `realloc`'s contract.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: the caller upholds `dealloc`'s contract.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static COUNTING: Counting = Counting;
-
-/// `f`'s result, and the allocations it made on this thread.
-pub(crate) fn allocations<R>(f: impl FnOnce() -> R) -> (R, u64) {
-    let before = ALLOCATIONS.with(Cell::get);
-    let r = f();
-    (r, ALLOCATIONS.with(Cell::get) - before)
-}
+scratchy_alloc_count::install!(thread pub(crate) fn allocations);
 
 #[cfg(test)]
 mod tests {
@@ -62,9 +13,11 @@ mod tests {
         EngineCoreOutputs, KvBlockTokens, Request, RequestId, SamplingParams,
     };
     use scratchy_core_config::{SchedulerConfig, SchedulerPolicy};
+    use scratchy_serving_engine::core_client::SerialServeLoop;
     use scratchy_serving_engine::engine_core::{EngineCore, EngineCoreConfig, HybridKvConfig};
-    use scratchy_serving_engine::executor::NoopExecutor;
-    use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
+    use scratchy_serving_engine::executor::{NoopExecutor, StepCarrier};
+    use scratchy_serving_engine::spec_decode::{NgramProposerConfig, ProposerConfig};
+    use std::num::NonZeroU32;
 
     /// The requests decoding side by side.
     const BATCH: usize = 8;
@@ -82,7 +35,32 @@ mod tests {
         (1024, vec![(false, 0, block(32)), (true, 32, block(16))])
     }
 
-    fn engine(enable_prefix_caching: bool, hybrid_kv: Option<HybridKvConfig>) -> EngineCore {
+    /// The n-gram drafting of the spec-decode lock: three drafts a step, off a match of one to
+    /// three of the request's last tokens.
+    fn ngram() -> ProposerConfig {
+        ProposerConfig::Ngram(NgramProposerConfig {
+            num_speculative_tokens: 3,
+            max_ngram_size: 3,
+            min_ngram_size: 1,
+            max_model_len: 4096,
+        })
+    }
+
+    /// The tokens a drafting batch's executor samples repeat with this period, so each request's
+    /// next tokens are in its own history and the n-gram proposer drafts them every step.
+    const CYCLE: NonZeroU32 = NonZeroU32::new(4).expect("4 > 0");
+
+    /// An engine over a no-op executor, `BATCH` requests added: drafting with `proposer` (on
+    /// tokens that repeat, [`CYCLE`]) or not at all.
+    fn engine(
+        enable_prefix_caching: bool,
+        hybrid_kv: Option<HybridKvConfig>,
+        proposer: Option<ProposerConfig>,
+    ) -> EngineCore {
+        let executor = match proposer {
+            Some(_) => NoopExecutor::new(1024).cycling(CYCLE),
+            None => NoopExecutor::new(1024),
+        };
         let config = EngineCoreConfig {
             scheduler_config: SchedulerConfig {
                 max_num_batched_tokens: 8192,
@@ -98,15 +76,15 @@ mod tests {
             block_size: KvBlockTokens::new(16).expect("16 > 0"),
             engine_index: 0,
             async_scheduling: false,
-            use_spec_decode: false,
-            proposer_config: None,
+            use_spec_decode: proposer.is_some(),
+            proposer_config: proposer,
             eos_token_ids: vec![],
             grammar_tokens: None,
             is_pooling: false,
             enable_prefix_caching,
             hybrid_kv,
         };
-        let mut engine = EngineCore::new(config, Box::new(NoopExecutor::new(1024)));
+        let mut engine = EngineCore::new(config, Box::new(executor));
         for _ in 0..BATCH {
             let params = SamplingParams {
                 max_tokens: Some(1000),
@@ -137,14 +115,16 @@ mod tests {
     /// admission, so it allocates nothing, on every step (#1269).
     #[test]
     fn a_decode_step_finalizes_into_the_outputs_handed_back() {
-        let mut engine = engine(false, None);
+        let mut engine = engine(false, None, None);
         let mut executor = engine.take_executor().expect("an executor");
         let mut outputs = EngineCoreOutputs::default();
         let mut step = |engine: &mut EngineCore, outputs: &mut EngineCoreOutputs| {
-            let sched = engine.schedule_next().expect("decoding");
-            let out = executor.execute_model(&sched).expect("the noop executes");
+            let mut carrier = StepCarrier::new(engine.output_bound());
+            carrier.sched = engine.schedule_next().expect("decoding");
+            carrier.execute(&mut *executor);
+            let settled = carrier.settle().expect("the noop executes");
             allocations(|| {
-                (engine.finalize_step_into(&sched, &out, outputs))
+                (engine.finalize_step_into(settled.sched(), settled.output(), outputs))
                     .map(|outputs| outputs.outputs.len())
             })
         };
@@ -162,8 +142,9 @@ mod tests {
         assert!(steps.iter().all(|&n| n == 0), "per step: {steps:?}");
     }
 
-    /// ⭐ A STEADY DECODE STEP ALLOCATES NOTHING, scheduled into the output the step before it
-    /// used and finalized into the outputs it handed back, on every step: the steps where the
+    /// ⭐ A STEADY DECODE STEP ALLOCATES NOTHING, scheduled into the carrier the step before it
+    /// used, executed into that carrier's output, and finalized into the outputs it handed back,
+    /// on every step: the steps where the
     /// batch's requests cross into a new KV block too, with prefix caching off and on, on one
     /// full-attention group and on a hybrid layout whose sliding group frees the blocks that
     /// leave its window and keeps the prompt's last window. Each store a step writes took its
@@ -180,19 +161,24 @@ mod tests {
             .into_iter()
             .flat_map(|caching| layouts.clone().map(|layout| (caching, layout)))
         {
-            let mut engine = engine(caching, hybrid_kv);
+            let mut engine = engine(caching, hybrid_kv, None);
             let mut executor = engine.take_executor().expect("an executor");
-            let mut sched = SchedulerOutput::make_empty();
+            let bound = engine.output_bound();
+            let mut spent = Some(StepCarrier::new(bound));
             let mut outputs = EngineCoreOutputs::default();
             let mut step = |engine: &mut EngineCore| {
-                let (scheduled, scheduling) = allocations(|| engine.schedule_next_into(&mut sched));
+                let mut carrier = StepCarrier::reuse(spent.take(), bound);
+                let (scheduled, scheduling) =
+                    allocations(|| engine.schedule_next_into(&mut carrier.sched));
                 assert!(scheduled, "decoding");
-                let out = executor.execute_model(&sched).expect("the noop executes");
+                let ((), executing) = allocations(|| carrier.execute(&mut *executor));
+                let settled = carrier.settle().expect("the noop executes");
                 let (decoded, finalizing) = allocations(|| {
-                    (engine.finalize_step_into(&sched, &out, &mut outputs))
+                    (engine.finalize_step_into(settled.sched(), settled.output(), &mut outputs))
                         .map(|outputs| outputs.outputs.len())
                 });
-                (decoded, scheduling + finalizing)
+                spent = Some(settled.spend());
+                (decoded, scheduling + executing + finalizing)
             };
             for _ in 0..WARMUP {
                 step(&mut engine);
@@ -209,5 +195,40 @@ mod tests {
                 "{layout}, caching {caching}, per step: {steps:?}"
             );
         }
+    }
+
+    /// ⭐ A STEADY SPEC-DECODE STEP ALLOCATES ITS PINNED COUNT, in the server's order
+    /// ([`SerialServeLoop`], over the serve loop's own [`StepPipeline`](
+    /// scratchy_serving_engine::core_client::StepPipeline)): a batch drafting with the n-gram
+    /// proposer, every step verifying the drafts the step before it proposed (the no-op executor
+    /// keeps none of them), counted from the start of one turn of the loop to the start of the
+    /// next. The engine's part allocates nothing: the proposer lends its drafts from the request's
+    /// history and writes its prefix table over its own, and they go to the scheduler in the
+    /// request's own draft list. What a steady step allocates is the scheduler's alone
+    /// (`crates/serving/scheduler`, out of this work's scope), twice a drafting request:
+    /// - its copy of the drafts it takes (`Scheduler::set_spec_token_ids`), one for the request
+    ///   beside the one for its running list;
+    /// - the drafts it collects into the step it schedules (`scheduled_spec_decode_tokens`).
+    #[test]
+    fn a_spec_decode_step_allocates_its_pinned_count() {
+        /// Allocations a steady step makes: the scheduler's two a request of the batch.
+        const PER_STEP: u64 = 2 * BATCH as u64;
+        const WARMUP: usize = 12;
+        const STEPS: usize = 64;
+        let mut engine = engine(false, None, Some(ngram()));
+        let mut serve = SerialServeLoop::new(&mut engine).expect("an executor");
+        for _ in 0..WARMUP {
+            serve.turn(&mut engine).expect("the step runs");
+        }
+        let steps: Vec<u64> = (0..STEPS)
+            .map(|_| {
+                let (finalized, n) = allocations(|| serve.turn(&mut engine));
+                let finalized = finalized.expect("the step runs").expect("a step came back");
+                assert_eq!(finalized.decoded, BATCH, "every request decodes a token");
+                assert!(finalized.speculative, "every step verifies drafts");
+                n
+            })
+            .collect();
+        assert_eq!(steps, [PER_STEP; STEPS], "per step");
     }
 }
