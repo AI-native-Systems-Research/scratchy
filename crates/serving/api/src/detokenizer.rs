@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use scratchy_core_common::{Bound, SamplingParams};
-use scratchy_core_model::baked_tokenizer::pieces::{Joined, Next, Past};
+use scratchy_core_model::baked_tokenizer::pieces::{Joined, Next, Past, Specials};
 
 use crate::text_lender::{DeltaText, TextLender};
 use crate::tokenizer::Tokenizer;
@@ -183,7 +183,7 @@ impl IncrementalDetokenizer {
             let room = Self::WINDOW * tokenizer.longest_render().unwrap_or_default();
             Decode::Table {
                 joined,
-                past: joined.past(room),
+                past: joined.past(Bound::new(room)),
                 phase: Phase::Window,
             }
         });
@@ -269,6 +269,7 @@ impl IncrementalDetokenizer {
     fn decode_next(&mut self, next_token_id: u32) {
         self.num_output_tokens += 1;
         let skip = self.skip_special_tokens;
+        let specials = self.specials();
         if let Decode::Table {
             joined,
             past,
@@ -276,7 +277,12 @@ impl IncrementalDetokenizer {
         } = &mut self.decode
         {
             self.stream_ids.push(next_token_id);
-            match joined.next(past, next_token_id, skip, self.output_text.as_mut_string()) {
+            match joined.next(
+                past,
+                &self.stream_ids,
+                specials,
+                self.output_text.as_mut_string(),
+            ) {
                 Next::Held => {}
                 Next::Emitted => self.stream_ids.clear(),
                 // The window, as it stands after this emission: the emission's tokens, whose
@@ -374,9 +380,17 @@ impl IncrementalDetokenizer {
             && !self.stream_prefix.is_empty()
             && !self.stream_prefix.ends_with('�')
         {
-            joined.resume(past, &self.stream_ids, skip);
+            joined.resume(past, &self.stream_ids, specials);
             self.stream_ids.clear();
             *phase = Phase::Past;
+        }
+    }
+
+    /// Whether a piece-table decode keeps the special tokens, as `skip_special_tokens` says.
+    fn specials(&self) -> Specials {
+        match self.skip_special_tokens {
+            true => Specials::Skipped,
+            false => Specials::Kept,
         }
     }
 
@@ -448,14 +462,25 @@ impl IncrementalDetokenizer {
     /// The next delta ([`Self::next_output_text`] in delta mode), in a buffer `lender` lends,
     /// beside the bytes of [`Self::emitted_text`] it is: from the end of the deltas before it to
     /// the end of the emitted text as this one leaves it.
-    pub fn next_delta(&mut self, finished: bool, lender: &Arc<TextLender>) -> Emitted {
+    pub fn next_delta(&mut self, stream: StreamState, lender: &Arc<TextLender>) -> Emitted {
         let start = self.last_output_text_offset;
+        let finished = stream == StreamState::Finished;
         let text = lender.lend(self.next_output_text(finished, true));
         Emitted {
             text,
             range: start..self.last_output_text_offset,
         }
     }
+}
+
+/// Whether a detokenizer's text may still grow: an open stream holds back what a stop string may
+/// yet take, a finished one nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamState {
+    /// More tokens may come.
+    Open,
+    /// The request is finished: no token comes after these.
+    Finished,
 }
 
 /// ⭐ TEXT A DETOKENIZER EMITTED, AND WHERE IT LIES IN THAT DETOKENIZER'S
@@ -488,7 +513,7 @@ impl Emitted {
 
     /// Its bytes from `from` on, a character boundary, and their range: the whole moves, a part is
     /// copied into a buffer `lender` lends.
-    pub fn suffix(self, from: usize, lender: &Arc<TextLender>) -> Self {
+    pub(crate) fn suffix(self, from: usize, lender: &Arc<TextLender>) -> Self {
         if from == 0 {
             self
         } else {

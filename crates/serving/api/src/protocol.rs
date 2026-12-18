@@ -943,6 +943,12 @@ pub struct ChatCompletionStreamResponse<'a> {
     pub usage: Option<UsageInfo>,
 }
 
+/// A stream chunk's `created`, in seconds since the Unix epoch, as [`StreamChunk::chunk`] stamps it.
+/// Only a [`ChunkHead`] makes one, at the two values whose chunks it compares to find where a
+/// chunk's `created` lies; every chunk it writes reads the clock itself.
+#[derive(Clone, Copy, Debug)]
+pub struct Created(i64);
+
 /// ⭐ AN OPENAI STREAM'S CHUNK STRUCT — chat's [`ChatCompletionStreamResponse`], a completion's
 /// [`CompletionStreamResponse`]: its `object`, the choices it carries, and the chunk of given parts.
 /// The struct is the one statement of the chunk's shape; a [`ChunkHead`] reads its bytes off it.
@@ -957,7 +963,7 @@ pub trait StreamChunk {
     /// The chunk of stream `id` from `model`, created at `created`, of `choices` and `usage`.
     fn chunk<'c>(
         id: &'c str,
-        created: i64,
+        created: Created,
         model: &'c str,
         choices: &'c [Self::Choice<'c>],
         usage: Option<UsageInfo>,
@@ -971,7 +977,7 @@ impl StreamChunk for ChatCompletionStreamResponse<'static> {
 
     fn chunk<'c>(
         id: &'c str,
-        created: i64,
+        created: Created,
         model: &'c str,
         choices: &'c [Self::Choice<'c>],
         usage: Option<UsageInfo>,
@@ -979,7 +985,7 @@ impl StreamChunk for ChatCompletionStreamResponse<'static> {
         ChatCompletionStreamResponse {
             id: Cow::Borrowed(id),
             object: Cow::Borrowed(Self::OBJECT),
-            created,
+            created: created.0,
             model: Cow::Borrowed(model),
             choices: Cow::Borrowed(choices),
             usage,
@@ -994,7 +1000,7 @@ impl StreamChunk for CompletionStreamResponse<'static> {
 
     fn chunk<'c>(
         id: &'c str,
-        created: i64,
+        created: Created,
         model: &'c str,
         choices: &'c [Self::Choice<'c>],
         usage: Option<UsageInfo>,
@@ -1002,7 +1008,7 @@ impl StreamChunk for CompletionStreamResponse<'static> {
         CompletionStreamResponse {
             id: Cow::Borrowed(id),
             object: Cow::Borrowed(Self::OBJECT),
-            created,
+            created: created.0,
             model: Cow::Borrowed(model),
             choices: Cow::Borrowed(choices),
             usage,
@@ -1030,18 +1036,18 @@ pub struct ChunkHead<R: StreamChunk> {
 impl<R: StreamChunk> ChunkHead<R> {
     /// The head of stream `id`'s chunks from `model`.
     pub fn new(id: &str, model: &str) -> Self {
-        let chunk = |created: i64, usage: Option<UsageInfo>| {
+        let chunk = |created: Created, usage: Option<UsageInfo>| {
             encode(&R::chunk(id, created, model, &[], usage))
         };
         // Two chunks that differ only in `created`, at a value as long in each: `created` starts
         // at their first unequal byte.
-        let (zero, one) = (chunk(0, None), chunk(1, None));
+        let (zero, one) = (chunk(Created(0), None), chunk(Created(1), None));
         let created = common_prefix(&zero, &one);
         let created_end = created + encode(&0_i64).len();
         // A chunk with a usage leaves the one without where the choices end, which the usage
         // follows.
         let usage = UsageInfo::default();
-        let used = chunk(0, Some(usage.clone()));
+        let used = chunk(Created(0), Some(usage.clone()));
         let choices_end = common_prefix(&zero, &used);
         let no_choices: &[R::Choice<'_>] = &[];
         let choices = choices_end - encode(&no_choices).len();
