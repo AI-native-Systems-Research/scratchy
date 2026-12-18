@@ -5704,6 +5704,71 @@ mod tests {
         );
     }
 
+    /// A stop string `min_tokens` held off is found once the request is past them, in text
+    /// already streamed, and the output text is cut back below it: the stream keeps what it sent
+    /// (`中`, `x`) and finishes on the stop string, the tool parser reading the text the client
+    /// was sent. Read off the text as cut, the tool parser's content slice ran past its end and
+    /// took the engine's step loop down.
+    #[test]
+    fn a_stop_string_min_tokens_deferred_past_streamed_text_keeps_the_stream() {
+        let tok = Arc::new(make_test_tokenizer());
+        let prompt_ids = tok.encode("Hi", false).unwrap();
+        // `中` is a step of its own (its three bytes' tokens), then `x` and `y` one each: the
+        // stop string is checked from the third step on.
+        let steps = ["中", "x", "y"].map(|text| tok.encode(text, false).unwrap());
+        let params = SamplingParams {
+            stop: vec!["中".to_string()],
+            include_stop_str_in_output: true,
+            min_tokens: steps[0].len() as u32 + 1,
+            skip_special_tokens: false,
+            ..SamplingParams::default()
+        };
+        let detok = IncrementalDetokenizer::new(
+            Arc::clone(&tok),
+            &prompt_ids,
+            scratchy_core_common::Bound::new(64),
+            &Arc::default(),
+            &params,
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut state = make_test_request_state(Some(tx));
+        state.detokenizer = Some(detok);
+        state.tool_parser_state = Some(
+            crate::tool_parser::get_tool_parser("hermes")
+                .unwrap()
+                .create_streaming_state(),
+        );
+        let mut requests = HashMap::from([(RequestId::named("req-1"), state)]);
+        for new_token_ids in steps {
+            run_output(
+                &mut requests,
+                EngineCoreOutput {
+                    request_id: RequestId::named("req-1"),
+                    new_token_ids,
+                    finish_reason: None,
+                    stop_reason: None,
+                    num_cached_tokens: 0,
+                    events: None,
+                    new_logprobs: None,
+                    new_prompt_logprobs: None,
+                    pooler_output: None,
+                },
+            );
+        }
+        let mut deltas = Vec::new();
+        while let Ok(delta) = rx.try_recv() {
+            deltas.push(delta);
+        }
+        let texts: Vec<_> = (deltas.iter())
+            .map(|d| d.text.as_deref().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(texts, ["中", "x", ""]);
+        let last = deltas.last().unwrap();
+        assert_eq!(last.finish_reason, Some(FinishReason::Stop));
+        assert_eq!(last.stop_reason, Some(StopReason::String("中".to_string())));
+        assert!(!requests.contains_key(&RequestId::named("req-1")));
+    }
+
     /// An engine with no tokenizer streams each step's token ids as placeholders, as its
     /// non-streaming response does: the output path fills them, so an encoder reads a delta's
     /// `text: None` as no text.
