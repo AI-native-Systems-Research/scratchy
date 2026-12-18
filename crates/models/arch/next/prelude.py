@@ -104,3 +104,101 @@ def unpatchify(x, patch, grid):
     x = reshape(x, [f, h, w, pt, ph, pw, -1])
     x = permute(x, [6, 0, 3, 1, 4, 2, 5])
     return reshape(x, [-1, f * pt, h * ph, w * pw])
+
+
+# ── UniPC sampler ──
+#
+# UniPC's B(h) multistep predictor-corrector (Zhao et al. 2023), as diffusers'
+# `UniPCMultistepScheduler` runs a flow-matching model: `use_flow_sigmas`, `predict_x0`,
+# `prediction_type="flow_prediction"`, `solver_type="bh2"`, `lower_order_final`,
+# `final_sigmas_type="zero"`. Every update is a linear combination of one sample and the history of
+# data predictions, and every coefficient depends on the sigma schedule alone: all of this block
+# runs at expansion, and a step's device work is the one pointwise region `multistep` forms.
+
+
+def unipc_flow_sigmas(steps, shift, train_steps):
+    """`steps` shifted points of linspace(1, 1/train_steps, steps + 1), then a terminal 0. The first
+    shifts to 1 for every shift; it is lowered by 1e-6 so its log-SNR is finite."""
+    d = (1 - 1 / train_steps) / steps
+    s = shift_sigma(linspace(1.0, 1 - (steps - 1) * d, steps), shift)
+    return concat([s - concat([zeros(1) + 1e-6, zeros(steps - 1)]), zeros(1)])
+
+
+def unipc_timesteps(sigmas, train_steps):
+    """The timestep the model sees at each sigma: the whole part of sigma * train_steps."""
+    return (sigmas * train_steps) // 1
+
+
+def log_snr(sigma):
+    """A flow sigma's log signal-to-noise ratio (its alpha is 1 - sigma)."""
+    return log(1 - sigma) - log(sigma)
+
+
+def solve(a, b):
+    """x with a x = b, by elimination without pivoting: UniPC's systems are Vandermonde in distinct
+    nodes, so every leading minor is nonzero."""
+    n = len(b)
+    a = [list(row) for row in a]
+    b = list(b)
+    for k in range(n):
+        for i in range(k + 1, n):
+            f = a[i][k] / a[k][k]
+            a[i] = [a[i][j] - f * a[k][j] for j in range(n)]
+            b[i] = b[i] - f * b[k]
+    x = [0.0] * n
+    for k in range(n - 1, -1, -1):
+        r = b[k]
+        for j in range(k + 1, n):
+            r = r - a[k][j] * x[j]
+        x[k] = r / a[k][k]
+    return x
+
+
+def unipc_update(sigmas, s, order, corrector):
+    """One B(h) update of the given order from sigmas[s] to sigmas[s + 1], as `(a, c)`:
+    new = a * x + c[0] * m[-1] + c[1] * m[-2] + ..., over the data predictions m, newest first.
+    The predictor's newest is m[s]; the corrector runs once m[s + 1] is known, and reads it first."""
+    lam = log_snr(sigmas[s])
+    h = log_snr(sigmas[s + 1]) - lam
+    hh = -h
+    rks = [(log_snr(sigmas[s - k]) - lam) / h for k in range(1, order)] + [1.0]
+    h_phi_1 = exp(hh) - 1
+    b_h = h_phi_1  # bh2
+    b = []
+    h_phi_k = h_phi_1 / hh - 1
+    factorial = 1
+    for i in range(1, order + 1):
+        b = b + [h_phi_k * factorial / b_h]
+        factorial = factorial * (i + 1)
+        h_phi_k = h_phi_k / hh - 1 / factorial
+    r = [[rk**i for rk in rks] for i in range(order)]
+    if corrector:
+        rho = [0.5] if order == 1 else solve(r, b)
+    else:
+        rho = [0.5] if order == 2 else solve([row[:-1] for row in r[:-1]], b[:-1])
+    alpha = 1 - sigmas[s + 1]
+    w = alpha * b_h
+    older = [-w * rho[k] / rks[k] for k in range(order - 1)]
+    newest = -alpha * h_phi_1 - sum(older)
+    if corrector:
+        return sigmas[s + 1] / sigmas[s], [-w * rho[-1], newest + w * rho[-1]] + older
+    return sigmas[s + 1] / sigmas[s], [newest] + older
+
+
+def unipc_coefficients(sigmas, steps, solver_order):
+    """Each step's corrector and predictor updates. A step's order warms up from 1 and, with
+    `lower_order_final`, never exceeds the steps left; a corrector runs at the previous step's
+    order, and step 0's is the identity."""
+    orders = [min(solver_order, steps - i, i + 1) for i in range(steps)]
+    correct = [(1.0, [])] + [unipc_update(sigmas, i - 1, orders[i - 1], True) for i in range(1, steps)]
+    predict = [unipc_update(sigmas, i, orders[i], False) for i in range(steps)]
+    return correct, predict
+
+
+def multistep(update, x, history):
+    """a * x + c[0] * history[-1] + c[1] * history[-2] + ...: one linear multistep update."""
+    a, c = update
+    out = a * x
+    for j in range(len(c)):
+        out = out + c[j] * history[-1 - j]
+    return out

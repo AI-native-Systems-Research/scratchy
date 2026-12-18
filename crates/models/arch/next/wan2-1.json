@@ -1,5 +1,5 @@
 {
-  "_comment": "Wan2.1 text-to-video's constants: the bound names `wan2-1.py` reads, each from the checkpoint's own config file (diffusers layout: `transformer/config.json`, `scheduler/scheduler_config.json`) or from the workload. A `from` path is dotted; a numeric part indexes a list. The workload is the 480p x 81-frame bucket (VAE 8x spatial and 4x temporal: 480 / 8 = 60, 832 / 8 = 104, (81 - 1) / 4 + 1 = 21) at diffusers' WanPipeline defaults. The published scheduler is UniPC; this file's loop is the flow-matching Euler step over the same shifted sigmas.",
+  "_comment": "Wan2.1 text-to-video's constants: the bound names `wan2-1.py` reads, each from the checkpoint's own config file (diffusers layout: `transformer/config.json`, `scheduler/scheduler_config.json`) or from the workload. A `from` path is dotted; a numeric part indexes a list. The workload is the 480p x 81-frame bucket (VAE 8x spatial and 4x temporal: 480 / 8 = 60, 832 / 8 = 104, (81 - 1) / 4 + 1 = 21) at diffusers' WanPipeline defaults. The published scheduler is UniPC (`text_to_video_unipc`, at its published solver order); `text_to_video` is the flow-matching Euler step over the same shift.",
   "transformer": [
     { "name": "num_heads", "from": "num_attention_heads" },
     { "name": "head_dim", "from": "attention_head_dim" },
@@ -15,7 +15,8 @@
   ],
   "scheduler": [
     { "name": "num_train_timesteps", "from": "num_train_timesteps" },
-    { "name": "sample_shift", "from": "flow_shift" }
+    { "name": "sample_shift", "from": "flow_shift" },
+    { "name": "solver_order", "from": "solver_order" }
   ],
   "workload": {
     "sample_steps": 50,
