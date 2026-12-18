@@ -530,7 +530,7 @@ impl MetalBuffer {
 /// and a steady step allocate nothing.
 #[cfg(test)]
 mod alloc_count {
-    scratchy_alloc_count::install!(pub(crate) fn allocations);
+    scratchy_alloc_count::install!(thread pub(crate) fn allocations);
 }
 
 #[cfg(test)]

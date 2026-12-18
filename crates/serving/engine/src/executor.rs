@@ -1342,8 +1342,8 @@ pub fn drain_knock(
 pub struct NoopExecutor {
     /// Number of GPU blocks to report.
     num_gpu_blocks: usize,
-    /// Next token ID to generate.
-    next_token_id: u32,
+    /// The tokens it samples.
+    tokens: NoopTokens,
     /// Whether the executor has been shut down.
     is_shutdown: bool,
     /// Reports [`Executor::pipelines_speculative_steps`].
@@ -1355,7 +1355,9 @@ impl NoopExecutor {
     pub fn new(num_gpu_blocks: usize) -> Self {
         Self {
             num_gpu_blocks,
-            next_token_id: 1000,
+            tokens: NoopTokens::Counting {
+                next: NOOP_FIRST_TOKEN,
+            },
             is_shutdown: false,
             pipelines: false,
         }
@@ -1368,6 +1370,30 @@ impl NoopExecutor {
             ..self
         }
     }
+
+    /// One whose every request's sampled tokens repeat with `period` ([`NoopTokens::Cycling`]),
+    /// so an n-gram proposer finds each request's next tokens in its own history and drafts.
+    pub fn cycling(self, period: std::num::NonZeroU32) -> Self {
+        Self {
+            tokens: NoopTokens::Cycling { period, step: 0 },
+            ..self
+        }
+    }
+}
+
+/// The first token a [`NoopExecutor`] samples.
+const NOOP_FIRST_TOKEN: u32 = 1000;
+
+/// The tokens a [`NoopExecutor`] samples, one a request a step.
+enum NoopTokens {
+    /// A new token a row: `next`, `next + 1`, … across a step's rows and on through the steps.
+    Counting { next: u32 },
+    /// One token for every row of step `step`, `NOOP_FIRST_TOKEN + step % period`: each
+    /// request's tokens repeat with `period`.
+    Cycling {
+        period: std::num::NonZeroU32,
+        step: u32,
+    },
 }
 
 impl Executor for NoopExecutor {
@@ -1383,13 +1409,20 @@ impl Executor for NoopExecutor {
         scheduler_output: &SchedulerOutput,
         out: &mut StepOutput,
     ) -> EngineResult<()> {
-        let first = self.next_token_id;
-        let n = scheduler_output.num_scheduled_tokens.len() as u32;
-        self.next_token_id += n;
-        out.refill_ordered(
-            scheduler_output.num_scheduled_tokens.keys().copied(),
-            (first..first + n).map(Some),
-        );
+        let req_ids = scheduler_output.num_scheduled_tokens.keys().copied();
+        match &mut self.tokens {
+            NoopTokens::Counting { next } => {
+                let first = *next;
+                let n = scheduler_output.num_scheduled_tokens.len() as u32;
+                *next += n;
+                out.refill_ordered(req_ids, (first..first + n).map(Some));
+            }
+            NoopTokens::Cycling { period, step } => {
+                let token = NOOP_FIRST_TOKEN + *step % period.get();
+                *step += 1;
+                out.refill_ordered(req_ids, std::iter::repeat(Some(token)));
+            }
+        }
         Ok(())
     }
 
@@ -1545,7 +1578,10 @@ mod tests {
         assert!(out.get_tokens(r1).is_none());
         assert_eq!(out.sampled().len(), 1);
         out.lay([r1, r2]);
-        assert!(out.sampled().iter().all(<[u32]>::is_empty), "a laid row is empty");
+        assert!(
+            out.sampled().iter().all(<[u32]>::is_empty),
+            "a laid row is empty"
+        );
     }
 
     /// A step of more requests than its output's room, or a row of more tokens than a request's,

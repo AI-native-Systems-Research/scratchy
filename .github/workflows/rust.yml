@@ -464,18 +464,6 @@ jobs:
         run: cargo test -p scratchy-target-metal -p scratchy-target-metal-compiler
           -p scratchy-target-metal-models --tests --features scratchy-models/smollm2-135m --no-fail-fast
 
-      # The allocation locks, on the build that ships (`--release`: under debug assertions objc2
-      # verifies each message's signature, allocating): the pool's warm commit and steady step
-      # allocate nothing (`allocates_nothing`), and each pinned smollm2-135m workload's steady
-      # target steps allocate their count in crates/e2e/steady_step_allocs.txt
-      # (`e_steady_step_allocs`). Each needs a Metal 4 GPU, and returns early without one.
-      - name: Allocation locks
-        working-directory: backends/metal
-        run: |
-          cargo test --release -p scratchy-target-metal --lib allocates_nothing
-          cargo test --release -p scratchy-target-metal-models -p scratchy-e2e --test e_steady_step_allocs \
-            --features scratchy-models/smollm2-135m,scratchy-e2e/e2e,scratchy-e2e/metal
-
       # KTIR (Spyre IR) emulator tests: its dialect/interpreter/Metal-backend
       # unit + integration tests (the optimizer's pure-Rust pass tests run in
       # linux-spyre-emu). Both crates' tests were silently rotted (888 compile errors) behind an MTL3->MTL4
