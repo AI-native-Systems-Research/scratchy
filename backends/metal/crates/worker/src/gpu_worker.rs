@@ -729,9 +729,9 @@ fn recycled<'b>(
     mut v: Vec<::scratchy_serving_engine::spec_decode::block::SequenceContext<'_>>,
 ) -> Vec<::scratchy_serving_engine::spec_decode::block::SequenceContext<'b>> {
     v.clear();
-    // Nothing of `v` is kept: the collect reuses its room in place (`filter_map` over its own
-    // `IntoIter`), whatever it held.
-    v.into_iter().filter_map(|_| None).collect()
+    // Nothing of `v` is kept: the collect reuses its room in place (`map_while` over its own
+    // `IntoIter`, stopping at its first), whatever it held.
+    v.into_iter().map_while(|_| None).collect()
 }
 
 impl StepScratch {
