@@ -233,6 +233,23 @@ pub struct DraftAcceptKernel {
     table: crate::mtl4_dispatch::StepTable<DFLASH2_ACCEPT>,
 }
 
+/// The `select_rows` kernel ([`crate::select_rows`]) on a cycle's encoder: the device copies a
+/// cycle's blocks take into and out of their ring slots ([`CycleLayout::keep`],
+/// [`CycleLayout::verified`]), as every device copy of a forward's inputs.
+pub struct CycleCopyKernel {
+    pipeline: crate::off_tape::OffTapePipeline<{ crate::kernel_bindings::SELECT_ROWS }>,
+    /// Its bindings, bound again each dispatch.
+    table: crate::select_rows::SelectTable,
+}
+
+/// A cycle's device copies, as [`CycleLayout::keep`] or [`CycleLayout::verified`] wrote their ops
+/// into its buffer: `count` [`SelectOp`](crate::select_rows::SelectOp)s at `at`.
+#[must_use = "a cycle's copies are written for the kernel that runs them"]
+pub struct CycleCopies {
+    at: u64,
+    count: usize,
+}
+
 /// Splash's target policy over a cycle's sampled verify rows (`dflash2_target_sampling.metal`):
 /// each row's softmax mass, where its distribution ends, and its draw — a drafted row's correction
 /// with its draft token's target probability, the last row's bonus. Baked per target with its
@@ -308,6 +325,10 @@ pub struct CycleLayout {
     pub draft_probs: u64,
     pub kept_ids: u64,
     pub kept_probs: u64,
+    /// The `select_rows` ops copying lanes' blocks into their ring slots' cycles
+    /// ([`Self::keep`]), and back out to the lanes verifying them ([`Self::verified`]).
+    pub kept_ops: u64,
+    pub verified_ops: u64,
     pub retained: u64,
     pub accepted: u64,
     pub block_ids: u64,
@@ -335,6 +356,9 @@ impl CycleLayout {
             start
         };
         let lane_bytes = std::mem::size_of::<VerifyLane>() as u64;
+        // Two copies a lane (candidates, probabilities), each as many ops as its words' chunks.
+        let copy_ops = Self::copy_ops(rows) as u64;
+        let ops = lanes * 2 * copy_ops * size_of::<crate::select_rows::SelectOp>() as u64;
         Self {
             lanes: section(lanes * lane_bytes),
             drafted: section(lanes * proposals * 4),
@@ -342,6 +366,8 @@ impl CycleLayout {
             draft_probs: section(candidates * 4),
             kept_ids: section(candidates * 4),
             kept_probs: section(candidates * 4),
+            kept_ops: section(ops),
+            verified_ops: section(ops),
             retained: section(lanes * 4),
             accepted: section(lanes * 4),
             block_ids: section(lanes * rows * 4),
@@ -400,58 +426,117 @@ impl CycleLayout {
     /// A lane's or a ring slot's candidates (or their probabilities) in bytes: `rows - 1`
     /// proposals of [`CANDIDATES`] words.
     fn candidate_bytes(&self) -> usize {
-        (self.rows as usize - 1) * CANDIDATES as usize * 4
+        Self::candidates_of(self.rows).bytes()
     }
 
-    /// Keep lane `lane`'s block — its candidates and their probabilities in the drafter's
-    /// `selection` (`[lanes][rows - 1][CANDIDATES]`) — in ring slot `slot`'s cycle of `buffer`,
-    /// until the step that verifies the block: two copies on `copies`.
-    pub fn keep(
+    /// The words of a lane's candidates, of `rows`-row blocks.
+    const fn candidates_of(rows: u64) -> crate::select_rows::Words {
+        crate::select_rows::Words::new((rows as usize - 1) * CANDIDATES as usize)
+    }
+
+    /// The `select_rows` ops one copy of a lane's candidates takes, of `rows`-row blocks.
+    const fn copy_ops(rows: u64) -> usize {
+        Self::candidates_of(rows)
+            .get()
+            .div_ceil(crate::select_rows::CHUNK_WORDS)
+    }
+
+    /// Keep each lane's block — its candidates and their probabilities in the drafter's
+    /// `selection` (`[lanes][rows - 1][CANDIDATES]`) — in its ring slot's cycle of `buffer`
+    /// (`blocks`: each lane and its slot), until the step that verifies the block: the copies'
+    /// ops, written into `buffer`, for [`CycleCopyKernel::encode`].
+    ///
+    /// # Safety
+    /// `buffer` is the one laid out by `self`, and no command buffer reads it.
+    pub unsafe fn keep(
         &self,
-        copies: &mut DeviceCopies<'_>,
         buffer: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>,
         selection: &crate::model::DraftSelection<'_>,
-        lane: usize,
-        slot: u32,
-    ) {
+        blocks: impl IntoIterator<Item = (usize, u32)>,
+    ) -> CycleCopies {
         let len = self.candidate_bytes();
-        let (from_at, to_at) = (lane * len, slot as usize * len);
-        for (from, kept) in [
-            (selection.candidates, self.kept_ids),
-            (selection.q_probs, self.kept_probs),
-        ] {
-            copies.copy(DeviceCopy {
-                from,
-                from_at,
-                to: buffer,
-                to_at: kept as usize + to_at,
-                len,
-            });
-        }
+        let copies = blocks.into_iter().flat_map(|(lane, slot)| {
+            [
+                (selection.candidates, self.kept_ids),
+                (selection.q_probs, self.kept_probs),
+            ]
+            .map(|(from, kept)| (from, lane * len, kept as usize + slot as usize * len))
+        });
+        // SAFETY: the caller's.
+        unsafe { self.copies(buffer, self.kept_ops, copies) }
     }
 
-    /// Give lane `lane` of a verify, in `buffer`, the block ring slot `slot`'s cycle keeps
-    /// ([`Self::keep`]), what its acceptance and target policy read: two copies on `copies`.
-    pub fn verified(
+    /// Give each lane of a verify, in `buffer`, the block its ring slot's cycle keeps
+    /// ([`Self::keep`]; `blocks`: each verifying lane and its slot), what its acceptance and target
+    /// policy read: the copies' ops, written into `buffer`, for [`CycleCopyKernel::encode`].
+    ///
+    /// # Safety
+    /// `buffer` is the one laid out by `self`, and no command buffer reads it.
+    pub unsafe fn verified(
         &self,
-        copies: &mut DeviceCopies<'_>,
         buffer: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>,
-        lane: usize,
-        slot: u32,
-    ) {
+        blocks: impl IntoIterator<Item = (usize, u32)>,
+    ) -> CycleCopies {
         let len = self.candidate_bytes();
-        let (from_at, to_at) = (slot as usize * len, lane * len);
-        for (kept, lane_section) in [
-            (self.kept_ids, self.draft_ids),
-            (self.kept_probs, self.draft_probs),
-        ] {
-            copies.copy(DeviceCopy {
-                from: buffer,
-                from_at: kept as usize + from_at,
-                to: buffer,
-                to_at: lane_section as usize + to_at,
-                len,
-            });
+        let copies = blocks.into_iter().flat_map(|(lane, slot)| {
+            [
+                (self.kept_ids, self.draft_ids),
+                (self.kept_probs, self.draft_probs),
+            ]
+            .map(|(kept, at)| {
+                (
+                    buffer,
+                    kept as usize + slot as usize * len,
+                    at as usize + lane * len,
+                )
+            })
+        });
+        // SAFETY: the caller's.
+        unsafe { self.copies(buffer, self.verified_ops, copies) }
+    }
+
+    /// Write the ops of `copies` — each a lane's candidates' bytes from a buffer at an offset, to
+    /// `buffer` at an offset — into `buffer`'s `section` of them: past the room [`Self::of`] laid
+    /// out (two copies a lane), a slice-index panic.
+    ///
+    /// # Safety
+    /// As [`Self::keep`].
+    unsafe fn copies<'b>(
+        &self,
+        buffer: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>,
+        section: u64,
+        copies: impl Iterator<
+            Item = (
+                &'b objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>,
+                usize,
+                usize,
+            ),
+        >,
+    ) -> CycleCopies {
+        use crate::select_rows::{DeviceSpan, SelectOp};
+        use objc2_metal::MTLBuffer as _;
+        let room = self.max_lanes.0 as usize * 2 * Self::copy_ops(self.rows);
+        // SAFETY: `section` holds `room` ops in `buffer` (laid out by `self`, the caller's), at a
+        // 256-aligned offset of a page-aligned buffer, which no command buffer reads.
+        let ops = unsafe {
+            std::slice::from_raw_parts_mut(
+                (buffer.contents().as_ptr().cast::<u8>())
+                    .add(section as usize)
+                    .cast::<SelectOp>(),
+                room,
+            )
+        };
+        let words = Self::candidates_of(self.rows);
+        let mut count = 0;
+        for (from, from_at, to_at) in copies {
+            for op in SelectOp::copies(&DeviceSpan::new(from, from_at, words), buffer, to_at) {
+                ops[count] = op;
+                count += 1;
+            }
+        }
+        CycleCopies {
+            at: section,
+            count,
         }
     }
 
@@ -580,6 +665,41 @@ impl DraftAcceptKernel {
             bindings,
             groups,
             1,
+        );
+    }
+}
+
+impl CycleCopyKernel {
+    /// The `select_rows` of `kernels`, which every model bakes.
+    pub fn new(
+        device: &crate::shader_cache::Device,
+        kernels: &crate::off_tape::OffTapeKernels,
+    ) -> Result<Self, crate::stream::MetalStreamError> {
+        Ok(Self {
+            pipeline: crate::off_tape::OffTapePipeline::new(device, &kernels.select_rows)?,
+            table: table(device)?,
+        })
+    }
+
+    /// Encode `copies`, written into `buffer`, onto `encoder` behind a barrier on everything before
+    /// them; nothing when there are none.
+    pub fn encode(
+        &mut self,
+        encoder: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
+        buffer: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>,
+        copies: CycleCopies,
+    ) {
+        use objc2_metal::MTLBuffer as _;
+        if copies.count == 0 {
+            return;
+        }
+        let base = buffer.gpuAddress();
+        crate::select_rows::encode_select_rows(
+            &self.pipeline,
+            &mut self.table,
+            encoder,
+            (base, base + copies.at),
+            copies.count,
         );
     }
 }
@@ -906,8 +1026,8 @@ impl WindowLayout {
     }
 }
 
-/// One copy on the device: `len` bytes of `from` at `from_at` to `to` at `to_at`.
-pub struct DeviceCopy<'a> {
+/// One copy between context windows: `len` bytes of `from` at `from_at` to `to` at `to_at`.
+pub struct WindowCopy<'a> {
     pub from: &'a objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>,
     pub from_at: usize,
     pub to: &'a objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>,
@@ -915,86 +1035,44 @@ pub struct DeviceCopy<'a> {
     pub len: usize,
 }
 
-/// Encode `copies` on `encoder` between barriers ([`DeviceCopies`]); none when there are none.
-pub fn encode_device_copies<'a>(
+/// Encode `copies` on `encoder` between barriers: after every dispatch and copy before them, before
+/// every one after. A prefix-cache snapshot takes its context window this way, and a restore gives
+/// it back (Splash `QwenStateStorage::copyWindow`, runtime/model/QwenState.cpp:452-454).
+pub fn encode_window_copies(
     encoder: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    copies: impl IntoIterator<Item = DeviceCopy<'a>>,
+    copies: &[WindowCopy<'_>],
 ) {
-    let mut on = DeviceCopies::on(encoder);
+    use objc2_metal::{
+        MTL4CommandEncoder as _, MTL4ComputeCommandEncoder as _, MTL4VisibilityOptions,
+        MTLBuffer as _, MTLStages,
+    };
+    if copies.is_empty() {
+        return;
+    }
+    let work = MTLStages::Dispatch | MTLStages::Blit;
+    encoder.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+        work,
+        MTLStages::Blit,
+        MTL4VisibilityOptions::Device,
+    );
     for c in copies {
-        on.copy(c);
-    }
-}
-
-/// Copies encoded on an encoder between barriers: after every dispatch and copy before the first,
-/// before every one after the last (when dropped); no barrier when it encodes none. A prefix-cache
-/// snapshot takes its context window this way, and a restore gives it back (Splash
-/// `QwenStateStorage::copyWindow`, runtime/model/QwenState.cpp:452-454); a cycle's candidates are
-/// kept and verified this way ([`CycleLayout::keep`], [`CycleLayout::verified`]).
-pub struct DeviceCopies<'e> {
-    encoder: &'e objc2::runtime::ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    /// Whether a copy is encoded, behind its barrier.
-    open: bool,
-}
-
-impl<'e> DeviceCopies<'e> {
-    /// The work every dispatch and copy does, which a copy waits for and which waits for it.
-    const WORK: objc2_metal::MTLStages =
-        objc2_metal::MTLStages::Dispatch.union(objc2_metal::MTLStages::Blit);
-
-    /// None yet, on `encoder`.
-    pub fn on(
-        encoder: &'e objc2::runtime::ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    ) -> Self {
-        Self {
-            encoder,
-            open: false,
-        }
-    }
-
-    /// Encode `c`, after the encoder's work before the first copy.
-    pub fn copy(&mut self, c: DeviceCopy<'_>) {
-        use objc2_metal::{
-            MTL4CommandEncoder as _, MTL4ComputeCommandEncoder as _, MTL4VisibilityOptions,
-            MTLBuffer as _, MTLStages,
-        };
-        if !self.open {
-            self.encoder
-                .barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
-                    Self::WORK,
-                    MTLStages::Blit,
-                    MTL4VisibilityOptions::Device,
-                );
-            self.open = true;
-        }
         assert!(
             c.from_at + c.len <= c.from.length() && c.to_at + c.len <= c.to.length(),
-            "a device copy of {} bytes lies inside both buffers",
+            "a window copy of {} bytes lies inside both buffers",
             c.len
         );
         // SAFETY: both ranges lie inside their buffers (checked above).
         unsafe {
-            self.encoder
-                .copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
-                    c.from, c.from_at, c.to, c.to_at, c.len,
-                );
+            encoder.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                c.from, c.from_at, c.to, c.to_at, c.len,
+            );
         }
     }
-}
-
-impl Drop for DeviceCopies<'_> {
-    /// The work after the copies waits for them.
-    fn drop(&mut self) {
-        use objc2_metal::{MTL4CommandEncoder as _, MTL4VisibilityOptions, MTLStages};
-        if self.open {
-            self.encoder
-                .barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
-                    MTLStages::Blit,
-                    Self::WORK,
-                    MTL4VisibilityOptions::Device,
-                );
-        }
-    }
+    encoder.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+        MTLStages::Blit,
+        work,
+        MTL4VisibilityOptions::Device,
+    );
 }
 
 #[cfg(test)]

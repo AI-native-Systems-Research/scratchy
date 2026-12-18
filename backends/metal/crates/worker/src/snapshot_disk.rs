@@ -35,7 +35,7 @@ use std::thread::JoinHandle;
 use objc2_metal::{MTLBuffer as _, MTLDevice as _, MTLResourceOptions};
 use scratchy_target_metal::argmax::Buffer;
 use scratchy_target_metal::device_metal::Device;
-use scratchy_target_metal::dflash2::{DeviceCopy, encode_device_copies};
+use scratchy_target_metal::dflash2::{WindowCopy, encode_window_copies};
 use scratchy_target_metal::mtl4_dispatch::Mtl4DispatchBatch;
 use scratchy_target_metal::residency::MetalResidencySet;
 use scratchy_target_metal::uncached_file::UncachedFile;
@@ -362,22 +362,24 @@ fn copy(
     batch.declare(residency);
     let _staging = batch.residency().pin(staging.clone());
     let mut at = 0;
-    let copies = (regions.iter()).map(|(buffer, offset, len)| {
+    let copies: Vec<WindowCopy<'_>> = (regions.iter())
+        .map(|(buffer, offset, len)| {
             let (from, from_at, to, to_at) = match out {
                 true => (&**buffer, *offset, &**staging, at),
                 false => (&**staging, at, &**buffer, *offset),
             };
             at += len;
-            DeviceCopy {
+            WindowCopy {
                 from,
                 from_at,
                 to,
                 to_at,
                 len: *len,
             }
-        });
+        })
+        .collect();
     // `regions` are a mapped slot's blocks, which the declared set makes resident.
-    encode_device_copies(batch.encoder(), copies);
+    encode_window_copies(batch.encoder(), &copies);
     batch.commit(true);
     Ok(())
 }

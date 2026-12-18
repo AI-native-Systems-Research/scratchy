@@ -1830,6 +1830,9 @@ impl MetalWorker {
             scratchy_target_metal::dflash2::DraftAcceptKernel::new(&gpu_device.device, kernels)
                 .map_err(|e| init(&format!("acceptance compile: {e:?}")))?
                 .ok_or_else(|| init("its bake has no acceptance kernel"))?;
+        let copies =
+            scratchy_target_metal::dflash2::CycleCopyKernel::new(&gpu_device.device, kernels)
+                .map_err(|e| init(&format!("select_rows compile: {e:?}")))?;
         let dflash = config.extra.get("dflash_config");
         // The ONE read of the window (see `dflash2_window`): its tokens size the rings'
         // slots, its bytes the window a snapshot keeps beside the state.
@@ -1896,6 +1899,7 @@ impl MetalWorker {
                 window: window.window as usize,
             },
             accept,
+            copies,
             sampling,
             rings,
             slots: RingSlots::new(slots as u32),
@@ -5530,6 +5534,8 @@ impl RingSlots {
 struct Dflash2 {
     drafter: ::scratchy_serving_engine::spec_decode::BlockDrafter,
     accept: scratchy_target_metal::dflash2::DraftAcceptKernel,
+    /// The device copies of each cycle's blocks into and out of their ring slots.
+    copies: scratchy_target_metal::dflash2::CycleCopyKernel,
     sampling: scratchy_target_metal::dflash2::TargetSamplingKernels,
     rings: scratchy_target_metal::dflash2::DraftRingPool,
     slots: RingSlots,
@@ -5680,14 +5686,12 @@ impl<'a> BlockPassesEncoder<'a> {
             unsafe { layout.write(&buffer, inputs) }
         });
         if let Some(lanes) = self.lanes {
-            {
-                let mut copies = scratchy_target_metal::dflash2::DeviceCopies::on(enc);
-                for (lane, (l, &slot)) in step.verify.iter().zip(&step.block_slots).enumerate() {
-                    if l.drafts > 0 {
-                        layout.verified(&mut copies, &buffer, lane, slot);
-                    }
-                }
-            }
+            let verifying = (step.verify.iter().zip(&step.block_slots).enumerate())
+                .filter(|(_, (l, _))| l.drafts > 0)
+                .map(|(lane, (_, &slot))| (lane, slot));
+            // SAFETY: as the write's.
+            let verified = unsafe { layout.verified(&buffer, verifying) };
+            (self.dflash2.copies).encode(enc, &buffer, verified);
             if (step.verify.iter()).any(|l| l.sampling != 0 && l.drafts > 0) {
                 let logits = outputs.logits.gpuAddress();
                 let bindings = layout.sampling(base, logits, tokens.gpuAddress());
@@ -5713,7 +5717,7 @@ impl<'a> BlockPassesEncoder<'a> {
                         true => (snapshots, snapshot_at, &**rings, ring_at),
                         false => (&**rings, ring_at, snapshots, snapshot_at),
                     };
-                    scratchy_target_metal::dflash2::DeviceCopy {
+                    scratchy_target_metal::dflash2::WindowCopy {
                         from,
                         from_at,
                         to,
@@ -5724,7 +5728,10 @@ impl<'a> BlockPassesEncoder<'a> {
                 .collect())
         };
         if !step.restores.is_empty() {
-            scratchy_target_metal::dflash2::encode_device_copies(enc, copies(&step.restores, true)?);
+            scratchy_target_metal::dflash2::encode_window_copies(
+                enc,
+                &copies(&step.restores, true)?,
+            );
         }
         for (rebuild, slots) in &step.rebuilds {
             let req = rebuild.request();
@@ -5751,7 +5758,7 @@ impl<'a> BlockPassesEncoder<'a> {
         }
         // 3. The snapshots the step saves take their sequences' windows as the step finds them.
         if !step.saves.is_empty() {
-            scratchy_target_metal::dflash2::encode_device_copies(enc, copies(&step.saves, false)?);
+            scratchy_target_metal::dflash2::encode_window_copies(enc, &copies(&step.saves, false)?);
         }
         // 4. The commits over the step's rows: the target's captured rows, and a cycle's retained
         // counts. After each, the snapshots whose window its rows complete take those rows.
@@ -5815,7 +5822,7 @@ impl<'a> BlockPassesEncoder<'a> {
                 let snapshots = snapshots?;
                 let copies: Vec<_> = (rows.iter())
                     .map(
-                        |&(from_at, to_at, len)| scratchy_target_metal::dflash2::DeviceCopy {
+                        |&(from_at, to_at, len)| scratchy_target_metal::dflash2::WindowCopy {
                             from: rings,
                             from_at,
                             to: snapshots,
@@ -5824,7 +5831,7 @@ impl<'a> BlockPassesEncoder<'a> {
                         },
                     )
                     .collect();
-                scratchy_target_metal::dflash2::encode_device_copies(enc, copies);
+                scratchy_target_metal::dflash2::encode_window_copies(enc, &copies);
             }
         }
         // 5. The block draft over each lane's next block, its tokens and positions the device's;
@@ -5859,10 +5866,10 @@ impl<'a> BlockPassesEncoder<'a> {
             let selection = (self.onto.as_ref())
                 .and_then(|o| o.outputs().draft_selection)
                 .ok_or("a DFlash2 block draft selected nothing")?;
-            let mut copies = scratchy_target_metal::dflash2::DeviceCopies::on(enc);
-            for (lane, &slot) in step.block_slots.iter().enumerate() {
-                layout.keep(&mut copies, &buffer, &selection, lane, slot);
-            }
+            let blocks = (step.block_slots.iter().enumerate()).map(|(lane, &slot)| (lane, slot));
+            // SAFETY: as the write's: this step's command buffer, which reads it, is not committed.
+            let kept = unsafe { layout.keep(&buffer, &selection, blocks) };
+            (self.dflash2.copies).encode(enc, &buffer, kept);
         }
         match self.onto {
             Some(_) => Ok(()),
