@@ -887,3 +887,16 @@ jobs:
       - uses: actions/checkout@v7
       # Standard library only: no install step.
       - run: python3 -m unittest discover -s backends/metal/scripts/tests -v
+
+  # The target language's oracle (#1754 step 0): `crates/models/arch/next/*.py` run under torch
+  # and compared with each model's reference implementation. CPU torch; versions pinned so a
+  # reference release cannot move the gate under an unchanged tree.
+  world-models-oracle:
+    name: World-model oracle parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 -m venv /tmp/oracle
+      - run: /tmp/oracle/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch==2.16.0
+      - run: /tmp/oracle/bin/pip install diffusers==0.43.0
+      - run: /tmp/oracle/bin/python -m unittest discover -s crates/models/arch/next -v
