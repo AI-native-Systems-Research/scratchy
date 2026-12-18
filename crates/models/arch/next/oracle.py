@@ -120,8 +120,25 @@ cos = _math(torch.cos, math.cos)
 rsqrt = _math(torch.rsqrt, lambda x: 1 / math.sqrt(x))
 
 
+def maximum(a, b):
+    """The elementwise larger of two values, broadcast (Triton's `maximum`). A clamp has a corner,
+    and every other pointwise primitive is smooth, so no helper composes it."""
+    a, b = _r(a), _r(b)
+    if not isinstance(a, torch.Tensor) and not isinstance(b, torch.Tensor):
+        return max(a, b)
+    a = a if isinstance(a, torch.Tensor) else torch.tensor(a, dtype=DTYPE)
+    b = b if isinstance(b, torch.Tensor) else torch.tensor(b, dtype=DTYPE)
+    return torch.maximum(a, b)
+
+
 def gemm(x, w):
     return x @ (w.matrix() if isinstance(w, Weight) else w)
+
+
+def gather(x, index):
+    """Rows of `x` (its first axis) picked by an integer index of any shape: the result is
+    `[*shape(index), *shape(x)[1:]]`. #1754 mechanism B's row move; an im2col is a constant one."""
+    return _r(x)[torch.as_tensor(_r(index)).long()]
 
 
 def mean(x):
@@ -139,12 +156,6 @@ def linspace(start, end, steps):
 
 def zeros(n):
     return torch.zeros(n, dtype=DTYPE)
-
-
-def gather(x, index):
-    """The rows of `x` at a 1-D integer `index` (token ids, or a constant table's positions):
-    [len(index), ...x's trailing axes]."""
-    return _r(x)[torch.as_tensor(index).long()]
 
 
 def concat(parts):
@@ -188,7 +199,8 @@ def interleave(a, b):
 
 class Mask:
     """Key k is visible to query q iff -F <= floor(q/B) - floor(k/B) < P (#1754's mask law);
-    `None` for a bound means unbounded."""
+    `None` for a bound means unbounded. The law is the primitive (`attention` reads it); a
+    particular mask (`causal`, the prelude's `frame_local`) is just its three constants."""
 
     def __init__(self, F, P, B):
         self.F, self.P, self.B = F, P, B
@@ -278,10 +290,10 @@ PRIMITIVES = {
     for name, value in dict(globals()).items()
     if name
     in {
-        "exp", "log", "tanh", "sin", "cos", "rsqrt", "gemm", "mean", "arange", "linspace",
-        "zeros", "gather", "concat", "outer", "reshape", "expand", "permute", "rows", "shape",
-        "pairs", "interleave", "attention", "bidirectional", "block_causal", "causal", "Tensor",
-        "Const", "forward", "pipeline",
+        "exp", "log", "tanh", "sin", "cos", "rsqrt", "maximum", "gemm", "gather", "mean",
+        "arange", "linspace", "zeros", "concat", "outer", "reshape", "expand", "permute", "rows",
+        "shape", "pairs", "interleave", "attention", "Mask", "bidirectional", "block_causal",
+        "causal", "Tensor", "Const", "forward", "pipeline",
     }
 }
 
