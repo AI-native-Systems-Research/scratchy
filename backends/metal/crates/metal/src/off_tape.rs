@@ -176,7 +176,7 @@ pub trait Tabled<const N: usize>: TabledKernel {}
 /// kernel of another kind is no `Baked<M>`: in a `static` (where the `#[forward]` macro types a
 /// model's kernels) it fails the build.
 ///
-/// ```compile_fail,E0308
+/// ```compile_fail,E0271
 /// use scratchy_target_metal::kernel_bindings::{Argmax, sym};
 /// use scratchy_target_metal::off_tape::Baked;
 /// use scratchy_target_metal::tape::lowered::{BakedDictionary, BakedMetallib, BakedNamespace};
@@ -641,7 +641,7 @@ impl<const N: usize> OffTapePipeline<N> {
     /// The pipeline of `kernel`, a kernel of a kind whose signature declares `N` slots: a
     /// pipeline of another count does not build.
     ///
-    /// ```compile_fail,E0277
+    /// ```compile_fail,E0308
     /// use scratchy_target_metal::kernel_bindings::{ARGMAX, ArgmaxDualWrite};
     /// use scratchy_target_metal::off_tape::{Baked, OffTapePipeline};
     /// use scratchy_target_metal::shader_cache::Device;
