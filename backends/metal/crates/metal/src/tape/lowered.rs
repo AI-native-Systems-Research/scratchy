@@ -318,19 +318,18 @@ pub enum KernelId {
     /// A matmul per head (`head_qmv_<dtype>_s_<scale>` / `head_mv_<dtype>`,
     /// `head_matmul.metal`).
     HeadMatmul,
-    /// Multi-head latent attention's query rotation (`mla_rope_q_<dtype>`, `mla.metal`).
-    MlaRopeQ,
-    /// Multi-head latent attention's cache write (`mla_append_<dtype>`, `mla.metal`).
-    MlaAppend,
-    /// Multi-head latent attention's absorbed attention over the cache
-    /// (`mla_attend_<dtype>`, `mla.metal`).
-    MlaAttend,
-    /// The merge of a partitioned MLA attention's partials (`mla_attend_merge_<dtype>`,
-    /// `mla.metal`).
-    MlaAttendMerge,
-    /// The rope parts of the keys an un-absorbed MLA attention's own rows read: each row's rotated
-    /// shared key into each of its heads (`mla_own_keys_<dtype>`, `mla.metal`).
-    MlaOwnKeys,
+    /// A key-window attention over the paged cache, row-parallel (`key_window_attend_<dtype>`,
+    /// `key_window.metal`): its values each key row's leading lanes.
+    KeyWindowAttend,
+    /// A key-window attention over the paged cache, tiled (`key_window_attend_tiles_<dtype>`,
+    /// `key_window.metal`; `key_window_attend_tiles_nax_<dtype>`, `key_window_nax.metal`).
+    KeyWindowAttendTiles,
+    /// The merge of a partitioned key-window attention's partials
+    /// (`key_window_attend_merge_<dtype>`, `key_window.metal`).
+    KeyWindowAttendMerge,
+    /// A key-window attention's own rows' queries and their keys' rot windows, the prologue of
+    /// their decompressed attention (`key_window_own_rows_<dtype>`, `key_window.metal`).
+    KeyWindowOwnRows,
     /// Sum-along-axis-0 reduce for the `[split_k, M, N]` intermediate
     /// `PackedQmmTSplitK` produces. Maps to
     /// `splitk_reduce_sum_<dtype>` in `quantized_splitk_reduce.metallib`.
@@ -683,11 +682,10 @@ impl KernelId {
             // through `cu_seqlens_q`.
             | Self::SliceCols
             | Self::HeadMatmul
-            | Self::MlaRopeQ
-            | Self::MlaAppend
-            | Self::MlaAttend
-            | Self::MlaAttendMerge
-            | Self::MlaOwnKeys => SeqScope::AllRows,
+            | Self::KeyWindowAttend
+            | Self::KeyWindowAttendTiles
+            | Self::KeyWindowAttendMerge
+            | Self::KeyWindowOwnRows => SeqScope::AllRows,
         }
     }
 
@@ -702,7 +700,6 @@ impl KernelId {
             | Self::Reshape
             | Self::GateSplit
             | Self::SliceCols
-            | Self::MlaOwnKeys
             | Self::GatherSampledRows
             | Self::PutSampledRowsBack
             | Self::TakeAlongAxis
@@ -759,10 +756,10 @@ impl KernelId {
             | Self::GateScale
             | Self::GatedDeltaNet
             | Self::HeadMatmul
-            | Self::MlaRopeQ
-            | Self::MlaAppend
-            | Self::MlaAttend
-            | Self::MlaAttendMerge
+            | Self::KeyWindowAttend
+            | Self::KeyWindowAttendTiles
+            | Self::KeyWindowAttendMerge
+            | Self::KeyWindowOwnRows
             | Self::SplitKReduceSum
             | Self::PackedEmbed
             | Self::Softmax
@@ -1077,12 +1074,12 @@ pub struct ActivationWidth(u32);
 
 impl ActivationWidth {
     /// The width of a `[rows, cols]` output tensor.
-    pub fn of_cols(cols: u32) -> Self {
+    pub const fn of_cols(cols: u32) -> Self {
         Self(cols)
     }
 
     /// The width in elements.
-    pub fn get(self) -> u32 {
+    pub const fn get(self) -> u32 {
         self.0
     }
 }
@@ -3077,9 +3074,9 @@ pub enum LoweringError {
     /// A GDN conv whose `kernel` taps or `drafts` drafted tokens a step its kernel's token block
     /// ([`crate::tape::ids::GdnConvBlock`]) does not cover.
     GdnConvBlockShort { kernel: u32, drafts: u32 },
-    /// An MLA attention whose `latent` lanes of f32 partials, for even one simdgroup, overflow
-    /// the merge's threadgroup `budget` bytes.
-    MlaMergeOverflow { latent: u32, budget: u32 },
+    /// A key-window attention whose `values` lanes of f32 partials, for even one simdgroup,
+    /// overflow the merge's threadgroup `budget` bytes.
+    KeyWindowMergeOverflow { values: u32, budget: u32 },
 }
 
 /// A scratch buffer whose size scales with the KV cap rung: of the [`ScratchKind`]s, the ones a
@@ -3093,11 +3090,11 @@ pub enum RungScratch {
 impl std::fmt::Display for LoweringError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::MlaMergeOverflow { latent, budget } => write!(
+            Self::KeyWindowMergeOverflow { values, budget } => write!(
                 f,
-                "an MLA attention's merge holds a simdgroup's {latent} latent lanes as f32 \
+                "a key-window attention's merge holds a simdgroup's {values} value lanes as f32 \
                  ({} bytes), past its {budget}-byte threadgroup budget",
-                4 * latent
+                4 * values
             ),
             Self::UnstagedHeadDim { head_dim } => write!(
                 f,

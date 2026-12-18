@@ -35,8 +35,9 @@
 //!   - `[nz f]` — the op's own non-zero count field `f` (`.get()`);
 //!   - `[pairs in0 k]` / `[pairs f k]` — `(token, expert)` pair rows laid out `[m, k·w]`, `w` the
 //!     width of operand 0 or of the op's field `f`, `k` the op's top-k field;
-//!   - `[q_width_masked attention mask]` — the query width of the attention class the op's
-//!     mask names (the class off the op's own `attention` facts);
+//!   - `[attended_width_masked attention mask]` — the attended width (each query head's value
+//!     lanes) of the attention class the op's mask names (the class off the op's own `attention`
+//!     facts);
 //!   - `[q_width_base attention]` — the query width of the op's base attention class.
 //! - `rows` is the same shape of fact for the output ROW count — which op row law a step obeys:
 //!   - `[in0]` — shape-preserving: output rows = `inputs[0]`'s REGISTERED rows. The token count
@@ -131,7 +132,7 @@ macro_rules! for_each_subop {
             // `[num_heads]` sinks weight source (gpt-oss attention
             // sinks — a 6th input read as a weight, not a K/V pair).
             AttnDecode [SubOp::AttnDecode { .. }] arity = (|n| (n >= 3 && n % 2 == 1) || n == 6),
-                cols = [q_width_masked attention mask], rows = [in0], gemm_w = [none], tp = [heads];
+                cols = [attended_width_masked attention mask], rows = [in0], gemm_w = [none], tp = [heads];
             TanhSoftCap [SubOp::TanhSoftCap { .. }] arity = (|n| n == 1), cols = [in0],
                 rows = [in0], gemm_w = [none], tp = [pointwise];
             RmsNormUnit [SubOp::RmsNormUnit { .. }] arity = (|n| n == 1), cols = [in0],
@@ -302,7 +303,7 @@ macro_rules! __out_cols_pat {
     ($kind:ident, $pat:pat, [sum $a:ident $b:ident]) => {
         $crate::subtile_ir::SubOp::$kind { $a, $b, .. }
     };
-    ($kind:ident, $pat:pat, [q_width_masked $a:ident $m:ident]) => {
+    ($kind:ident, $pat:pat, [attended_width_masked $a:ident $m:ident]) => {
         $crate::subtile_ir::SubOp::$kind { $a, $m, .. }
     };
     ($kind:ident, $pat:pat, [q_width_base $a:ident]) => {
@@ -343,8 +344,8 @@ macro_rules! __out_cols_body {
     ($w:ident, $s:expr, [sum $a:ident $b:ident]) => {
         *$a + *$b
     };
-    ($w:ident, $s:expr, [q_width_masked $a:ident $m:ident]) => {
-        $a.class($m.class()).q_width()
+    ($w:ident, $s:expr, [attended_width_masked $a:ident $m:ident]) => {
+        $a.class($m.class()).attended_width()
     };
     ($w:ident, $s:expr, [q_width_base $a:ident]) => {
         $a.base().q_width()
@@ -566,8 +567,8 @@ macro_rules! __derive_registry {
             /// `k`; a row declaring `[in0]`/`[in1]` calls it, the other classes never do.
             /// Taking a LOOKUP rather than just `in0_cols` is what lets this serve every
             /// consumer: GDN's width comes from operand 1. The two attention ops'
-            /// `[q_width_masked]`/`[q_width_base]` classes read the class's own query
-            /// width off the op's own attention facts, minted at the bridge.
+            /// `[attended_width_masked]`/`[q_width_base]` classes read the class's own
+            /// widths off the op's own attention facts, minted at the bridge.
             pub fn out_cols(&self, operand_cols: impl Fn(usize) -> u32) -> u32 {
                 use $crate::subtile_ir::{EwKind, SubOp};
                 match self {

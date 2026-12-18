@@ -17,8 +17,7 @@ use crate::subtile_ir::{
 };
 use scratchy_ir::model_facts::HeadDim;
 use scratchy_ir::model_facts::{
-    Attention, AttnScale, BlockSize, HeadGeometry, KvHeads, QueryHeads, Rope, RopePairing,
-    RotDim,
+    Attention, AttnScale, BlockSize, HeadGeometry, KvHeads, QueryHeads, Rope, RopePairing, RotDim,
 };
 
 /// Minimal one-layer Llama-3.2-1B-style decode forward.

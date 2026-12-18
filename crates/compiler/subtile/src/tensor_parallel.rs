@@ -2680,8 +2680,8 @@ mod tests {
     fn hybrid_layers_of(global_kv: u32) -> (LoweringInput, [HybridLayer; 2]) {
         use crate::subtile_ir::{AttnMask, EwKind, GainConvention, RopeClass, RopeFormTag};
         use scratchy_ir::model_facts::{
-            Attention, AttnScale, BlockSize, HeadDim, HeadGeometry, KvHeads, QueryHeads,
-            Rope, RopePairing, RotDim,
+            Attention, AttnScale, BlockSize, HeadDim, HeadGeometry, KvHeads, QueryHeads, Rope,
+            RopePairing, RotDim,
         };
         let (h, q) = (2048u32, 16u32);
         let geom = |kv: u32, hd: u32| {

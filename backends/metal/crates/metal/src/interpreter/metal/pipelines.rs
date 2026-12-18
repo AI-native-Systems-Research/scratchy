@@ -553,11 +553,10 @@ mod tests {
                 | KernelId::GatedDeltaNet
                 | KernelId::SliceCols
                 | KernelId::HeadMatmul
-                | KernelId::MlaRopeQ
-                | KernelId::MlaAppend
-                | KernelId::MlaAttend
-                | KernelId::MlaAttendMerge
-                | KernelId::MlaOwnKeys
+                | KernelId::KeyWindowAttend
+                | KernelId::KeyWindowAttendTiles
+                | KernelId::KeyWindowAttendMerge
+                | KernelId::KeyWindowOwnRows
                 | KernelId::CaptureRows
                 | KernelId::DraftConv
                 | KernelId::DraftAttentionQkv
@@ -761,11 +760,10 @@ mod tests {
             | KernelId::GatedDeltaNet
             | KernelId::SliceCols
             | KernelId::HeadMatmul
-            | KernelId::MlaRopeQ
-            | KernelId::MlaAppend
-            | KernelId::MlaAttend
-            | KernelId::MlaAttendMerge
-            | KernelId::MlaOwnKeys
+            | KernelId::KeyWindowAttend
+            | KernelId::KeyWindowAttendTiles
+            | KernelId::KeyWindowAttendMerge
+            | KernelId::KeyWindowOwnRows
             | KernelId::CaptureRows
             | KernelId::DraftConv
             | KernelId::DraftAttentionQkv

@@ -101,14 +101,9 @@ pub fn metal_colour_rule<F: RopeForm, S: OpStage>(op: &SubOp<F, S>) -> ColourRul
         L::MatmulTile { .. } | L::VarlenAttention { .. } | L::EncoderAttn { .. } => {
             FRESH.reads_across()
         }
-        // Multi-head latent attention: each kernel reads other lanes of its rows than the one it
-        // writes (a column window, a lane pair, a head's block, every head's query) into a buffer
-        // of its own.
-        L::SliceCols { .. }
-        | L::MlaRopeQ { .. }
-        | L::MlaAppend { .. }
-        | L::HeadMatmul { .. }
-        | L::MlaAttend { .. } => FRESH.reads_across(),
+        // A column window and a matmul per head each read other lanes of a row than the one it
+        // writes into a buffer of its own.
+        L::SliceCols { .. } | L::HeadMatmul { .. } => FRESH.reads_across(),
         // Splash's drafter: a convolution reads the row before each row of a block, an attention
         // every row of it, each into a buffer of its own; a capture copies its rows out, a context
         // commit writes the ring and a selection the drafter's runtime outputs, each publishing
@@ -464,10 +459,14 @@ pub enum MetalFusion {
     /// A one-row step's gathered expert combine that adds a shared expert's gated rows and the
     /// residual as it stores each row.
     CombineEpilogue,
-    /// An MLA attention in its un-absorbed form: its writer, its attention over each sequence's
-    /// cached prefix and its output unembedding, then its own rows' keys and values decompressed
-    /// per head and a dense attention over them that continues the prefix's softmax.
-    UnabsorbedMla,
+    /// A key-window attention's own rows through their decompressions: its attention over each
+    /// sequence's cached prefix and its output matmul, then its own rows' keys and values
+    /// decompressed per head and a dense attention over them that continues the prefix's softmax.
+    DecompressedOwnRows,
+    /// A concat whose parts land in place: a per-head matmul's command writes each head into its
+    /// row's column window, a column window of a wider row is copied from that row, and only the
+    /// parts left are copied.
+    ConcatParts,
 }
 
 /// The KV writers a decode attention runs itself (`MetalFusion::RopedAttention`): the plain rope
@@ -552,6 +551,9 @@ const SWEEP_ELEMENTWISE: &[FoldPattern<MetalFusion>] = &[
             },
         ],
     },
+    FoldPattern::ConcatParts {
+        kernel: MetalFusion::ConcatParts,
+    },
 ];
 
 const SWEEP_EXPERTS: &[FoldPattern<MetalFusion>] = &[
@@ -635,12 +637,14 @@ const F_ROPED_DECODE: FoldPattern<MetalFusion> = FoldPattern::RopedAttention {
     attention: SubOpKind::AttnDecode,
     rope: SubOpKind::RopeAppend,
     writers: ROPED_ATTENTION_WRITERS,
+    values: scratchy_ir::model_facts::ValuesAt::OwnStore,
     kernel: MetalFusion::RopedAttention,
 };
 const F_ROPED_PACKED: FoldPattern<MetalFusion> = FoldPattern::RopedAttention {
     attention: SubOpKind::AttnPackedKv,
     rope: SubOpKind::RopeAppend,
     writers: ROPED_ATTENTION_WRITERS,
+    values: scratchy_ir::model_facts::ValuesAt::OwnStore,
     kernel: MetalFusion::RopedAttention,
 };
 // After the expert folds: the combine's command is the down's and the unsort's.
@@ -687,21 +691,21 @@ const F_ROUTED_NARROW: FoldPattern<MetalFusion> = FoldPattern::RoutedExperts {
     kernel: MetalFusion::MoeRouted,
 };
 
-/// A prefill-shaped bucket's MLA attention un-absorbs its own rows: past the verify rows (whole
-/// steel query tiles), at a head dim the steel paged
+/// A prefill-shaped bucket's key-window attention attends to its own rows through their
+/// decompressions: past the verify rows (whole steel query tiles), at a head dim the steel paged
 /// attention is instantiated at, over whole 32-lane tiles of the per-head matmuls, of the formats
 /// `affine_qmm_n` is instantiated at (its keys'; the values' `qmm_t` takes every affine format).
-const F_UNABSORBED_MLA: FoldPattern<MetalFusion> = FoldPattern::UnabsorbedMla {
-    attention: SubOpKind::MlaAttend,
-    writer: SubOpKind::MlaAppend,
-    matmul: SubOpKind::HeadMatmul,
-    form: scratchy_subtile::tape_folding::MlaForm {
-        rows_past: METAL_VERIFY_ROWS,
+pub const OWN_ROWS_FORM: scratchy_subtile::tape_folding::OwnRowsForm =
+    scratchy_subtile::tape_folding::OwnRowsForm {
+        rows_past: scratchy_subtile::tape_folding::StepRows::new(METAL_VERIFY_ROWS),
         head_dims: crate::steel_paged::STEEL_PAGED_HEAD_DIMS,
-        lanes: 32,
+        lanes: scratchy_subtile::tape_folding::DecompressionLanes::new(32),
         formats: crate::tape::quantized::qmm_n::AFFINE_QMM_N_FORMATS,
-    },
-    kernel: MetalFusion::UnabsorbedMla,
+    };
+
+const F_DECOMPRESSED_OWN_ROWS: FoldPattern<MetalFusion> = FoldPattern::DecompressedOwnRows {
+    form: OWN_ROWS_FORM,
+    kernel: MetalFusion::DecompressedOwnRows,
 };
 
 const SWEEP_AFTER_ROPE_WIDE: &[FoldPattern<MetalFusion>] = &[
@@ -712,7 +716,7 @@ const SWEEP_AFTER_ROPE_WIDE: &[FoldPattern<MetalFusion>] = &[
     // `attention_via_cache_v2`'s `ATTN_FOLD`: the plain writer, encoding or not.
     F_ROPED_DECODE,
     F_ROPED_PACKED,
-    F_UNABSORBED_MLA,
+    F_DECOMPRESSED_OWN_ROWS,
     F_COMBINE_EPILOGUE,
 ];
 
@@ -724,7 +728,7 @@ const SWEEP_AFTER_ROPE_NARROW: &[FoldPattern<MetalFusion>] = &[
     // `attention_via_cache_v2`'s `ATTN_FOLD`: the plain writer, encoding or not.
     F_ROPED_DECODE,
     F_ROPED_PACKED,
-    F_UNABSORBED_MLA,
+    F_DECOMPRESSED_OWN_ROWS,
     F_COMBINE_EPILOGUE,
 ];
 

@@ -557,15 +557,15 @@ u32_newtype!(
     RowsPerSimdgroup,
     /// The partitions a split attention divides each sequence's cached rows into.
     KvPartitions,
-    /// A buffer row's elements: an MLA attention partial's (its max, its sum, then its lanes).
+    /// A buffer row's elements: a key-window attention partial's (its max, its sum, then its lanes).
     PartialStride,
     /// The threads of a threadgroup.
     ThreadCount,
-    /// The latent lanes of a tiled latent attention's output one warp accumulates.
+    /// The value lanes of a tiled key-window attention's output one warp accumulates.
     WarpLanes,
-    /// The cached rows one warp of a tiled latent attention scores a step: a page group.
+    /// The cached rows one warp of a tiled key-window attention scores a step: a page group.
     KeysPerStep,
-    /// The queries one threadgroup of a tiled latent attention takes.
+    /// The queries one threadgroup of a tiled key-window attention takes.
     TileQueries,
     /// A reshape's row divisor (`num_tokens / d` rows — the vision merger's factor).
     RowsDivisor,

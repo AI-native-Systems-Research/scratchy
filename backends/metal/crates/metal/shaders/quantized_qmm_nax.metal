@@ -86,16 +86,25 @@ SCRATCHY_CONSTANT_OPTIONAL(bool, AFFINE_CODES_OFFSET8, 5);
 // `affine_qmm_t_kernel` takes it: QMM_HEADS heads, grid z one each, head `h` the first QMM_K
 // lanes of its QMM_IN_STRIDE-wide part of each input row times its QMM_N-row weight block, into
 // its QMM_N lanes of the output row. A QMM_IN_STRIDE of 0 gives every head the whole input row
-// (QMM_K lanes): MLA's un-absorbed prefill decompresses one latent row per token into each head's
-// values.
+// (QMM_K lanes): a key-window attention's decompressed own rows decompress one row of value
+// lanes per token into each head's keys and values.
+// 7 / 10: a per-head matmul's output window (`affine_qmm_t_nax_kernel`, `affine_qmm_n_nax_kernel`):
+// head `h` writes its QMM_N lanes from column QMM_OUT_AT of the `h`th QMM_OUT_STRIDE-wide part of
+// each output row. Unset: its N lanes at `h * N`. Slot 7 is the fused act+quant's
+// W4A8GQ_LINEAR_BIAS in the kernels that read that, never both in one kernel.
 SCRATCHY_CONSTANT_OPTIONAL(int, QMM_HEADS, 6);
 SCRATCHY_CONSTANT_OPTIONAL(int, QMM_IN_STRIDE, 8);
+SCRATCHY_CONSTANT_OPTIONAL(int, QMM_OUT_STRIDE, 7);
+SCRATCHY_CONSTANT_OPTIONAL(int, QMM_OUT_AT, 10);
 static_assert(QMM_HEADS_SET == QMM_IN_STRIDE_SET, "a per-head matmul states its heads and stride");
 static_assert(!QMM_HEADS_SET || QMM_IN_STRIDE == 0 || QMM_K <= QMM_IN_STRIDE,
               "a head's dot stays inside its part");
+static_assert(!QMM_OUT_AT_SET || QMM_OUT_STRIDE_SET, "an output window's column names its part");
+constant constexpr int QMM_HEAD_OUT = QMM_OUT_STRIDE_SET ? QMM_OUT_STRIDE : QMM_N;
+constant constexpr int QMM_OUT_FROM = QMM_OUT_AT_SET ? QMM_OUT_AT : 0;
 constant constexpr int QMM_LDX =
     QMM_HEADS_SET && QMM_IN_STRIDE != 0 ? QMM_HEADS * QMM_IN_STRIDE : QMM_K;
-constant constexpr int QMM_LDY = QMM_HEADS_SET ? QMM_HEADS * QMM_N : QMM_N;
+constant constexpr int QMM_LDY = QMM_HEADS_SET ? QMM_HEADS * QMM_HEAD_OUT : QMM_N;
 // The fused act+quant (`affine_gather_w4a8_quant_<act>_*`) only: gpt-oss's grouped
 // bake — the pair's expert adds its gate and up LINEAR biases before the activation
 // (each [E, K], buffers 4 and 5), the same switch `silu_mul.metal`'s `SILU_MUL_LINEAR_BIAS`
@@ -621,7 +630,9 @@ template <typename T_act, typename T_scale, int group_size, int bits, bool align
     const size_t s_head = size_t(head) * size_t(QMM_N) * size_t(QMM_K / group_size);
     const device uint32_t* w_h = (const device uint32_t*)((const device uint8_t*)w + w_head);
     const device T_act* x_h = x + size_t(head) * size_t(QMM_HEADS_SET ? QMM_IN_STRIDE : 0);
-    device T_act* y_h = y + size_t(head) * size_t(QMM_N);
+    static_assert(bits == 0 || !QMM_OUT_STRIDE_SET || QMM_OUT_FROM + QMM_N <= QMM_OUT_STRIDE,
+                  "a head's window stays inside its part");
+    device T_act* y_h = y + QMM_OUT_FROM + size_t(head) * size_t(QMM_HEAD_OUT);
     dispatch_bool(bits == 4 && AFFINE_CODES_OFFSET8, [&](auto kOffset8) {
     qmm_t_nax_impl<T_act, T_scale, group_size, bits, aligned_N, false, kOffset8.value, producer>(
         w_h, scales + s_head, biases + s_head, x_h, y_h, Ws,
@@ -640,14 +651,10 @@ template <typename T_act, typename T_scale, int group_size, int bits, bool align
 // A matmul per head (QMM_HEADS, grid z; `affine_qmm_n_kernel`'s): head
 // `h` reads its `[QMM_K, QMM_N]` block of the weight (MLX's
 // `MultiLinear` `[heads, K, N]`), its QMM_IN_STRIDE-wide part of each
-// input row (0: the whole row) and writes its N lanes at
-// `h * QMM_OUT_STRIDE` of each output row. MLA's un-absorbed prefill
-// decompresses each head's keys with it.
+// input row (0: the whole row) and writes its N lanes into its output
+// window (slots 7 / 10). A key-window attention's decompressed own rows
+// decompress each head's keys with it.
 // ─────────────────────────────────────────────────────────────────
-
-// 7: a per-head matmul's output part (`affine_qmm_n_nax_kernel` only; slot 7 is the fused
-// act+quant's W4A8GQ_LINEAR_BIAS in the kernels that read that, never both in one kernel).
-SCRATCHY_CONSTANT_OPTIONAL(int, QMM_OUT_STRIDE, 7);
 
 template <typename T_act, typename T_scale, int group_size, int bits, bool offset8>
 METAL_FUNC void qmm_n_nax_impl(
@@ -757,21 +764,19 @@ template <typename T_act, typename T_scale, int group_size, int bits>
     static_assert(bits == 0 || (QMM_N % BN == 0 && QMM_K % BK == 0), "whole tiles along N and K");
     static_assert(!QMM_HEADS_SET || !(AFFINE_CODES_PLANES && bits == 4),
                   "a per-head matmul's codes are row-major");
-    static_assert(bits == 0 || !QMM_OUT_STRIDE_SET || QMM_N <= QMM_OUT_STRIDE,
-                  "a head's lanes stay inside its part");
-    constexpr int head_out = QMM_OUT_STRIDE_SET ? QMM_OUT_STRIDE : QMM_N;
-    constexpr int ldy = QMM_HEADS_SET ? QMM_HEADS * head_out : QMM_N;
+    static_assert(bits == 0 || !QMM_OUT_STRIDE_SET || QMM_OUT_FROM + QMM_N <= QMM_OUT_STRIDE,
+                  "a head's window stays inside its part");
     constexpr int pack_factor = get_pack_factor<bits, 8>();
     constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
     const uint head = QMM_HEADS_SET ? tgid.z : 0u;
     const size_t w_head = size_t(head) * size_t(QMM_K) * size_t(QMM_N * bytes_per_pack / pack_factor);
     const size_t s_head = size_t(head) * size_t(QMM_K) * size_t(QMM_N / group_size);
     const device T_act* x_h = x + size_t(head) * size_t(QMM_HEADS_SET ? QMM_IN_STRIDE : 0);
-    device T_act* y_h = y + size_t(head) * size_t(head_out);
+    device T_act* y_h = y + QMM_OUT_FROM + size_t(head) * size_t(QMM_HEAD_OUT);
     dispatch_bool(bits == 4 && AFFINE_CODES_OFFSET8, [&](auto kOffset8) {
     qmm_n_nax_impl<T_act, T_scale, group_size, bits, kOffset8.value>(
         w + w_head, scales + s_head, biases + s_head, x_h, y_h, Ws,
-        QMM_K, QMM_N, QMM_M, QMM_LDX, ldy,
+        QMM_K, QMM_N, QMM_M, QMM_LDX, QMM_LDY,
         simd_gid, simd_lid, tgid);
     });
 }

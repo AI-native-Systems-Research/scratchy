@@ -134,7 +134,7 @@ constant uint  NAXP_ROR = NAXP_ROR_DEFINED ? NAXP_ROPE_ON_READ : 0u;
 SCRATCHY_CONSTANT_OPTIONAL(uint, NAXP_SINKS, 21);
 constant bool  NAXP_SINKS_ON = NAXP_SINKS_SET;
 
-// 22  NAXP_DENSE — MLA's un-absorbed form, as ATTN_PAGED_DENSE in the simdgroup steel kernel: each
+// 22  NAXP_DENSE — a key-window attention's decompressed own rows, as ATTN_PAGED_DENSE in the simdgroup steel kernel: each
 //     sequence attends to the step's own rows of it alone, causally, their keys and values from
 //     dense buffers (K at buffer 7, V at buffer 11, each `[rows, NAXP_NUM_KV_HEADS, BD]`, a page
 //     BLOCK_SIZE_ such rows), its online softmax starting from its cached prefix's (O holds each

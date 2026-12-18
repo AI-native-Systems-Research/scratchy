@@ -27,7 +27,7 @@ use scratchy_subtile::subtile_ir::{
 use scratchy_subtile::subtile_tape::SlotId;
 use scratchy_subtile::tape_colouring::{Colour, ColourCount, Residency, TapeColouring};
 use scratchy_subtile::tape_folding::{
-    FusedShape, Fusion, ROW_PROGRAM_STEPS, StepOperand, StepRole, TapeFolds,
+    ConcatPart, FusedShape, Fusion, ROW_PROGRAM_STEPS, StepOperand, StepRole, TapeFolds,
 };
 use scratchy_target_metal::from_tape::{StepInput, TapeItem};
 use scratchy_target_metal::op_abi::{
@@ -36,6 +36,7 @@ use scratchy_target_metal::op_abi::{
 };
 use scratchy_target_metal::steel_paged::SteelPagedHead;
 use scratchy_target_metal::tape::codes::{Codes, CodesFormat};
+use scratchy_target_metal::tape::kernel_constants::KeyWindow;
 use scratchy_target_metal::tape::lowered::{Fence, PlayLive, RuntimeGate};
 use scratchy_target_metal::tape::quantized::QmmN;
 use scratchy_target_metal::tape::step::{
@@ -557,6 +558,14 @@ impl Recording<'_> {
     /// The width of the rows source op `i` writes: its output tensor's columns.
     fn width(&self, i: usize) -> st::ActivationWidth {
         st::ActivationWidth::of_cols(self.graph.shape(self.graph.op_output[i]).cols.len())
+    }
+
+    /// The rows op `i`'s output holds a token: `k` past a per-head view (`[m·k, w]`), else 1. A
+    /// view folding tokens together (the vision merger's `[m / k, w]`) divides the bucket's rows
+    /// instead, through the lowering's divisor (its `Reshape` step's).
+    fn rows_per_token(&self, i: usize) -> Rows {
+        let rows = self.graph.shape(self.graph.op_output[i]).rows.len();
+        Rows((rows / self.l.input.ops[i].m.len()).max(1))
     }
 
     fn no(&self, i: usize, why: Refused) -> StepRefusal {
@@ -1507,6 +1516,7 @@ impl Recording<'_> {
                 kept.ok_or_else(|| self.no(i, Refused::FusionShape))
             }
             (F::RowProgram, Sh::RowProgram { steps }) => self.row_program(i, &steps),
+            (F::ConcatParts, Sh::ConcatParts { parts }) => self.concat_parts(i, parts),
             // The attention's own record, running its writer's — the writer's last fold's.
             (F::RopedAttention, Sh::RopedAttention { writer }) => {
                 let w = self.op_at(i, writer)?;
@@ -1516,53 +1526,55 @@ impl Recording<'_> {
                 let attention = self.kept(i)?.ok_or_else(shape)?;
                 Ok(roped_attention(rope, attention))
             }
-            // The MLA attention's un-absorbed form: its attention over the prefix and its
-            // unembedding, then the step's own rows' keys and values (through the query
-            // embedding's weight and the unembedding's) and their attention, at the rows of
-            // Metal's tables the fold took it at. It reads its cache writer's latents and the
-            // writer's rotated keys (its own operand 2).
+            // The key-window attention's decompressed own rows: its attention over the prefix and
+            // its output matmul, then the step's own rows' queries, keys and values (through the
+            // query embedding's weight and the output matmul's) and their attention, at the rows of
+            // Metal's tables the fold took it at. It reads the query embedding's input beside its
+            // operands, and its writer's key rows and its values (its operands 3 and 4).
             (
-                F::UnabsorbedMla,
-                Sh::UnabsorbedMla {
-                    latent,
+                F::DecompressedOwnRows,
+                Sh::DecompressedOwnRows {
+                    query,
                     embed,
                     unembed,
+                    widths,
                     taken,
                 },
             ) => {
                 let shape = || self.no(i, Refused::FusionShape);
-                let (l, e, u) = (
-                    self.op_at(i, latent)?,
+                let (q_op, e, u) = (
+                    self.op_at(i, query)?,
                     self.op_at(i, embed)?,
                     self.op_at(i, unembed)?,
                 );
                 let attention = self.kept(i)?.ok_or_else(shape)?;
-                let unembedding = self.kept(u)?.ok_or_else(shape)?;
+                let output = self.kept(u)?.ok_or_else(shape)?;
                 let (
-                    MetalStep::MlaAttend(q_latent, q, attended, layer, mla),
-                    MetalStep::HeadMatmul(um),
-                ) = (attention.step, unembedding.step)
+                    MetalStep::KeyWindowAttention(q, attended, layer, window),
+                    MetalStep::HeadMatmul(om),
+                ) = (attention.step, output.step)
                 else {
                     return Err(shape());
                 };
-                let (latent, k_pe) = (self.colour(l)?, self.read(i, 2)?);
+                let query = self.colour(q_op)?;
                 let ew = self.weight_of(e)?;
                 let embed_site = self.gemm_site(e, ew)?;
-                let step = MetalStep::MlaUnabsorbed(Box::new(st::MlaUnabsorbed {
-                    q_latent,
+                let step = MetalStep::DecompressedOwnRows(Box::new(st::DecompressedOwnRows {
                     q,
                     attended,
                     layer,
-                    mla,
-                    latent,
-                    k_pe,
-                    unembed: st::MlaUnembed {
-                        input: um.input,
-                        output: um.output,
-                        layer: um.layer,
-                        heads: um.heads,
-                        lanes: um.lanes,
-                        n: um.n,
+                    window,
+                    query,
+                    key_rows: self.read(i, 3)?,
+                    value_rows: self.read(i, 4)?,
+                    widths,
+                    output: st::OwnRowsOutput {
+                        input: om.input,
+                        output: om.output,
+                        layer: om.layer,
+                        heads: om.heads,
+                        lanes: om.lanes,
+                        n: om.n,
                     },
                     values: QmmN::at(taken.values),
                     keys: QmmN::at(taken.keys),
@@ -1570,19 +1582,21 @@ impl Recording<'_> {
                     embed: self.layer(ew),
                 }));
                 let group = attention.sig.group;
-                let mut sig = joined(attention.sig, unembedding.sig);
+                let mut sig = joined(attention.sig, output.sig);
                 sig.group = group;
-                sig.reads.push(latent);
-                // Its own rows' keys, values and log-sum-exps pass through the op scratch.
+                // It rotates each head's rot window of the query in place, the query's last use.
+                sig.reads.push(query);
+                sig.writes.push(query);
+                // Its own rows' queries, keys, values and log-sum-exps pass through the op scratch.
                 sig.op_scratch = Access::Write;
                 Ok(Emission {
                     step,
                     gate: attention.gate,
                     raw: None,
                     sig,
-                    sites: [unembedding.sites, embed_site].concat(),
-                    operands: [attention.operands, unembedding.operands].concat(),
-                    weights: [attention.weights, unembedding.weights].concat(),
+                    sites: [output.sites, embed_site].concat(),
+                    operands: [attention.operands, output.operands].concat(),
+                    weights: [attention.weights, output.weights].concat(),
                     lm_head: false,
                 })
             }
@@ -1993,32 +2007,26 @@ impl Recording<'_> {
         }
     }
 
-    /// An RMSNorm on its own: the first norm reads the embedded hidden; a per-head norm reads a
-    /// `[m·heads, head_dim]` view; any other takes its operand's true width.
+    /// An RMSNorm on its own: the first norm reads the embedded hidden; any other its operand's
+    /// rows (a per-head norm's `[m·heads, head_dim]` view) at their true width.
     fn norm(&self, i: usize, gain: GainConvention) -> Result<Emission, StepRefusal> {
         let out = self.colour(i)?;
         let layer = self.weight_layer(i);
         let site = self.site(i, WeightKind::RmsNorm, self.weight_of(i)?)?;
         let (input, width, rows, writes) = match self.arg(i, 0)? {
-            InputRef::Ext(e) => (self.embedded(i, 0, e)?, self.hidden, 1, vec![out]),
+            InputRef::Ext(e) => (self.embedded(i, 0, e)?, self.hidden, Rows(1), vec![out]),
             InputRef::Op(a) => {
-                let (width, rows) = match *self.op(a) {
-                    SubOp::Reshape {
-                        rows: RowScale::Times(k),
-                        cols,
-                    } => (W(cols), k.get()),
-                    _ => (W(self.graph.shape(self.graph.op_output[i]).cols.len()), 1),
-                };
+                let width = W(self.graph.shape(self.graph.op_output[i]).cols.len());
                 // The (w + offset) gain add rides the norm's writes, ahead of its output.
                 let writes = self.gain_add(i)?.into_iter().chain([out]).collect();
-                (self.colour(a)?, width, rows, writes)
+                (self.colour(a)?, width, self.rows_per_token(i), writes)
             }
         };
         let step = match gain {
             GainConvention::OnePlusScale => {
-                MetalStep::ScalarOffsetRmsNorm(input, out, layer, offset(gain), width, Rows(rows))
+                MetalStep::ScalarOffsetRmsNorm(input, out, layer, offset(gain), width, rows)
             }
-            GainConvention::Scale => MetalStep::RmsNorm(input, out, layer, width, Rows(rows)),
+            GainConvention::Scale => MetalStep::RmsNorm(input, out, layer, width, rows),
         };
         Ok(em(step, &[input], &writes, site))
     }
@@ -2139,6 +2147,101 @@ impl Recording<'_> {
         scratchy_subtile::sample_rows::sampled_logit_tail(&self.l.input).contains(&i)
     }
 
+    /// Per-head matmul `i`, writing `out`, with its weight's site.
+    fn head_matmul(
+        &self,
+        i: usize,
+        out: Slot,
+    ) -> Result<(st::HeadMatmul, Vec<WeightSlot>), StepRefusal> {
+        let SubOp::HeadMatmul {
+            heads,
+            k,
+            n,
+            weight,
+        } = *self.op(i)
+        else {
+            return Err(self.no(i, Refused::FusionShape));
+        };
+        let input = self.read(i, 0)?;
+        let in_cols = self.width(self.step_arg(i, 0)?).get();
+        let e = self.weight_of(i)?;
+        let weight = self.head_weight(i, weight)?;
+        let lanes = st::HeadLanes::of(k, in_cols, heads.get()).ok_or_else(|| {
+            self.no(
+                i,
+                Refused::HeadLanes {
+                    k,
+                    cols: in_cols,
+                    heads: heads.get(),
+                },
+            )
+        })?;
+        let hm = st::HeadMatmul {
+            input,
+            output: out,
+            layer: self.layer(e),
+            heads: scratchy_target_metal::tape::ids::NumQHeads(heads.get()),
+            lanes,
+            n: st::NDim(n),
+            weight,
+        };
+        Ok((hm, self.gemm_site(i, e)?))
+    }
+
+    /// Concat `i`'s parts, each into its window of the concat's rows
+    /// ([`MetalFusion::ConcatParts`]).
+    fn concat_parts(&self, i: usize, parts: [ConcatPart; 2]) -> Result<Emission, StepRefusal> {
+        let SubOp::Concat { left, right } = *self.op(i) else {
+            return Err(self.no(i, Refused::FusionShape));
+        };
+        let out = self.colour(i)?;
+        let [first, second] = parts;
+        let width = st::ActivationWidth::of_cols;
+        let [left, right] = st::OutWindow::concat(width(left), width(right));
+        let (first, a, a_sites) = self.concat_part(i, out, (0, first), left)?;
+        let (second, b, b_sites) = self.concat_part(i, out, (1, second), right)?;
+        let step = MetalStep::ConcatParts(Box::new(st::ConcatParts {
+            out,
+            rows: self.rows_per_token(i),
+            parts: [first, second],
+        }));
+        Ok(em(step, &[a, b], &[out], [a_sites, b_sites].concat()))
+    }
+
+    /// Concat `i`'s operand `k` as it lands in its `window` of `out`'s rows: its step, what it
+    /// reads, and its weight's site.
+    fn concat_part(
+        &self,
+        i: usize,
+        out: Slot,
+        (k, part): (u8, ConcatPart),
+        window: st::OutWindow,
+    ) -> Result<(st::ConcatPartStep, Slot, Vec<WeightSlot>), StepRefusal> {
+        let copied = |input: Slot, from: u32, in_cols: st::ActivationWidth| {
+            let step = st::ConcatPartStep::Copied {
+                input,
+                from: st::ColOffset(from),
+                in_cols,
+                window,
+            };
+            (step, input, Vec::new())
+        };
+        Ok(match part {
+            ConcatPart::Copied => copied(self.read(i, k)?, 0, window.cols()),
+            ConcatPart::Sliced { slice } => {
+                let s = self.op_at(i, slice)?;
+                let SubOp::SliceCols { offset, .. } = *self.op(s) else {
+                    return Err(self.no(i, Refused::FusionShape));
+                };
+                copied(self.read(s, 0)?, offset, self.width(self.step_arg(s, 0)?))
+            }
+            ConcatPart::Written { by } => {
+                let (hm, site) = self.head_matmul(self.op_at(i, by)?, out)?;
+                (st::ConcatPartStep::Written(hm, window), hm.input, site)
+            }
+        })
+    }
+
     /// A step no fold touches, lowered on its own.
     fn kept(&self, i: usize) -> Result<Option<Emission>, StepRefusal> {
         use EwKind as E;
@@ -2198,7 +2301,7 @@ impl Recording<'_> {
                     st::ActivationWidth::of_cols(right),
                 );
                 em(
-                    S::Concat(a, b, out, left, right),
+                    S::Concat(a, b, out, left, right, self.rows_per_token(i)),
                     &[a, b],
                     &[out],
                     Vec::new(),
@@ -2266,7 +2369,9 @@ impl Recording<'_> {
                 );
                 em(step, &[q], &[q], vec![self.rotary(i)])
             }
-            L::AttnDecode { mask, .. } => {
+            L::AttnDecode {
+                attention, mask, ..
+            } => {
                 let out = out()?;
                 let q = self.colour(self.step_arg(i, 0)?)?;
                 // The layer comes from the KV writer whose cache it reads; an un-rotated writer's
@@ -2292,15 +2397,25 @@ impl Recording<'_> {
                 use AttnMask::{Causal, SlidingWindow as Sliding};
                 // `Sliding` matches ANY window size — this dispatch cares only
                 // about the CLASS (which kernel lowers), never the span.
-                let (step, sites) = match (self.l.input.ops[i].m.len() > 1, mask) {
-                    (true, Sliding { .. }) => {
+                let window = KeyWindow::of(&attention.class(mask.class()));
+                let multi = self.l.input.ops[i].m.len() > 1;
+                let (step, sites) = match (window, multi, mask) {
+                    // A class whose values its key rows hold attends through the key-window
+                    // kernels, whatever its bucket.
+                    (Some(window), true, _) => {
+                        (S::KeyWindowAttention(q, out, layer, window), vec![])
+                    }
+                    (Some(window), false, _) => {
+                        (S::KeyWindowAttention(q, out, layer, window), rotary())
+                    }
+                    (None, true, Sliding { .. }) => {
                         (S::SlidingAttentionPrefillPaged(q, out, layer), vec![])
                     }
-                    (true, Causal) => (S::AttentionPrefillPaged(q, out, layer), vec![]),
-                    (false, Sliding { .. }) => {
+                    (None, true, Causal) => (S::AttentionPrefillPaged(q, out, layer), vec![]),
+                    (None, false, Sliding { .. }) => {
                         (S::SlidingAttentionViaCache(q, out, layer), rotary())
                     }
-                    (false, Causal) => (S::AttentionViaCache(q, out, layer), rotary()),
+                    (None, false, Causal) => (S::AttentionViaCache(q, out, layer), rotary()),
                 };
                 // gpt-oss attention sinks: the 6-input form's TRAILING
                 // weight input (arg 5) binds the per-layer
@@ -2490,9 +2605,6 @@ impl Recording<'_> {
                     Vec::new(),
                 )
             }
-            // Multi-head latent attention: its cache is the layer's paged KV — the writer's rows a
-            // KV write, the attention's a KV read, so the barrier walk orders the two and the
-            // cache play keeps the writer.
             L::SliceCols { offset, cols } => {
                 let (input, out) = (self.read(i, 0)?, out()?);
                 let in_width = self.width(self.step_arg(i, 0)?);
@@ -2502,64 +2614,14 @@ impl Recording<'_> {
                     st::ColOffset(offset),
                     in_width,
                     st::ActivationWidth::of_cols(cols),
+                    self.rows_per_token(i),
                 );
                 em(step, &[input], &[out], Vec::new())
             }
-            L::MlaRopeQ { mla } => {
-                let (q, out) = (self.read(i, 0)?, out()?);
-                em(S::MlaRopeQ(q, out, mla), &[q], &[out], vec![self.rotary(i)])
-            }
-            L::MlaAppend { mla, layer } => {
-                let (latent, k_pe, out) = (self.read(i, 0)?, self.read(i, 1)?, out()?);
-                let layer = LayerId(layer);
-                let step = S::MlaAppend(latent, k_pe, out, layer, mla);
-                let mut e = em(step, &[latent, k_pe], &[out], vec![self.rotary(i)]);
-                e.sig.kv_w = Some(layer);
-                e
-            }
-            L::HeadMatmul {
-                heads,
-                k,
-                n,
-                weight,
-            } => {
-                let (input, out) = (self.read(i, 0)?, out()?);
-                let in_cols = self.width(self.step_arg(i, 0)?).get();
-                let e = self.weight_of(i)?;
-                let weight = self.head_weight(i, weight)?;
-                let lanes = st::HeadLanes::of(k, in_cols, heads.get()).ok_or_else(|| {
-                    self.no(
-                        i,
-                        Refused::HeadLanes {
-                            k,
-                            cols: in_cols,
-                            heads: heads.get(),
-                        },
-                    )
-                })?;
-                let step = S::HeadMatmul(st::HeadMatmul {
-                    input,
-                    output: out,
-                    layer: self.layer(e),
-                    heads: scratchy_target_metal::tape::ids::NumQHeads(heads.get()),
-                    lanes,
-                    n: st::NDim(n),
-                    weight,
-                });
-                em(step, &[input], &[out], self.gemm_site(i, e)?)
-            }
-            L::MlaAttend { mla, layer } => {
+            L::HeadMatmul { .. } => {
                 let out = out()?;
-                let (q_latent, q, k_pe) = (self.read(i, 0)?, self.read(i, 1)?, self.read(i, 2)?);
-                let layer = LayerId(layer);
-                let mut e = em(
-                    S::MlaAttend(q_latent, q, out, layer, mla),
-                    &[q_latent, q, k_pe],
-                    &[out],
-                    Vec::new(),
-                );
-                e.sig.kv_r = Some(layer);
-                e
+                let (hm, site) = self.head_matmul(i, out)?;
+                em(S::HeadMatmul(hm), &[hm.input], &[out], site)
             }
             L::GatedDeltaNet => {
                 let out = out()?;
@@ -2748,19 +2810,14 @@ impl Recording<'_> {
                 let out = out()?;
                 self.moe(i, MoeStep::Combine(out), &[], &[out], None)?
             }
-            // Standalone unit norm (the unfused rope path): width and rows from the input view.
+            // Standalone unit norm (the unfused rope path): over its operand's rows (a per-head
+            // view's), at their width.
             L::RmsNormUnit { .. } => {
                 let (out, a) = (out()?, self.step_arg(i, 0)?);
-                let (width, rows) = match *self.op(a) {
-                    L::Reshape {
-                        rows: RowScale::Times(k),
-                        cols,
-                    } => (W(cols), k.get()),
-                    _ => (self.hidden, 1),
-                };
+                let width = W(self.width(i).get());
                 let input = self.colour(a)?;
                 em(
-                    S::RmsNormUnit(input, out, width, Rows(rows)),
+                    S::RmsNormUnit(input, out, width, self.rows_per_token(i)),
                     &[input],
                     &[out],
                     Vec::new(),

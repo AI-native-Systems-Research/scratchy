@@ -104,9 +104,7 @@ impl SparseStores {
         let unit = granule.max(1);
         let capacity = blocks.max(1).next_multiple_of(unit);
         let sparse = |&(bytes, zeroed): &(usize, bool)| {
-            // A store whose blocks take no bytes (a latent attention's V store: its values are its
-            // keys') is still a buffer its binding names: one tile of address, never mapped.
-            let len = (capacity * bytes).next_multiple_of(tile).max(tile);
+            let len = (capacity * bytes).next_multiple_of(tile);
             let private = MTLResourceOptions::StorageModePrivate;
             // SAFETY: a fresh allocation; nothing reads it until a step maps it and is waited out.
             let buffer = unsafe {

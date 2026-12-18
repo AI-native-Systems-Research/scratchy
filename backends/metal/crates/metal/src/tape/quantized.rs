@@ -806,8 +806,8 @@ const fn scale_ix(scale: ScaleDtype) -> usize {
 pub struct QmmN(usize);
 
 impl QmmN {
-    /// The kernel at a row of [`qmm_n::AFFINE_QMM_N_FORMATS`], the table Metal's un-absorbed MLA
-    /// fold declares its formats by.
+    /// The kernel at a row of [`qmm_n::AFFINE_QMM_N_FORMATS`], the table Metal's decompressed own
+    /// rows declare their formats by.
     pub fn at(row: scratchy_subtile::tape_folding::TableRow) -> Self {
         Self(row.get())
     }

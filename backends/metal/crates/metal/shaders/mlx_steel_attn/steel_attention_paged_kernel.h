@@ -138,7 +138,8 @@ constant uint  ATTN_PAGED_SELFONLY = ATTN_PAGED_SELFONLY_DEF ? ATTN_PAGED_SELFON
 //     Unset: the column folds away, non-sink pipelines byte-identical.
 SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_PAGED_SINKS, 21);
 
-// 22  ATTN_PAGED_DENSE — MLA's un-absorbed form (`MetalStep::MlaUnabsorbed`): each sequence attends
+// 22  ATTN_PAGED_DENSE — a key-window attention's decompressed own rows
+//     (`MetalStep::DecompressedOwnRows`): each sequence attends
 //     to the step's own rows of it alone, causally, their keys and values from dense buffers (K at
 //     buffer 7, V at buffer 10, each `[rows, NUM_KV_HEADS, head_dim]`, a row per row of the step),
 //     and its online softmax starts from its cached prefix's: O holds each (row, head)'s attention

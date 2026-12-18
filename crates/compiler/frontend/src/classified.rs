@@ -514,8 +514,8 @@ pub enum OpKind {
     Split,
     /// A matmul per head: each of the weight's `H` blocks (`[H, K, N]`) times the first `K` lanes
     /// of its head's part of `x` (`x` is `H` equal parts), into that head's `N` output lanes.
-    /// MLX's `MultiLinear`; MLA's query absorption (`embed_q`) and value decompression
-    /// (`unembed_out`). DSL form: `y = head_matmul(x, w[layer])`. Output: `[T, H * N]`.
+    /// MLX's `MultiLinear`; an absorbed attention's query embedding (`embed_q`) and value
+    /// unembedding (`unembed_out`). DSL form: `y = head_matmul(x, w[layer])`. Output: `[T, H * N]`.
     HeadMatmul,
     /// MoE block — gate routing + top-K fused GEMM for routed experts
     /// plus an optional shared expert. The DSL form is the same across

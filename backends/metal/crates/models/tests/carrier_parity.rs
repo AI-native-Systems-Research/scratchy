@@ -386,7 +386,7 @@ mod imp {
                 BLOCK_SIZE,
                 scratchy_target_metal::kv_cache::BlockElems {
                     k: row.map_or(0, |r| r.k_elems()) * BLOCK_SIZE,
-                    v: row.map_or(0, |r| r.v_elems()) * BLOCK_SIZE,
+                    v: row.and_then(|r| r.v_elems()).map(|v| v * BLOCK_SIZE),
                 },
                 NUM_BLOCKS.max(1),
                 // Page-unified elems on the hybrid path (uniform size, so

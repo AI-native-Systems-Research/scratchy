@@ -352,7 +352,10 @@ mod tests {
         assert_eq!(codec_for(g(96), coded), dense(96));
         assert_eq!(codec_for(g(32), coded), dense(32));
         assert_eq!(codec_for(g(1024), coded), dense(1024));
-        assert_eq!(codec_for(KvRows::KeyRowValues, coded), Err(DenseReason::KeyRowValues));
+        assert_eq!(
+            codec_for(KvRows::KeyRowValues, coded),
+            Err(DenseReason::KeyRowValues)
+        );
         assert_eq!(codec_for(KvRows::None, coded), Err(DenseReason::NoKvCache));
     }
 
@@ -379,7 +382,10 @@ mod tests {
             ),
             dense(64)
         );
-        assert_eq!(codec_for(KvRows::KeyRowValues, heads), Err(DenseReason::KeyRowValues));
+        assert_eq!(
+            codec_for(KvRows::KeyRowValues, heads),
+            Err(DenseReason::KeyRowValues)
+        );
         assert_eq!(codec_for(KvRows::None, heads), Err(DenseReason::NoKvCache));
     }
 }

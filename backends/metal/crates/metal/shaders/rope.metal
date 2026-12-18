@@ -31,17 +31,19 @@ using namespace metal;
 //   2 = NUM_KV_HEADS
 //   3 = ROT_DIM     (typically == HEAD_DIM; partial-rope models pass < HEAD_DIM)
 //   4 = BLOCK_SIZE  (paged KV cache page size)
+//  13 = KEY_VALUES  (optional) the values are each key row's leading lanes: no V read or store
 //
 // Bindings (must match `interpreter::metal::lowering::lower_one` for
 // `Instruction::RopeAppend`):
 //   buffer(0) = q_inout       [bucket_m, NUM_Q_HEADS  * HEAD_DIM]   in/out
 //   buffer(1) = k_inout       [bucket_m, NUM_KV_HEADS * HEAD_DIM]   in/out
-//   buffer(2) = v_inout       [bucket_m, NUM_KV_HEADS * HEAD_DIM]   in/out (un-rotated; cache copy only)
+//   buffer(2) = v_inout       [bucket_m, NUM_KV_HEADS * HEAD_DIM]   in/out (un-rotated; cache copy only;
+//                             unbound under KEY_VALUES, slot 13)
 //   buffer(3) = cos_sin       [max_pos, ROT_DIM] — row = [cos[half] | sin[half]]
 //   buffer(4) = positions     [bucket_m]
 //   buffer(5) = slot_mapping  [bucket_m] — global cache slot per token
 //   buffer(6) = kv_cache_k    [num_blocks, NUM_KV_HEADS, BLOCK_SIZE, HEAD_DIM]
-//   buffer(7) = kv_cache_v    same shape as kv_cache_k
+//   buffer(7) = kv_cache_v    same shape as kv_cache_k (unbound under KEY_VALUES)
 //
 // Dispatch (set by `interpreter::metal::lowering::lower_one`):
 //   threadgroups: (bucket_m, NUM_Q_HEADS, 1)
@@ -115,6 +117,14 @@ SCRATCHY_CONSTANT_OPTIONAL(uint, ROPE_KV_INT8, 10);
 // rotate Q and stop; buffers 1, 2 and 5..7 are not read.
 SCRATCHY_CONSTANT_OPTIONAL(uint, ROPE_Q_ONLY, 15);
 constant bool ROPE_QUERY_ONLY = ROPE_Q_ONLY_SET && ROPE_Q_ONLY != 0u;
+// The values are each key row's leading KEY_VALUES lanes (`Values::KeyLeading`): the V store holds
+// nothing, so buffers 2 and 7 are not read. Unset: V is its own row, written beside K.
+SCRATCHY_CONSTANT_OPTIONAL(uint, ROPE_KEY_VALUES, 13);
+constant constexpr bool ROPE_KEY_WINDOW = ROPE_KEY_VALUES_SET;
+static_assert(!ROPE_KEY_WINDOW || ROPE_KEY_VALUES <= ROPE_HEAD_DIM,
+              "a key row's value lanes lie in the row");
+static_assert(!(ROPE_KEY_WINDOW && ROPE_KV_INT8_SET),
+              "the int8 KV encode reads a V row; a key window's values take no store");
 constant constexpr uint ROPE_KV_FLOATS = ROPE_KV_INT8_SET ? kv_encode_floats(2, ROPE_HEAD_DIM) : 1u;
 
 #if SCRATCHY_COMPILES(rope_append_f16_specialized)
@@ -204,17 +214,19 @@ kernel void rope_append_f16_specialized(
         + blk_in_chunk * kv_blk_stride
         + kv_head      * kv_head_stride
         + block_offset * kv_tok_stride;
-    device half* v_dst = (device half*)kv_cache_v[chunk]
-        + blk_in_chunk * kv_blk_stride
-        + kv_head      * kv_head_stride
-        + block_offset * kv_tok_stride;
 
     // Each thread copies one element of K (rotated, post-write above)
     // and V (un-rotated). For partial-rope models (rot_dim < head_dim),
     // the lanes outside the rot window of k_row are unrotated and copied
     // through unchanged.
     k_dst[d] = k_row[d];
-    v_dst[d] = v_row[d];
+    if (!ROPE_KEY_WINDOW) {
+        device half* v_dst = (device half*)kv_cache_v[chunk]
+            + blk_in_chunk * kv_blk_stride
+            + kv_head      * kv_head_stride
+            + block_offset * kv_tok_stride;
+        v_dst[d] = v_row[d];
+    }
     if (ROPE_KV_INT8_SET) {
         kv_row_encode(float(k_row[d]), float(v_row[d]), d, ROPE_HEAD_DIM, ROPE_NUM_KV_HEADS, kv_head,
                       slot, kv_codes_k, kv_scales_k, kv_codes_v, kv_scales_v, kv_scratch);
@@ -305,13 +317,15 @@ kernel void rope_append_bf16_specialized(
         + blk_in_chunk * kv_blk_stride
         + kv_head      * kv_head_stride
         + block_offset * kv_tok_stride;
-    device bfloat* v_dst = (device bfloat*)kv_cache_v[chunk]
-        + blk_in_chunk * kv_blk_stride
-        + kv_head      * kv_head_stride
-        + block_offset * kv_tok_stride;
 
     k_dst[d] = k_row[d];
-    v_dst[d] = v_row[d];
+    if (!ROPE_KEY_WINDOW) {
+        device bfloat* v_dst = (device bfloat*)kv_cache_v[chunk]
+            + blk_in_chunk * kv_blk_stride
+            + kv_head      * kv_head_stride
+            + block_offset * kv_tok_stride;
+        v_dst[d] = v_row[d];
+    }
     if (ROPE_KV_INT8_SET) {
         kv_row_encode(float(k_row[d]), float(v_row[d]), d, ROPE_HEAD_DIM, ROPE_NUM_KV_HEADS, kv_head,
                       slot, kv_codes_k, kv_scales_k, kv_codes_v, kv_scales_v, kv_scratch);

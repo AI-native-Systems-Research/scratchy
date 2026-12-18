@@ -93,8 +93,8 @@ fn write_kv_int8_codec_h(out_dir: &Path) {
 const STEEL_PAGED_HEAD_DIMS: &[(u32, u32)] = &[(64, 16), (96, 16), (128, 32), (256, 16)];
 
 /// `(bits, group)` formats `affine_qmm_n` (`quantized_qmm.metal`) is instantiated at, for every
-/// activation and scale dtype pair of `QMM_N_DTYPES`. MLA's un-absorbed form decompresses each
-/// head's keys with it; its fold table takes exactly these formats.
+/// activation and scale dtype pair of `QMM_N_DTYPES`. A key-window attention's decompressed own
+/// rows decompress each head's keys with it; its fold table takes exactly these formats.
 const QMM_N_FORMATS: &[(u32, u32)] = &[(4, 32), (4, 64), (4, 128), (8, 64)];
 
 /// `(bits, group)` formats `affine_qmm_n_nax` (`quantized_qmm_nax.metal`, the matrix unit's) is

@@ -29,14 +29,15 @@ impl LentWeight {
 }
 
 /// One token's KV row in one layer of the paged pool: `kv_heads` heads, each `k_lanes` lanes in the
-/// K store and `v_lanes` in the V store. Read off a model's facts ([`KvRow::of`]): its attention's
-/// base class, whose per-head keys and values are both the head dim, and whose latent row (a
-/// multi-head latent attention's: latent then rotated shared key) is all in K, nothing in V.
+/// K store and, where its values have one, `v_lanes` in the V store. Read off a model's facts
+/// ([`KvRow::of`]): its attention's base class, whose per-head keys and values each take their
+/// store, and whose key rows that hold their values (a latent attention's: latent then rotated
+/// shared key) take a K store alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvRow {
     kv_heads: usize,
     k_lanes: usize,
-    v_lanes: usize,
+    v_lanes: Option<usize>,
 }
 
 impl KvRow {
@@ -51,7 +52,10 @@ impl KvRow {
                 Some(Self {
                     kv_heads: class.kv_heads().get() as usize,
                     k_lanes: class.head_dim().get() as usize,
-                    v_lanes: class.values().store_lanes() as usize,
+                    v_lanes: match class.values().store_lanes() {
+                        Some(v) => Some(v.get() as usize),
+                        None => None,
+                    },
                 })
             }
             None => None,
@@ -65,13 +69,19 @@ impl KvRow {
     pub const fn k_elems(self) -> usize {
         self.kv_heads * self.k_lanes
     }
-    /// The elements one token takes in the V store.
-    pub const fn v_elems(self) -> usize {
-        self.kv_heads * self.v_lanes
+    /// The elements one token takes in the V store; `None` where the values take none.
+    pub const fn v_elems(self) -> Option<usize> {
+        match self.v_lanes {
+            Some(v) => Some(self.kv_heads * v),
+            None => None,
+        }
     }
-    /// The elements one token takes in both stores.
+    /// The elements one token takes in every store it has.
     pub const fn elems(self) -> usize {
-        self.k_elems() + self.v_elems()
+        match self.v_elems() {
+            Some(v) => self.k_elems() + v,
+            None => self.k_elems(),
+        }
     }
 }
 

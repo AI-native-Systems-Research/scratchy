@@ -112,8 +112,9 @@ pub struct RuntimeBindings {
     pub layer_to_group: Vec<u32>,
     /// Per-layer paged K cache buffers. Shape: `[num_layers]`.
     pub kv_cache_k: Vec<Buffer>,
-    /// Per-layer paged V cache buffers. Shape: `[num_layers]`.
-    pub kv_cache_v: Vec<Buffer>,
+    /// Per-layer paged V cache buffers, where the layer's values take a V store. Shape:
+    /// `[num_layers]`.
+    pub kv_cache_v: Vec<Option<Buffer>>,
     /// Spans / rope-on-read: per-layer `[num_physical_blocks]` u8 mirror
     /// of the KV pool's `block_is_unrotated` flag (`1` = stored
     /// unrotated). Parallel to `kv_cache_k/v`, direct-indexed by layer.
@@ -378,7 +379,9 @@ impl RuntimeBindings {
             RuntimeBindingKind::SpanIds => &self.span_ids,
             RuntimeBindingKind::BlockTable { layer } => &self.block_tables[self.group_of(layer)],
             RuntimeBindingKind::KvCacheK { layer } => &self.kv_cache_k[layer.get() as usize],
-            RuntimeBindingKind::KvCacheV { layer } => &self.kv_cache_v[layer.get() as usize],
+            RuntimeBindingKind::KvCacheV { layer } => (self.kv_cache_v[layer.get() as usize])
+                .as_ref()
+                .expect("a V binding in the tape of a layer whose values take no V store"),
             RuntimeBindingKind::BlockUnrotatedFlags { layer } => {
                 &self.block_unrotated_flags[layer.get() as usize]
             }

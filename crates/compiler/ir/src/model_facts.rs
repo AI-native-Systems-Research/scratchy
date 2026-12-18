@@ -163,20 +163,43 @@ pub enum Values {
     /// A store of their own, `ValueDim` lanes a head.
     Own(ValueDim),
     /// The leading `ValueDim` lanes of each key row: the score reads the whole row, the value its
-    /// leading lanes, and the values take no store of their own (a multi-head latent attention's
+    /// leading lanes, and the values take no store of their own (an absorbed latent attention's
     /// row, its latent then its rotated shared key).
     KeyLeading(ValueDim),
 }
 
 impl Values {
-    /// The lanes a head takes in the V store: its value's own, or none for values a key row
-    /// holds.
-    pub const fn store_lanes(self) -> u32 {
+    /// The lanes a head takes in the V store: its value's own; `None` for values a key row holds,
+    /// which take no V store.
+    pub const fn store_lanes(self) -> Option<ValueDim> {
         match self {
-            Self::Own(d) => d.get(),
-            Self::KeyLeading(_) => 0,
+            Self::Own(d) => Some(d),
+            Self::KeyLeading(_) => None,
         }
     }
+    /// A head's value lanes, wherever they sit.
+    pub const fn dim(self) -> ValueDim {
+        match self {
+            Self::Own(d) | Self::KeyLeading(d) => d,
+        }
+    }
+    /// Where the values sit, their width apart.
+    pub const fn at(self) -> ValuesAt {
+        match self {
+            Self::Own(_) => ValuesAt::OwnStore,
+            Self::KeyLeading(_) => ValuesAt::KeyRow,
+        }
+    }
+}
+
+/// Where a class's values sit, their width apart ([`Values::at`]): what a kernel that reads one
+/// layout of them takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ValuesAt {
+    /// A V store of their own ([`Values::Own`]).
+    OwnStore,
+    /// Each key row's leading lanes ([`Values::KeyLeading`]).
+    KeyRow,
 }
 
 /// The lane a rot window starts at ([`RotWindow`]): zero where the window leads its head.
@@ -232,6 +255,7 @@ pub struct HeadGeometry {
     gqa: Gqa,
     q_width: u32,
     kv_width: u32,
+    attended_width: u32,
 }
 
 impl HeadGeometry {
@@ -335,6 +359,7 @@ impl HeadGeometry {
             gqa: Gqa::new(q_heads.get() / kv_heads.get()),
             q_width,
             kv_width,
+            attended_width: q_width,
         }
     }
     /// This geometry, its values `values`, refused when they are a key row's leading lanes the row
@@ -347,7 +372,16 @@ impl HeadGeometry {
                 "HeadGeometry: a key row's leading value lanes fit its head"
             );
         }
-        Self { values, ..self }
+        let attended_width = self
+            .q_heads
+            .get()
+            .checked_mul(values.dim().get())
+            .expect("HeadGeometry: the attended width fits u32");
+        Self {
+            values,
+            attended_width,
+            ..self
+        }
     }
     /// This geometry, its rot window `rot`, refused when the window ends past the head:
     /// [`HeadGeometry::of`]'s `R: RotOf<Hd>` law, a panic here where the numbers are values.
@@ -406,6 +440,11 @@ impl HeadGeometry {
     /// count, narrower than [`q_width`](Self::q_width) by exactly the GQA group size.
     pub const fn kv_width(self) -> u32 {
         self.kv_width
+    }
+    /// `q_heads · ` a head's value lanes, proven to fit where the values are set: an attention's
+    /// output row, each query head's attended values.
+    pub const fn attended_width(self) -> u32 {
+        self.attended_width
     }
     /// ONE TENSOR-PARALLEL RANK'S SHARE of this geometry for world `T`: the query heads split
     /// `T::RANKS` ways and the kv heads those query heads read, every per-head fact (head dim, rot
@@ -1237,13 +1276,7 @@ pub mod raw {
     }
     /// `ROPE_ON_READ`: every roped attention's.
     pub const fn rope_on_read(f: ModelFacts) -> bool {
-        matches!(
-            f.0.attention,
-            Some(Attention {
-                rope: Some(_),
-                ..
-            })
-        )
+        matches!(f.0.attention, Some(Attention { rope: Some(_), .. }))
     }
     /// `HIDDEN_SIZE`.
     pub const fn hidden_size(f: ModelFacts) -> usize {

@@ -149,7 +149,7 @@ fn qwen3_py_carrier_parity() {
             BLOCK_SIZE,
             scratchy_target_metal::kv_cache::BlockElems {
                 k: KV_HEADS * HEAD_DIM * BLOCK_SIZE,
-                v: KV_HEADS * HEAD_DIM * BLOCK_SIZE,
+                v: Some(KV_HEADS * HEAD_DIM * BLOCK_SIZE),
             },
             NUM_BLOCKS.max(1),
             None, // uniform geometry

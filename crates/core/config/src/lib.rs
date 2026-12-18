@@ -18,8 +18,9 @@ pub mod spans;
 // Re-export top-level types for convenience.
 pub use cache::{
     CacheConfig, CacheDType, DEFAULT_GPU_MEMORY_UTILIZATION, HybridKvLayout, KVCacheConfig,
-    KVCacheGroupSpec, KVCacheSpec, KVCacheSpecType, KVCacheTensor, LayerKvGeometry, MambaCacheMode,
-    PrefixCachingHashAlgo, blocks_within, compact_kv_layer_to_tensor, compute_hybrid_kv_layout,
+    KVCacheGroupSpec, KVCacheSpec, KVCacheSpecType, KVCacheTensor, LayerKvGeometry, LayerValues,
+    MambaCacheMode, PrefixCachingHashAlgo, blocks_within, compact_kv_layer_to_tensor,
+    compute_hybrid_kv_layout,
 };
 pub use scheduler::{RunnerType, SchedulerConfig, SchedulerPolicy};
 pub use spans::SpansConfig;

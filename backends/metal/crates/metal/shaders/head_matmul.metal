@@ -4,7 +4,7 @@
 // first `K` lanes of its `IN_STRIDE`-wide part) times weight block `h`, into head
 // `h`'s `N_HEAD` output lanes. The weight is every head's block of `N_HEAD` rows
 // in order, `HEADS * N_HEAD` rows of `K`: MLX's `MultiLinear` `[heads, out, in]`.
-// MLA's query absorption (`embed_q`) and value decompression (`unembed_out`).
+// An absorbed attention's query embedding and value unembedding.
 //
 // Constants (compiled in; `HeadMatmulConstants`):
 //   0 = HEADS      heads
@@ -15,10 +15,12 @@
 //   5 = BITS       MLX-affine code width (affine kernels)
 //   6 = SIMDGROUPS a threadgroup's simdgroups
 //   7 = ROWS_PER_SG output rows a simdgroup computes
+//   8 = OUT_STRIDE a head's part of an output row (optional; unset: N_HEAD)
+//   9 = OUT_AT     the column of its part a head's lanes start at (set with OUT_STRIDE)
 //
 // Bindings: buffer(0) = weight (packed codes, or dense rows), buffer(1) / (2) =
 // scales / biases (affine), buffer(3) = x [rows, HEADS * IN_STRIDE], buffer(4) =
-// y [rows, HEADS * N_HEAD].
+// y [rows, HEADS * OUT_STRIDE].
 //
 // Dispatch: threadgroups (rows, HEADS * N_HEAD / (SIMDGROUPS * ROWS_PER_SG)
 // rounded up, 1), threads (32, SIMDGROUPS, 1): each simdgroup computes
@@ -43,7 +45,20 @@ SCRATCHY_CONSTANT_OPTIONAL(uint, HM_BITS, 5);
 
 SCRATCHY_CONSTANT(uint, HM_SIMDGROUPS, 6);
 SCRATCHY_CONSTANT(uint, HM_ROWS_PER_SG, 7);
+SCRATCHY_CONSTANT_OPTIONAL(uint, HM_OUT_STRIDE, 8);
+SCRATCHY_CONSTANT_OPTIONAL(uint, HM_OUT_AT, 9);
 constant constexpr uint HM_N = HM_HEADS * HM_N_HEAD;
+static_assert(HM_OUT_STRIDE_SET == HM_OUT_AT_SET, "an output window names its part and its column");
+static_assert(!HM_OUT_STRIDE_SET || HM_OUT_AT + HM_N_HEAD <= HM_OUT_STRIDE,
+              "a head's window stays inside its part");
+constant constexpr uint HM_HEAD_OUT = HM_OUT_STRIDE_SET ? HM_OUT_STRIDE : HM_N_HEAD;
+constant constexpr uint HM_OUT_FROM = HM_OUT_AT_SET ? HM_OUT_AT : 0u;
+
+// Where output lane `n` (head `n / N_HEAD`'s lane `n % N_HEAD`) of row `t` lands.
+inline uint hm_out(uint t, uint n) {
+    const uint head = n / HM_N_HEAD;
+    return (t * HM_HEADS + head) * HM_HEAD_OUT + HM_OUT_FROM + (n - head * HM_N_HEAD);
+}
 // An affine row's bytes, and its packs of eight codes.
 constant constexpr uint HM_ROW_BYTES = HM_BITS_SET ? 4u * ((HM_K * HM_BITS + 31u) / 32u) : 0u;
 constant constexpr uint HM_PACKS = HM_K / 8u;
@@ -109,7 +124,7 @@ template <typename T, typename S>
         }
         acc = simd_sum(acc);
         if (lane == 0) {
-            y[t * HM_N + n] = T(acc);
+            y[hm_out(t, n)] = T(acc);
         }
     }
 }
@@ -139,7 +154,7 @@ template <typename T>
         }
         acc = simd_sum(acc);
         if (lane == 0) {
-            y[t * HM_N + n] = T(acc);
+            y[hm_out(t, n)] = T(acc);
         }
     }
 }

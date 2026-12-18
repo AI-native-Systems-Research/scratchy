@@ -294,13 +294,13 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
         v.iter()
             .map(|l| BlockElems {
                 k: l.k_elems() * BLOCK_SIZE,
-                v: l.v_elems() * BLOCK_SIZE,
+                v: l.v_elems().map(|v| v * BLOCK_SIZE),
             })
             .collect()
     });
     let block = BlockElems {
         k: row.map_or(0, |r| r.k_elems()) * BLOCK_SIZE,
-        v: row.map_or(0, |r| r.v_elems()) * BLOCK_SIZE,
+        v: row.and_then(|r| r.v_elems()).map(|v| v * BLOCK_SIZE),
     };
     // The worker's layout (`hybrid_kv_layout`): the model's sliding layers in groups of their own.
     let hybrid = kv_layers.and_then(|geom| {
@@ -325,14 +325,14 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
 
     let residency = gpu.allocator.residency().clone();
     let mapper = KvMapper::new(&device).expect("KvMapper");
-    let layout: Vec<(usize, bool)> = (0..num_tensors * 2)
-        .map(|slot| {
-            let b = match (&hybrid, &per_layer_block_elems) {
-                (None, Some(v)) => v[slot / 2],
-                _ => block,
-            };
-            ((if slot % 2 == 0 { b.k } else { b.v }) * elem_bytes, false)
+    // Each tensor's K store, then its V store where its values take one.
+    let layout: Vec<(usize, bool)> = (0..num_tensors)
+        .map(|t| match (&hybrid, &per_layer_block_elems) {
+            (None, Some(v)) => v[t],
+            _ => block,
         })
+        .flat_map(|b| std::iter::once(b.k).chain(b.v))
+        .map(|elems| (elems * elem_bytes, false))
         .collect();
     let mut kv_stores = SparseStores::new(
         &device,
@@ -351,7 +351,7 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
     let capacity = max_model_len.div_ceil(BLOCK_SIZE).clamp(1, NUM_BLOCKS);
     let rung = rungs.pick(&device, gpu.metal_bucket_max_m, capacity, gpu.kv_addressing);
     let block_cap = rung.expect("a KV cap rung").cap.get() as usize;
-    let n_slots = num_tensors * 2;
+    let n_slots = layout.len();
     let calls = std::cell::Cell::new(0usize);
     let mut kv = unsafe {
         KvCachePool::new_chunked(

@@ -7,8 +7,8 @@
 use super::lowered::{Lacked, LoweringError};
 use super::step::AttnMask;
 use scratchy_ir::model_facts::{
-    Attention, AttnClass, AttnWindow, Drafter, HeadGeometry, IntermediateSize, KvRope, ModelFacts,
-    SoftCap, Target, Vision, VocabSize,
+    Attention, AttnClass, AttnWindow, Drafter, HeadGeometry, IntermediateSize, ModelFacts, SoftCap,
+    Target, Vision, VocabSize,
 };
 use scratchy_state_decoder_gdn::geometry::Gdn;
 
@@ -87,11 +87,6 @@ pub(crate) fn q_heads(p: &ModelFacts) -> Result<u32, LoweringError> {
     attention(p).map(|a| a.q_heads().get())
 }
 
-/// Whether the attention re-ropes its keys on each read of the cache: false without rope.
-pub(crate) fn rope_on_read(p: &ModelFacts) -> Result<bool, LoweringError> {
-    attention(p).map(|a| a.rope().is_some_and(|r| r.kv_rope() == KvRope::OnRead))
-}
-
 /// The attention class a layer of `class` reads.
 pub(crate) fn class(p: &ModelFacts, class: AttnClass) -> Result<HeadGeometry, LoweringError> {
     attention(p).map(|a| a.class(class))
@@ -154,7 +149,7 @@ pub(crate) const fn llama_like(
             AttnScale::new(scale),
             None,
             None,
-            Some(Rope::new(RopePairing::Standard, KvRope::AtWrite, None)),
+            Some(Rope::new(RopePairing::Standard, None)),
         )),
         vision: None,
         gdn: None,

@@ -2306,7 +2306,7 @@ mod tests {
                                 true => config.head_dim(),
                                 false => config.global_head_dim(),
                             }),
-                            head_size_v: None,
+                            values: scratchy_core_config::LayerValues::KeyWide,
                             sliding_window: sliding.then(|| at(config.sliding_window())),
                         }
                     })

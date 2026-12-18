@@ -1818,29 +1818,28 @@ pub fn lower_decode_to_wavefront(
                 result = Some(idx);
             }
             // (a, b) = split(x, [wa, wb]): two column windows of `x`, its first `wa` columns then
-            // its next `wb`.
+            // its next `wb`; a window no tile reads is never taken.
             OpKind::Split => {
                 let x = bx.input_at(tile, 0)?;
                 let first = bx.out_cols(tile, 0, "split first cols")?;
                 let second = bx.out_cols(tile, 1, "split second cols")?;
-                let a = bx.push_own(
-                    SubOp::SliceCols {
-                        offset: 0,
-                        cols: first.len(),
-                    },
-                    vec![x],
-                    first.dim(),
-                );
-                let b = bx.push_own(
-                    SubOp::SliceCols {
-                        offset: first.len(),
-                        cols: second.len(),
-                    },
-                    vec![x],
-                    second.dim(),
-                );
-                bx.produced.insert((tile.0, 0), Producer::Op(a));
-                bx.produced.insert((tile.0, 1), Producer::Op(b));
+                let offsets = [0, first.len()];
+                for (part, (offset, cols)) in (0u8..).zip(offsets.into_iter().zip([first, second]))
+                {
+                    let read = (bx.fuf.nodes.iter()).any(|n| {
+                        (n.inputs.iter()).any(|i| {
+                            matches!(i, FufInput::Tile { id, slot } if *id == tile && *slot == part)
+                        })
+                    });
+                    if read {
+                        let op = SubOp::SliceCols {
+                            offset,
+                            cols: cols.len(),
+                        };
+                        let at = bx.push_own(op, vec![x], cols.dim());
+                        bx.produced.insert((tile.0, part), Producer::Op(at));
+                    }
+                }
             }
             // head_matmul(x, w): a matmul per head, each of the weight's `[heads, k, n_head]`
             // blocks times the first `k` lanes of its head's part of `x`.

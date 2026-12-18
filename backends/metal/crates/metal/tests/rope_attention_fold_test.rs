@@ -268,6 +268,9 @@ fn run(c: &Case, how: Run) -> Option<Left> {
         rope_on_read: c.spans.then_some(1),
         int8: c.int8.map(|_| KvInt8Constants),
         query_only: false,
+        values: scratchy_ir::model_facts::Values::Own(scratchy_ir::model_facts::ValueDim::new(
+            hd as u32,
+        )),
     }
     .into();
     // The writer's rotation, where a decode attention running it takes it: rotary dim, pair offset

@@ -22,7 +22,7 @@ pub use scratchy_ir::{CanonicalParams, KvCacheScales, KvCodec, model_facts};
 pub use scratchy_ir::{KvOffset, KvOffsets, RowsExtern};
 // A compiled model's per-layer KV geometry (`ScratchyWeights::kv_layer_geometry`), as the macro
 // path `::scratchy_forward_compiler::LayerKvGeometry` names it.
-pub use scratchy_core_config::LayerKvGeometry;
+pub use scratchy_core_config::{LayerKvGeometry, LayerValues};
 // Device-runtime code that names the concrete `GpuWeights` / `GpuDevice` lives in the target
 // crates, never here: re-exporting it would make the compiler depend UP on a target.
 

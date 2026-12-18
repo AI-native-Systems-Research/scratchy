@@ -816,7 +816,11 @@ def resolve_rotary_config(cfg, bounds):
     out = {}
     partial = scalars.get("partial_rotary_factor", cfg.get("partial_rotary_factor"))
     gpf = scalars.get("global_partial_rotary_factor", cfg.get("global_partial_rotary_factor"))
-    if isinstance(gpf, (int, float)) and abs(gpf - 1.0) > 1e-9 and "global_head_dim" in bounds:
+    if "qk_rope_head_dim" in bounds:
+        # A multi-head latent attention ropes its rope part alone (codegen.rs's rotary facts).
+        rope = bounds["qk_rope_head_dim"]
+        out["rotary"] = (rope, rope, max_pos, theta_of("rope_theta"), False)
+    elif isinstance(gpf, (int, float)) and abs(gpf - 1.0) > 1e-9 and "global_head_dim" in bounds:
         g_hd = bounds["global_head_dim"]
         out["rotary"] = (g_hd, round(gpf * g_hd), max_pos, theta_of("rope_theta"), True)
     elif isinstance(partial, (int, float)) and abs(partial - 1.0) > 1e-9:
@@ -994,13 +998,20 @@ def _rope_one(t, heads, cos, sin, half, pair_off):
 
 
 def _paged_write(k, v, layer, kv_heads, head_dim):
-    kcache, vcache = STATE["kv_cache"][layer]
+    """Each token's K and V rows into the layer's stores, `kv_heads` heads of `head_dim` key lanes
+    and of as many value lanes as `v`'s rows hold (fewer where the values are the key's leading
+    lanes): a store of other lanes is made over at the rows' own."""
+    cache = STATE["kv_cache"][layer]
+    for i, lanes in ((0, head_dim), (1, v.shape[1] // kv_heads)):
+        if tuple(cache[i].shape[1:]) != (kv_heads, BLOCK_SIZE, lanes):
+            cache[i] = torch.zeros(NUM_BLOCKS, kv_heads, BLOCK_SIZE, lanes)
+    kcache, vcache = cache
     sm = STATE["slot_mapping"]
     for t in range(k.shape[0]):
         slot = sm[t]
         blk, off = slot // BLOCK_SIZE, slot % BLOCK_SIZE
         kcache[blk, :, off, :] = k[t].reshape(kv_heads, head_dim)
-        vcache[blk, :, off, :] = v[t].reshape(kv_heads, head_dim)
+        vcache[blk, :, off, :] = v[t].reshape(kv_heads, -1)
 
 
 def rope_append(q, k, v, positions, rotary, layer_cache):
@@ -1033,23 +1044,29 @@ def kv_append(k, v, layer_cache):
 
 
 def rope_append_interleaved(q, k, v, positions, rotary, layer_cache):
-    """Cohere/GPT-J style: pair (2i, 2i+1) within the rot window."""
+    """Cohere/GPT-J style: pair (2i, 2i+1) within the rot window. The geometry is read off the
+    operands, as the compiler reads its attention class: a query head's lanes are q's over the
+    config's heads, a key row holds k's lanes over as many heads, and where a head's values are
+    fewer lanes than its key's they are the key's leading lanes and the rot window follows them
+    (a key window, the absorbed latent attention's); else it leads the head."""
     layer = STATE["layer_of"][id(layer_cache)]
     rot = STATE["rotary_of"][id(rotary)]
-    (head_dim, rotary_dim, _, _, _), (cos_t, sin_t) = rot["spec"], rot["tables"]
+    (_, rotary_dim, _, _, _), (cos_t, sin_t) = rot["spec"], rot["tables"]
     pos = torch.as_tensor(positions, dtype=torch.long)
-    cos, sin = cos_t[pos], sin_t[pos]
-    half = rotary_dim // 2
-    qh, kvh = rot["q_heads"], rot["kv_heads"]
+    cos, sin = cos_t[pos].unsqueeze(1), sin_t[pos].unsqueeze(1)
+    qh = rot["q_heads"]
+    head_dim = q.shape[1] // qh
+    kvh = k.shape[1] // head_dim
+    values = v.shape[1] // kvh
+    start = values if values < head_dim else 0
 
     def rot_inter(t, heads):
         n = t.shape[0]
-        tv = t.view(n, heads, head_dim)
-        x0 = tv[:, :, 0::2][:, :, :half]
-        x1 = tv[:, :, 1::2][:, :, :half]
-        out = tv.clone()
-        out[:, :, 0::2][:, :, :half] = x0 * cos.unsqueeze(1) - x1 * sin.unsqueeze(1)
-        out[:, :, 1::2][:, :, :half] = x1 * cos.unsqueeze(1) + x0 * sin.unsqueeze(1)
+        out = t.view(n, heads, head_dim).clone()
+        window = out[:, :, start:start + rotary_dim]
+        x0, x1 = window[:, :, 0::2].clone(), window[:, :, 1::2].clone()
+        window[:, :, 0::2] = x0 * cos - x1 * sin
+        window[:, :, 1::2] = x1 * cos + x0 * sin
         return out.reshape(n, -1)
 
     out_q = rot_inter(q, qh)
@@ -1082,17 +1099,19 @@ def attention(q, k, v, layer_cache=None, block_table=None):
         return torch.einsum("hij,hjd->ihd", probs, vv).reshape(n, qh * hd)
     layer = STATE["layer_of"][id(layer_cache)]
     st = STATE["attn"][layer]
-    qh, kvh, hd, scale = st["q_heads"], st["kv_heads"], st["head_dim"], st["scale"]
+    qh, scale = st["q_heads"], st["scale"]
     kcache, vcache = layer_cache
+    # The stores' heads and lanes: a head's values may be fewer lanes than its key's.
+    kvh, hd, vd = kcache.shape[1], kcache.shape[3], vcache.shape[3]
     n = q.shape[0]
     qv = q.view(n, qh, hd)
-    out = torch.empty_like(qv)
+    out = torch.empty(n, qh, vd)
     bt = STATE["block_table"]
     for t in range(n):
         pos = STATE["positions"][t]
         attend = pos + 1
         ks = torch.empty(attend, kvh, hd)
-        vs = torch.empty_like(ks)
+        vs = torch.empty(attend, kvh, vd)
         for j in range(attend):
             blk, off = j // BLOCK_SIZE, j % BLOCK_SIZE
             pb = bt[blk]
@@ -1103,7 +1122,7 @@ def attention(q, k, v, layer_cache=None, block_table=None):
             scores = (ks[:, kv_h, :] @ qv[t, h]) * scale
             probs = torch.softmax(scores, dim=0)
             out[t, h] = probs @ vs[:, kv_h, :]
-    return out.reshape(n, qh * hd)
+    return out.reshape(n, qh * vd)
 
 
 def sliding_attention(q, k, v, layer_cache, block_table):
@@ -1260,53 +1279,13 @@ def vision_rope(q, k, cos, sin):
     return rot2d(q), rot2d(k)
 
 
-# ── MLA, absorbed (mla.metal): the cache holds one latent row a token ──
-
-
-def _mla_dims():
-    """(heads, nope, rope, latent): the latent attention's geometry."""
-    b = STATE["bounds"]
-    return (b["num_attention_heads"], b["qk_nope_head_dim"], b["qk_rope_head_dim"],
-            b["kv_lora_rank"])
-
-
-def _mla_rotate(t, positions):
-    """Interleaved rope (lanes (2i, 2i + 1) paired) of `t`'s `[n, parts, rope]` rope parts at
-    `positions`, theta the config's rope_theta."""
-    _, _, rope, _ = _mla_dims()
-    half = rope // 2
-    pos = torch.as_tensor(positions, dtype=torch.long)
-    inv = 1.0 / (STATE["mla_theta"] ** (torch.arange(0, half, dtype=torch.float64) * 2.0 / rope))
-    ang = pos.to(torch.float64).unsqueeze(1) * inv.unsqueeze(0)
-    cos, sin = ang.cos().float().unsqueeze(1), ang.sin().float().unsqueeze(1)  # [n, 1, half]
-    x0, x1 = t[..., 0::2], t[..., 1::2]
-    out = t.clone()
-    out[..., 0::2] = x0 * cos - x1 * sin
-    out[..., 1::2] = x1 * cos + x0 * sin
-    return out
+# ── column windows and per-head matmuls ──
 
 
 def split(x, widths):
     """(a, b) = split(x, [wa, wb]): `x`'s first `wa` columns, then its next `wb`."""
     wa, wb = (int(w) for w in widths)
     return x[:, :wa], x[:, wa:wa + wb]
-
-
-def mla_append(q, kv_latent, k_pe, positions, rotary, layer_cache):
-    """(q, kv_latent, k_pe) = mla_append(q, kv_latent, k_pe, positions, rotary, kv_cache[layer]):
-    each query head's rope part and the shared rope key rotated, and each token's row
-    `[latent | rotated key]` written to the layer's paged cache — its first half the K store's
-    row, its second the V store's (one cache head each). The latent passes through."""
-    heads, nope, rope, latent = _mla_dims()
-    layer = STATE["layer_of"][id(layer_cache)]
-    n = q.shape[0]
-    qv = q.view(n, heads, nope + rope).clone()
-    qv[:, :, nope:] = _mla_rotate(qv[:, :, nope:], positions)
-    k_rot = _mla_rotate(k_pe.view(n, 1, rope), positions).view(n, rope)
-    row = torch.cat([kv_latent, k_rot], dim=-1)
-    half = (latent + rope) // 2
-    _paged_write(row[:, :half], row[:, half:], layer, 1, half)
-    return qv.reshape(n, heads * (nope + rope)), kv_latent, k_rot
 
 
 def head_matmul(x, w):
@@ -1317,33 +1296,6 @@ def head_matmul(x, w):
     xh = x.view(n, heads, -1)
     assert k <= xh.shape[-1], f"head_matmul: {k} lanes of a {xh.shape[-1]}-lane head part"
     return torch.einsum("thk,hkn->thn", xh[:, :, :k], w).reshape(n, heads * n_head)
-
-
-def mla_attention(q_latent, q, k_pe, layer_cache, block_table):
-    """latent = mla_attention(q_latent, q, k_pe, kv_cache[layer], block_table): each head's latent
-    query and rotated rope part scored against every cached row up to its token's position
-    (`[latent | rotated key]`, read through the block table), scaled by the MLA scale; the
-    softmax-weighted cached latents out, `[n, heads · latent]`. `k_pe` is the cache writer's
-    output: the row it wrote is read back from the cache."""
-    heads, nope, rope, latent = _mla_dims()
-    kcache, vcache = layer_cache
-    n = q.shape[0]
-    ql = q_latent.view(n, heads, latent)
-    qr = q.view(n, heads, nope + rope)[:, :, nope:]
-    scale = STATE["mla_scale"]
-    bt = STATE["block_table"]
-    out = torch.empty(n, heads, latent)
-    for t in range(n):
-        attend = STATE["positions"][t] + 1
-        rows = torch.stack([
-            torch.cat([kcache[bt[j // BLOCK_SIZE], 0, j % BLOCK_SIZE],
-                       vcache[bt[j // BLOCK_SIZE], 0, j % BLOCK_SIZE]])
-            for j in range(attend)
-        ])  # [attend, latent + rope]
-        lat, pe = rows[:, :latent], rows[:, latent:]
-        scores = (ql[t] @ lat.T + qr[t] @ pe.T) * scale  # [heads, attend]
-        out[t] = torch.softmax(scores, dim=-1) @ lat
-    return out.reshape(n, heads * latent)
 
 
 # ── GDN (cpu_golden.rs gdn_* pipeline, exact order) ──
@@ -2865,19 +2817,14 @@ def main():
     g_hd = bounds.get("global_head_dim", head_dim)
     pattern = bounds.get("sliding_window_pattern", 0)
     remainder = bounds.get("sliding_window_global_remainder", pattern - 1 if pattern else 0)
-    # A latent attention's cache (`mla_append`) holds one `[latent | rope key]` row a token, its
-    # halves the K and V stores' rows under one cache head.
-    mla_half = (bounds["kv_lora_rank"] + bounds["qk_rope_head_dim"]) // 2 \
-        if re.search(r"\bmla_append\(", carrier) else None
+    # A store a writer writes other rows into is made over at them (`_paged_write`).
     for l in range(depth):
         is_global = pattern > 0 and l % pattern == remainder
         l_kv, l_hd = (g_kv, g_hd) if is_global else (kv_heads, head_dim)
-        if mla_half is not None:
-            l_kv, l_hd = 1, mla_half
-        STATE["kv_cache"].append((
+        STATE["kv_cache"].append([
             torch.zeros(NUM_BLOCKS, l_kv, BLOCK_SIZE, l_hd),
             torch.zeros(NUM_BLOCKS, l_kv, BLOCK_SIZE, l_hd),
-        ))
+        ])
     STATE["layer_of"] = {id(c): i for i, c in enumerate(STATE["kv_cache"])}
 
     rot_cfg = resolve_rotary_config(cfg, bounds)
@@ -2931,9 +2878,6 @@ def main():
                 "scale": attn_scale_for(cfg, bounds, head_dim),
                 "window": bounds.get("sliding_window", 0),
             }
-    STATE["mla_theta"] = float(cfg.get("rope_theta", 10000.0))
-    STATE["mla_scale"] = 1.0 / math.sqrt(bounds.get("qk_nope_head_dim", 1) + bounds.get("qk_rope_head_dim", 1)) \
-        if "qk_nope_head_dim" in bounds else 0.0
 
     # inputs — identity layout (the qwen3 gate's convention)
     STATE["input_ids"] = torch.from_numpy(rng.integers(low=1, high=max(2, min(1000, bounds.get("vocab_size", 1000))), size=n).astype(np.int64))
@@ -2943,11 +2887,11 @@ def main():
     STATE["block_table"] = [i for i in range(n_blocks_needed)]
 
     trees = synth_trees(manifest, bounds, depth, carrier)
-    # A latent attention's projections take nn.Linear's init (uniform, 1/sqrt(fan-in)), as a
-    # LatentMoE's do: at the generic 0.02 its scores are four 0.02 projections deep, the softmax
-    # is uniform, and nothing the scores are made of (the rope, its pairing, the scale) reaches
-    # the logits.
-    if re.search(r"\bmla_attention\(", carrier):
+    # An absorbed attention's projections (its query embedding and value unembedding, per-head
+    # matmuls) take nn.Linear's init (uniform, 1/sqrt(fan-in)), as a LatentMoE's do: at the
+    # generic 0.02 its scores are four 0.02 projections deep, the softmax is uniform, and nothing
+    # the scores are made of (the rope, its pairing, the scale) reaches the logits.
+    if re.search(r"\bhead_matmul\(", carrier):
         for key, dims in manifest.items():
             dims = dims["shape"] if isinstance(dims, dict) else dims
             if not key.startswith("self_attn.") or len(dims) < 2:

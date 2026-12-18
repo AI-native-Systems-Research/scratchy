@@ -129,21 +129,27 @@ SCRATCHY_CONSTANT_OPTIONAL(int, QMM_NUM_EXPERTS, 4);
 // Kernel entries branch on it once, into a loader instantiated for it.
 SCRATCHY_CONSTANT_OPTIONAL(bool, AFFINE_CODES_OFFSET8, 5);
 // 6 / 8: a matmul per head (`affine_qmm_t_kernel`, and `affine_qmm_n_kernel` reading its block
-// untransposed; MLA's `embed_q` / `unembed_out` at a matmul-band bucket): QMM_HEADS heads, grid z one each. Head `h` multiplies the first QMM_K
+// untransposed; an absorbed attention's query embedding and value unembedding at a matmul-band
+// bucket): QMM_HEADS heads, grid z one each. Head `h` multiplies the first QMM_K
 // lanes of its QMM_IN_STRIDE-wide part of each input row by its block of the weight (rows
 // `[h N, (h + 1) N)`, MLX's `MultiLinear` `[heads, out, in]`) into its N lanes of the output
 // row: an input row is QMM_HEADS * QMM_IN_STRIDE wide, an output row QMM_HEADS * QMM_N.
-// A QMM_IN_STRIDE of 0 gives every head the whole input row (QMM_K lanes): MLA's un-absorbed
-// prefill decompresses one latent row per token into each head's keys and values.
-// 7: a per-head matmul's output part: head `h` writes its N lanes at
-// `h * QMM_OUT_STRIDE` of a QMM_HEADS * QMM_OUT_STRIDE-wide output row. Unset: N.
+// A QMM_IN_STRIDE of 0 gives every head the whole input row (QMM_K lanes): a key-window
+// attention's decompressed own rows decompress one row of value lanes per token into each head's
+// keys and values.
+// 7 / 10: a per-head matmul's output window: head `h` writes its N lanes from column QMM_OUT_AT of
+// the `h`th QMM_OUT_STRIDE-wide part of each output row. Unset: its N lanes at `h * N`.
 SCRATCHY_CONSTANT_OPTIONAL(int, QMM_HEADS, 6);
 SCRATCHY_CONSTANT_OPTIONAL(int, QMM_OUT_STRIDE, 7);
 SCRATCHY_CONSTANT_OPTIONAL(int, QMM_IN_STRIDE, 8);
+SCRATCHY_CONSTANT_OPTIONAL(int, QMM_OUT_AT, 10);
 static_assert(QMM_HEADS_SET == QMM_IN_STRIDE_SET, "a per-head matmul states its heads and stride");
 static_assert(!QMM_HEADS_SET || QMM_IN_STRIDE == 0 || QMM_K <= QMM_IN_STRIDE,
               "a head's dot stays inside its part");
-static_assert(!QMM_OUT_STRIDE_SET || QMM_N <= QMM_OUT_STRIDE, "a head's lanes stay inside its part");
+static_assert(!QMM_OUT_AT_SET || QMM_OUT_STRIDE_SET, "an output window's column names its part");
+constant constexpr int QMM_OUT_FROM = QMM_OUT_AT_SET ? QMM_OUT_AT : 0;
+static_assert(!QMM_OUT_STRIDE_SET || QMM_OUT_FROM + QMM_N <= QMM_OUT_STRIDE,
+              "a head's window stays inside its part");
 constant constexpr int QMM_HEAD_OUT = QMM_OUT_STRIDE_SET ? QMM_OUT_STRIDE : QMM_N;
 constant constexpr int QMM_LDX =
     QMM_HEADS_SET && QMM_IN_STRIDE != 0 ? QMM_HEADS * QMM_IN_STRIDE : QMM_K;
@@ -605,7 +611,7 @@ template <typename T_act, typename T_compute, typename T_scale,
   const device T_scale* s_h = scales + s_head;
   const device T_scale* b_h = biases + s_head;
   const device T_act* x_h = x + size_t(head) * size_t(QMM_HEADS_SET ? QMM_IN_STRIDE : 0);
-  device T_act* y_h = y + size_t(head) * size_t(QMM_HEAD_OUT);
+  device T_act* y_h = y + QMM_OUT_FROM + size_t(head) * size_t(QMM_HEAD_OUT);
   threadgroup T_compute Xs[BM * BK_padded];
   threadgroup T_compute Ws[BN * BK_padded];
   threadgroup float out_scratch[BM * BN];
@@ -1159,7 +1165,7 @@ template <typename T_act, typename T_scale, int group_size, int bits>
   qmm_n_impl_inline<T_act, T_scale, group_size, bits>(
       (const device uint32_t*)((const device uint8_t*)w + w_head), scales + s_head,
       biases + s_head, x + size_t(head) * size_t(QMM_HEADS_SET ? QMM_IN_STRIDE : 0),
-      y + size_t(head) * size_t(QMM_HEAD_OUT),
+      y + QMM_OUT_FROM + size_t(head) * size_t(QMM_HEAD_OUT),
       Xs, Ws, out_scratch,
       QMM_K, QMM_N, QMM_M, QMM_LDX, QMM_LDY,
       simd_group_id, simd_lane_id, tgid);
@@ -1257,7 +1263,8 @@ INST_QMM_T_B8(bf16, bfloat, bf16, bfloat, 64, true,  true)
 INST_QMM_T_B8(bf16, bfloat, bf16, bfloat, 64, false, false)
 INST_QMM_T_B8(f16,  half,   f16,  half,   64, true,  true)
 INST_QMM_T_B8(f16,  half,   f16,  half,   64, false, false)
-// MLA's un-absorbed form: each head's keys out of the latent, through `embed_q` read untransposed.
+// A key-window attention's decompressed own rows: each head's keys out of the row's value lanes,
+// through the query embedding's weight read untransposed.
 #include "quantized_qmm_n_instantiations.h"
 
 // 8-bit MoE grouped expert GEMM (non-NAX). OptiQ / mixed-bit Gemma4 ships

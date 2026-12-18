@@ -19,18 +19,19 @@
 use crate::tape::codes::CodesFormat;
 use crate::tape::facts::{
     attention, base, class, drafter, final_softcap, gdn, global, intermediate, kernel_drafts,
-    kernel_window, masked, q_heads, rope_on_read, target, vision, vocab,
+    kernel_window, masked, q_heads, target, vision, vocab,
 };
 use crate::tape::ids::ArenaSlotIdx as Slot;
 use crate::tape::ids::{QSize, RowStride, SourceIx};
 use crate::tape::kernel_bindings::{CosSinTable, source};
 use crate::tape::kernel_constants::{QueryRows, RopeLanes, norm_threads};
 use crate::tape::step::{
-    AttnMask, CuSeqlens, ExpertBundle, ExpertMatmul, ExpertProj, GainOffset, GatedAct,
-    GatherIndices, HiddenSize, IntermediateSize, KDim, KvOperand, KvWrite, LayerId, LogitOp,
-    MetalStep, MetalStepTape, MoeBlock, MoeRegion, MoeRows, MoeScores, MoeStep, NDim, PackedBits,
-    PackedGroupSize, PackedMatmul, QmvBatchLimit, QmvEnds, RotaryTables, RouterInput, RowSource,
-    RowsDivisor, RowsPerToken, SampleRowsStep, SampledMatmul, Scale, StepRow, UnaryAct, UngatedAct,
+    AttnMask, CommandOrder, CuSeqlens, ExpertBundle, ExpertMatmul, ExpertProj, GainOffset,
+    GatedAct, GatherIndices, HiddenSize, IntermediateSize, KDim, KvOperand, KvWrite, LayerId,
+    LogitOp, MetalStep, MetalStepTape, MoeBlock, MoeRegion, MoeRows, MoeScores, MoeStep, NDim,
+    PackedBits, PackedGroupSize, PackedMatmul, QmvBatchLimit, QmvEnds, RotaryTables, RouterInput,
+    RowSource, RowsDivisor, RowsPerToken, SampleRowsStep, SampledMatmul, Scale, StepRow, UnaryAct,
+    UngatedAct,
 };
 use scratchy_ir::model_facts::{AttnClass, ModelFacts};
 use scratchy_subtile::handoff::WeightKind;
@@ -48,9 +49,9 @@ fn attention_blocks_per_chunk(chunked: bool) -> u32 {
 }
 use crate::op_abi::GuardRun;
 use crate::quantized::{
-    DequantDtype, NaxDequant, QmmNNax, QmmTKernel, QmvKernel, SMALL_M_TILE_COLS, ScaleDtype,
-    SmallMTile, W4A8_GROUPED_TILE, W4A8_SMALL_M_ROWS, W4A8_TILE_ROWS, W4a8Act, W4a8Gemm, W4a8Rows,
-    W4a8Tile, get_qmv_batch_limit, narrow_matvec, pick_qmm_t_batch_kernel, pick_qmm_t_kernel,
+    DequantDtype, NaxDequant, QmmTKernel, QmvKernel, SMALL_M_TILE_COLS, ScaleDtype, SmallMTile,
+    W4A8_GROUPED_TILE, W4A8_SMALL_M_ROWS, W4A8_TILE_ROWS, W4a8Act, W4a8Gemm, W4a8Rows, W4a8Tile,
+    get_qmv_batch_limit, narrow_matvec, pick_qmm_t_batch_kernel, pick_qmm_t_kernel,
     pick_qmv_kernel, pick_qmv_kernel_wide, qmm_t_dispatch_shape,
     qmm_t_kernel_static_name_with_compute, qmm_w4a8_static_name, qmv_dispatch_shape,
     qmv_kernel_static_name, small_m_kernel_static_name, splitk_reduce_kernel_static_name,
@@ -894,19 +895,16 @@ fn roped_k_bytes(dims: [u32; 5], block_cap: u32) -> Result<u32, LoweringError> {
     })
 }
 
-/// `input`'s `width` columns from `offset` of each `in_width`-wide row of its `eff_m` rows, into
+/// `input`'s `width` columns from `offset` of each `in_width`-wide row of its `rows` rows, into
 /// `out`.
 fn slice_cols_command(
     p: &ModelFacts,
-    input: Slot,
-    out: Slot,
-    offset: crate::tape::step::ColOffset,
-    in_width: ActivationWidth,
-    width: ActivationWidth,
-    eff_m: u32,
+    (input, (out, to)): (Slot, (Slot, super::kernel_constants::CopyTo)),
+    (offset, in_width): (crate::tape::step::ColOffset, ActivationWidth),
+    rows: u32,
     bucket_m: u32,
 ) -> LoweredCommand {
-    let n = eff_m * width.get();
+    let n = rows * to.cols().get();
     LoweredCommand {
         kernel: KernelId::SliceCols,
         library: "slice_cols",
@@ -914,7 +912,7 @@ fn slice_cols_command(
         constants: super::kernel_constants::SliceColsConstants {
             in_cols: in_width,
             offset,
-            cols: width,
+            to,
             elements: super::ids::ElementCount(n),
         }
         .into_baked(),
@@ -944,26 +942,31 @@ fn slice_cols_command(
 /// (`NaxTile::bq`).
 const BQ_STEEL: u32 = 32;
 
-/// An MLA attention's commands (`mla.metal`, `mla_nax.metal`): the absorbed attention over the
-/// layer's cache into `out`, tiled in a prefill-shaped bucket, else row-parallel (partitioned,
-/// with its merge, where its keys split). With `lse` (a byte offset of the op scratch) it attends
-/// to each sequence's cached prefix alone and writes each (row, head)'s log-sum-exp there: the
-/// un-absorbed form's prefix half.
-fn mla_attend(
+/// A key-window attention's commands (`key_window.metal`, `key_window_nax.metal`) over the
+/// layer's cache into `out`: tiled in a prefill-shaped bucket, else row-parallel (partitioned,
+/// with its merge, where its keys split). The row-parallel attention re-ropes a span block's rows
+/// as it reads them where the model ropes on read, binding the global class's rotary table; a
+/// tiled one reads the rows as stored, so beside it the row-parallel one serves the steps that
+/// read a span block ([`route_unrotated_blocks`]). With `lse` (a byte offset of the op scratch)
+/// it attends to each sequence's cached prefix alone and writes each (row, head)'s log-sum-exp
+/// there.
+fn key_window_attend(
     p: &ModelFacts,
-    chunked: bool,
-    profile: Option<&crate::targets::MetalTargetProfile>,
-    (q_latent, q, out): (u32, u32, u32),
-    (mla, kv_layer): (&crate::tape::step::Mla, super::ids::LayerId),
+    (chunked, profile): (bool, Option<&crate::targets::MetalTargetProfile>),
+    (q, out): (u32, u32),
+    (window, kv_layer): (super::kernel_constants::KeyWindow, super::ids::LayerId),
     (bucket_m, eff_m): (u32, u32),
-    lse: Option<u32>,
+    (lse, w): (Option<u32>, RowSources<'_>),
     splitk_scratch_bytes: &mut u32,
 ) -> Result<Vec<LoweredCommand>, LoweringError> {
-    use super::kernel_constants::MlaReach;
+    use super::kernel_constants::{
+        KeyWindowAttend, KeyWindowCache, KeyWindowConstants, KeyWindowKernel, KeyWindowReach,
+        KeyWindowTileUnit, KeyWindowTiles,
+    };
     let scale = super::ids::AttnScale(attention(p)?.scale().get());
     let reach = match lse {
-        Some(_) => MlaReach::Prefix,
-        None => MlaReach::Causal,
+        Some(_) => KeyWindowReach::Prefix,
+        None => KeyWindowReach::Causal,
     };
     let lse = |binding_index| {
         lse.map(|byte_offset| Binding::MoeScratch {
@@ -975,63 +978,69 @@ fn mla_attend(
         kind,
         binding_index,
     };
-    let cache = mla_cache(p, attention_blocks_per_chunk(chunked))?;
+    let cache = KeyWindowCache {
+        block_size: super::ids::BlockSize(global(p)?.page().get()),
+        blocks_per_chunk: super::ids::BlocksPerChunk(attention_blocks_per_chunk(chunked)),
+    };
+    let heads = window.heads().get();
+    let output = Binding::ArenaSlot {
+        slot: out,
+        binding_index: 0,
+    };
     let attend_bindings = || {
         [
             Binding::ArenaSlot {
-                slot: q_latent,
+                slot: q,
                 binding_index: 1,
             },
-            Binding::ArenaSlot {
-                slot: q,
-                binding_index: 2,
-            },
-            runtime(RuntimeBindingKind::SeqUsedK, 3),
-            runtime(RuntimeBindingKind::BlockTable { layer: kv_layer }, 4),
-            runtime(RuntimeBindingKind::KvCacheK { layer: kv_layer }, 5),
-            runtime(RuntimeBindingKind::CuSeqlensQ, 6),
+            runtime(RuntimeBindingKind::SeqUsedK, 2),
+            runtime(RuntimeBindingKind::BlockTable { layer: kv_layer }, 3),
+            runtime(RuntimeBindingKind::KvCacheK { layer: kv_layer }, 4),
+            runtime(RuntimeBindingKind::CuSeqlensQ, 5),
         ]
     };
+    let constants = |kernel| {
+        KeyWindowConstants {
+            window,
+            cache,
+            attend: KeyWindowAttend {
+                kernel,
+                reach,
+                scale,
+            },
+        }
+        .into_baked()
+    };
     // A prefill-shaped bucket's queries tile: a threadgroup takes a block of a sequence's
-    // queries (its rows' heads, which share every cached row) on the matrix unit where the
-    // chip has one and its kernel takes the shape, else on the simdgroup MMA.
+    // queries over one kv head (its rows' heads of the kv head's group, which share its cached
+    // rows) on the matrix unit where the chip has one and its kernel takes the shape, else on the
+    // simdgroup MMA.
     let tiles = (bucket_m > crate::op_abi::METAL_VERIFY_ROWS)
         .then(|| {
-            use super::kernel_constants::MlaTileUnit as U;
+            use KeyWindowTileUnit as U;
             let nax = profile.is_some_and(|p| crate::targets::is_nax_capable(p.generation));
             let units = [U::Matrix, U::Simdgroup];
             (units.into_iter())
                 .filter(|u| nax || *u == U::Simdgroup)
-                .find_map(|u| super::kernel_constants::MlaAttendTiles::new(u, mla, &cache))
+                .find_map(|u| KeyWindowTiles::new(u, window, &cache))
         })
         .flatten();
-    if let Some(tiles) = tiles {
+    let tiled = tiles.map(|tiles| {
         let queries = tiles.queries().get();
         let (library, function) = tiles.kernel(p.act_dtype());
-        let mut bindings = vec![Binding::ArenaSlot {
-            slot: out,
-            binding_index: 0,
-        }];
-        bindings.extend(attend_bindings());
-        bindings.extend(lse(8));
-        return Ok(vec![LoweredCommand {
-            kernel: KernelId::MlaAttend,
+        LoweredCommand {
+            kernel: KernelId::KeyWindowAttendTiles,
             library,
             function,
-            constants: super::kernel_constants::MlaConstants {
-                mla: *mla,
-                cache: Some(cache),
-                attend: Some(super::kernel_constants::MlaAttend {
-                    kernel: super::kernel_constants::MlaAttendKernel::Tiles(tiles),
-                    reach,
-                    scale,
-                }),
-                row: None,
-            }
-            .into_baked(),
-            // One grid-Z layer a sequence: a threadgroup's queries never straddle two.
+            constants: constants(KeyWindowKernel::Tiles(tiles)),
+            // One grid-Y layer a kv head, one grid-Z layer a sequence: a threadgroup's queries
+            // never straddle two of either.
             dispatch: DispatchShape {
-                threadgroups: ((bucket_m * mla.heads().get()).div_ceil(queries), 1, 1),
+                threadgroups: (
+                    (bucket_m * window.group().get()).div_ceil(queries),
+                    window.kv_heads().get(),
+                    1,
+                ),
                 threads_per_threadgroup: (tiles.threads().get(), 1, 1),
                 m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                     set_axis: Some(crate::tape::lowered::SetAxis::Seqs(
@@ -1041,116 +1050,122 @@ fn mla_attend(
                     bucket_m: super::ids::BucketM(bucket_m),
                 }),
             },
-            bindings: baked(bindings),
-        }]);
-    }
-    let tiling = mla_attend_tiling(mla.heads().get(), mla.latent().get(), bucket_m)?;
-    let parts = tiling.parts.get();
-    let constants = || {
-        super::kernel_constants::MlaConstants {
-            mla: *mla,
-            cache: Some(cache),
-            attend: Some(super::kernel_constants::MlaAttend {
-                kernel: super::kernel_constants::MlaAttendKernel::Rows(tiling),
-                reach,
-                scale,
-            }),
-            row: None,
+            bindings: baked(
+                std::iter::once(output)
+                    .chain(attend_bindings())
+                    .chain(lse(7))
+                    .collect(),
+            ),
         }
-        .into_baked()
+    });
+    // The row-parallel attention: every step's where no tile takes the shape, else the steps'
+    // that read a span block, which it re-ropes. A model without rope has none.
+    let rerope = rope_on_read_params(p, true)?;
+    if let (Some(tiled), None) = (&tiled, rerope) {
+        return Ok(vec![*tiled]);
+    }
+    let rope_table = match rerope {
+        Some(_) => w.rotary(Some(true))?,
+        None => None,
     };
+    let tiling = key_window_rows(window, super::ids::BucketM(bucket_m))?;
+    let parts = tiling.parts.get();
+    let rows = KeyWindowKernel::Rows(tiling, rerope);
     let m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
         set_axis: None,
         axis: crate::tape::lowered::MScaleAxis::X,
         bucket_m: super::ids::BucketM(bucket_m),
     });
-    let output = Binding::ArenaSlot {
-        slot: out,
-        binding_index: 0,
-    };
     // A partitioned attention writes its partials, a merge reads them into the output.
     let (written, partials) = match parts {
         1 => (output, None),
         _ => (
-            Binding::Scratch { binding_index: 7 },
-            Some(4 * bucket_m * mla.heads().get() * parts * tiling.partial.get()),
+            Binding::Scratch { binding_index: 6 },
+            Some(4 * bucket_m * heads * parts * tiling.partial.get()),
         ),
     };
     let attend = LoweredCommand {
-        kernel: KernelId::MlaAttend,
-        library: "mla",
-        function: pick_specialized_symbol("mla_attend_f16", "mla_attend_bf16", p.act_dtype()),
-        constants: constants(),
+        kernel: KernelId::KeyWindowAttend,
+        library: "key_window",
+        function: pick_specialized_symbol(
+            "key_window_attend_f16",
+            "key_window_attend_bf16",
+            p.act_dtype(),
+        ),
+        constants: constants(rows),
         dispatch: DispatchShape {
-            threadgroups: (eff_m, mla.heads().get() / tiling.heads_per_tg.get(), parts),
+            threadgroups: (eff_m, heads / tiling.heads_per_tg.get(), parts),
             threads_per_threadgroup: (32 * tiling.simdgroups.get(), 1, 1),
             m_scaling,
         },
         bindings: baked(
             std::iter::once(written)
                 .chain(attend_bindings())
-                .chain(lse(8))
+                .chain(lse(7))
+                .chain(rope_table.map(|ix| source(ix, WeightTensor::Weight, LayerId(0), 8)))
                 .collect(),
         ),
     };
-    let Some(bytes) = partials else {
-        return Ok(vec![attend]);
-    };
-    *splitk_scratch_bytes = (*splitk_scratch_bytes).max(bytes);
-    let merge = LoweredCommand {
-        kernel: KernelId::MlaAttendMerge,
-        library: "mla",
-        function: pick_specialized_symbol(
-            "mla_attend_merge_f16",
-            "mla_attend_merge_bf16",
-            p.act_dtype(),
-        ),
-        constants: constants(),
-        dispatch: DispatchShape {
-            threadgroups: (eff_m, mla.heads().get(), 1),
-            threads_per_threadgroup: (tiling.merge_threads.get(), 1, 1),
-            m_scaling,
-        },
-        bindings: baked(
-            [output, Binding::Scratch { binding_index: 1 }]
-                .into_iter()
-                .chain(lse(2))
-                .collect(),
-        ),
-    };
-    Ok(vec![attend, merge])
+    let merge = partials.map(|bytes| {
+        *splitk_scratch_bytes = (*splitk_scratch_bytes).max(bytes);
+        LoweredCommand {
+            kernel: KernelId::KeyWindowAttendMerge,
+            library: "key_window",
+            function: pick_specialized_symbol(
+                "key_window_attend_merge_f16",
+                "key_window_attend_merge_bf16",
+                p.act_dtype(),
+            ),
+            constants: constants(rows),
+            dispatch: DispatchShape {
+                threadgroups: (eff_m, heads, 1),
+                threads_per_threadgroup: (tiling.merge_threads.get(), 1, 1),
+                m_scaling,
+            },
+            bindings: baked(
+                [output, Binding::Scratch { binding_index: 1 }]
+                    .into_iter()
+                    .chain(lse(2))
+                    .collect(),
+            ),
+        }
+    });
+    Ok(tiled.into_iter().chain([attend]).chain(merge).collect())
 }
 
-/// The own-rows half of an MLA attention's un-absorbed form
-/// ([`MlaUnabsorbed`](crate::tape::step::MlaUnabsorbed)): each row's rotated shared key into its
-/// heads' rope parts, the step's latents decompressed per head through the query embedding (the
-/// keys' un-rotated parts) and the output unembedding (the values), and the dense attention over
-/// them, its softmax continuing the prefix's from `out` (the prefix's unembedded attention) and
-/// the log-sum-exps at `lse_at` of the op scratch. The keys and values follow in the op scratch,
-/// `heads * head` lanes a row. On a matrix unit the attention is its paged attention's dense mode
-/// where that tiles the head, and the decompressions its matmuls where they take the shape.
-fn mla_own_rows(
+/// The most threads the own-rows kernel runs a threadgroup (a lane of each head's rot window each,
+/// rounded to a power of two; past it each thread takes several).
+const OWN_ROW_THREADS: u32 = 1024;
+
+/// The own-rows half of a key-window attention's decompressed form
+/// ([`DecompressedOwnRows`](crate::tape::step::DecompressedOwnRows)): each row's queries and its
+/// keys' rot windows ([`KernelId::KeyWindowOwnRows`], re-roping a row its writer left unrotated
+/// with the global class's rotary table `rope_table`), the rows' value lanes decompressed per head
+/// through the query embedding (the keys' un-rotated lanes, `keys`) and the output matmul (the
+/// values, `values`), and the dense attention over them, its softmax continuing the prefix's from
+/// the output matmul's buffer (the prefix's projected attention) and the log-sum-exps at `lse_at`
+/// of the op scratch. Each row's queries are `query`'s, its rot windows rotated in place; the keys
+/// and values follow in the op scratch, `heads * head` lanes a row. On a matrix unit the attention
+/// is its paged attention's dense mode where that tiles the head, and the decompressions its
+/// matmuls where they take the shape.
+fn own_rows(
     p: &ModelFacts,
     profile: Option<&crate::targets::MetalTargetProfile>,
-    f: &crate::tape::step::MlaUnabsorbed,
-    (latent_slot, k_pe, q, out): (u32, u32, u32, u32),
-    (mla, kv_layer, cache): (
-        crate::tape::step::Mla,
-        super::ids::LayerId,
-        super::kernel_constants::MlaCacheConstants,
-    ),
-    (values, keys): (SourceIx, SourceIx),
-    (bucket_m, fewest_rows): (u32, std::num::NonZeroU32),
-    layer_offset: u32,
-    lse_at: u32,
-    moe_scratch_bytes: &mut u32,
+    f: &crate::tape::step::DecompressedOwnRows,
+    (window, kv_layer): (super::kernel_constants::KeyWindow, super::ids::LayerId),
+    (values, keys, rope_table): (SourceIx, SourceIx, SourceIx),
+    (bucket_m, fewest_rows, layer_offset): (u32, std::num::NonZeroU32, u32),
+    (lse_at, moe_scratch_bytes): (u32, &mut u32),
 ) -> Result<Vec<LoweredCommand>, LoweringError> {
     use super::ids::{KDimI32, MDimI32, NDimI32, NumQHeads};
     use super::kernel_constants::{CodesLayout, PackedHeadQmmTConstants, PackedQmmTConstants};
-    let (heads, latent) = (mla.heads().get(), mla.latent().get());
-    let (nope, head) = (mla.nope().get(), mla.q_head());
+    let widths = f.widths;
+    let (heads, key_values) = (widths.heads().get(), widths.key_values().get());
+    let (unrotated, head) = (widths.unrotated().get(), widths.head().get());
+    let global = global(p)?;
+    let block_size = global.page().get();
     let nax = profile.filter(|p| crate::targets::is_nax_capable(p.generation));
-    let tile = nax.and_then(|_| crate::steel_paged::NaxTile::dense(head, cache.block_size.get()));
+    let tile = nax.and_then(|_| crate::steel_paged::NaxTile::dense(head, block_size));
     let runtime = |kind, binding_index| Binding::Runtime {
         kind,
         binding_index,
@@ -1158,9 +1173,10 @@ fn mla_own_rows(
     // The op scratch past the log-sum-exps: the keys, then the values.
     let rows = bucket_m.next_multiple_of(BQ_STEEL);
     let align = |b: u32| b.next_multiple_of(256);
+    let lanes_bytes = 2 * rows * heads * head;
     let k_at = align(lse_at + 4 * rows * heads);
-    let v_at = k_at + align(2 * rows * heads * head);
-    *moe_scratch_bytes = (*moe_scratch_bytes).max(v_at + 2 * rows * heads * head);
+    let v_at = k_at + align(lanes_bytes);
+    *moe_scratch_bytes = (*moe_scratch_bytes).max(v_at + lanes_bytes);
     let scratch = |byte_offset, binding_index| Binding::MoeScratch {
         binding_index,
         byte_offset,
@@ -1172,16 +1188,26 @@ fn mla_own_rows(
             bucket_m: super::ids::BucketM(bucket_m),
         })
     };
-    let threads = mla_row_threads(heads * mla.rope().get());
-    let own_keys = LoweredCommand {
-        kernel: KernelId::MlaOwnKeys,
-        library: "mla",
-        function: pick_specialized_symbol("mla_own_keys_f16", "mla_own_keys_bf16", p.act_dtype()),
-        constants: super::kernel_constants::MlaConstants {
-            mla,
-            cache: None,
-            attend: None,
-            row: Some(mla_row(p, threads)?),
+    let (rot, pairing) = (global.rot(), rope_lanes(widths.pairing(), &global, true));
+    let threads = super::ids::ThreadCount(
+        (heads * widths.rot().get())
+            .next_power_of_two()
+            .clamp(32, OWN_ROW_THREADS),
+    );
+    let queries_and_keys = LoweredCommand {
+        kernel: KernelId::KeyWindowOwnRows,
+        library: "key_window",
+        function: pick_specialized_symbol(
+            "key_window_own_rows_f16",
+            "key_window_own_rows_bf16",
+            p.act_dtype(),
+        ),
+        constants: super::kernel_constants::KeyWindowOwnRowsConstants {
+            window,
+            unrotated: widths.unrotated(),
+            threads,
+            rot,
+            pairing,
         }
         .into_baked(),
         dispatch: DispatchShape {
@@ -1191,25 +1217,36 @@ fn mla_own_rows(
         },
         bindings: baked(vec![
             Binding::ArenaSlot {
-                slot: k_pe,
+                slot: f.q.0,
                 binding_index: 0,
             },
-            scratch(k_at, 1),
+            Binding::ArenaSlot {
+                slot: f.query.0,
+                binding_index: 1,
+            },
+            Binding::ArenaSlot {
+                slot: f.key_rows.0,
+                binding_index: 2,
+            },
+            scratch(k_at, 3),
+            runtime(RuntimeBindingKind::Positions, 4),
+            runtime(RuntimeBindingKind::SlotMapping { layer: kv_layer }, 5),
+            source(rope_table, WeightTensor::Weight, LayerId(0), 6),
         ]),
     };
-    // A head's decompression: every head reads the whole latent row (stride 0).
+    // A head's decompression: every head reads the whole value-lanes row (stride 0).
     let decompress = |ix: SourceIx,
                       layer: LayerId,
                       (library, function): (&'static str, &'static str),
                       (tg, tpg): ((u32, u32, u32), (u32, u32, u32)),
                       n: u32,
                       out_at: u32,
-                      out_stride| {
+                      out| {
         let mut bindings =
             affine_weight_bindings(ix, super::ids::LayerId(layer.0 + layer_offset)).to_vec();
         bindings.extend([
             Binding::ArenaSlot {
-                slot: latent_slot,
+                slot: f.value_rows.0,
                 binding_index: 3,
             },
             scratch(out_at, 4),
@@ -1220,14 +1257,14 @@ fn mla_own_rows(
             function,
             constants: PackedHeadQmmTConstants {
                 qmm: PackedQmmTConstants {
-                    k: KDimI32(latent as i32),
+                    k: KDimI32(key_values as i32),
                     n: NDimI32(n as i32),
                     m: MDimI32(bucket_m as i32),
                     codes: CodesLayout::AsWritten,
                 },
                 heads: NumQHeads(heads),
                 in_stride: RowStride(0),
-                out_stride,
+                out,
             }
             .into_baked(),
             dispatch: DispatchShape {
@@ -1238,36 +1275,40 @@ fn mla_own_rows(
             bindings: baked(bindings),
         }
     };
-    // The keys' un-rotated parts: the query embedding's weight read untransposed, on the matrix
+    // The keys' un-rotated lanes: the query embedding's weight read untransposed, on the matrix
     // unit where it takes the shape.
     let (dequant, scale) = (dequant_dtype_for(p), scale_dtype_for(p));
-    let (k_kernel, k_shape) = match nax.and_then(|_| QmmNNax::at(nope, latent, f.keys)) {
-        Some(kernel) => (
-            ("quantized_qmm_nax", kernel.symbol(dequant, scale)),
-            QmmNNax::dispatch(bucket_m, nope, heads),
-        ),
-        None => (
-            ("quantized_qmm", f.keys.symbol(dequant, scale)),
-            qmm_t_dispatch_shape(QmmTKernel::Standard, bucket_m, nope, heads),
-        ),
-    };
+    let (k_kernel, k_shape) =
+        match nax.and_then(|_| super::quantized::QmmNNax::at(unrotated, key_values, f.keys)) {
+            Some(kernel) => (
+                ("quantized_qmm_nax", kernel.symbol(dequant, scale)),
+                super::quantized::QmmNNax::dispatch(bucket_m, unrotated, heads),
+            ),
+            None => (
+                ("quantized_qmm", f.keys.symbol(dequant, scale)),
+                qmm_t_dispatch_shape(QmmTKernel::Standard, bucket_m, unrotated, heads),
+            ),
+        };
     let k = decompress(
         keys,
         f.embed,
         k_kernel,
         k_shape,
-        nope,
+        unrotated,
         k_at,
-        Some(RowStride(head)),
+        Some(crate::tape::step::OutWindow::leading(
+            super::lowered::ActivationWidth::of_cols(unrotated),
+            super::lowered::ActivationWidth::of_cols(widths.rot().get()),
+        )),
     );
-    // The values: the output unembedding's own matmul, of the step's latents.
+    // The values: the output matmul's own, of the step's value lanes.
     let (bits, group_size) = f.values.format();
     let v_kernel = match nax {
         Some(_) => QmmTKernel::from(pick_qmm_t_batch_kernel(
             bucket_m,
             fewest_rows,
             head,
-            latent,
+            key_values,
             group_size,
             true,
         )),
@@ -1275,7 +1316,7 @@ fn mla_own_rows(
     };
     let v = decompress(
         values,
-        f.unembed.layer,
+        f.output.layer,
         qmm_t_symbol(p, nax, v_kernel, bits, group_size, head),
         qmm_t_dispatch_shape(v_kernel, bucket_m, head, heads),
         head,
@@ -1312,7 +1353,7 @@ fn mla_own_rows(
         num_q_heads: NumQHeads(heads),
         num_kv_heads: super::ids::NumKvHeads(heads),
         attn_scale: super::ids::AttnScale(attention(p)?.scale().get()),
-        block_size: cache.block_size,
+        block_size: super::ids::BlockSize(block_size),
         blocks_per_chunk: super::ids::BlocksPerChunk(crate::BLOCKS_PER_CHUNK),
         window: super::ids::AttnWindow(0),
         debug_mode: Some(super::ids::AttnDebugMode(0)),
@@ -1338,24 +1379,25 @@ fn mla_own_rows(
         dispatch: steel_paged_dispatch(heads, bucket_m, bq, threads),
         bindings: baked(vec![
             Binding::ArenaSlot {
-                slot: out,
+                slot: f.output.output.0,
                 binding_index: 0,
             },
             Binding::ArenaSlot {
-                slot: q,
+                slot: f.query.0,
                 binding_index: 1,
             },
             runtime(RuntimeBindingKind::CuSeqlensQ, 2),
             runtime(RuntimeBindingKind::SeqUsedK, 3),
             runtime(RuntimeBindingKind::BlockTable { layer: kv_layer }, 4),
             runtime(RuntimeBindingKind::KvCacheK { layer: kv_layer }, 5),
-            runtime(RuntimeBindingKind::KvCacheV { layer: kv_layer }, 6),
+            // No V store (buffer 6): the dense attention reads its values from the op scratch, and
+            // a key row's values take none.
             scratch(k_at, 7),
             scratch(v_at, v_binding),
             scratch(lse_at, v_binding + 1),
         ]),
     };
-    Ok(vec![own_keys, k, v, attend])
+    Ok(vec![queries_and_keys, k, v, attend])
 }
 
 /// A command that computes batch row 0 only ([`SeqScope::RowZero`]: the
@@ -1433,6 +1475,30 @@ fn route_by_sequence_count(
             GatedCommand::gated(c.command, RuntimeGate::and(c.gate, only))
         })
         .collect())
+}
+
+/// A key-window attention's twins ([`key_window_attend`]): its tiled kernel reads the cache's rows
+/// as stored, so it takes the steps that read no span block, and the row-parallel one, which
+/// re-ropes a span block's rows, takes the rest with its merge. A step without both is left as
+/// it is.
+fn route_unrotated_blocks(cmds: Vec<GatedCommand>) -> Vec<GatedCommand> {
+    use crate::tape::lowered::RuntimeGate::{self, OnlyIfUnrotatedBlocks, UnlessUnrotatedBlocks};
+    let runs = |k: KernelId| cmds.iter().any(|c| c.command.kernel() == Some(k));
+    if !(runs(KernelId::KeyWindowAttendTiles) && runs(KernelId::KeyWindowAttend)) {
+        return cmds;
+    }
+    cmds.into_iter()
+        .map(|c| {
+            let only = match c.command.kernel() {
+                Some(KernelId::KeyWindowAttendTiles) => UnlessUnrotatedBlocks,
+                Some(KernelId::KeyWindowAttend | KernelId::KeyWindowAttendMerge) => {
+                    OnlyIfUnrotatedBlocks
+                }
+                _ => return c,
+            };
+            GatedCommand::gated(c.command, RuntimeGate::and(c.gate, &[only]))
+        })
+        .collect()
 }
 
 /// On a NAX device, the small-M matrix-unit twin of an MLX-affine 4-bit
@@ -2458,6 +2524,7 @@ fn lower(
                 }
                 let cmds = row_gate(cmds, *gate, i)?;
                 let cmds = route_by_sequence_count(i, cmds)?;
+                let cmds = route_unrotated_blocks(cmds);
                 let mut cmds = cmds;
                 update_shape_state(step, &mut m_divisor);
                 let reuses = cmds.first().is_some_and(|c| Some(*c) == quantized);
@@ -2532,17 +2599,24 @@ fn lower(
                     } else {
                         flag
                     };
-                    // A step's later commands (a SplitK partial-writer → reduce pair) read what
-                    // an earlier one wrote: RAW, Coherent. One no step runs with any before it (a
-                    // small-M twin and the GEMM it replaces) is the step's first wherever it runs,
-                    // and fences as the step does: its siblings run between the same barriers.
+                    // A chained step's later commands (a SplitK partial-writer → reduce pair) read
+                    // what an earlier one wrote: RAW, Coherent. One no step runs with any before
+                    // it (a small-M twin and the GEMM it replaces) is the step's first wherever it
+                    // runs, and fences as the step does: its siblings run between the same
+                    // barriers. A step whose commands run beside each other fences once, at its
+                    // first.
+                    let order = step.command_order();
                     let step = &commands[commands.len() - n_cmds..];
                     barrier_before.extend(step.iter().enumerate().map(|(j, c)| {
                         let alone = step[..j].iter().all(|e| match (e.gate, c.gate) {
                             (Some(e), Some(c)) => e.excludes(c),
                             _ => false,
                         });
-                        if alone { flag } else { Fence::Coherent }
+                        match (alone, order) {
+                            (true, _) => flag,
+                            (false, CommandOrder::Beside) => Fence::None,
+                            (false, CommandOrder::Chained) => Fence::Coherent,
+                        }
                     }));
                     carried = Fence::None;
                     let norm = |c: &GatedCommand| {
@@ -2777,28 +2851,27 @@ fn update_shape_state(step: &MetalStep, m_divisor: &mut u32) {
 /// `rot_dim/2` lanes of EACH head half), with `i + head_dim/2`. Every writer and every rope on
 /// read takes it, so a cache's keys are read as they were written.
 fn rope_lanes(
-    p: &ModelFacts,
+    pairing: scratchy_ir::model_facts::RopePairing,
     class: &scratchy_ir::model_facts::HeadGeometry,
     is_global: bool,
-) -> Result<RopeLanes, LoweringError> {
+) -> RopeLanes {
     use scratchy_ir::model_facts::RopePairing;
     let half = |lanes: u32| RopeLanes::Halves(super::ids::RopePairOff(lanes / 2));
-    Ok(match super::facts::rope(p)?.pairing() {
+    match pairing {
         RopePairing::Interleaved => RopeLanes::Adjacent,
         RopePairing::Proportional if is_global => half(class.head_dim().get()),
         RopePairing::Proportional | RopePairing::Standard => half(class.rot_dim().get()),
-    })
+    }
 }
 
 /// Spans rope-on-read: the rot window and lane pairing an attention of the global class (or the
 /// sliding one) re-ropes its span blocks' keys with, as their writer rotated them
-/// ([`rope_lanes`]); the kernels' slots 8, 17, 9 and 15. `None` when the model's keys are rotated
-/// at write (or it has no rope), which is byte-identical to non-spans.
+/// ([`rope_lanes`]); the kernels' slots 8, 17, 9 and 15. `None` when the model has no rope.
 fn rope_on_read_params(
     p: &ModelFacts,
     is_global: bool,
 ) -> Result<Option<(scratchy_ir::model_facts::RotWindow, RopeLanes)>, LoweringError> {
-    if !rope_on_read(p)? {
+    if !scratchy_ir::model_facts::raw::rope_on_read(*p) {
         return Ok(None);
     }
     let class = self::class(
@@ -2808,7 +2881,8 @@ fn rope_on_read_params(
             false => scratchy_ir::model_facts::AttnClass::Sliding,
         },
     )?;
-    Ok(Some((class.rot(), rope_lanes(p, &class, is_global)?)))
+    let pairing = super::facts::rope(p)?.pairing();
+    Ok(Some((class.rot(), rope_lanes(pairing, &class, is_global))))
 }
 
 /// The sdpa-paged prefill attention: one threadgroup per (q head, query
@@ -5063,11 +5137,18 @@ fn lower_one(
             // Rotation pairing ([`rope_lanes`]): the halves inside the rot window (full rope
             // and HF-style partial rope, e.g. Qwen3.5 rot 64 of 256) or across the head
             // (Gemma4's proportional rope), or adjacent lanes (interleaved).
-            let pairing = rope_lanes(p, &geometry, is_global)?;
+            let pairing = rope_lanes(super::facts::rope(p)?.pairing(), &geometry, is_global);
             let n_q_heads = q_heads(p)?;
             let query_only = *write == KvWrite::None;
-            // The query alone binds its slot, the rotary table and the positions.
-            let bound = |b: &Binding| !query_only || matches!(b.index(), 0 | 3 | 4);
+            let values = geometry.values();
+            let key_window = matches!(values, scratchy_ir::model_facts::Values::KeyLeading(_));
+            // The query alone binds its slot, the rotary table and the positions; a key window's
+            // writer binds no V (its values are its key rows' leading lanes).
+            let bound = |b: &Binding| match (query_only, key_window) {
+                (true, _) => matches!(b.index(), 0 | 3 | 4),
+                (false, true) => !matches!(b.index(), 2 | 7),
+                (false, false) => true,
+            };
             LoweredCommand {
                 kernel: KernelId::RopeAppend,
                 library: "rope",
@@ -5086,9 +5167,14 @@ fn lower_one(
                     pairing,
                     // Spans: store relocatable K unrotated (skip K-rotation
                     // for flagged blocks). None → byte-identical when off.
-                    rope_on_read: if rope_on_read(p)? { Some(1) } else { None },
+                    rope_on_read: if scratchy_ir::model_facts::raw::rope_on_read(*p) {
+                        Some(1)
+                    } else {
+                        None
+                    },
                     int8: codec.as_ref().map(|(c, _)| *c),
                     query_only,
+                    values,
                 }
                 .into_baked(),
                 dispatch: DispatchShape {
@@ -5188,7 +5274,7 @@ fn lower_one(
             );
             let staged = super::ids::StagedHeadDim::new(hd)
                 .ok_or(LoweringError::UnstagedHeadDim { head_dim: hd })?;
-            let pairing = rope_lanes(p, &geometry, is_global)?;
+            let pairing = rope_lanes(super::facts::rope(p)?.pairing(), &geometry, is_global);
             let n_q_heads = q_heads(p)?;
             LoweredCommand {
                 kernel: KernelId::RopeAppendNormed,
@@ -5205,7 +5291,11 @@ fn lower_one(
                     rms_norm_eps: super::ids::RmsNormEps(p.eps().get()),
                     weight_offset: p.norm_offset().get(),
                     // Spans: store relocatable K NORMED-but-unrotated.
-                    rope_on_read: if rope_on_read(p)? { Some(1) } else { None },
+                    rope_on_read: if scratchy_ir::model_facts::raw::rope_on_read(*p) {
+                        Some(1)
+                    } else {
+                        None
+                    },
                     int8: codec.as_ref().map(|(c, _)| *c),
                 }
                 .into_baked(),
@@ -5239,6 +5329,18 @@ fn lower_one(
         }
 
         // ── Decode-bucket attention (single query token / seq) ─────
+        // ── An attention whose values are its key rows' leading lanes ──
+        I::KeyWindowAttention(Slot(q_slot), Slot(out_slot), LayerId(layer), window) => {
+            return dispatched(key_window_attend(
+                p,
+                (chunked, profile),
+                (*q_slot, *out_slot),
+                (*window, super::ids::LayerId(*layer + layer_offset)),
+                (bucket_m, eff_m),
+                (None, w),
+                splitk_scratch_bytes,
+            )?);
+        }
         I::AttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer)) => {
             // Spans rope-on-read (GLOBAL class). All-None when !ROPE_ON_READ.
             let (cache, rope_table) =
@@ -5468,7 +5570,7 @@ fn lower_one(
             // and the attention reads pre-roped K (slot 7 = scratch, ATTN_K_SCRATCH
             // set) with no per-tile smem rotation. The gqa_shared twin of
             // nax_spans/steel_spans below.
-            let rope_once = rope_on_read(p)?;
+            let rope_once = scratchy_ir::model_facts::raw::rope_on_read(*p);
             let gqa_shared_spans = use_gqa_shared && rope_once;
             let nax_spans = use_nax && rope_once;
             let steel_spans = use_steel && !use_nax && rope_once;
@@ -6152,174 +6254,111 @@ fn lower_one(
             return lower_moe_step(p, block, *step, w, at, moe_scratch_bytes);
         }
 
-        // ── Multi-head latent attention, its column window and its per-head matmul ──
-        I::SliceCols(input, out, offset, in_width, width) => {
-            slice_cols_command(p, *input, *out, *offset, *in_width, *width, eff_m, bucket_m)
+        // ── A column window and a per-head matmul ──
+        I::SliceCols(input, out, offset, in_width, width, RowsPerToken(rows)) => {
+            slice_cols_command(
+                p,
+                (
+                    *input,
+                    (*out, super::kernel_constants::CopyTo::Rows(*width)),
+                ),
+                (*offset, *in_width),
+                eff_m * rows,
+                bucket_m,
+            )
         }
         I::HeadMatmul(hm) => lower_head_matmul(
             p,
             profile,
-            hm,
-            w,
+            (hm, None),
+            w.of(WeightKind::Linear, 0)?,
             eff_m,
             (bucket_m, fewest_rows),
             layer_offset,
         )?,
-        I::MlaRopeQ(Slot(q), Slot(out), mla) => {
-            let threads = mla_row_threads(mla.q_head());
-            LoweredCommand {
-                kernel: KernelId::MlaRopeQ,
-                library: "mla",
-                function: pick_specialized_symbol(
-                    "mla_rope_q_f16",
-                    "mla_rope_q_bf16",
-                    p.act_dtype(),
-                ),
-                constants: super::kernel_constants::MlaConstants {
-                    mla: *mla,
-                    cache: None,
-                    attend: None,
-                    row: Some(mla_row(p, threads)?),
-                }
-                .into_baked(),
-                dispatch: DispatchShape {
-                    threadgroups: (eff_m, mla.heads().get(), 1),
-                    threads_per_threadgroup: (threads.get(), 1, 1),
-                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
-                        set_axis: None,
-                        axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
-                    }),
-                },
-                bindings: baked(vec![
-                    Binding::ArenaSlot {
-                        slot: *q,
-                        binding_index: 0,
-                    },
-                    Binding::ArenaSlot {
-                        slot: *out,
-                        binding_index: 1,
-                    },
-                    Binding::Runtime {
-                        kind: RuntimeBindingKind::Positions,
-                        binding_index: 2,
-                    },
-                    mla_cos_sin(w, 3)?,
-                ]),
+        // Each part into its window of the concat's rows: a per-head matmul's own command, the
+        // rest copied; the per-head matmuls' weights are the step's sources in part order.
+        I::ConcatParts(c) => {
+            let mut matmuls = 0;
+            let mut commands = Vec::with_capacity(c.parts.len());
+            for part in &c.parts {
+                commands.push(match *part {
+                    crate::tape::step::ConcatPartStep::Copied {
+                        input,
+                        from,
+                        in_cols,
+                        window,
+                    } => slice_cols_command(
+                        p,
+                        (
+                            input,
+                            (
+                                Slot(c.out.0),
+                                super::kernel_constants::CopyTo::Window(window),
+                            ),
+                        ),
+                        (from, in_cols),
+                        eff_m * c.rows.0,
+                        bucket_m,
+                    ),
+                    crate::tape::step::ConcatPartStep::Written(hm, window) => {
+                        let ix = w.of(WeightKind::Linear, matmuls)?;
+                        matmuls += 1;
+                        lower_head_matmul(
+                            p,
+                            profile,
+                            (&hm, Some(window)),
+                            ix,
+                            eff_m,
+                            (bucket_m, fewest_rows),
+                            layer_offset,
+                        )?
+                    }
+                });
             }
+            return dispatched(commands);
         }
-        I::MlaAppend(Slot(latent), Slot(k_pe), Slot(out), LayerId(layer), mla) => {
-            let kv_layer = super::ids::LayerId(*layer + layer_offset);
-            let runtime = |kind, binding_index| Binding::Runtime {
-                kind,
-                binding_index,
-            };
-            let threads = mla_row_threads(mla.row());
-            LoweredCommand {
-                kernel: KernelId::MlaAppend,
-                library: "mla",
-                function: pick_specialized_symbol(
-                    "mla_append_f16",
-                    "mla_append_bf16",
-                    p.act_dtype(),
-                ),
-                constants: super::kernel_constants::MlaConstants {
-                    mla: *mla,
-                    cache: Some(mla_cache(p, crate::BLOCKS_PER_CHUNK)?),
-                    attend: None,
-                    row: Some(mla_row(p, threads)?),
-                }
-                .into_baked(),
-                dispatch: DispatchShape {
-                    threadgroups: (eff_m, 1, 1),
-                    threads_per_threadgroup: (threads.get(), 1, 1),
-                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
-                        set_axis: None,
-                        axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
-                    }),
-                },
-                bindings: baked(vec![
-                    Binding::ArenaSlot {
-                        slot: *latent,
-                        binding_index: 0,
-                    },
-                    Binding::ArenaSlot {
-                        slot: *k_pe,
-                        binding_index: 1,
-                    },
-                    Binding::ArenaSlot {
-                        slot: *out,
-                        binding_index: 2,
-                    },
-                    runtime(RuntimeBindingKind::Positions, 3),
-                    mla_cos_sin(w, 4)?,
-                    runtime(RuntimeBindingKind::SlotMapping { layer: kv_layer }, 5),
-                    runtime(RuntimeBindingKind::KvCacheK { layer: kv_layer }, 6),
-                ]),
-            }
-        }
-        I::MlaAttend(Slot(q_latent), Slot(q), Slot(out), LayerId(layer), mla) => {
-            let kv_layer = super::ids::LayerId(*layer + layer_offset);
-            return dispatched(mla_attend(
-                p,
-                chunked,
-                profile,
-                (*q_latent, *q, *out),
-                (mla, kv_layer),
-                (bucket_m, eff_m),
-                None,
-                splitk_scratch_bytes,
-            )?);
-        }
-        // ── MLA's un-absorbed form: the prefix's absorbed attention and its unembedding, then
-        // the step's own rows' keys, values and dense attention ──
-        I::MlaUnabsorbed(f) => {
-            let (Slot(q_latent), Slot(q), Slot(attended)) = (f.q_latent, f.q, f.attended);
-            let (Slot(latent), Slot(k_pe), mla) = (f.latent, f.k_pe, &f.mla);
-            let (values, keys) = (w.of(WeightKind::Linear, 0)?, w.of(WeightKind::Linear, 1)?);
+        // ── A key-window attention's own rows through their decompressions: the prefix's
+        // attention and its output matmul, then the own rows' queries and keys, their
+        // decompressions and their dense attention ──
+        I::DecompressedOwnRows(f) => {
+            let window = f.window;
             let kv_layer = super::ids::LayerId(f.layer.0 + layer_offset);
+            let sources = (
+                w.of(WeightKind::Linear, 0)?,
+                w.of(WeightKind::Linear, 1)?,
+                w.table(true)?,
+            );
             // The prefix's log-sum-exps lead the op scratch.
             let lse_at = 0;
-            let prefix = mla_attend(
+            let prefix = key_window_attend(
                 p,
-                chunked,
-                profile,
-                (q_latent, q, attended),
-                (mla, kv_layer),
+                (chunked, profile),
+                (f.q.0, f.attended.0),
+                (window, kv_layer),
                 (bucket_m, eff_m),
-                Some(lse_at),
+                (Some(lse_at), w),
                 splitk_scratch_bytes,
             )?;
-            let unembedding = f.unembedding();
-            let unembed = lower_head_matmul(
+            let projected = lower_head_matmul(
                 p,
                 profile,
-                &unembedding,
-                w,
+                (&f.output_matmul(), None),
+                w.of(WeightKind::Linear, 0)?,
                 eff_m,
                 (bucket_m, fewest_rows),
                 layer_offset,
             )?;
-            let cache = mla_cache(p, attention_blocks_per_chunk(chunked))?;
-            let own = mla_own_rows(
+            let own = own_rows(
                 p,
                 profile,
                 f,
-                (latent, k_pe, q, f.unembed.output.0),
-                (*mla, kv_layer, cache),
-                (values, keys),
-                (bucket_m, fewest_rows),
-                layer_offset,
-                lse_at,
-                moe_scratch_bytes,
+                (window, kv_layer),
+                sources,
+                (bucket_m, fewest_rows, layer_offset),
+                (lse_at, moe_scratch_bytes),
             )?;
-            return dispatched(
-                prefix
-                    .into_iter()
-                    .chain(std::iter::once(unembed))
-                    .chain(own),
-            );
+            return dispatched(prefix.into_iter().chain([projected]).chain(own));
         }
         // ── Qwen3.5 Gated-DeltaNet: conv1d → gating → scan → gated-RMSNorm ──
         //
@@ -6775,11 +6814,12 @@ fn lower_one(
 
         // ── Row concatenation: out[t] = a[t] ++ b[t] ───────────────
         //
-        // An MTP head's input fusion. One thread per output element over `eff_m * (left + right)`;
+        // An MTP head's input fusion, and a per-head view's rows (a latent attention's query).
+        // One thread per output element over `eff_m * rows * (left + right)`;
         // m_scaling shrinks the grid to live num_tokens and the kernel's `gid >= n` guard caps
         // the tail.
-        I::Concat(Slot(a_slot), Slot(b_slot), Slot(out_slot), left, right) => {
-            let n_elems = eff_m * (left.get() + right.get());
+        I::Concat(Slot(a_slot), Slot(b_slot), Slot(out_slot), left, right, RowsPerToken(rows)) => {
+            let n_elems = eff_m * rows * (left.get() + right.get());
             LoweredCommand {
                 kernel: KernelId::ConcatRows,
                 library: "elementwise",
@@ -7351,100 +7391,63 @@ fn route_draft_commit(step: &MetalStep, cmds: Vec<GatedCommand>) -> Vec<GatedCom
         .collect()
 }
 
-/// The rotary table an MLA rope reads, at `binding_index`: its row's site's cos/sin.
-fn mla_cos_sin(w: RowSources<'_>, binding_index: u8) -> Result<Binding, LoweringError> {
-    let ix = w.of(WeightKind::CosSin, 0)?;
-    Ok(source(ix, WeightTensor::Weight, LayerId(0), binding_index))
-}
-
-/// The paged cache an MLA kernel addresses: the model's KV page, in chunks of `blocks_per_chunk`
-/// blocks (0: one base), each row its latent then its rope key, all in the K store (the facts'
-/// latent rows, the pool's geometry).
-fn mla_cache(
-    p: &ModelFacts,
-    blocks_per_chunk: u32,
-) -> Result<super::kernel_constants::MlaCacheConstants, LoweringError> {
-    Ok(super::kernel_constants::MlaCacheConstants {
-        block_size: super::ids::BlockSize(base(p)?.page().get()),
-        blocks_per_chunk: super::ids::BlocksPerChunk(blocks_per_chunk),
-    })
-}
-
-/// An MLA row kernel's threads and its rope's pairing, the facts' own.
-fn mla_row(
-    p: &ModelFacts,
-    threads: super::ids::ThreadCount,
-) -> Result<super::kernel_constants::MlaRowConstants, LoweringError> {
-    let pairing = super::kernel_constants::MlaPairing::of(super::facts::rope(p)?.pairing())
-        .ok_or(LoweringError::ModelLacks(super::lowered::Lacked::Rope))?;
-    Ok(super::kernel_constants::MlaRowConstants { threads, pairing })
-}
-
-/// How an MLA attention spreads over threadgroups: each serves the largest divisor of the heads
-/// up to [`MLA_HEADS_PER_TG`], over as many simdgroups (up to 32, a power of two) as merge their
-/// latent partials in [`MLA_MERGE_BYTES`] of threadgroup memory. A decode-shaped bucket (up to
-/// [`crate::op_abi::METAL_VERIFY_ROWS`] rows, each a whole context) splits each sequence's cached
-/// rows into [`MLA_DECODE_PARTS`] partitions, whose partials — each its softmax max and sum, then
-/// its latent lanes, f32 — a merge combines; a prefill-shaped one has rows enough to fill the GPU
-/// unsplit. A `latent` too wide for one simdgroup's partials in the budget has no tiling.
-pub fn mla_attend_tiling(
-    heads: u32,
-    latent: u32,
-    bucket_m: u32,
-) -> Result<super::kernel_constants::MlaAttendTiling, LoweringError> {
-    let served = (1..=MLA_HEADS_PER_TG.min(heads))
+/// How a row-parallel key-window attention spreads over threadgroups: each serves the largest
+/// divisor of the heads up to [`KEY_WINDOW_HEADS_PER_TG`], over as many simdgroups (up to 32, a
+/// power of two) as merge their value partials in [`KEY_WINDOW_MERGE_BYTES`] of threadgroup
+/// memory. A decode-shaped bucket (up to [`crate::op_abi::METAL_VERIFY_ROWS`] rows, each a whole
+/// context) splits each sequence's cached rows into [`KEY_WINDOW_DECODE_PARTS`] partitions, whose
+/// partials — each its softmax max and sum, then its value lanes, f32 — a merge combines; a
+/// prefill-shaped one has rows enough to fill the GPU unsplit. Values too wide for one
+/// simdgroup's partials in the budget have no tiling.
+pub fn key_window_rows(
+    window: super::kernel_constants::KeyWindow,
+    bucket_m: super::ids::BucketM,
+) -> Result<super::kernel_constants::KeyWindowRows, LoweringError> {
+    let (group, values) = (window.group().get(), window.values().get());
+    // A threadgroup's heads lie in one kv head's group.
+    let served = (1..=KEY_WINDOW_HEADS_PER_TG.min(group))
         .rev()
-        .find(|d| heads.is_multiple_of(*d))
+        .find(|d| group.is_multiple_of(*d))
         .unwrap_or(1);
-    let lanes = 4 * latent;
+    let lanes = 4 * values;
     let simdgroups = (0..=MAX_SIMDGROUPS_PER_THREADGROUP.ilog2())
         .rev()
         .map(|p| 1u32 << p)
-        .find(|sg| sg * lanes <= MLA_MERGE_BYTES)
-        .ok_or(LoweringError::MlaMergeOverflow {
-            latent,
-            budget: MLA_MERGE_BYTES,
+        .find(|sg| sg * lanes <= KEY_WINDOW_MERGE_BYTES)
+        .ok_or(LoweringError::KeyWindowMergeOverflow {
+            values,
+            budget: KEY_WINDOW_MERGE_BYTES,
         })?;
-    let parts = match bucket_m <= crate::op_abi::METAL_VERIFY_ROWS {
-        true => MLA_DECODE_PARTS,
+    let parts = match bucket_m.get() <= crate::op_abi::METAL_VERIFY_ROWS {
+        true => KEY_WINDOW_DECODE_PARTS,
         false => 1,
     };
-    Ok(super::kernel_constants::MlaAttendTiling {
+    Ok(super::kernel_constants::KeyWindowRows {
         heads_per_tg: super::ids::NumQHeads(served),
         simdgroups: super::ids::SimdgroupCount(simdgroups),
         parts: super::ids::KvPartitions(parts),
-        partial: super::ids::PartialStride(latent + 2),
-        merge_threads: super::ids::ThreadCount(MLA_MERGE_THREADS),
+        partial: super::ids::PartialStride(values + 2),
+        merge_threads: super::ids::ThreadCount(KEY_WINDOW_MERGE_THREADS),
     })
 }
 
-/// The threads an MLA row kernel (the query rotation, the cache write) runs a threadgroup: a lane
-/// each of a `lanes`-wide row, rounded to a power of two, up to [`MLA_ROW_THREADS`]; past it each
-/// thread takes several.
-fn mla_row_threads(lanes: u32) -> super::ids::ThreadCount {
-    super::ids::ThreadCount(lanes.next_power_of_two().clamp(32, MLA_ROW_THREADS))
-}
+/// The partitions a decode-shaped bucket's key-window attention splits each sequence's cached
+/// rows into. Hand-tuned: measured on GLM-4.7-Flash on an M3 Pro (1024-token decode: 8
+/// partitions 53.1 tok/s, 16 51.8, 32 49.1).
+const KEY_WINDOW_DECODE_PARTS: u32 = 8;
 
-/// The most threads an MLA row kernel runs a threadgroup.
-const MLA_ROW_THREADS: u32 = 1024;
+/// The threads of a key-window merge threadgroup: one head's value lanes, several a thread.
+const KEY_WINDOW_MERGE_THREADS: u32 = 256;
 
-/// The partitions a decode-shaped bucket's MLA attention splits each sequence's cached rows into.
-/// Hand-tuned: measured on GLM-4.7-Flash on an M3 Pro (1024-token decode: 8 partitions 53.1
-/// tok/s, 16 51.8, 32 49.1).
-const MLA_DECODE_PARTS: u32 = 8;
+/// The most query heads a key-window attention threadgroup serves. Hand-tuned: a head's query
+/// and output lanes of a cached row are a thread's registers, and more than one spills them
+/// (measured on GLM-4.7-Flash on an M3 Pro, 1024-token decode: 1 head 51.8 tok/s, 2 46.8, 4
+/// 42.7, at 16 partitions).
+const KEY_WINDOW_HEADS_PER_TG: u32 = 1;
 
-/// The threads of an MLA merge threadgroup: one head's latent lanes, several a thread.
-const MLA_MERGE_THREADS: u32 = 256;
-
-/// The most query heads an MLA attention threadgroup serves. Hand-tuned: a head's query and
-/// output lanes of a cached row are a thread's registers, and more than one spills them (measured
-/// on GLM-4.7-Flash on an M3 Pro, 1024-token decode: 1 head 51.8 tok/s, 2 46.8, 4 42.7, at 16
-/// partitions).
-const MLA_HEADS_PER_TG: u32 = 1;
-
-/// The threadgroup memory an MLA attention's merge holds its simdgroups' latent partials in: half
-/// a threadgroup's 32 KiB, a hand-picked budget.
-const MLA_MERGE_BYTES: u32 = 16 * 1024;
+/// The threadgroup memory a key-window attention's merge holds its simdgroups' value partials
+/// in: half a threadgroup's 32 KiB, a hand-picked budget.
+const KEY_WINDOW_MERGE_BYTES: u32 = 16 * 1024;
 
 /// The most simdgroups a threadgroup runs: a pipeline's default `maxTotalThreadsPerThreadgroup`
 /// (1024 threads) over a simdgroup's 32 lanes.
@@ -7454,13 +7457,14 @@ pub(crate) const MAX_SIMDGROUPS_PER_THREADGROUP: u32 = 1024 / 32;
 /// [`crate::tape::targets`]).
 pub(crate) const METAL_THREADGROUP_BYTES: u32 = 32768;
 
-// The attention's threadgroup memory: its simdgroups' latent partials (`tg_o`, within
-// MLA_MERGE_BYTES by the tiling) and each served head's softmax max and sum per simdgroup (`tg_m`,
-// `tg_l`, f32). At the most heads and simdgroups the tiling picks, they fit a threadgroup.
+// The row-parallel key-window attention's threadgroup memory: its simdgroups' value partials
+// (`tg_o`, within KEY_WINDOW_MERGE_BYTES by the tiling) and each served head's softmax max and sum
+// per simdgroup (`tg_m`, `tg_l`, f32). At the most heads and simdgroups the tiling picks, they fit
+// a threadgroup.
 const _: () = assert!(
-    MLA_MERGE_BYTES + 2 * 4 * MLA_HEADS_PER_TG * MAX_SIMDGROUPS_PER_THREADGROUP
+    KEY_WINDOW_MERGE_BYTES + 2 * 4 * KEY_WINDOW_HEADS_PER_TG * MAX_SIMDGROUPS_PER_THREADGROUP
         <= METAL_THREADGROUP_BYTES,
-    "MLA attention: the merge budget and the softmax partials overflow a threadgroup"
+    "key-window attention: the merge budget and the softmax partials overflow a threadgroup"
 );
 
 /// A per-head matmul threadgroup's simdgroups, and the output rows each computes. Hand-picked, not
@@ -7508,22 +7512,26 @@ fn qmm_t_symbol(
     (library, function)
 }
 
-/// A per-head matmul's command: the affine kernel over packed blocks, or the dense one. From an
-/// affine weight's matvec/matmul boundary on (the device's `get_qmv_batch_limit` at a head's
-/// shape), the matmul: `qmm_t`'s tile a head (grid z) — the matrix unit's where the chip has one —,
-/// its weight block read once a row tile rather than once a row.
+/// Per-head matmul `hm`'s command, each head into its window of its row of the output where it
+/// lands in one (`out`), with its weight at source `ix`: the affine kernel over packed blocks, or
+/// the dense one. From an affine weight's matvec/matmul boundary on (the device's
+/// `get_qmv_batch_limit` at a head's shape), the matmul: `qmm_t`'s tile a head (grid z) — the
+/// matrix unit's where the chip has one —, its weight block read once a row tile rather than once
+/// a row.
 fn lower_head_matmul(
     p: &ModelFacts,
     profile: Option<&crate::targets::MetalTargetProfile>,
-    hm: &crate::tape::step::HeadMatmul,
-    w: RowSources<'_>,
+    (hm, out): (
+        &crate::tape::step::HeadMatmul,
+        Option<crate::tape::step::OutWindow>,
+    ),
+    ix: SourceIx,
     eff_m: u32,
     (bucket_m, fewest_rows): (u32, std::num::NonZeroU32),
     layer_offset: u32,
 ) -> Result<LoweredCommand, LoweringError> {
     use crate::tape::step::HeadWeight;
     let layer = super::ids::LayerId(hm.layer.0 + layer_offset);
-    let ix = w.of(WeightKind::Linear, 0)?;
     let heads = hm.heads.get();
     let n = hm.n.get();
     let n_head = n / heads;
@@ -7561,7 +7569,7 @@ fn lower_head_matmul(
                 },
                 heads: super::ids::NumQHeads(heads),
                 in_stride: hm.lanes.stride(),
-                out_stride: None,
+                out,
             }
             .into_baked(),
             dispatch: DispatchShape {
@@ -7610,6 +7618,7 @@ fn lower_head_matmul(
             simdgroups: super::ids::SimdgroupCount(HEAD_MATMUL_SIMDGROUPS),
             rows_per_simdgroup: super::ids::RowsPerSimdgroup(HEAD_MATMUL_ROWS_PER_SG),
             affine,
+            out,
         }
         .into_baked(),
         dispatch: DispatchShape {
@@ -10116,7 +10125,7 @@ mod tests {
 
     use scratchy_ir::model_facts::{
         Attention, AttnScale, AttnWindow, BlockSize, FactsParts, HeadDim, HeadGeometry, HiddenSize,
-        KvHeads, KvRope, NumDrafts, QueryHeads, Rope, RopePairing, RotDim, SoftCap,
+        KvHeads, NumDrafts, QueryHeads, Rope, RopePairing, RotDim, SoftCap,
     };
     use scratchy_state_decoder_gdn::geometry::{ConvDim, ConvKernel, Gdn, GdnHeadDim, GdnHeads};
 
@@ -10155,20 +10164,15 @@ mod tests {
     const TP_GEOM: HeadGeometry = geom(32, 4, 64, 64, 16);
 
     /// An attention of `base` and `global` classes at the fixtures' scale (1/8), its sliding
-    /// layers' `window`, its keys roped per `kv_rope`.
-    fn attn(
-        base: HeadGeometry,
-        global: HeadGeometry,
-        window: Option<u32>,
-        kv_rope: KvRope,
-    ) -> Attention {
+    /// layers' `window`.
+    fn attn(base: HeadGeometry, global: HeadGeometry, window: Option<u32>) -> Attention {
         Attention::new(
             base,
             global,
             AttnScale::new(0.125),
             None,
             window.map(AttnWindow::new),
-            Some(Rope::new(RopePairing::Standard, kv_rope, None)),
+            Some(Rope::new(RopePairing::Standard, None)),
         )
     }
 
@@ -10188,7 +10192,7 @@ mod tests {
     fn paired(p: ModelFacts, pairing: RopePairing) -> ModelFacts {
         let a = a(&p);
         let r = a.rope().expect("a roped test model");
-        let rope = Rope::new(pairing, r.kv_rope(), r.mrope());
+        let rope = Rope::new(pairing, r.mrope());
         with(p, |x| {
             x.attention = Some(Attention::new(
                 a.base(),
@@ -10207,11 +10211,8 @@ mod tests {
         base: HeadGeometry,
         global: HeadGeometry,
         window: Option<u32>,
-        kv_rope: KvRope,
     ) -> ModelFacts {
-        with(p, |x| {
-            x.attention = Some(attn(base, global, window, kv_rope))
-        })
+        with(p, |x| x.attention = Some(attn(base, global, window)))
     }
 
     /// A Gated-DeltaNet geometry at a 4-wide convolution.
@@ -11195,7 +11196,6 @@ mod tests {
             TP_GEOM,
             geom(32, 1, 512, 128, 32),
             Some(1024),
-            KvRope::AtWrite,
         );
         let rows = plain(&[
             kv_writer(1, SW, LLAMA_KV),
@@ -11452,32 +11452,58 @@ mod tests {
 
     use crate::tape::lowered::RuntimeGate;
 
+    /// The gates of a roped paged attention's own commands off decode steps: the rope-once
+    /// scratch's pair (its rope, its attention) on a step of one sequence, else the twin reading
+    /// the cache's roped K as is, or the one re-roping it on a step holding a span block.
+    const PREFILL_ATTENTION_GATES: [RuntimeGate; 4] = {
+        use crate::tape::lowered::RuntimeGate::{
+            OnlyIfOneSequence, OnlyIfUnrotatedBlocks, UnlessDecodeStep, UnlessOneSequence,
+            UnlessUnrotatedBlocks,
+        };
+        let one = RuntimeGate::All(&[UnlessDecodeStep, OnlyIfOneSequence]);
+        [
+            one,
+            one,
+            RuntimeGate::All(&[UnlessDecodeStep, UnlessOneSequence, UnlessUnrotatedBlocks]),
+            RuntimeGate::All(&[UnlessDecodeStep, UnlessOneSequence, OnlyIfUnrotatedBlocks]),
+        ]
+    };
+
     /// The int8 commands a multi-token tape wraps around one layer's paged attention: stage K and
-    /// V before it (off decode steps), then the layer's decode form (on decode steps).
+    /// V before it (off decode steps), the attention's own commands, each under its
+    /// [`PREFILL_ATTENTION_GATES`] gate, then the layer's decode form (on decode steps).
     fn int8_attention_steps(
         prefill_attention: &[(KernelId, Option<RuntimeGate>)],
         decode: &[(KernelId, Option<RuntimeGate>)],
     ) -> Vec<(KernelId, Option<RuntimeGate>)> {
         use crate::tape::lowered::RuntimeGate::UnlessDecodeStep;
+        assert_eq!(
+            prefill_attention.len(),
+            PREFILL_ATTENTION_GATES.len(),
+            "the attention's own commands: {prefill_attention:?}"
+        );
         let mut steps = vec![
             (KernelId::KvStage, Some(UnlessDecodeStep)),
             (KernelId::KvStage, Some(UnlessDecodeStep)),
         ];
         steps.extend(
-            prefill_attention
-                .iter()
-                .map(|&(k, _)| (k, Some(UnlessDecodeStep))),
+            (prefill_attention.iter())
+                .zip(PREFILL_ATTENTION_GATES)
+                .map(|(&(k, _), g)| (k, Some(g))),
         );
         steps.extend_from_slice(decode);
         steps
     }
 
-    /// The attention's own commands in `tape`: off decode steps, and not one of the codec's
-    /// staging commands ahead of it.
+    /// The attention's own commands in `tape`: each gated to run on no decode step (its re-roping
+    /// twins narrower still), and not one of the codec's staging commands ahead of it.
     fn own_attention_steps(tape: &LoweredMetalTape) -> Vec<(KernelId, Option<RuntimeGate>)> {
         gated_steps(tape)
             .into_iter()
-            .filter(|&(k, g)| g == Some(RuntimeGate::UnlessDecodeStep) && k != KernelId::KvStage)
+            .filter(|&(k, g)| {
+                k != KernelId::KvStage
+                    && g.is_some_and(|g| g.excludes(RuntimeGate::OnlyIfDecodeStep))
+            })
             .collect()
     }
 
@@ -11531,13 +11557,7 @@ mod tests {
     #[test]
     fn int8_decode_serves_each_kv_heads_query_heads_together() {
         use crate::tape::lowered::RuntimeGate::{OnlyIfDecodeStep, UnlessDecodeStep};
-        let p = with_attention(
-            int8_consts(),
-            TP_GEOM,
-            geom(32, 4, 256, 64, 16),
-            None,
-            KvRope::AtWrite,
-        );
+        let p = with_attention(int8_consts(), TP_GEOM, geom(32, 4, 256, 64, 16), None);
         let rows = || {
             coded(
                 kv_writer(0, Causal, LLAMA_KV),
@@ -11741,7 +11761,6 @@ mod tests {
             geom(28, 4, 64, 64, 16),
             geom(28, 4, 128, 64, 16),
             None,
-            KvRope::AtWrite,
         );
         let rows = || {
             coded(
@@ -11789,13 +11808,7 @@ mod tests {
         // granite-3.3-2b (head_dim 64, GQA 4) takes it too: its two simdgroups form one key
         // group of two — the butterfly, the span keys and the fragments step the same tiling —
         // and the combine narrows to two simdgroups of threads.
-        let granite = with_attention(
-            p,
-            geom(32, 4, 64, 64, 16),
-            geom(32, 8, 64, 64, 16),
-            None,
-            KvRope::AtWrite,
-        );
+        let granite = with_attention(p, geom(32, 4, 64, 64, 16), geom(32, 8, 64, 64, 16), None);
         let granite = lower_int8(&granite, rows(), 1);
         let granite_split = (granite.commands.iter())
             .find(|c| c.lowered().kernel == KernelId::AttentionDecodeInt8)
@@ -11812,13 +11825,7 @@ mod tests {
             (64, 1, 1)
         );
         // A group of 16 a KV head: two threadgroups of 8 heads each.
-        let wide = with_attention(
-            p,
-            geom(32, 2, 64, 64, 16),
-            geom(32, 2, 128, 64, 16),
-            None,
-            KvRope::AtWrite,
-        );
+        let wide = with_attention(p, geom(32, 2, 64, 64, 16), geom(32, 2, 128, 64, 16), None);
         let wide = lower_int8(&wide, rows(), 1);
         let wide_split = (wide.commands.iter())
             .find(|c| c.lowered().kernel == KernelId::AttentionDecodeInt8)
@@ -11911,13 +11918,7 @@ mod tests {
     /// sliding arm ran them.
     #[test]
     fn sliding_prefill_lowers_through_the_one_paged_prefill_arm() {
-        let p = with_attention(
-            tp(),
-            geom(32, 8, 256, 64, 16),
-            TP_GEOM,
-            Some(1024),
-            KvRope::OnRead,
-        );
+        let p = with_attention(tp(), geom(32, 8, 256, 64, 16), TP_GEOM, Some(1024));
         let rows = plain(&[attention(MetalStep::SlidingAttentionPrefillPaged, 0)]);
         let lower = |profile| {
             lower_subtile_tape_to_metal(&row_tape(rows.clone()), &p, bake_point(64, profile))
@@ -11975,7 +11976,6 @@ mod tests {
             geom(24, 4, 64, 64, 16),
             geom(24, 4, 256, 64, 16),
             None,
-            KvRope::OnRead,
         );
         let rows = plain(&[attention(MetalStep::AttentionPrefillPaged, 0)]);
         let lower = |bucket, profile| {
@@ -12056,7 +12056,6 @@ mod tests {
             TP_GEOM,
             geom(32, 1, 512, 128, 32),
             Some(1024),
-            KvRope::AtWrite,
         );
         let global_writer = kv_writer(0, Causal, LLAMA_KV);
         let sliding_writer = kv_writer(1, SW, LLAMA_KV);
@@ -13455,7 +13454,7 @@ mod tests {
             OnlyIfOneSequence, OnlyIfUnrotatedBlocks, UnlessDecodeStep, UnlessOneSequence,
             UnlessUnrotatedBlocks,
         };
-        let p = with_attention(int8_consts(), TP_GEOM, TP_GEOM, Some(512), KvRope::OnRead);
+        let p = with_attention(int8_consts(), TP_GEOM, TP_GEOM, Some(512));
         let one = RuntimeGate::All(&[UnlessDecodeStep, OnlyIfOneSequence]);
         let plain = RuntimeGate::All(&[UnlessDecodeStep, UnlessOneSequence, UnlessUnrotatedBlocks]);
         let reroping =
@@ -13515,7 +13514,7 @@ mod tests {
         use crate::tape::lowered::RuntimeGate::{
             OnlyIfUnrotatedBlocks, UnlessDecodeStep, UnlessOneSequence, UnlessUnrotatedBlocks,
         };
-        let p = with_attention(int8_consts(), TP_GEOM, TP_GEOM, Some(512), KvRope::OnRead);
+        let p = with_attention(int8_consts(), TP_GEOM, TP_GEOM, Some(512));
         let plain = RuntimeGate::All(&[UnlessDecodeStep, UnlessOneSequence, UnlessUnrotatedBlocks]);
         let reroping =
             RuntimeGate::All(&[UnlessDecodeStep, UnlessOneSequence, OnlyIfUnrotatedBlocks]);
@@ -13593,13 +13592,7 @@ mod tests {
                 RuntimeGate::and(step_gate, &[UnlessOneSequence, UnlessUnrotatedBlocks]);
             let reroping = RuntimeGate::and(step_gate, &[UnlessOneSequence, OnlyIfUnrotatedBlocks]);
             let p = with(
-                with_attention(
-                    tp(),
-                    TP_GEOM,
-                    geom(32, 2, 512, 128, 32),
-                    None,
-                    KvRope::OnRead,
-                ),
+                with_attention(tp(), TP_GEOM, geom(32, 2, 512, 128, 32), None),
                 |x| x.kv_codec = codec,
             );
             let attention = attention(MetalStep::AttentionPrefillPaged, 0);
@@ -13657,13 +13650,7 @@ mod tests {
             .flat_map(|c| [2, 16].map(|h| (c, h)))
         {
             let p = with(
-                with_attention(
-                    tp(),
-                    TP_GEOM,
-                    geom(32, kv_heads, 512, 128, 16),
-                    None,
-                    KvRope::OnRead,
-                ),
+                with_attention(tp(), TP_GEOM, geom(32, kv_heads, 512, 128, 16), None),
                 |x| x.kv_codec = codec,
             );
             let attention = attention(MetalStep::AttentionPrefillPaged, 0);
@@ -13687,7 +13674,7 @@ mod tests {
     #[test]
     fn a_row_zero_command_without_a_reroping_per_row_twin_is_refused() {
         use crate::tape::lowered::SeqScope;
-        let p = with_attention(int8_consts(), TP_GEOM, TP_GEOM, None, KvRope::OnRead);
+        let p = with_attention(int8_consts(), TP_GEOM, TP_GEOM, None);
         let attention = attention(MetalStep::AttentionPrefillPaged, 0);
         let tape = lower_int8(&p, coded(kv_writer(0, Causal, LLAMA_KV), attention), 64);
         let cmds: Vec<GatedCommand> = tape
@@ -13726,7 +13713,7 @@ mod tests {
     /// scratch and its twins — and keep the decode's contiguous slice.
     #[test]
     fn rope_on_read_pairs_lanes_as_their_writer() {
-        let spans = with_attention(tp(), TP_GEOM, TP_GEOM, None, KvRope::OnRead);
+        let spans = with_attention(tp(), TP_GEOM, TP_GEOM, None);
         let constant = |c: &LoweredCommand, slot: u16| {
             c.constants.iter().find(|k| k.index == slot).map(|k| k.bits)
         };

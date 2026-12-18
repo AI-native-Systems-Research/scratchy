@@ -2371,7 +2371,9 @@ mod tests {
             block_tables: vec![alloc_buffer(device, 16)],
             layer_to_group: Vec::new(),
             kv_cache_k: (0..num_layers).map(|_| alloc_buffer(device, 16)).collect(),
-            kv_cache_v: (0..num_layers).map(|_| alloc_buffer(device, 16)).collect(),
+            kv_cache_v: (0..num_layers)
+                .map(|_| Some(alloc_buffer(device, 16)))
+                .collect(),
             block_unrotated_flags: (0..num_layers).map(|_| alloc_buffer(device, 16)).collect(),
             int8: None,
             num_tokens_u32: alloc_buffer(device, 4),

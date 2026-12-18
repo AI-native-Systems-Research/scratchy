@@ -199,6 +199,9 @@ pub enum AdditiveOffset {
     Bias,
     /// A view: operand 0's offset, unchanged.
     OfOperand0,
+    /// Lanes assembled from its operands (a concat's parts, a slice's columns): each operand's
+    /// offset, in that operand's lanes.
+    OfOperandLanes,
 }
 
 impl<F: RopeForm, S: OpStage> SubOp<F, S> {
@@ -215,6 +218,7 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             O::Elementwise(EwKind::BiasAdd) => Some(AdditiveOffset::Bias),
             // A float8 quantize carries its operand's offset: it rounds the values it is given.
             O::Reshape { .. } | O::KvQuantize { .. } => Some(AdditiveOffset::OfOperand0),
+            O::Concat { .. } | O::SliceCols { .. } => Some(AdditiveOffset::OfOperandLanes),
             O::Elementwise(
                 EwKind::Silu
                 | EwKind::Gelu
@@ -230,7 +234,6 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             | O::ScalarWeightMul
             | O::GateSplit { .. }
             | O::GateApply
-            | O::Concat { .. }
             | O::GateScale
             | O::LoadRows { .. }
             | O::EmbeddingGather { .. }
@@ -250,7 +253,6 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             | O::ScalarMul { .. }
             | O::SiluMul
             | O::Mean
-            | O::SliceCols { .. }
             | O::HeadMatmul { .. }
             | O::AllReduce
             | O::AllGather { .. }
@@ -285,6 +287,21 @@ pub fn kv_operand_bias(ops: &[OpDesc], op: usize) -> Result<Option<usize>, Strin
             SubOp::MatmulTile { .. } => Ok(Some(source()?)),
             other => Err(format!("op {op}: a KV bias on {other:?}, not a projection")),
         },
+        // The codec removes a whole projection's bias from a whole row: an operand's bias in
+        // some lanes of the row has no such form.
+        Some(AdditiveOffset::OfOperandLanes) => {
+            for input in &ops[op].inputs {
+                if let InputRef::Op(s) = input
+                    && let Some(gemm) = kv_operand_bias(ops, *s)?
+                {
+                    return Err(format!(
+                        "op {op} ({:?}): op {gemm}'s bias reaches only some of a KV row's lanes",
+                        ops[op].op
+                    ));
+                }
+            }
+            Ok(None)
+        }
         None => Err(format!(
             "op {op} ({:?}) feeds a KV writer but has no additive-offset rule",
             ops[op].op

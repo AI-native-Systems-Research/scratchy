@@ -26,7 +26,7 @@
 use std::collections::BTreeMap;
 
 use crate::handoff::{LoweredDecode, SourceBinding};
-use crate::lower::GemmWeight;
+use crate::lower::{GemmWeight, InputRef, OpDesc};
 use crate::ops::SubOpKind;
 use crate::subtile_ir::{
     ExpertBundle, KvOperand, NumExperts, RowScale, SubOp, SubtileIR, TensorId, TopK,
@@ -34,6 +34,7 @@ use crate::subtile_ir::{
 use crate::subtile_tape::{SlotId, SubtileTape};
 use crate::tape_colouring::FoldFacts;
 use crate::tape_steps::{Operand, OperandIx, StepPos, TapeReadError, read_steps};
+use scratchy_ir::model_facts::QueryHeads;
 use scratchy_tensors::stored::Row;
 
 /// Operand `operand` of the step writing `step`.
@@ -207,32 +208,34 @@ pub enum FoldPattern<K: 'static> {
     /// step is — absorbs the `rope` KV writer its query (operand 0) comes out of: it ropes the
     /// query, writes the row and reads the step's own key itself. Only a writer whose every fold
     /// is one of `writers`, unabsorbed, whose outputs no step that runs on a decode step reads but
-    /// the attention. Apply it after the writer's own folds.
+    /// the attention, and only an attention whose class's values sit where the target's fused
+    /// kernel reads them (`values`). Apply it after the writer's own folds.
     RopedAttention {
         attention: SubOpKind,
         rope: SubOpKind,
         writers: &'static [K],
+        values: scratchy_ir::model_facts::ValuesAt,
         kernel: K,
     },
-    /// An absorbed `attention` ([`Absorption`]) over more than [`UnabsorbedForm::rows_past`] rows,
-    /// enough of them that it pays ([`Absorption::unabsorbing_pays`]), attends to the step's own
-    /// rows un-absorbed: their key rows' values (its cache `writer`'s V operand) decompressed per
-    /// head into keys, through the weight of the query embedding (the `matmul` its query's leading
-    /// part comes out of), and values, through the weight of the output unembedding (the `matmul`
-    /// that alone reads it), and a dense attention over them whose softmax starts from the absorbed
-    /// attention's over the cached prefix alone. Its command reads those values beside its operands
-    /// ([`FusedShape::Unabsorbed`]'s `values`, kept live through it); the writer stays a step of its
-    /// own. The unembedding is its epilogue: the command unembeds the prefix's attention into the
-    /// unembedding's buffer, and the dense attention finishes there. The query embedding stays its
-    /// own command: the prefix's attention reads its queries. Only where the target takes the
-    /// geometry and both weights ([`UnabsorbedForm::takes`]).
-    Unabsorbed {
-        attention: SubOpKind,
-        writer: SubOpKind,
-        matmul: SubOpKind,
-        form: UnabsorbedForm,
-        kernel: K,
-    },
+    /// A key-window attention over more rows than [`OwnRowsForm::rows_past`], enough that
+    /// decompressing them pays ([`Decompression::pays`]), attends to the step's own rows through
+    /// their decompressions ([`Decompression::of`]): each head's keys, the rows' value lanes through
+    /// the weight of the per-head matmul its query's leading lanes came out of, then the rows' rot
+    /// window; each head's values, the same lanes through the weight of the per-head matmul that
+    /// alone reads the attention; and a dense attention over them whose softmax continues the
+    /// attention's over each sequence's cached prefix alone. The command reads the query's source
+    /// beside its operands ([`FusedShape::DecompressedOwnRows`]'s `query`, kept live through it, its
+    /// last use: the command may write it). The output matmul is its epilogue: the command projects the prefix's attention into the
+    /// matmul's buffer, and the dense attention finishes there. Only where the target takes the
+    /// widths and both weights ([`OwnRowsForm::takes`]).
+    DecompressedOwnRows { form: OwnRowsForm, kernel: K },
+    /// A `concat` whose parts land in place in its rows ([`ConcatPart`]): a part that a per-head
+    /// view makes of a per-head matmul, one head a row (each head's lanes the part's width), is
+    /// written by the matmul's command straight into its column window of the concat's rows; a
+    /// part that is a column window of a wider row is copied from that row. Each producer folded
+    /// is read by the concat alone; the concat copies only the parts left. Fires where at least
+    /// one part lands in place.
+    ConcatParts { kernel: K },
     /// Up to `max` free `matmul`s reading the same operand 0 — the q, k and v projections off one
     /// norm — all at one scheme a row of `weights` accepts, whose output widths fall in the same
     /// one of `bands`, fold into the first on the tape: one command over several weights that
@@ -248,60 +251,24 @@ pub enum FoldPattern<K: 'static> {
     },
 }
 
-/// An absorbed attention's geometry, read off its ops ([`FoldPattern::Unabsorbed`]): `heads` query
-/// heads, each a query embedding (a per-head matmul of its `nope` leading lanes) into the
-/// `values`-wide leading lanes of a key row, then a `rope`-wide rotated part; each key row's
-/// leading `values` lanes are its values, and each head's attended values unembed (a per-head
-/// matmul) to `value` lanes. Un-absorbed, a head's query and key are `nope + rope` lanes and its
-/// value `value`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Absorption {
-    pub heads: scratchy_ir::model_facts::QueryHeads,
-    pub values: scratchy_ir::model_facts::ValueDim,
-    pub nope: scratchy_ir::model_facts::HeadDim,
-    pub rope: scratchy_ir::model_facts::RotDim,
-    pub value: scratchy_ir::model_facts::HeadDim,
-}
-
-impl Absorption {
-    /// One un-absorbed query head's width: its un-rotated then its rotated part.
-    pub const fn q_head(self) -> u32 {
-        self.nope.get() + self.rope.get()
-    }
-    /// Whether attending to `rows` causal rows of one step un-absorbed (their keys and values
-    /// decompressed per head first) takes fewer multiply-adds than attending to them absorbed. A
-    /// (query, key) pair of a head costs `2 * values + rope` absorbed (its score over the key row's
-    /// values and its rotated part, its value over the values) and `nope + rope + value`
-    /// un-absorbed; a key's decompression costs `values * (nope + value)` a head, once. Over the
-    /// step's `rows * (rows + 1) / 2` pairs the saving passes the decompression where
-    /// `(rows + 1) * (2 * values - nope - value) > 2 * values * (nope + value)`.
-    pub const fn unabsorbing_pays(self, rows: u32) -> bool {
-        let (values, split) = (
-            self.values.get() as u64,
-            (self.nope.get() + self.value.get()) as u64,
-        );
-        2 * values > split && (rows as u64 + 1) * (2 * values - split) > 2 * values * split
-    }
-}
-
-/// What a target's un-absorbed form ([`FoldPattern::Unabsorbed`]) takes: its declared facts, each
-/// its kernels' own.
+/// What a target's decompressed own rows ([`FoldPattern::DecompressedOwnRows`]) take: its
+/// declared facts, each its kernels' own.
 #[derive(Clone, Copy, Debug)]
-pub struct UnabsorbedForm {
+pub struct OwnRowsForm {
     /// The rows past which the target's kernels take the form.
-    pub rows_past: u32,
-    /// The head dims the dense attention is instantiated at: a query head (its un-rotated and
-    /// rotated parts) as wide as a value head is one of them.
+    pub rows_past: StepRows,
+    /// The head dims the dense attention is instantiated at: a decompressed key head (its
+    /// un-rotated lanes and its rot window) as wide as a value head is one of them.
     pub head_dims: &'static [u32],
-    /// The lanes the per-head decompressions tile by: the key row's values, a head's un-rotated
-    /// part and a value head are whole multiples of them.
-    pub lanes: u32,
+    /// The lanes the per-head decompressions tile by: the value lanes of a key row, a key head's
+    /// un-rotated lanes and a value head are whole multiples of them.
+    pub lanes: DecompressionLanes,
     /// The rows the per-head decompressions take a weight at, one kernel each.
     pub formats: &'static [Row],
 }
 
-/// A row of one of a target's [`UnabsorbedForm`] tables, minted by [`UnabsorbedForm::takes`]
-/// alone: the target reads its kernel at the row, with nothing left to look up.
+/// A row of one of a target's [`OwnRowsForm`] tables, minted by [`OwnRowsForm::takes`] alone: the
+/// target reads its kernel at the row, with nothing left to look up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableRow(usize);
 
@@ -312,45 +279,261 @@ impl TableRow {
     }
 }
 
-/// What [`UnabsorbedForm::takes`] found: the rows of the target's tables the form runs at.
+/// What [`OwnRowsForm::takes`] found: the rows of the target's tables the form runs at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UnabsorbedTaken {
-    /// The query embedding's format: a row of [`UnabsorbedForm::formats`].
+pub struct OwnRowsTaken {
+    /// The keys' decompression's format: a row of [`OwnRowsForm::formats`].
     pub keys: TableRow,
-    /// The output unembedding's format: a row of [`UnabsorbedForm::formats`].
+    /// The values' decompression's format: a row of [`OwnRowsForm::formats`].
     pub values: TableRow,
-    /// A query head's width (a value head's too): a row of [`UnabsorbedForm::head_dims`].
+    /// A decompressed head's width: a row of [`OwnRowsForm::head_dims`].
     pub head: TableRow,
 }
 
-impl UnabsorbedForm {
-    /// The rows of the form's tables an attention of geometry `absorption` runs at, its query
-    /// embedding and output unembedding of `embed` and `unembed`; `None` where the form does not
+impl OwnRowsForm {
+    /// Whether the form takes decompression `d` at `rows` rows: past [`Self::rows_past`], where
+    /// it pays ([`Decompression::pays`]). The one rule both the fold and a target's grouping of
+    /// its buckets by what they fold ([`Self::decompressed`]) read.
+    pub const fn decompresses(&self, d: &Decompression, rows: StepRows) -> bool {
+        rows.get() > self.rows_past.get() && d.pays(rows)
+    }
+
+    /// Whether each op of `ops` is a key-window attention whose own rows the form decompresses
+    /// at `rows` rows ([`Self::decompresses`]).
+    pub fn decompressed(&self, ops: &[OpDesc], rows: StepRows) -> Vec<bool> {
+        (0..ops.len())
+            .map(|i| Decompression::of(ops, i).is_some_and(|d| self.decompresses(&d, rows)))
+            .collect()
+    }
+
+    /// The rows of the form's tables decompression `d` runs at; `None` where the form does not
     /// take it.
-    pub fn takes(
-        &self,
-        absorption: Absorption,
-        embed: GemmWeight,
-        unembed: GemmWeight,
-    ) -> Option<UnabsorbedTaken> {
+    pub fn takes(&self, d: &Decompression) -> Option<OwnRowsTaken> {
         let format = |w: GemmWeight| {
             (self.formats.iter())
                 .position(|row| row.accepts(w.scheme()))
                 .map(TableRow)
         };
-        let widths = [
-            absorption.values.get(),
-            absorption.nope.get(),
-            absorption.value.get(),
-        ];
-        let tiles = absorption.q_head() == absorption.value.get()
-            && widths.iter().all(|w| w.is_multiple_of(self.lanes));
-        let head = (self.head_dims.iter()).position(|d| *d == absorption.q_head());
-        Some(UnabsorbedTaken {
-            keys: format(embed)?,
-            values: format(unembed)?,
+        let w = d.widths;
+        let lanes = [w.key_values.get(), w.unrotated.get(), w.value.get()];
+        let tiles = w.head().get() == w.value.get()
+            && lanes.iter().all(|l| l.is_multiple_of(self.lanes.get()));
+        let head = (self.head_dims.iter()).position(|h| *h == w.head().get());
+        Some(OwnRowsTaken {
+            keys: format(d.embed_weight)?,
+            values: format(d.unembed_weight)?,
             head: head.filter(|_| tiles).map(TableRow)?,
         })
+    }
+}
+
+scratchy_tensors::positive! {
+    /// The rows one step of a bucket runs.
+    StepRows(u32),
+    /// The lanes a target's per-head decompressions tile by ([`OwnRowsForm::lanes`]).
+    DecompressionLanes(u32),
+    /// A query head's lanes before its rot window: the lanes the per-head matmul it came out of
+    /// wrote, and its key's decompression gives ([`OwnRowsWidths`]).
+    UnrotatedLanes(u32),
+}
+
+/// The widths a key-window attention's own rows decompress at ([`Decompression`]), and the lane
+/// pairing their rot windows rotate in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OwnRowsWidths {
+    heads: QueryHeads,
+    key_values: scratchy_ir::model_facts::ValueDim,
+    unrotated: UnrotatedLanes,
+    rot: scratchy_ir::model_facts::RotDim,
+    value: scratchy_ir::model_facts::ValueDim,
+    pairing: scratchy_ir::model_facts::RopePairing,
+}
+
+impl OwnRowsWidths {
+    /// The query heads.
+    pub const fn heads(self) -> QueryHeads {
+        self.heads
+    }
+    /// A key row's value lanes: what each head's matmuls decompress.
+    pub const fn key_values(self) -> scratchy_ir::model_facts::ValueDim {
+        self.key_values
+    }
+    /// A decompressed key head's lanes before its rot window.
+    pub const fn unrotated(self) -> UnrotatedLanes {
+        self.unrotated
+    }
+    /// A key row's rot window's lanes, a decompressed key head's after its un-rotated ones.
+    pub const fn rot(self) -> scratchy_ir::model_facts::RotDim {
+        self.rot
+    }
+    /// A decompressed value head's lanes.
+    pub const fn value(self) -> scratchy_ir::model_facts::ValueDim {
+        self.value
+    }
+    /// The lane pairing the query's and the key row's rot windows rotate in: the attention's rope's.
+    pub const fn pairing(self) -> scratchy_ir::model_facts::RopePairing {
+        self.pairing
+    }
+    /// A decompressed key head's lanes: its un-rotated lanes, then its rot window.
+    pub const fn head(self) -> scratchy_ir::model_facts::HeadDim {
+        scratchy_ir::model_facts::HeadDim::new(self.unrotated.get() + self.rot.get())
+    }
+}
+
+/// A key-window attention whose own rows can decompress ([`FoldPattern::DecompressedOwnRows`]):
+/// its query a rotation of each head's `[embedding | rot window]`, the embedding a per-head matmul
+/// (`embed`) of a query's leading lanes (`query`, read by no op after the attention) and the rot
+/// window that query's own; its key row its values (the value lanes the matmuls decompress) then
+/// its rot window; and its sole reader a per-head matmul (`unembed`) of its value lanes. Each is a
+/// source op of the lowering input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Decompression {
+    widths: OwnRowsWidths,
+    query: usize,
+    embed: usize,
+    unembed: usize,
+    embed_weight: GemmWeight,
+    unembed_weight: GemmWeight,
+}
+
+impl Decompression {
+    /// Attention `i` of `ops`'s decompression; `None` where `i` is no key-window attention of that
+    /// form.
+    pub(crate) fn of(ops: &[OpDesc], i: usize) -> Option<Self> {
+        use scratchy_ir::model_facts::{RotDim, ValueDim, Values};
+        let arg = |j: usize, k: usize| match ops[j].inputs.get(k)? {
+            InputRef::Op(q) => Some(*q),
+            InputRef::Ext(_) => None,
+        };
+        // The op a chain of views of `j` reads.
+        let seen = |mut j: usize| {
+            while let SubOp::Reshape { .. } = ops[j].op {
+                j = arg(j, 0)?;
+            }
+            Some(j)
+        };
+        let SubOp::AttnDecode {
+            attention, mask, ..
+        } = ops[i].op
+        else {
+            return None;
+        };
+        let class = attention.class(mask.class());
+        let Values::KeyLeading(key_values) = class.values() else {
+            return None;
+        };
+        let rot = class.rot();
+        let rope = attention.rope()?;
+        // The query: each head's embedding, then its rot window, rotated.
+        let rotated = arg(i, 0)?;
+        let SubOp::RopeRotate { .. } = ops[rotated].op else {
+            return None;
+        };
+        let query_row = seen(arg(rotated, 0)?)?;
+        let (embed, window) = (seen(arg(query_row, 0)?)?, seen(arg(query_row, 1)?)?);
+        let (
+            SubOp::Concat { left, right },
+            SubOp::HeadMatmul {
+                heads,
+                k: unrotated,
+                n,
+                weight: embed_weight,
+            },
+            SubOp::SliceCols { offset, cols },
+        ) = (&ops[query_row].op, &ops[embed].op, &ops[window].op)
+        else {
+            return None;
+        };
+        let query = seen(arg(embed, 0)?)?;
+        let h = heads.get();
+        // The window is a head's lanes past its un-rotated ones, of each whole head of the query.
+        let heads_view = arg(window, 0)?;
+        let whole_heads = matches!(ops[heads_view].op, SubOp::Reshape { cols, .. }
+            if cols == *unrotated + rot.width().get());
+        let shaped = whole_heads
+            && seen(heads_view)? == query
+            && *offset == *unrotated
+            && (*left, *right) == (key_values.get(), rot.width().get())
+            && *cols == rot.width().get()
+            && rot.start().get() == key_values.get()
+            && *n == h * key_values.get()
+            && class.q_heads().get() == h
+            // Every head decompresses the one key row (one group of every head): the
+            // decompressions read it at stride 0.
+            && class.gqa().get() == h;
+        // The key row: the attention's values, then its rot window.
+        let value_rows = arg(i, 4)?;
+        let writer = arg(i, 3)?;
+        let SubOp::RopeAppend { .. } = ops[writer].op else {
+            return None;
+        };
+        let key_row = seen(arg(writer, 0)?)?;
+        let keyed = matches!(ops[key_row].op, SubOp::Concat { left, right }
+            if (left, right) == (key_values.get(), rot.width().get()))
+            && seen(arg(key_row, 0)?)? == seen(value_rows)?;
+        // The output: a per-head matmul of the value lanes, the attention's sole reader.
+        let mut readers = (0..ops.len()).flat_map(|j| {
+            (ops[j].inputs.iter())
+                .filter(|a| **a == InputRef::Op(i))
+                .map(move |_| j)
+        });
+        let (Some(unembed), None) = (readers.next(), readers.next()) else {
+            return None;
+        };
+        let SubOp::HeadMatmul {
+            heads: out_heads,
+            k,
+            n: out,
+            weight: unembed_weight,
+        } = ops[unembed].op
+        else {
+            return None;
+        };
+        let projected = out_heads == *heads
+            && k == key_values.get()
+            && arg(unembed, 0) == Some(i)
+            && out.is_multiple_of(h);
+        // The attention is the query's last reader: its command may write the query's rows.
+        let spent = (i + 1..ops.len())
+            .all(|j| (0..ops[j].inputs.len()).all(|k| arg(j, k).and_then(seen) != Some(query)));
+        (shaped && keyed && projected && spent && *unrotated > 0).then(|| Self {
+            widths: OwnRowsWidths {
+                heads: *heads,
+                key_values,
+                unrotated: UnrotatedLanes::new(*unrotated),
+                rot: RotDim::new(rot.width().get()),
+                value: ValueDim::new(out / h),
+                pairing: rope.pairing(),
+            },
+            query,
+            embed,
+            unembed,
+            embed_weight: *embed_weight,
+            unembed_weight,
+        })
+    }
+
+    /// Whether attending to `rows` causal rows of one step through their decompressions takes
+    /// fewer multiply-adds than attending to their key rows. A (query, key) pair of a head costs
+    /// `2 * key_values + rot` over the key rows (its score over the whole row, its value over the
+    /// value lanes) and `unrotated + rot + value` decompressed; a key's decompression costs
+    /// `key_values * (unrotated + value)` a head, once. Over the step's `rows * (rows + 1) / 2` pairs
+    /// the saving passes the decompression where
+    /// `(rows + 1) * (2 * key_values - unrotated - value) > 2 * key_values * (unrotated + value)`.
+    pub const fn pays(&self, rows: StepRows) -> bool {
+        let rows = rows.get();
+        let w = self.widths;
+        let (key_values, split) = (
+            w.key_values.get() as u64,
+            (w.unrotated.get() + w.value.get()) as u64,
+        );
+        2 * key_values > split
+            && (rows as u64 + 1) * (2 * key_values - split) > 2 * key_values * split
+    }
+
+    /// The widths it decompresses at.
+    pub const fn widths(&self) -> OwnRowsWidths {
+        self.widths
     }
 }
 
@@ -453,8 +636,9 @@ impl<K> FoldPattern<K> {
             Self::RoutedExperts { top_k, .. } => *top_k,
             Self::MatvecEpilogue { anchor, .. } => *anchor,
             Self::RopedAttention { attention, .. } => *attention,
+            Self::DecompressedOwnRows { .. } => SubOpKind::AttnDecode,
+            Self::ConcatParts { .. } => SubOpKind::Concat,
             Self::SiblingMatmuls { matmul, .. } => *matmul,
-            Self::Unabsorbed { attention, .. } => *attention,
         }
     }
 }
@@ -612,17 +796,35 @@ pub enum FusedShape {
     SiblingMatmuls {
         slots: [Option<SlotId>; SIBLING_MATMULS],
     },
-    /// An absorbed attention's un-absorbed form: its geometry (`absorption`), the `values` rows its
-    /// command reads beside its operands (its cache writer's V operand), the query `embed`ding
-    /// whose weight decompresses the keys (its own command), the output `unembed`ding whose weight
-    /// decompresses the values, its epilogue, and the rows of the target's tables it runs at.
-    Unabsorbed {
-        absorption: Absorption,
-        values: SlotId,
+    /// The key-window attention's decompressed own rows: the `query` its command reads beside its
+    /// operands, its last use (the per-head matmul `embed`'s input, whose leading lanes it reads
+    /// and whose rot windows it may write; both decompressions read its values operand), the
+    /// `embed`ding whose weight decompresses the keys (its own command), the output `unembed`ding
+    /// whose weight decompresses the values, its epilogue, the widths and the rows of the target's
+    /// tables it runs at.
+    DecompressedOwnRows {
+        query: SlotId,
         embed: SlotId,
         unembed: SlotId,
-        taken: UnabsorbedTaken,
+        widths: OwnRowsWidths,
+        taken: OwnRowsTaken,
     },
+    /// The concat's two parts, each as it lands in its column window.
+    ConcatParts {
+        parts: [ConcatPart; 2],
+    },
+}
+
+/// How one part of a [`FusedShape::ConcatParts`] concat reaches its column window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConcatPart {
+    /// Copied from the concat's operand.
+    Copied,
+    /// Copied from the row the column window `slice` (folded) takes.
+    Sliced { slice: SlotId },
+    /// Written by per-head matmul `by` (folded with the per-head view between them), each head
+    /// into its row's window.
+    Written { by: SlotId },
 }
 
 /// The sibling matmuls one [`FusedShape::SiblingMatmuls`] fold takes beside its driver, at most.
@@ -719,7 +921,7 @@ impl<K> TapeFolds<K> {
                 .collect(),
             reads: (self.fusions())
                 .filter_map(|(d, f)| match f.shape {
-                    FusedShape::Unabsorbed { values, .. } => Some((d, vec![values])),
+                    FusedShape::DecompressedOwnRows { query, .. } => Some((d, vec![query])),
                     _ => None,
                 })
                 .collect(),
@@ -1115,9 +1317,15 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
             FoldPattern::RopedAttention {
                 rope,
                 writers,
+                values,
                 kernel,
                 ..
-            } => self.roped_attention(i, rope, writers, kernel),
+            } => self.roped_attention(i, rope, (writers, values), kernel),
+            FoldPattern::DecompressedOwnRows { form, kernel } => {
+                self.decompressed_own_rows(i, form, kernel);
+                Ok(())
+            }
+            FoldPattern::ConcatParts { kernel } => self.concat_parts(i, kernel),
             FoldPattern::SiblingMatmuls {
                 matmul,
                 weights,
@@ -1129,117 +1337,78 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
                 self.sibling_matmuls(i, (matmul, weights, max), (bands, gated), kernel);
                 Ok(())
             }
-            FoldPattern::Unabsorbed {
-                writer,
-                matmul,
-                form,
-                kernel,
-                ..
-            } => self.unabsorbed(i, [writer, matmul], form, kernel),
         }
     }
 
-    /// Absorbed attention `i` in its un-absorbed form ([`FoldPattern::Unabsorbed`]): an attention
-    /// whose class's values are its key rows' leading lanes, its query a rotated concat whose
-    /// leading part a per-head `matmul` embeds into those lanes, and whose sole reader is a per-head
-    /// `matmul` unembedding each head's attended values. Its geometry is read off those ops.
-    fn unabsorbed(
-        &mut self,
-        i: usize,
-        [writer, matmul]: [SubOpKind; 2],
-        form: UnabsorbedForm,
-        kernel: K,
-    ) -> Result<(), FoldError> {
-        let SubOp::AttnDecode {
-            attention, mask, ..
-        } = *self.ops.op(i)
+    /// Key-window attention `i` attending to its own rows through their decompressions
+    /// ([`FoldPattern::DecompressedOwnRows`]).
+    fn decompressed_own_rows(&mut self, i: usize, form: OwnRowsForm, kernel: K) {
+        let rows = self.ops.rows[i];
+        let Some(d) = Decompression::of(&self.ops.lowered.input.ops, i)
+            .filter(|d| form.decompresses(d, StepRows::new(rows)))
         else {
-            return Ok(());
+            return;
         };
-        let class = attention.class(mask.class());
-        let scratchy_ir::model_facts::Values::KeyLeading(values) = class.values() else {
-            return Ok(());
-        };
-        let heads = class.q_heads();
-        // A per-head matmul of the attention's heads into `n` lanes a head: its `k` and weight.
-        let head_matmul = |j: usize, n: u32| match *self.ops.op(j) {
-            SubOp::HeadMatmul {
-                heads: jh,
-                k,
-                n: jn,
-                weight,
-            } if self.ops.kind(j) == matmul && jh == heads && jn == heads.get() * n => {
-                Some((k, weight))
-            }
-            _ => None,
-        };
-        // The query: rotated, a concat, its leading part a per-head matmul into the values' lanes.
-        let Some(r) = self.ops.in_op(i, 0)? else {
-            return Ok(());
-        };
-        let SubOp::RopeRotate { .. } = self.ops.op(r) else {
-            return Ok(());
-        };
-        let Some(c) = self.ops.in_op(r, 0)? else {
-            return Ok(());
-        };
-        let SubOp::Concat { .. } = self.ops.op(c) else {
-            return Ok(());
-        };
-        let Some(e) = self.ops.in_op(c, 0)? else {
-            return Ok(());
-        };
-        let Some((nope, embed)) = head_matmul(e, values.get()) else {
-            return Ok(());
-        };
-        // The keys this step appends: its cache writer's.
-        if (self.ops.in_op(i, 3)?).is_none_or(|w| self.ops.kind(w) != writer) {
-            return Ok(());
+        let u = d.unembed;
+        if self.absorbed[u].is_some() || self.epilogue[u].is_some() {
+            return;
         }
-        let Some(l) = self.ops.in_op(i, 4)? else {
-            return Ok(());
+        let Some(taken) = form.takes(&d) else {
+            return;
         };
-        let Some(u) = self.sole_reader(i).filter(|&u| {
-            self.absorbed[u].is_none()
-                && self.epilogue[u].is_none()
-                && self.ops.first_op(u) == Some(i)
-        }) else {
-            return Ok(());
-        };
-        let SubOp::HeadMatmul {
-            k: unembed_k,
-            n: unembed_n,
-            weight: unembed,
-            ..
-        } = *self.ops.op(u)
-        else {
-            return Ok(());
-        };
-        if self.ops.kind(u) != matmul || unembed_k != values.get() {
-            return Ok(());
-        }
-        let absorption = Absorption {
-            heads,
-            values,
-            nope: scratchy_ir::model_facts::HeadDim::new(nope),
-            rope: class.rot().width(),
-            value: scratchy_ir::model_facts::HeadDim::new(unembed_n / heads.get()),
-        };
-        if self.ops.rows[i] <= form.rows_past || !absorption.unabsorbing_pays(self.ops.rows[i]) {
-            return Ok(());
-        }
-        let Some(taken) = form.takes(absorption, embed, unembed) else {
-            return Ok(());
-        };
-        let shape = FusedShape::Unabsorbed {
-            absorption,
-            values: self.ops.slot[l],
-            embed: self.ops.slot[e],
+        let shape = FusedShape::DecompressedOwnRows {
+            query: self.ops.slot[d.query],
+            embed: self.ops.slot[d.embed],
             unembed: self.ops.slot[u],
+            widths: d.widths,
             taken,
         };
         self.epilogue[u] = Some(i);
         self.record(i, kernel, shape);
+    }
+
+    /// Concat `i`'s parts landing in place ([`FoldPattern::ConcatParts`]).
+    fn concat_parts(&mut self, i: usize, kernel: K) -> Result<(), FoldError> {
+        let SubOp::Concat { left, right } = *self.ops.op(i) else {
+            return Ok(());
+        };
+        let single = |j: usize| self.absorbed[j].is_none() && self.consumers[j] == 1;
+        let mut parts = [ConcatPart::Copied; 2];
+        let mut folded = Vec::new();
+        for (k, cols) in [(0u8, left), (1, right)] {
+            let Some(p) = self.ops.in_op(i, k)?.filter(|p| single(*p)) else {
+                continue;
+            };
+            match *self.ops.op(p) {
+                SubOp::SliceCols { .. } => {
+                    parts[usize::from(k)] = ConcatPart::Sliced {
+                        slice: self.ops.slot[p],
+                    };
+                    folded.push(p);
+                }
+                SubOp::Reshape {
+                    rows: RowScale::Times(per),
+                    ..
+                } => {
+                    let Some(m) = self.ops.in_op(p, 0)?.filter(|m| single(*m)) else {
+                        continue;
+                    };
+                    if let SubOp::HeadMatmul { heads, n, .. } = *self.ops.op(m)
+                        && heads.get() == per.get()
+                        && n == heads.get() * cols
+                    {
+                        parts[usize::from(k)] = ConcatPart::Written {
+                            by: self.ops.slot[m],
+                        };
+                        folded.extend([p, m]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !folded.is_empty() {
+            self.absorb(i, &folded, kernel, FusedShape::ConcatParts { parts });
+        }
         Ok(())
     }
 
@@ -1249,7 +1418,7 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
         &mut self,
         i: usize,
         rope: SubOpKind,
-        writers: &[K],
+        (writers, values): (&[K], scratchy_ir::model_facts::ValuesAt),
         kernel: K,
     ) -> Result<(), FoldError> {
         let expansion = &self.ops.lowered.op_expansion;
@@ -1259,6 +1428,17 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
                 .is_none_or(|g| g.at_decode())
         };
         if self.ops.rows[i] != 1 || !at_decode(i) {
+            return Ok(());
+        }
+        // The class's values sit where the fused kernel reads them (an attention of no class, the
+        // int8 store's, reads its own V store).
+        let sits = match self.ops.op(i) {
+            SubOp::AttnDecode {
+                attention, mask, ..
+            } => attention.class(mask.class()).values().at() == values,
+            _ => values == scratchy_ir::model_facts::ValuesAt::OwnStore,
+        };
+        if !sits {
             return Ok(());
         }
         let Some(q) = self.ops.in_op(i, 0)? else {
@@ -2199,6 +2379,7 @@ mod tests {
         Routed,
         RopedAttention,
         Siblings,
+        Concat,
     }
 
     const SWEEPS: &[&[FoldPattern<Kern>]] = {
@@ -3628,6 +3809,7 @@ mod tests {
                 attention: SubOpKind::AttnPackedKv,
                 rope: SubOpKind::RopeAppend,
                 writers: &[Kern::Rope, Kern::Encoded],
+                values: scratchy_ir::model_facts::ValuesAt::OwnStore,
                 kernel: Kern::RopedAttention,
             }],
         ];
@@ -3646,6 +3828,7 @@ mod tests {
                     attention: SubOpKind::AttnPackedKv,
                     rope: SubOpKind::RopeAppend,
                     writers: &[Kern::Rope],
+                    values: scratchy_ir::model_facts::ValuesAt::OwnStore,
                     kernel: Kern::RopedAttention,
                 }],
             ],
@@ -3685,6 +3868,320 @@ mod tests {
         let (s, f) = fold_lowered(&l, &PLAIN_ONLY, SPLIT);
         assert_eq!(f.role(s[twin]), StepRole::Kept);
         assert!(matches!(f.role(s[writer]), StepRole::Drives(_)));
+    }
+
+    /// The key-window class a [`key_window_ops`] layer attends with: two query heads over one key
+    /// row of 64 value lanes then a rot window of 16 lanes.
+    fn key_window_attention(
+        values: scratchy_ir::model_facts::Values,
+    ) -> scratchy_ir::model_facts::Attention {
+        use scratchy_ir::model_facts::{
+            BlockSize, KvHeads, QueryHeads, RotDim, RotStart, RotWindow,
+        };
+        let class = scratchy_ir::model_facts::HeadGeometry::new(
+            QueryHeads::new(2),
+            KvHeads::new(1),
+            HeadDim::new(80),
+            RotDim::new(16),
+            BlockSize::new(16),
+        )
+        .with_values(values)
+        .with_rot(RotWindow::new(RotStart::new(64), RotDim::new(16)));
+        scratchy_ir::model_facts::Attention::new(
+            class,
+            class,
+            scratchy_ir::model_facts::AttnScale::new(0.125),
+            None,
+            None,
+            Some(scratchy_ir::model_facts::Rope::new(
+                scratchy_ir::model_facts::RopePairing::Standard,
+                None,
+            )),
+        )
+    }
+
+    /// A key-window attention layer as a front end states it: a query of two 32-lane heads, each
+    /// its 16 un-rotated lanes then its 16-lane rot window; each head's un-rotated lanes taken
+    /// through a per-head matmul to the key row's 64 value lanes (op 2) beside its rot window
+    /// (op 3); a key row of the 64 value lanes (op 6) then the rot window (op 7), written by the
+    /// rope's KV writer (op 9); the attention (op 10); and a per-head matmul of each head's 64
+    /// value lanes to 32 (op 11), the attention's one reader.
+    fn key_window_ops(values: scratchy_ir::model_facts::Values) -> Vec<OpDesc> {
+        let attention = key_window_attention(values);
+        let heads = scratchy_ir::model_facts::QueryHeads::new(2);
+        let per_head = |cols, x| {
+            let rows = RowScale::Times(std::num::NonZeroU32::new(2).unwrap());
+            op(SubOp::Reshape { rows, cols }, 1, vec![Op(x)])
+        };
+        let head_matmul = |k, n, inputs| {
+            let weight = GemmWeight::DENSE;
+            op(
+                SubOp::HeadMatmul {
+                    heads,
+                    k,
+                    n,
+                    weight,
+                },
+                1,
+                inputs,
+            )
+        };
+        vec![
+            gemm(64, vec![Ext(0), Ext(1)]),
+            per_head(32, 0),
+            head_matmul(16, 128, vec![Op(1), Ext(2)]),
+            op(
+                SubOp::SliceCols {
+                    offset: 16,
+                    cols: 16,
+                },
+                1,
+                vec![Op(1)],
+            ),
+            op(
+                SubOp::Concat {
+                    left: 64,
+                    right: 16,
+                },
+                1,
+                vec![Op(2), Op(3)],
+            ),
+            op(
+                SubOp::rope_rotate(HeadDim::new(80)),
+                1,
+                vec![Op(4), Ext(3), Ext(4)],
+            ),
+            gemm(64, vec![Ext(0), Ext(5)]),
+            gemm(16, vec![Ext(0), Ext(6)]),
+            op(
+                SubOp::Concat {
+                    left: 64,
+                    right: 16,
+                },
+                1,
+                vec![Op(6), Op(7)],
+            ),
+            op(
+                SubOp::rope_append(
+                    attention,
+                    crate::subtile_ir::RopeClass::Base,
+                    0,
+                    AttnMask::Causal,
+                    RopeFormTag::NeoX,
+                ),
+                1,
+                vec![Op(8), Ext(3), Ext(4), Op(6), Ext(7), Ext(8)],
+            ),
+            op(
+                SubOp::attn_decode(attention, 1, AttnMask::Causal),
+                1,
+                vec![Op(5), Ext(7), Ext(8), Op(9), Op(6)],
+            ),
+            head_matmul(64, 64, vec![Op(10), Ext(9)]),
+        ]
+    }
+
+    const KEY_LEADING: scratchy_ir::model_facts::Values =
+        scratchy_ir::model_facts::Values::KeyLeading(scratchy_ir::model_facts::ValueDim::new(64));
+
+    /// A key-window layer's own rows decompress through its two per-head matmuls, at the widths
+    /// its ops state and the pairing its rope states.
+    #[test]
+    fn a_key_window_attentions_decompression_reads_its_layer() {
+        use scratchy_ir::model_facts::{RopePairing, RotDim, ValueDim};
+        let ops = key_window_ops(KEY_LEADING);
+        let d = Decompression::of(&ops, 10).expect("the layer decompresses");
+        assert_eq!((d.query, d.embed, d.unembed), (0, 2, 11));
+        assert_eq!(
+            d.widths(),
+            OwnRowsWidths {
+                heads: scratchy_ir::model_facts::QueryHeads::new(2),
+                key_values: ValueDim::new(64),
+                unrotated: UnrotatedLanes::new(16),
+                rot: RotDim::new(16),
+                value: ValueDim::new(32),
+                pairing: RopePairing::Standard,
+            }
+        );
+        assert_eq!(d.widths().head().get(), 32);
+        // Only an attention op is one.
+        assert_eq!(Decompression::of(&ops, 9), None);
+    }
+
+    /// A layer whose values have their own store, whose query a later op reads again, or whose
+    /// attention two ops read has no decompression.
+    #[test]
+    fn a_key_window_attention_without_the_forms_layer_has_no_decompression() {
+        let own =
+            scratchy_ir::model_facts::Values::Own(scratchy_ir::model_facts::ValueDim::new(64));
+        assert_eq!(Decompression::of(&key_window_ops(own), 10), None);
+
+        let mut read_again = key_window_ops(KEY_LEADING);
+        read_again.push(op(ADD, 1, vec![Op(11), Op(0)]));
+        assert_eq!(Decompression::of(&read_again, 10), None);
+
+        let mut two_readers = key_window_ops(KEY_LEADING);
+        two_readers.push(op(ADD, 1, vec![Op(10), Op(10)]));
+        assert_eq!(Decompression::of(&two_readers, 10), None);
+    }
+
+    /// Decompressing pays past the rows where the saved multiply-adds pass the decompression's:
+    /// `(rows + 1) * (2 * 64 - 48) > 2 * 64 * 48`, so from 76 rows. The form takes it past its
+    /// own rows too, and only where its tables hold the weights' format and the head.
+    #[test]
+    fn own_rows_decompress_where_they_pay_past_the_forms_rows() {
+        let d = Decompression::of(&key_window_ops(KEY_LEADING), 10).expect("decompresses");
+        let rows = StepRows::new;
+        assert!(!d.pays(rows(75)));
+        assert!(d.pays(rows(76)));
+        let form = OwnRowsForm {
+            rows_past: rows(100),
+            head_dims: &[64, 32],
+            lanes: DecompressionLanes::new(16),
+            formats: &[Row::DENSE],
+        };
+        assert!(!form.decompresses(&d, rows(100)));
+        assert!(form.decompresses(&d, rows(101)));
+        let past_pay = OwnRowsForm {
+            rows_past: rows(1),
+            ..form
+        };
+        assert!(!past_pay.decompresses(&d, rows(75)));
+        assert!(past_pay.decompresses(&d, rows(76)));
+        let ops = key_window_ops(KEY_LEADING);
+        let decompressed = past_pay.decompressed(&ops, rows(76));
+        assert_eq!(decompressed.len(), ops.len());
+        assert!(
+            decompressed
+                .iter()
+                .enumerate()
+                .all(|(i, d)| *d == (i == 10))
+        );
+        assert!(!past_pay.decompressed(&ops, rows(75)).contains(&true));
+        assert_eq!(
+            form.takes(&d),
+            Some(OwnRowsTaken {
+                keys: TableRow(0),
+                values: TableRow(0),
+                head: TableRow(1),
+            })
+        );
+        // No instantiated head as wide; lanes that do not tile the widths; no format.
+        assert_eq!(
+            OwnRowsForm {
+                head_dims: &[64],
+                ..form
+            }
+            .takes(&d),
+            None
+        );
+        let lanes = DecompressionLanes::new(32);
+        assert_eq!(OwnRowsForm { lanes, ..form }.takes(&d), None);
+        assert_eq!(
+            OwnRowsForm {
+                formats: &[E4M3_PER_CHANNEL_ROW],
+                ..form
+            }
+            .takes(&d),
+            None
+        );
+    }
+
+    const CONCAT_PARTS: FusionTable<Kern> = FusionTable {
+        counted: &[],
+        sweeps: &[&[FoldPattern::ConcatParts {
+            kernel: Kern::Concat,
+        }]],
+        rows: None,
+    };
+
+    /// A concat's part a per-head view makes of a per-head matmul, one head a row, is written by
+    /// the matmul in place; a column window of a wider row is copied from that row; anything else
+    /// is copied from the concat's operand. A part another op also reads stays its own.
+    #[test]
+    fn a_concats_parts_land_in_place_where_their_producers_are_its_alone() {
+        let heads = scratchy_ir::model_facts::QueryHeads::new(2);
+        let per_head = |cols, x| {
+            let rows = RowScale::Times(std::num::NonZeroU32::new(2).unwrap());
+            op(SubOp::Reshape { rows, cols }, 1, vec![Op(x)])
+        };
+        let weight = GemmWeight::DENSE;
+        let layer = |sliced_read_again: bool| {
+            let mut ops = vec![
+                gemm(64, vec![Ext(0), Ext(1)]),
+                per_head(32, 0),
+                op(
+                    SubOp::HeadMatmul {
+                        heads,
+                        k: 16,
+                        n: 128,
+                        weight,
+                    },
+                    1,
+                    vec![Op(1), Ext(2)],
+                ),
+                per_head(64, 2),
+                op(
+                    SubOp::SliceCols {
+                        offset: 16,
+                        cols: 16,
+                    },
+                    1,
+                    vec![Op(1)],
+                ),
+                op(
+                    SubOp::Concat {
+                        left: 64,
+                        right: 16,
+                    },
+                    1,
+                    vec![Op(3), Op(4)],
+                ),
+                gemm(64, vec![Ext(0), Ext(3)]),
+                gemm(16, vec![Ext(0), Ext(4)]),
+                op(
+                    SubOp::Concat {
+                        left: 64,
+                        right: 16,
+                    },
+                    1,
+                    vec![Op(6), Op(7)],
+                ),
+            ];
+            if sliced_read_again {
+                ops.push(op(ADD, 1, vec![Op(4), Op(4)]));
+            }
+            ops
+        };
+        let src = [(1, 32), (32, 64), (32, 64), (32, 64), (32, 16)];
+        let (s, f) = fold(&src, weights(5), layer(false), &[], &CONCAT_PARTS, SPLIT);
+        let parts = |parts| Fusion {
+            kernel: Kern::Concat,
+            shape: FusedShape::ConcatParts { parts },
+        };
+        assert_eq!(
+            f.driven(s[5]),
+            [parts([
+                ConcatPart::Written { by: s[2] },
+                ConcatPart::Sliced { slice: s[4] },
+            ])]
+        );
+        for folded in [2, 3, 4] {
+            assert_eq!(f.role(s[folded]), StepRole::Absorbed { into: s[5] });
+        }
+        // Parts that neither a per-head matmul writes nor a column window takes: no fold.
+        assert_eq!(f.role(s[8]), StepRole::Kept);
+        assert_eq!(f.role(s[6]), StepRole::Kept);
+
+        let (s, f) = fold(&src, weights(5), layer(true), &[], &CONCAT_PARTS, SPLIT);
+        assert_eq!(
+            f.driven(s[5]),
+            [parts([
+                ConcatPart::Written { by: s[2] },
+                ConcatPart::Copied
+            ])]
+        );
+        assert_eq!(f.role(s[4]), StepRole::Kept);
     }
 
     #[test]

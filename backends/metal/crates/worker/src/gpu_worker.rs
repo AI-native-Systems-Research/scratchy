@@ -671,7 +671,7 @@ fn kv_per_block_bytes(model: &dyn scratchy_target_metal::MetalWeights, block_siz
     if let Some(layers) = model.kv_layer_geometry() {
         return layers
             .iter()
-            .map(|l| (l.k_elems() + l.v_elems()).saturating_mul(block_size))
+            .map(|l| (l.k_elems() + l.v_elems().unwrap_or_default()).saturating_mul(block_size))
             .sum::<usize>()
             .saturating_mul(elt_bytes);
     }
@@ -682,8 +682,8 @@ fn kv_per_block_bytes(model: &dyn scratchy_target_metal::MetalWeights, block_siz
     ))
 }
 
-/// One paged block of one layer of `model`'s pool, in each of its K and V stores (its
-/// compiled `kv_row`).
+/// One paged block of one layer of `model`'s pool, in its K store and its V store where its
+/// values take one (its compiled `kv_row`).
 fn store_block(
     model: &dyn scratchy_target_metal::MetalWeights,
     block_size: usize,
@@ -691,7 +691,7 @@ fn store_block(
     let row = model.kv_row();
     scratchy_target_metal::kv_cache::BlockElems {
         k: row.map_or(0, |r| r.k_elems()) * block_size,
-        v: row.map_or(0, |r| r.v_elems()) * block_size,
+        v: row.and_then(|r| r.v_elems()).map(|v| v * block_size),
     }
 }
 
@@ -3125,8 +3125,9 @@ impl MetalWorker {
         let kv_mapper = self.kv_mapper.clone().ok_or_else(|| {
             ExecutorError::WorkerInit("draft KV pool before the target's KvMapper".into())
         })?;
+        // Each tensor's K store, then its V store where its values take one.
         let layout: Vec<(usize, bool)> = (0..num_tensors_draft)
-            .flat_map(|_| [block_draft.k, block_draft.v])
+            .flat_map(|_| std::iter::once(block_draft.k).chain(block_draft.v))
             .map(|elems| (elems * METAL_KV_ELEM_BYTES, false))
             .collect();
         let seeded = (draft_chunks * blocks_per_chunk).min(draft_blocks);
@@ -3148,10 +3149,12 @@ impl MetalWorker {
             // Tensor-major iteration: outer for tensor, inner for chunk.
             // Draft uses `initial_chunks = draft_chunks` (eager: the
             // spec-decode draft forward path has no growth hook). The slot
-            // formula `(c / (2 * chunks_per_layer)) * 2 + c % 2` matches
-            // the call sequence L0_K_c0, L0_V_c0, L0_K_c1, L0_V_c1, ...
+            // formula `(c / (stores * chunks_per_layer)) * stores + c % stores` matches
+            // the call sequence L0_K_c0, L0_V_c0, L0_K_c1, L0_V_c1, ... (L0_K_c0, L0_K_c1, ...
+            // where the values take no V store).
             let alloc_chunk_counter = std::cell::Cell::new(0usize);
             let chunks_per_layer = draft_chunks;
+            let stores = layout.len() / num_tensors_draft.max(1);
             KvCachePool::new_chunked(
                 num_layers_draft,
                 draft_blocks,
@@ -3170,9 +3173,9 @@ impl MetalWorker {
                 |bytes| {
                     let c = alloc_chunk_counter.get();
                     alloc_chunk_counter.set(c + 1);
-                    let kv = c % 2;
-                    let tensor = c / (2 * chunks_per_layer);
-                    let (slot, chunk) = (tensor * 2 + kv, (c / 2) % chunks_per_layer);
+                    let kv = c % stores;
+                    let tensor = c / (stores * chunks_per_layer);
+                    let (slot, chunk) = (tensor * stores + kv, (c / stores) % chunks_per_layer);
                     let mem = draft_stores.chunk(slot, chunk * blocks_per_chunk, bytes);
                     mem.map_err(|e| anyhow::anyhow!("draft KV chunk slot={slot}: {e}"))
                 },
@@ -6803,7 +6806,7 @@ impl Worker for MetalWorker {
                 v.iter()
                     .map(|l| scratchy_target_metal::kv_cache::BlockElems {
                         k: l.k_elems() * tokens,
-                        v: l.v_elems() * tokens,
+                        v: l.v_elems().map(|v| v * tokens),
                     })
                     .collect()
             });
@@ -6832,21 +6835,13 @@ impl Worker for MetalWorker {
             }
         }
 
-        // Slot s ↔ tensor s/2 (K at s%2==0, V at s%2==1) — must match the
-        // pool's alloc order T0K, T0V, T1K, … (slot = c % n_slots). All
-        // tensors are page-unified (same bytes) on the hybrid path, so
-        // every tensor uses `block`; a uniform pool stating its layers'
-        // geometry (a latent attention's) sizes each tensor from it, each store its own row.
-        let slot_block_bytes = |slot: usize| {
-            let b = match (&hybrid_layout, &per_layer_block_elems) {
-                (None, Some(v)) => v[slot / 2],
-                _ => block,
-            };
-            elem_bytes
-                * match slot % 2 {
-                    0 => b.k,
-                    _ => b.v,
-                }
+        // The stores in the pool's alloc order — each tensor's K, then its V where its values take
+        // one: T0K, T0V, T1K, … (slot = c % n_slots). All tensors are page-unified (same bytes) on
+        // the hybrid path, so every tensor uses `block`; a uniform pool stating its layers'
+        // geometry sizes each tensor from it, each store its own row.
+        let tensor_block = |tensor: usize| match (&hybrid_layout, &per_layer_block_elems) {
+            (None, Some(v)) => v[tensor],
+            _ => block,
         };
         // int8: the fp16 pool is never read (every layer's attention reads its int8 store and the
         // one-layer scratch) and never grown, so it reserves ONE chunk, not num_chunks_total: the
@@ -6856,8 +6851,10 @@ impl Worker for MetalWorker {
         } else {
             num_chunks_total
         };
-        let layout: Vec<(usize, bool)> = (0..num_tensors_for_pool * 2)
-            .map(|slot| (slot_block_bytes(slot), false))
+        let layout: Vec<(usize, bool)> = (0..num_tensors_for_pool)
+            .map(tensor_block)
+            .flat_map(|b| std::iter::once(b.k).chain(b.v))
+            .map(|elems| (elem_bytes * elems, false))
             .collect();
         let capacity = (max_chunks * blocks_per_chunk).min(num_gpu_blocks);
         // A recurrent model's KV pool is mapped whole at startup and never remapped while
@@ -6890,12 +6887,13 @@ impl Worker for MetalWorker {
         })
         .map_err(|e| ExecutorError::WorkerInit(format!("KV stores: {e}")))?;
         info!(
-            "ScratchyWorker(metal): KV layers — {} tensors × K/V, up to {} chunks of {} K and {} V \
-             bytes each, {}",
-            layout.len() / 2,
+            "ScratchyWorker(metal): KV layers — {} tensors, {} stores, up to {} chunks of {} K and \
+             {:?} V bytes each, {}",
+            num_tensors_for_pool,
+            layout.len(),
             num_chunks_total,
             chunk_bytes(block.k),
-            chunk_bytes(block.v),
+            block.v.map(chunk_bytes),
             match shares {
                 true => "mapped whole at startup",
                 false => "mapped as the pool grows",
@@ -6903,13 +6901,12 @@ impl Worker for MetalWorker {
         );
 
         let pool = unsafe {
-            // Closure-shared call counter — selects which layer buffer this
-            // `alloc_chunk` call belongs to via `counter % (2*num_layers)`.
-            // Works for both init (`initial_chunks=1` → exactly `2*num_layers`
-            // calls, one per slot) and grow (each grow step issues
-            // `2*num_layers` calls in slot order, repeated per added chunk).
+            // Closure-shared call counter — selects which store this `alloc_chunk` call belongs
+            // to via `counter % n_slots`. Works for both init (`initial_chunks=1` → exactly
+            // `n_slots` calls, one per store) and grow (each grow step issues `n_slots` calls in
+            // slot order, repeated per added chunk).
             let alloc_chunk_counter = std::cell::Cell::new(0usize);
-            let n_slots = num_tensors_for_pool * 2;
+            let n_slots = layout.len();
             KvCachePool::new_chunked(
                 num_layers_for_pool,
                 num_gpu_blocks,

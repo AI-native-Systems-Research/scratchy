@@ -11,12 +11,34 @@ use anyhow::Result;
 use scratchy_tensors::{DType, PoolMemory};
 
 /// Elements one paged block of one physical tensor takes in each store: `block_size × num_kv_heads
-/// × lanes`, the K store's lanes then the V store's (per-head keys and values: both the head dim;
-/// a latent attention's: its whole row, latent then rotated shared key, in K and none in V).
+/// × lanes`, the K store's lanes then, where its values take one, the V store's (per-head keys and
+/// values: both the head dim; key rows holding their values, a latent attention's latent then
+/// rotated shared key: all in K, and no V store).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockElems {
     pub k: usize,
-    pub v: usize,
+    pub v: Option<usize>,
+}
+
+/// One store of one physical tensor: its chunk buffers, and the table of their addresses the
+/// kernels bind.
+struct Store<M> {
+    chunks: Vec<M>,
+    table: M,
+}
+
+/// One physical tensor's stores: K, and V where its values take one ([`BlockElems::v`]).
+struct TensorStores<M> {
+    k: Store<M>,
+    v: Option<Store<M>>,
+}
+
+impl<M> TensorStores<M> {
+    /// Each store with its elements a block.
+    fn with_elems(&self, b: BlockElems) -> impl Iterator<Item = (&Store<M>, usize)> {
+        let v = self.v.as_ref().zip(b.v);
+        std::iter::once((&self.k, b.k)).chain(v)
+    }
 }
 
 /// Paged KV cache pool for all transformer layers.
@@ -41,7 +63,7 @@ pub struct KvCachePool<M: PoolMemory> {
     /// uniform model (one tensor per layer). For vLLM's group-shared hybrid
     /// layout (gemma4) it is the `group_size` (= layers-per-group, e.g. 5):
     /// layers at the same POSITION across groups share one physical tensor, so
-    /// the chunk vecs (`k_chunks`/`k_chunk_tables`/…) are indexed by tensor, not
+    /// the stores (`stores`) are indexed by tensor, not
     /// layer. This is the ~6x VA cut that lets 32k fit the working set.
     pub num_tensors: usize,
     /// Maps a logical layer → its physical tensor index (`< num_tensors`).
@@ -72,14 +94,9 @@ pub struct KvCachePool<M: PoolMemory> {
     // `table[block_id / blocks_per_chunk]` then address
     // `block_id % blocks_per_chunk` within that chunk.
     //
-    // `k_chunks[layer][chunk]` / `v_chunks[layer][chunk]` own the chunk
-    // data buffers (StorageModePrivate); `k_chunk_tables[layer]` /
-    // `v_chunk_tables[layer]` own the per-layer address tables
-    // (StorageModeShared, host-written via `fill_chunk_tables`).
-    k_chunks: Vec<Vec<M>>,
-    v_chunks: Vec<Vec<M>>,
-    k_chunk_tables: Vec<M>,
-    v_chunk_tables: Vec<M>,
+    // `stores[tensor]` owns each store's chunk data buffers (StorageModePrivate) and its
+    // address table (StorageModeShared, host-written via `fill_chunk_tables`).
+    stores: Vec<TensorStores<M>>,
     blocks_per_chunk: usize,
 }
 
@@ -110,16 +127,13 @@ impl<M: PoolMemory> KvCachePool<M> {
             kv_group_layout: None,
             tensor_blocks: Vec::new(),
             cache_dtype: DType::BF16,
-            k_chunks: Vec::new(),
-            v_chunks: Vec::new(),
-            k_chunk_tables: Vec::new(),
-            v_chunk_tables: Vec::new(),
+            stores: Vec::new(),
             blocks_per_chunk: 0,
         }
     }
 
     /// Allocate a **reactive (chunked)** KV pool: per layer per
-    /// K/V, a series of `blocks_per_chunk`-block chunk buffers plus one
+    /// store (K, and V where the values take one), a series of `blocks_per_chunk`-block chunk buffers plus one
     /// chunk-address table buffer (the chunk bytes sum to the whole
     /// pool, last chunk partial), so the `MTLResidencySet` tracks only
     /// the chunks that back live KV. A target binds chunk *tables* at the
@@ -194,10 +208,7 @@ impl<M: PoolMemory> KvCachePool<M> {
         let tensor_blocks: Vec<BlockElems> =
             per_layer_block_elems.unwrap_or_else(|| vec![block; num_tensors]);
 
-        let mut k_chunks: Vec<Vec<M>> = Vec::with_capacity(num_tensors);
-        let mut v_chunks: Vec<Vec<M>> = Vec::with_capacity(num_tensors);
-        let mut k_chunk_tables: Vec<M> = Vec::with_capacity(num_tensors);
-        let mut v_chunk_tables: Vec<M> = Vec::with_capacity(num_tensors);
+        let mut stores: Vec<TensorStores<M>> = Vec::with_capacity(num_tensors);
 
         // REACTIVE (2b): allocate only the FIRST chunk up front; the
         // rest grow on demand via `grow_one_chunk` as sequences fill
@@ -211,22 +222,34 @@ impl<M: PoolMemory> KvCachePool<M> {
         let initial_chunks = initial_chunks.clamp(num_chunks.min(1), num_chunks);
         for b in &tensor_blocks {
             let mut kc = Vec::with_capacity(num_chunks);
-            let mut vc = Vec::with_capacity(num_chunks);
+            let mut vc = b.v.map(|_| Vec::with_capacity(num_chunks));
             for chunk in 0..initial_chunks {
                 // Chunk may be partial so chunk bytes sum to exactly
                 // num_blocks (no over-allocation).
                 let blocks_here = blocks_per_chunk.min(num_blocks - chunk * blocks_per_chunk);
                 kc.push(alloc_chunk(blocks_here * b.k * elem)?);
-                vc.push(alloc_chunk(blocks_here * b.v * elem)?);
+                if let (Some(vc), Some(v)) = (vc.as_mut(), b.v) {
+                    vc.push(alloc_chunk(blocks_here * v * elem)?);
+                }
             }
-            k_chunks.push(kc);
-            v_chunks.push(vc);
             // Full-size address tables (one u64 slot per potential chunk).
-            k_chunk_tables.push(alloc_table(num_chunks * 8)?);
-            v_chunk_tables.push(alloc_table(num_chunks * 8)?);
+            let k = Store {
+                chunks: kc,
+                table: alloc_table(num_chunks * 8)?,
+            };
+            let v = match vc {
+                Some(chunks) => Some(Store {
+                    chunks,
+                    table: alloc_table(num_chunks * 8)?,
+                }),
+                None => None,
+            };
+            stores.push(TensorStores { k, v });
         }
 
-        let block_elems: usize = tensor_blocks.iter().map(|b| b.k + b.v).sum();
+        let block_elems: usize = (tensor_blocks.iter())
+            .map(|b| b.k + b.v.unwrap_or_default())
+            .sum();
         let initial_mb =
             (initial_chunks * blocks_per_chunk * block_elems * elem) as f64 / (1024.0 * 1024.0);
         let ceiling_mb = (num_blocks * block_elems * elem) as f64 / (1024.0 * 1024.0);
@@ -247,10 +270,7 @@ impl<M: PoolMemory> KvCachePool<M> {
             kv_group_layout: None,
             tensor_blocks,
             cache_dtype: dtype,
-            k_chunks,
-            v_chunks,
-            k_chunk_tables,
-            v_chunk_tables,
+            stores,
             blocks_per_chunk,
         })
     }
@@ -260,7 +280,7 @@ impl<M: PoolMemory> KvCachePool<M> {
     /// gpuAddresses, not the cache data). Empty unless built via
     /// [`Self::new_chunked`].
     pub fn k_chunk_table_mem(&self, layer: usize) -> &M {
-        &self.k_chunk_tables[self.layer_to_tensor[layer]]
+        &self.stores[self.layer_to_tensor[layer]].k.table
     }
 
     /// Number of vLLM KV-cache GROUPS (per-group block tables). `1` for
@@ -307,9 +327,11 @@ impl<M: PoolMemory> KvCachePool<M> {
         self.kv_group_layout = Some((num_groups, layer_to_group));
     }
 
-    /// Per-layer V chunk-address table. See [`Self::k_chunk_table_mem`].
-    pub fn v_chunk_table_mem(&self, layer: usize) -> &M {
-        &self.v_chunk_tables[self.layer_to_tensor[layer]]
+    /// Per-layer V chunk-address table, where the layer's values take a V store
+    /// ([`BlockElems::v`]). See [`Self::k_chunk_table_mem`].
+    pub fn v_chunk_table_mem(&self, layer: usize) -> Option<&M> {
+        let v = self.stores[self.layer_to_tensor[layer]].v.as_ref();
+        v.map(|v| &v.table)
     }
 
     /// Blocks backed by one physical chunk buffer (0 unless chunked).
@@ -325,19 +347,17 @@ impl<M: PoolMemory> KvCachePool<M> {
     /// [`Self::new_chunked`] and (in later phases) again whenever
     /// the chunk set changes.
     pub fn fill_chunk_tables(&self, gpu_addr: impl Fn(&M) -> u64) {
-        for tensor in 0..self.num_tensors {
-            let kt = self.k_chunk_tables[tensor].ptr() as *mut u64;
-            let vt = self.v_chunk_tables[tensor].ptr() as *mut u64;
-            for (c, buf) in self.k_chunks[tensor].iter().enumerate() {
+        let every = self
+            .stores
+            .iter()
+            .flat_map(|t| std::iter::once(&t.k).chain(&t.v));
+        for store in every {
+            let table = store.table.ptr() as *mut u64;
+            for (c, buf) in store.chunks.iter().enumerate() {
                 // Safety: table is a StorageModeShared buffer of
                 // `num_chunks` u64 slots; `c` is in range by construction.
                 unsafe {
-                    kt.add(c).write(gpu_addr(buf));
-                }
-            }
-            for (c, buf) in self.v_chunks[tensor].iter().enumerate() {
-                unsafe {
-                    vt.add(c).write(gpu_addr(buf));
+                    table.add(c).write(gpu_addr(buf));
                 }
             }
         }
@@ -357,12 +377,12 @@ impl<M: PoolMemory> KvCachePool<M> {
     /// may hand out any block id `< num_blocks`; the worker must
     /// `grow_to_cover` before a forward references a block ≥ this.
     pub fn allocated_blocks(&self) -> usize {
-        let chunks = self.k_chunks.first().map_or(0, |v| v.len());
+        let chunks = self.stores.first().map_or(0, |t| t.k.chunks.len());
         (chunks * self.blocks_per_chunk).min(self.num_blocks)
     }
 
     /// Reactive shrink (2c): drop all chunks past the first `keep`,
-    /// returning the freed K+V chunk buffers (all layers) so the caller
+    /// returning the freed chunk buffers (every store, all layers) so the caller
     /// decides when they're dropped (freed). The chunk-address table
     /// entries for the dropped chunks become stale but are never read — a
     /// later `grow_to_cover`
@@ -371,18 +391,13 @@ impl<M: PoolMemory> KvCachePool<M> {
     /// the batch is fully idle); the caller owns that invariant.
     pub fn shrink_to_chunks(&mut self, keep: usize) -> Vec<M> {
         let keep = keep.max(1); // always retain chunk 0
-        let cur = self.k_chunks.first().map_or(0, |v| v.len());
+        let cur = self.stores.first().map_or(0, |t| t.k.chunks.len());
         if keep >= cur {
             return Vec::new();
         }
-        let mut freed = Vec::with_capacity((cur - keep) * 2 * self.num_tensors);
-        for tensor in 0..self.num_tensors {
-            while self.k_chunks[tensor].len() > keep {
-                freed.push(self.k_chunks[tensor].pop().expect("k chunk"));
-                freed.push(self.v_chunks[tensor].pop().expect("v chunk"));
-            }
-        }
-        freed
+        let every =
+            (self.stores.iter_mut()).flat_map(|t| std::iter::once(&mut t.k).chain(&mut t.v));
+        every.flat_map(|s| s.chunks.drain(keep..)).collect()
     }
 
     /// The block a grow should cover to serve `block_id`: at least double the
@@ -399,7 +414,7 @@ impl<M: PoolMemory> KvCachePool<M> {
     }
 
     /// Grow the pool until `block_id` is backed by an allocated chunk.
-    /// Allocates each missing chunk's K+V buffers for every layer (via
+    /// Allocates each missing chunk's buffers in every store of every layer (via
     /// `alloc_chunk`, which must return resident memory) and writes their
     /// `gpuAddress` (via `gpu_addr`) into the per-layer chunk tables.
     /// Returns the number of chunks newly allocated (0 = already
@@ -413,16 +428,16 @@ impl<M: PoolMemory> KvCachePool<M> {
         mut alloc_chunk: impl FnMut(usize) -> Result<M>,
         gpu_addr: impl Fn(&M) -> u64,
     ) -> Result<usize> {
-        if self.blocks_per_chunk == 0 || self.k_chunks.is_empty() {
+        if self.blocks_per_chunk == 0 || self.stores.is_empty() {
             return Ok(0); // not a chunked pool
         }
         let target_block = block_id.min(self.num_blocks.saturating_sub(1));
         let num_chunks = self.num_chunks_total();
         let elem = self.cache_dtype.size_bytes();
         let mut grew = 0usize;
-        // All layers grow in lockstep, so chunk count == k_chunks[0].len().
+        // All layers grow in lockstep, so the chunk count is the first tensor's K store's.
         while self.allocated_blocks() <= target_block {
-            let next = self.k_chunks[0].len();
+            let next = self.stores[0].k.chunks.len();
             if next >= num_chunks {
                 break;
             }
@@ -432,28 +447,23 @@ impl<M: PoolMemory> KvCachePool<M> {
             // Allocate chunk `next` for EVERY tensor before the pool records any of
             // it: a failure partway leaves the pool as it was (no tensor holds the
             // chunk, no table entry changed), so the next grow retries it whole.
-            let mut fresh = Vec::with_capacity(self.num_tensors);
-            for b in &self.tensor_blocks {
-                fresh.push((
-                    alloc_chunk(blocks_here * b.k * elem)?,
-                    alloc_chunk(blocks_here * b.v * elem)?,
-                ));
-            }
-            for (tensor, (kc, vc)) in fresh.into_iter().enumerate() {
-                let ka = gpu_addr(&kc);
-                let va = gpu_addr(&vc);
-                // Write the chunk gpuAddresses into the (already-bound)
-                // per-tensor address tables at slot `next`.
-                unsafe {
-                    (self.k_chunk_tables[tensor].ptr() as *mut u64)
-                        .add(next)
-                        .write(ka);
-                    (self.v_chunk_tables[tensor].ptr() as *mut u64)
-                        .add(next)
-                        .write(va);
+            let mut fresh = Vec::new();
+            for (t, b) in self.stores.iter().zip(&self.tensor_blocks) {
+                for (_, elems) in t.with_elems(*b) {
+                    fresh.push(alloc_chunk(blocks_here * elems * elem)?);
                 }
-                self.k_chunks[tensor].push(kc);
-                self.v_chunks[tensor].push(vc);
+            }
+            let every =
+                (self.stores.iter_mut()).flat_map(|t| std::iter::once(&mut t.k).chain(&mut t.v));
+            for (store, chunk) in every.zip(fresh) {
+                // Write the chunk gpuAddress into the (already-bound) store's address table at
+                // slot `next`.
+                unsafe {
+                    (store.table.ptr() as *mut u64)
+                        .add(next)
+                        .write(gpu_addr(&chunk));
+                }
+                store.chunks.push(chunk);
             }
             grew += 1;
         }
@@ -510,7 +520,7 @@ mod group_shared_tests {
                 16,
                 BlockElems {
                     k: 16 * 8 * 256,
-                    v: 16 * 8 * 256,
+                    v: Some(16 * 8 * 256),
                 },
                 // max_blocks_per_seq: 64 blocks / 16 block_size = 4.
                 4,
@@ -533,11 +543,7 @@ mod group_shared_tests {
         // across the groups sharing a tensor, so co-resident is safe).
         let pool = build(5, Some(vec![0, 1, 0, 1, 0]));
         assert_eq!(pool.num_tensors, 2, "5 layers collapse to 2 shared tensors");
-        assert_eq!(
-            pool.k_chunks.len(),
-            2,
-            "chunk vecs indexed by tensor, not layer"
-        );
+        assert_eq!(pool.stores.len(), 2, "stores indexed by tensor, not layer");
         let p0 = pool.k_chunk_table_mem(0).ptr();
         for l in [2usize, 4] {
             assert_eq!(
@@ -546,8 +552,8 @@ mod group_shared_tests {
                 "layer {l} (position 0) must share tensor 0's buffer"
             );
             assert_eq!(
-                pool.v_chunk_table_mem(l).ptr(),
-                pool.v_chunk_table_mem(0).ptr()
+                pool.v_chunk_table_mem(l).map(|m| m.ptr()),
+                pool.v_chunk_table_mem(0).map(|m| m.ptr())
             );
         }
         assert_ne!(
@@ -589,9 +595,64 @@ mod group_shared_tests {
         );
         assert!(pool.allocated_blocks() > 40);
         assert_eq!(
-            pool.k_chunks[0].len(),
-            pool.k_chunks[1].len(),
+            pool.stores[0].k.chunks.len(),
+            pool.stores[1].k.chunks.len(),
             "both shared tensors grow in lockstep"
+        );
+    }
+
+    /// Key rows holding their values take no V store: the pool allocates, tables and grows its K
+    /// stores alone, and names no V table.
+    #[test]
+    fn a_pool_whose_values_sit_in_its_key_rows_holds_no_v_store() {
+        let allocated = std::cell::RefCell::new(Vec::new());
+        let mut pool = unsafe {
+            KvCachePool::<MockMem>::new_chunked(
+                2,
+                64,
+                16,
+                BlockElems {
+                    k: 16 * 576,
+                    v: None,
+                },
+                4,
+                None,
+                None,
+                DType::BF16,
+                16,
+                1,
+                |b| {
+                    allocated.borrow_mut().push(b);
+                    Ok(MockMem::alloc(b))
+                },
+                |b| Ok(MockMem::alloc(b)),
+            )
+            .unwrap()
+        };
+        let k_chunk = 16 * 16 * 576 * 2;
+        assert_eq!(
+            *allocated.borrow(),
+            [k_chunk, k_chunk],
+            "one K chunk a layer"
+        );
+        assert!((0..2).all(|l| pool.v_chunk_table_mem(l).is_none()));
+        let grew = pool.grow_to_cover(20, |b| Ok(MockMem::alloc(b)), |m| m.ptr() as u64);
+        assert_eq!(grew.unwrap(), 1);
+        assert!(
+            pool.stores
+                .iter()
+                .all(|t| t.k.chunks.len() == 2 && t.v.is_none())
+        );
+        let table = pool.k_chunk_table_mem(1).ptr() as *const u64;
+        assert_eq!(
+            unsafe { *table.add(1) },
+            pool.stores[1].k.chunks[1].ptr() as u64,
+            "the grown K chunk is tabled"
+        );
+        assert_eq!(
+            pool.shrink_to_chunks(1).len(),
+            2,
+            "one K chunk a layer freed"
         );
     }
 
@@ -631,11 +692,17 @@ mod group_shared_tests {
             16,
             "the half-built chunk is not counted"
         );
-        assert_eq!((pool.k_chunks[0].len(), pool.k_chunks[1].len()), (1, 1));
+        assert_eq!(
+            (pool.stores[0].k.chunks.len(), pool.stores[1].k.chunks.len()),
+            (1, 1)
+        );
         assert_eq!(unsafe { *table.add(1) }, 0, "no table entry written for it");
         // The next grow retries the chunk whole.
         let grew = pool.grow_to_cover(20, |b| Ok(MockMem::alloc(b)), |m| m.ptr() as u64);
         assert_eq!(grew.unwrap(), 1);
-        assert_eq!((pool.k_chunks[0].len(), pool.k_chunks[1].len()), (2, 2));
+        assert_eq!(
+            (pool.stores[0].k.chunks.len(), pool.stores[1].k.chunks.len()),
+            (2, 2)
+        );
     }
 }

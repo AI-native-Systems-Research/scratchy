@@ -1878,10 +1878,13 @@ fn emit_weights_struct(
         quote! {}
     };
     let rotary_load: TokenStream = if uses_rotary {
-        // A multi-head latent attention's rope runs over its rope part alone (`qk_rope_head_dim`),
-        // every head's and the shared key's.
-        let head_dim = (model.bounds.get("qk_rope_head_dim"))
-            .map_or(model.text.head_dim.get() as usize, |&v| v as usize);
+        // A class whose rope rotates its key row's last part alone (its rot window, as its ops
+        // state it: [`ClassOperands::rot`]) rotates that window's lanes, every head's and the
+        // key's; the table is that wide.
+        let head_dim = (attention_operands(fuf, model).global().and_then(|c| c.rot))
+            .map_or(model.text.head_dim.get() as usize, |r| {
+                r.width().get() as usize
+            });
         let rope_theta = model.text.rope_theta.get();
         let partial = model
             .scalars
@@ -1889,11 +1892,6 @@ fn emit_weights_struct(
             .copied()
             .filter(|&f| (f - 1.0).abs() > 1e-9);
         let scaling = model.rope_scaling.clone();
-        // YaRN (DeepSeek MLA): the rope portion uses `qk_rope_head_dim`
-        // rather than the full `head_dim` — the same override the cuda
-        // arm above applies.
-        let yarn_rope_head_dim: Option<usize> =
-            model.bounds.get("qk_rope_head_dim").map(|&v| v as usize);
         // rotary_dim = partial_rotary_factor * head_dim (e.g. Qwen3.5:
         // 0.25 * 256 = 64); `None` ⇒ full rotary (rotary_dim == head_dim).
         let partial_rotary_dim: Option<usize> =
@@ -2026,9 +2024,8 @@ fn emit_weights_struct(
                 // DeepSeek-V2), full or partial rotary. The host math
                 // is shared with cuda's `new_yarn_from_stream` via
                 // `yarn_cos_sin_table` (scratchy-layers), so the two
-                // backends cannot drift; `qk_rope_head_dim` (MLA
-                // models) overrides the rope dim exactly as the cuda
-                // arm does.
+                // backends cannot drift; the rope dim is the class's
+                // rot window's width, as the ops state it.
                 (
                     _,
                     Some(crate::config::RopeScaling::Yarn {
@@ -2047,7 +2044,7 @@ fn emit_weights_struct(
                     } else {
                         quote! { crate::__gpu::rotary::YarnEdges::Exact }
                     };
-                    let rope_hd = yarn_rope_head_dim.unwrap_or(head_dim);
+                    let rope_hd = head_dim;
                     let mscale_all_dim = match mscale_all_dim {
                         Some(m) => quote! { ::core::option::Option::Some(#m) },
                         None => quote! { ::core::option::Option::None },
@@ -3551,10 +3548,12 @@ pub enum LanePairs {
 
 /// How a forward's rope ops pair a head's lanes. `None` for a forward without rotary.
 pub fn fuf_rope(fuf: &Fuf) -> Option<LanePairs> {
-    fuf_uses_rotary(fuf).then(|| match fuf.nodes.iter().any(|n| n.op.ropes_adjacent_lanes()) {
-        true => LanePairs::Adjacent,
-        false => LanePairs::Halves,
-    })
+    fuf_uses_rotary(fuf).then(
+        || match fuf.nodes.iter().any(|n| n.op.ropes_adjacent_lanes()) {
+            true => LanePairs::Adjacent,
+            false => LanePairs::Halves,
+        },
+    )
 }
 
 /// The layers whose ops read or write the paged KV cache, ascending: every layer of a uniform
@@ -3676,8 +3675,7 @@ fn kv_codec_for(
 /// bake read).
 fn model_facts_tokens(f: scratchy_ir::model_facts::ModelFacts) -> TokenStream {
     use scratchy_ir::model_facts::{
-        Attention, AttnClass, RopePairing, TargetRouting, TargetWidth, Vision,
-        VisionRopePairing,
+        Attention, AttnClass, RopePairing, TargetRouting, TargetWidth, Vision, VisionRopePairing,
     };
     let m = quote! { ::scratchy_forward_compiler::model_facts };
     let u32_ = |v: u32| proc_macro2::Literal::u32_unsuffixed(v);
@@ -3727,13 +3725,10 @@ fn model_facts_tokens(f: scratchy_ir::model_facts::ModelFacts) -> TokenStream {
             let w = u32_(w.get());
             quote! { #m::AttnWindow::new(#w) }
         }));
-        let rope = opt(a.rope().map(|r| {
-            let pairing = match r.pairing() {
-                RopePairing::Standard => quote! { #m::RopePairing::Standard },
-                RopePairing::Proportional => quote! { #m::RopePairing::Proportional },
-                RopePairing::Interleaved => quote! { #m::RopePairing::Interleaved },
-            };
-            pairing
+        let rope = opt(a.rope().map(|r| match r.pairing() {
+            RopePairing::Standard => quote! { #m::RopePairing::Standard },
+            RopePairing::Proportional => quote! { #m::RopePairing::Proportional },
+            RopePairing::Interleaved => quote! { #m::RopePairing::Interleaved },
         }));
         let mrope = match a.mrope() {
             Some(s) => {
@@ -4046,8 +4041,9 @@ pub(crate) fn fill_canonical_params(
     // an absorbed attention's key row, its latent then its rope part, is not) — with YaRN's
     // `mscale_all_dim` correction squared in where the config states one. 0.0 with no attention
     // path.
-    let qk_width = (model.bounds.get("head_dim"))
-        .map_or(head_dim, |&d| u32::try_from(d).expect("a head dim fits u32"));
+    let qk_width = (model.bounds.get("head_dim")).map_or(head_dim, |&d| {
+        u32::try_from(d).expect("a head dim fits u32")
+    });
     let attn_scale: f32 = if let Some(s) = model.scalars.get("attention_multiplier") {
         *s as f32
     } else if let Some(q) = model.scalars.get("query_pre_attn_scalar") {
@@ -4193,9 +4189,11 @@ pub(crate) fn fill_canonical_params(
     // A class whose key row is a concat its rope rotates the last part of rotates that part's
     // lanes alone ([`ClassOperands::rot`]).
     let ops_rot = |of: Option<ClassOperands>, otherwise: u32| {
-        of.and_then(|c| c.rot).map_or(otherwise, |r| r.width().get())
+        of.and_then(|c| c.rot)
+            .map_or(otherwise, |r| r.width().get())
     };
-    let (rot_dim_val, global_rot_dim) = (ops_rot(base, rot_dim_val), ops_rot(global, global_rot_dim));
+    let (rot_dim_val, global_rot_dim) =
+        (ops_rot(base, rot_dim_val), ops_rot(global, global_rot_dim));
     // GUARD: the rope cos/sin table is
     // rotary_dim wide; a kernel-side rot const that disagrees reads
     // past the table into zeros and silently zeroes Q/K for every
@@ -4567,13 +4565,13 @@ pub fn emit_kv_layer_geometry_arm_body(
             (
                 c.kv_heads as usize,
                 c.head_dim as usize,
-                c.values.store_lanes() as usize,
+                c.values.store_lanes().map(|v| v.get() as usize),
             )
         })
     };
     // One uniform pool (the trait default) serves a forward of one class whose V store is as wide
     // as its keys.
-    let uniform = |c: Option<(usize, usize, usize)>| c.is_none_or(|(_, k, v)| k == v);
+    let uniform = |c: Option<(usize, usize, Option<usize>)>| c.is_none_or(|(_, k, v)| v == Some(k));
     if !has_sliding && uniform(row(operands.base())) && uniform(row(operands.global())) {
         return None;
     }
@@ -4587,23 +4585,23 @@ pub fn emit_kv_layer_geometry_arm_body(
         }) as usize
     };
     let layers = sliding.iter().map(|&is_sliding| {
-        // A per-head class states its value lanes only where they differ from its key lanes
-        // (`LayerKvGeometry::head_size_v`'s `None`).
-        let per_head = |class: Option<(usize, usize, usize)>| {
+        // Where a class's values sit (`LayerKvGeometry::values`): a V store as wide as its keys,
+        // one of their own width, or none (its key rows hold them).
+        let per_head = |class: Option<(usize, usize, Option<usize>)>| {
             let (kv_heads, k, v) = class.unwrap_or_else(|| {
                 panic!(
                     "{}: a layer of a class its forward runs no attention op of",
                     model.source_stem
                 )
             });
-            let v = (v != k).then_some(v);
             let v = match v {
-                Some(v) => quote! { ::core::option::Option::Some(#v) },
-                None => quote! { ::core::option::Option::None },
+                Some(v) if v == k => quote! { ::scratchy_forward_compiler::LayerValues::KeyWide },
+                Some(v) => quote! { ::scratchy_forward_compiler::LayerValues::Wide(#v) },
+                None => quote! { ::scratchy_forward_compiler::LayerValues::InKeyRow },
             };
             (kv_heads, k, v)
         };
-        let (kv_heads, head_size, head_size_v) = match is_sliding {
+        let (kv_heads, head_size, values) = match is_sliding {
             true => per_head(base),
             false => per_head(global),
         };
@@ -4619,7 +4617,7 @@ pub fn emit_kv_layer_geometry_arm_body(
                 is_sliding: #is_sliding,
                 num_kv_heads: #kv_heads,
                 head_size: #head_size,
-                head_size_v: #head_size_v,
+                values: #values,
                 sliding_window: #sliding_window,
             }
         }
@@ -4738,8 +4736,10 @@ fn key_parts(fuf: &Fuf, node: &crate::fuf::FufNode) -> KeyParts {
             }
         }
     };
-    let (Some(k), Some(v)) = (node.inputs.get(1).and_then(tile), node.inputs.get(2).and_then(tile))
-    else {
+    let (Some(k), Some(v)) = (
+        node.inputs.get(1).and_then(tile),
+        node.inputs.get(2).and_then(tile),
+    ) else {
         return KeyParts {
             values_lead: false,
             roped_tail: None,
@@ -4747,8 +4747,12 @@ fn key_parts(fuf: &Fuf, node: &crate::fuf::FufNode) -> KeyParts {
     };
     let ((k, roped), (v, _)) = (source(k), source(v));
     let concat = fuf.get(k.0);
-    let parts = (concat.op == OpKind::Concat)
-        .then(|| (concat.inputs.first().and_then(tile), concat.inputs.get(1).and_then(tile)));
+    let parts = (concat.op == OpKind::Concat).then(|| {
+        (
+            concat.inputs.first().and_then(tile),
+            concat.inputs.get(1).and_then(tile),
+        )
+    });
     match parts {
         Some((Some(lead), Some(tail))) => KeyParts {
             values_lead: source(lead).0 == v,
@@ -4802,9 +4806,13 @@ pub(crate) fn attention_operands(fuf: &Fuf, model: &ModelParams) -> AttentionOpe
                 let value_dim = mf::ValueDim::new(eval(&width(node, 2)) / kv_heads);
                 let parts = key_parts(fuf, node);
                 let part_width = |t: (TileId, u8)| {
-                    eval(fuf.get(t.0).outputs[t.1 as usize].last().unwrap_or_else(|| {
-                        panic!("{}: a key part has no width", model.source_stem)
-                    }))
+                    eval(
+                        fuf.get(t.0).outputs[t.1 as usize]
+                            .last()
+                            .unwrap_or_else(|| {
+                                panic!("{}: a key part has no width", model.source_stem)
+                            }),
+                    )
                 };
                 ClassOperands {
                     head_dim,

@@ -32,8 +32,8 @@ pub mod steel_paged {
     pub struct SteelPagedHead(usize);
 
     impl SteelPagedHead {
-        /// The head at a row of [`STEEL_PAGED_HEAD_DIMS`], the table Metal's un-absorbed MLA fold
-        /// declares its head dims by.
+        /// The head at a row of [`STEEL_PAGED_HEAD_DIMS`], the table Metal's decompressed own
+        /// rows declare their head dims by.
         pub fn at(row: scratchy_subtile::tape_folding::TableRow) -> Self {
             Self(row.get())
         }
@@ -99,7 +99,7 @@ pub mod steel_paged {
             (slices && pages).then_some(tile)
         }
 
-        /// The tile of the dense mode (slot 22: an un-absorbed MLA's attention over its own rows)
+        /// The tile of the dense mode (slot 22: a key-window attention's over its decompressed own rows)
         /// at `head_dim` over `block_size`-token pages: the wide kernel, eight 16-row Q blocks,
         /// [`NAX_DENSE_WARP_HEAD_DIMS`] a warp or, past the warps a threadgroup holds beside its
         /// Q blocks, the head in that many slices; a step one page group of every warp of a

@@ -479,11 +479,18 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     // (`metal_guard_gates`), for every bucket it stands for: buckets whose
                     // realizations differ cannot share one (`lower_canonical` refuses it).
                     let guards = scratchy_target_metal::op_abi::metal_guard_gates(m);
+                    // Which ops attend to their own rows through their decompressions here (the
+                    // fold's own rule, at the canonical's rows).
+                    let decompressed = scratchy_target_metal::op_abi::OWN_ROWS_FORM.decompressed(
+                        &l.input.ops,
+                        scratchy_subtile::tape_folding::StepRows::new(m),
+                    );
                     let ops = l
                         .input
                         .ops
                         .iter()
-                        .map(|od| {
+                        .enumerate()
+                        .map(|(at, od)| {
                             // Row counts that track the bucket's `m`
                             // normalize to their EMISSION CLASS (decode
                             // m=1 vs prefill m>1 select different
@@ -504,16 +511,9 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                                 } else if m <= band {
                                     u32::MAX - 1
                                 } else {
-                                    // An MLA attention un-absorbs its own rows only over
-                                    // enough of them to pay (the geometry's law, which the
-                                    // fold reads at the canonical's rows): those buckets are a
-                                    // class of their own.
-                                    let unabsorbs = matches!(
-                                        od.op,
-                                        scratchy_subtile::subtile_ir::SubOp::MlaAttend { mla, .. }
-                                            if mla.unabsorbing_pays(m)
-                                    );
-                                    u32::MAX - 2 - u32::from(unabsorbs)
+                                    // A key-window attention decompressing its own rows makes
+                                    // its buckets a class of their own.
+                                    u32::MAX - 2 - u32::from(decompressed[at])
                                 }
                             } else {
                                 od.m.len()
@@ -1727,8 +1727,9 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 let kv_k: ::std::vec::Vec<Buffer> = (0..num_layers)
                     .map(|l| ctx.kv_cache.k_chunk_table_mem(l).buffer().clone())
                     .collect();
-                let kv_v: ::std::vec::Vec<Buffer> = (0..num_layers)
-                    .map(|l| ctx.kv_cache.v_chunk_table_mem(l).buffer().clone())
+                // A layer's V table, where its values take a V store.
+                let kv_v: ::std::vec::Vec<::core::option::Option<Buffer>> = (0..num_layers)
+                    .map(|l| ctx.kv_cache.v_chunk_table_mem(l).map(|m| m.buffer().clone()))
                     .collect();
                 // KV-cache groups (vLLM hybrid layout). Uniform models have a
                 // single group with an all-zero layer→group map (byte-identical
@@ -1935,7 +1936,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                                 .map(|p| {
                                     (0..num_layers)
                                         .map(|l| if __int8_layers[l].is_some() {
-                                            p.scratch.v_table.clone()
+                                            ::core::option::Option::Some(p.scratch.v_table.clone())
                                         } else {
                                             kv_v[l].clone()
                                         })

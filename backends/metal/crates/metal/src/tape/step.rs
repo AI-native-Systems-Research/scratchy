@@ -303,6 +303,14 @@ pub enum MetalStep {
     AttentionPrefillPaged(Slot, Slot, LayerId),
     /// `(q, out, layer)`: sliding-window prefill attention.
     SlidingAttentionPrefillPaged(Slot, Slot, LayerId),
+    /// `(q, out, layer, window)`: an attention whose values are its key rows' leading lanes over
+    /// the paged cache, at any bucket (the key-window kernels).
+    KeyWindowAttention(
+        Slot,
+        Slot,
+        LayerId,
+        crate::tape::kernel_constants::KeyWindow,
+    ),
     /// `(q, k, v, out)`: bidirectional encoder attention.
     EncoderAttention(Slot, Slot, Slot, Slot),
     /// `(q, k, v, out, segments)`: vision variable-length attention.
@@ -318,8 +326,16 @@ pub enum MetalStep {
     GateSplit(Slot, Slot, Slot),
     /// `(attn, gate, out)`: `attn * sigmoid(gate)`.
     GateApply(Slot, Slot, Slot),
-    /// `(a, b, out, left, right)`: `out[t] = a[t] ++ b[t]`, `a` `left` wide and `b` `right`.
-    Concat(Slot, Slot, Slot, ActivationWidth, ActivationWidth),
+    /// `(a, b, out, left, right, rows)`: `out[t] = a[t] ++ b[t]`, `a` `left` wide and `b`
+    /// `right`, over `rows` rows a token (a per-head view's heads).
+    Concat(
+        Slot,
+        Slot,
+        Slot,
+        ActivationWidth,
+        ActivationWidth,
+        RowsPerToken,
+    ),
     /// `(routed, shared, gate, out)`: `routed + shared * sigmoid(gate)`.
     GateScale(Slot, Slot, Slot, Slot),
     /// `(in, slot)`: `in`'s rows copied into their block of the rows a drafter reads of its
@@ -348,19 +364,18 @@ pub enum MetalStep {
     GatedDeltaNet(Slot, Slot, Slot, Slot, Slot, LayerId),
     /// `(zxbcdt, out, layer)`: Mamba-2 selective state-space mixer over the whole in-projection.
     Mamba2(Slot, Slot, LayerId),
-    /// `(in, out, offset, in_width, width)`: each `in_width`-wide row's column window
-    /// `in[t][offset .. offset + width]`.
-    SliceCols(Slot, Slot, ColOffset, ActivationWidth, ActivationWidth),
-    /// `(q, out, mla)`: multi-head latent attention's query rotation, each head's rope part
-    /// rotated at its row's position, into `out`.
-    MlaRopeQ(Slot, Slot, Mla),
-    /// `(latent, k_pe, out, layer, mla)`: MLA's cache write — the shared rope key rotated into
-    /// `out`, and each row's `[latent | rotated key]` written to the layer's paged cache.
-    MlaAppend(Slot, Slot, Slot, LayerId, Mla),
+    /// `(in, out, offset, in_width, width, rows)`: each `in_width`-wide row's column window
+    /// `in[t][offset .. offset + width]`, over `rows` rows a token (a per-head view's heads).
+    SliceCols(
+        Slot,
+        Slot,
+        ColOffset,
+        ActivationWidth,
+        ActivationWidth,
+        RowsPerToken,
+    ),
     /// A matmul per head ([`HeadMatmul`]).
     HeadMatmul(HeadMatmul),
-    /// `(q_latent, q, out, layer, mla)`: MLA's absorbed attention over the layer's paged cache.
-    MlaAttend(Slot, Slot, Slot, LayerId, Mla),
     /// One step of a MoE block.
     Moe(MoeBlock, MoeStep),
     /// `(operand, layer, class)`: the layer's cached `operand` rows staged out of its int8 store
@@ -377,16 +392,84 @@ pub enum MetalStep {
     RowProgram(Box<RowProgram>),
     /// A one-row step's decode attention that runs its KV writer (`MetalFusion::RopedAttention`).
     RopedAttention(Box<RopedAttention>),
-    /// An MLA attention in its un-absorbed form (`MetalFusion::UnabsorbedMla`).
-    MlaUnabsorbed(Box<MlaUnabsorbed>),
+    /// A key-window attention attending to its own rows through their decompressions
+    /// (`MetalFusion::DecompressedOwnRows`).
+    DecompressedOwnRows(Box<DecompressedOwnRows>),
+    /// A concat whose parts land in place (`MetalFusion::ConcatParts`).
+    ConcatParts(Box<ConcatParts>),
 }
-
-/// A multi-head latent attention's geometry: the model facts' own value.
-pub use scratchy_ir::model_facts::Mla;
 
 /// A column window's first column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColOffset(pub u32);
+
+/// A window of an output row: `cols` lanes from column `at` of each `row`-lane row. Minted only
+/// inside its row: a concat row's two parts, or the lanes leading a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutWindow {
+    at: ColOffset,
+    cols: ActivationWidth,
+    row: ActivationWidth,
+}
+
+impl OutWindow {
+    /// The two windows of a row of `left + right` lanes: its first `left`, then its last `right`.
+    pub const fn concat(left: ActivationWidth, right: ActivationWidth) -> [Self; 2] {
+        let row = ActivationWidth::of_cols(left.get() + right.get());
+        [
+            Self {
+                at: ColOffset(0),
+                cols: left,
+                row,
+            },
+            Self {
+                at: ColOffset(left.get()),
+                cols: right,
+                row,
+            },
+        ]
+    }
+
+    /// `cols` lanes leading a row of `cols + rest`.
+    pub const fn leading(cols: ActivationWidth, rest: ActivationWidth) -> Self {
+        Self::concat(cols, rest)[0]
+    }
+
+    pub const fn at(self) -> ColOffset {
+        self.at
+    }
+
+    pub const fn cols(self) -> ActivationWidth {
+        self.cols
+    }
+
+    pub const fn row(self) -> ActivationWidth {
+        self.row
+    }
+}
+
+/// A concat whose parts land in place: each part's command writes its window of `out`'s rows,
+/// `rows` rows a token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConcatParts {
+    pub out: Slot,
+    pub rows: RowsPerToken,
+    pub parts: [ConcatPartStep; 2],
+}
+
+/// How one part of a [`ConcatParts`] lands in its window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConcatPartStep {
+    /// Each row's window lanes from column `from` of `input`'s `in_cols`-lane rows, copied.
+    Copied {
+        input: Slot,
+        from: ColOffset,
+        in_cols: ActivationWidth,
+        window: OutWindow,
+    },
+    /// A per-head matmul writing each head into its row's window (its `output` the concat's).
+    Written(HeadMatmul, OutWindow),
+}
 
 /// How a per-head matmul's weight blocks are stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -472,34 +555,38 @@ pub struct RopedAttention {
     pub writer_sources: usize,
 }
 
-/// An MLA attention's un-absorbed form: the absorbed attention (its `q_latent` and `q`, into
-/// `attended`, over `layer`'s cache) over each sequence's cached prefix alone, and the output
-/// unembedding it ends in, of the prefix's attention into the unembedding's buffer. Then the
-/// step's own rows: their latents (`latent`, the cache writer's input) decompressed per head into
-/// keys, through the query embedding's weight (`keys`, at `embed`), whose rope parts are the
-/// writer's rotated keys (`k_pe`), and into values, through the unembedding's weight (`values`);
-/// and a dense attention over them at `head`, its softmax continuing the prefix's (from its
-/// log-sum-exp), into the unembedding's buffer. The row's weight sources are the unembedding's
-/// weight, then the query embedding's.
+/// A key-window attention's own rows through their decompressions: the attention of `window` (its
+/// rotated query `q`, into `attended`, over `layer`'s cache) over each sequence's cached prefix
+/// alone, and
+/// the output matmul it ends in, of the prefix's attention into the matmul's buffer. Then the
+/// step's own rows: each head's query, its un-rotated lanes off `query` and its rot window off
+/// `q`; their value lanes (`value_rows`) decompressed per head into keys, through the query
+/// embedding's weight (`keys`, at `embed`), whose rot windows are the key rows' (`key_rows`, the
+/// cache writer's), and into values, through the output matmul's weight (`values`); and a dense
+/// attention over them at `head`, its softmax continuing the prefix's (from its log-sum-exp), into
+/// the output matmul's buffer. The step's weight sources are the output matmul's weight, then the
+/// query embedding's.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MlaUnabsorbed {
-    pub q_latent: Slot,
+pub struct DecompressedOwnRows {
     pub q: Slot,
     pub attended: Slot,
     pub layer: LayerId,
-    pub mla: Mla,
-    pub latent: Slot,
-    pub k_pe: Slot,
-    pub unembed: MlaUnembed,
+    pub window: super::kernel_constants::KeyWindow,
+    pub query: Slot,
+    pub key_rows: Slot,
+    pub value_rows: Slot,
+    pub widths: scratchy_subtile::tape_folding::OwnRowsWidths,
+    pub output: OwnRowsOutput,
     pub values: super::quantized::QmmN,
     pub keys: super::quantized::QmmN,
     pub head: crate::steel_paged::SteelPagedHead,
     pub embed: LayerId,
 }
 
-/// An MLA output unembedding's per-head matmul, its weight's format apart.
+/// The output matmul of [`DecompressedOwnRows`], its weight's format apart (the values'
+/// decompression's, [`DecompressedOwnRows::values`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MlaUnembed {
+pub struct OwnRowsOutput {
     pub input: Slot,
     pub output: Slot,
     pub layer: LayerId,
@@ -508,17 +595,17 @@ pub struct MlaUnembed {
     pub n: NDim,
 }
 
-impl MlaUnabsorbed {
-    /// The unembedding of the prefix's attention, as it lowers on its own.
-    pub fn unembedding(&self) -> HeadMatmul {
-        let MlaUnembed {
+impl DecompressedOwnRows {
+    /// The output matmul of the prefix's attention, as it lowers on its own.
+    pub fn output_matmul(&self) -> HeadMatmul {
+        let OwnRowsOutput {
             input,
             output,
             layer,
             heads,
             lanes,
             n,
-        } = self.unembed;
+        } = self.output;
         let (bits, group_size) = self.values.format();
         HeadMatmul {
             input,
@@ -799,7 +886,27 @@ pub struct ExpertMatmul {
     pub width: ExpertWidth,
 }
 
+/// How a step's commands order among themselves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandOrder {
+    /// A later command reads what an earlier one wrote (a split-K partial writer, then its
+    /// reduce): each waits for the one before.
+    Chained,
+    /// Each command writes its own window of the step's output and reads none of the others'
+    /// writes: they run between the same barriers.
+    Beside,
+}
+
 impl MetalStep {
+    /// How the step's commands order among themselves: a concat's parts each land in their own
+    /// window from their own operand; every other step's chain.
+    pub fn command_order(&self) -> CommandOrder {
+        match self {
+            Self::ConcatParts(_) => CommandOrder::Beside,
+            _ => CommandOrder::Chained,
+        }
+    }
+
     /// The step's layer, for the kinds that carry one.
     pub fn layer(&self) -> Option<LayerId> {
         let mut step = self.clone();
@@ -826,10 +933,18 @@ impl MetalStep {
         if let MetalStep::RopedAttention(f) = &mut self {
             f.writer = f.writer.clone().advanced(by);
         }
-        // So do an un-absorbed MLA's weights' layers.
-        if let MetalStep::MlaUnabsorbed(f) = &mut self {
-            f.unembed.layer.0 += by;
+        // So do the weights' layers of an attention's decompressed own rows.
+        if let MetalStep::DecompressedOwnRows(f) = &mut self {
+            f.output.layer.0 += by;
             f.embed.0 += by;
+        }
+        // And a concat's per-head matmuls' weights.
+        if let MetalStep::ConcatParts(c) = &mut self {
+            for part in &mut c.parts {
+                if let ConcatPartStep::Written(hm, _) = part {
+                    hm.layer.0 += by;
+                }
+            }
         }
         // Rows a MoE step normalizes read its norm's own layer's gain.
         if let MetalStep::Moe(
@@ -864,7 +979,7 @@ impl MetalStep {
         use MetalStep as S;
         match self {
             S::RopedAttention(f) => f.attention.layer_mut(),
-            S::MlaUnabsorbed(f) => Some(&mut f.layer),
+            S::DecompressedOwnRows(f) => Some(&mut f.layer),
             S::RmsNorm(_, _, l, ..)
             | S::ScalarOffsetRmsNorm(_, _, l, ..)
             | S::MeanSubRmsNorm(_, _, l, _)
@@ -882,6 +997,7 @@ impl MetalStep {
             | S::SlidingAttentionViaCache(_, _, l)
             | S::AttentionPrefillPaged(_, _, l)
             | S::SlidingAttentionPrefillPaged(_, _, l)
+            | S::KeyWindowAttention(_, _, l, _)
             | S::NormAddScalarMul(_, _, _, l, _)
             | S::NormAdd(_, _, _, RowNorm { layer: l, .. }, _)
             | S::RopeAppend(_, _, _, _, _, _, l, ..)
@@ -889,9 +1005,7 @@ impl MetalStep {
             | S::KvAppend(_, _, l, ..)
             | S::GatedDeltaNet(_, _, _, _, _, l)
             | S::Mamba2(_, _, l)
-            | S::MlaAppend(_, _, _, l, _)
             | S::HeadMatmul(HeadMatmul { layer: l, .. })
-            | S::MlaAttend(_, _, _, l, _)
             | S::DraftConv(DraftConv { layer: l, .. })
             | S::DraftAttention(_, _, l)
             | S::DraftContextKv(_, l)
@@ -946,8 +1060,8 @@ impl MetalStep {
             | S::GateSplit(..)
             | S::GateApply(..)
             | S::SliceCols(..)
-            | S::MlaRopeQ(..)
             | S::Concat(..)
+            | S::ConcatParts(..)
             | S::GateScale(..)
             | S::CaptureHidden(..)
             | S::DraftWindowStore(..)

@@ -350,12 +350,23 @@ pub struct LayerKvGeometry {
     pub num_kv_heads: usize,
     /// Head dim for this layer's attention (keys).
     pub head_size: usize,
-    /// Head dim for values; `None` == `head_size` (the symmetric case). vLLM's
-    /// `FullAttentionSpec.real_page_size_bytes` uses `(head_size + head_size_v)`,
-    /// so an asymmetric K/V model (GQA-V) would diverge if we assumed `2*head_size`.
-    pub head_size_v: Option<usize>,
+    /// Where its values sit. vLLM's `FullAttentionSpec.real_page_size_bytes` uses
+    /// `(head_size + head_size_v)`, so an asymmetric K/V model (GQA-V) would diverge if we assumed
+    /// `2*head_size`; a key row holding its values (vLLM's `MLAAttentionSpec`) takes `head_size`.
+    pub values: LayerValues,
     /// Sliding window (tokens); `Some` iff `is_sliding`.
     pub sliding_window: Option<usize>,
+}
+
+/// Where a layer's values sit in the paged pool ([`LayerKvGeometry::values`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerValues {
+    /// In a V store, a head as wide as a key head.
+    KeyWide,
+    /// In a V store, a head this many lanes wide.
+    Wide(usize),
+    /// Each key row's leading lanes: no V store.
+    InKeyRow,
 }
 
 impl LayerKvGeometry {
@@ -363,10 +374,13 @@ impl LayerKvGeometry {
     pub fn k_elems(&self) -> usize {
         self.num_kv_heads * self.head_size
     }
-    /// Elements one token of this layer takes in the V store (`head_size_v`, else `head_size`, a
-    /// head).
-    pub fn v_elems(&self) -> usize {
-        self.num_kv_heads * self.head_size_v.unwrap_or(self.head_size)
+    /// Elements one token of this layer takes in the V store; `None` where its values take none.
+    pub fn v_elems(&self) -> Option<usize> {
+        match self.values {
+            LayerValues::KeyWide => Some(self.num_kv_heads * self.head_size),
+            LayerValues::Wide(v) => Some(self.num_kv_heads * v),
+            LayerValues::InKeyRow => None,
+        }
     }
 }
 
@@ -499,7 +513,9 @@ pub fn compute_hybrid_kv_layout(
     // Per-block bytes (K+V) for a layer at a given block_size. vLLM:
     // `block_size * num_kv_heads * (head_size + head_size_v) * dtype` — equals
     // `2 * ... * head_size` in the symmetric K/V case.
-    let page_of = |l: &LayerKvGeometry, bs: usize| bs * (l.k_elems() + l.v_elems()) * elem_bytes;
+    let page_of = |l: &LayerKvGeometry, bs: usize| {
+        bs * (l.k_elems() + l.v_elems().unwrap_or_default()) * elem_bytes
+    };
     let base_page = |l: &LayerKvGeometry| page_of(l, base_block_size.get());
 
     // 1. Page-size unification: scale each layer's block_size up so every
@@ -603,12 +619,21 @@ pub fn compute_hybrid_kv_layout(
                     sliding_window: l.sliding_window.unwrap_or(0),
                 }
             } else {
-                KVCacheSpecType::FullAttention {
+                let full = |head_size_v| KVCacheSpecType::FullAttention {
                     num_kv_heads: l.num_kv_heads,
                     head_size: l.head_size,
-                    head_size_v: l.head_size_v,
+                    head_size_v,
                     sliding_window: None,
                     attention_chunk_size: None,
+                };
+                match l.values {
+                    LayerValues::KeyWide => full(None),
+                    LayerValues::Wide(v) => full(Some(v)),
+                    LayerValues::InKeyRow => KVCacheSpecType::MLA {
+                        num_kv_heads: l.num_kv_heads,
+                        head_size: l.head_size,
+                        cache_dtype_str: None,
+                    },
                 }
             };
             KVCacheGroupSpec {
@@ -678,7 +703,7 @@ mod hybrid_layout_tests {
                     is_sliding: !full,
                     num_kv_heads: if full { 2 } else { 8 },
                     head_size: if full { 512 } else { 256 },
-                    head_size_v: None,
+                    values: LayerValues::KeyWide,
                     sliding_window: if full { None } else { Some(1024) },
                 }
             })
@@ -737,7 +762,7 @@ mod hybrid_layout_tests {
                 is_sliding: false,
                 num_kv_heads: 8,
                 head_size: 128,
-                head_size_v: None,
+                values: LayerValues::KeyWide,
                 sliding_window: None,
             })
             .collect();
