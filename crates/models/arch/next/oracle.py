@@ -141,6 +141,12 @@ def zeros(n):
     return torch.zeros(n, dtype=DTYPE)
 
 
+def gather(x, index):
+    """The rows of `x` at a 1-D integer `index` (token ids, or a constant table's positions):
+    [len(index), ...x's trailing axes]."""
+    return _r(x)[torch.as_tensor(index).long()]
+
+
 def concat(parts):
     """Concatenation along the last axis."""
     return torch.cat([_r(p) for p in parts], dim=-1)
@@ -207,12 +213,16 @@ def block_causal(block):
 causal = block_causal(1)
 
 
-def attention(q, k, v, heads, mask):
-    """Softmax(q k^T / sqrt(head_dim)) v per head, over the keys `mask` makes visible.
-    q: [nq, heads * head_dim]; k, v: [nk, heads * head_dim]."""
+def attention(q, k, v, heads, mask, bias=None):
+    """Softmax(q k^T / sqrt(head_dim) + bias) v per head, over the keys `mask` makes visible.
+    q: [nq, heads * head_dim]; k, v: [nk, heads * head_dim]; `bias`, an additive score term,
+    is [heads, nq, nk] or broadcasts to it (a relative-position table, a key's padding)."""
     nq, nk = q.shape[0], k.shape[0]
     q, k, v = (t.reshape(t.shape[0], heads, -1).transpose(0, 1) for t in (q, k, v))
     m = None if mask is bidirectional else mask.visible(nq, nk)
+    if bias is not None:
+        b = _r(bias).expand(heads, nq, nk)
+        m = b if m is None else b.masked_fill(~m, -math.inf)
     o = F.scaled_dot_product_attention(q, k, v, attn_mask=m)
     return o.transpose(0, 1).reshape(nq, -1)
 
@@ -269,9 +279,9 @@ PRIMITIVES = {
     if name
     in {
         "exp", "log", "tanh", "sin", "cos", "rsqrt", "gemm", "mean", "arange", "linspace",
-        "zeros", "concat", "outer", "reshape", "expand", "permute", "rows", "shape", "pairs",
-        "interleave", "attention", "bidirectional", "block_causal", "causal", "Tensor", "Const",
-        "forward", "pipeline",
+        "zeros", "gather", "concat", "outer", "reshape", "expand", "permute", "rows", "shape",
+        "pairs", "interleave", "attention", "bidirectional", "block_causal", "causal", "Tensor",
+        "Const", "forward", "pipeline",
     }
 }
 
