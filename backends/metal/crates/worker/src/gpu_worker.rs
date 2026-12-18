@@ -2959,7 +2959,7 @@ impl MetalWorker {
         saved.clear();
         for (i, (&req_id, input)) in attn.req_ids.iter().zip(&prepared.req_inputs).enumerate() {
             let (before, q_len) = (attn.tokens_before[i] as u32, attn.q_lens[i] as u32);
-            let drafts = input.num_drafts;
+            let drafts = prepared.drafts(input).len();
             let mut row = GdnRow {
                 refused: self.input_batch.refused(req_id),
                 ..GdnRow::new(req_id, drafts, before)
@@ -6541,16 +6541,17 @@ impl ::scratchy_serving_engine::executor::StepReadback for StepRead {
         armed: &ArmedRead,
         rows: &mut ::scratchy_serving_engine::executor::StepTokens,
         drafts: &mut ::scratchy_serving_engine::executor::DraftRows,
-    ) -> Result<(), String> {
+    ) -> Result<(), ::scratchy_serving_engine::executor::StepReadFailed> {
+        use ::scratchy_serving_engine::executor::StepReadFailed;
         match &armed.kind {
             ReadKind::Spec(spec) => {
-                let (tokens, d) =
-                    (spec.read(&armed.done, &armed.argmax)).map_err(|e| e.to_string())?;
-                rows.row_mut(0).extend_from_slice(tokens);
+                let (tokens, d) = (spec.read(&armed.done, &armed.argmax))
+                    .map_err(|e| StepReadFailed::new(e.to_string()))?;
+                rows.rows_mut()[0].extend_from_slice(tokens);
                 drafts.put(spec.req_id, d);
             }
             ReadKind::Plain { lead } => {
-                let words = (armed.sampled(lead.as_deref())).map_err(|e| e.to_string())?;
+                let words = (armed.sampled(lead.as_deref())).map_err(StepReadFailed::new)?;
                 let tokens = self.rows.iter().map(|&(_, row)| words[row]);
                 ::scratchy_serving_engine::executor::push_one_per_row(rows, tokens);
             }
@@ -8437,8 +8438,7 @@ impl Worker for MetalWorker {
             // is a request's row cut at the stride, for every KV group alike (`table_len`).
             let max_blocks_eff = kernel_block_table_stride.max(1);
             let table_len = |blocks: &[usize]| blocks.len().min(max_blocks_eff);
-            block_table_u32.clear();
-            block_table_u32.resize(num_reqs * max_blocks_eff, 0);
+            block_table_u32.refill(std::iter::repeat_n(0, num_reqs * max_blocks_eff));
             if runtime_max_blocks > 0 {
                 for (i, blocks) in attn.block_ids.iter().enumerate() {
                     // Spans: relocatable logical blocks get bit 31 so attention
@@ -8526,8 +8526,7 @@ impl Worker for MetalWorker {
                         }
                     }
                 }
-                bt.clear();
-                bt.resize(num_reqs * max_blocks_eff, 0);
+                bt.refill(std::iter::repeat_n(0, num_reqs * max_blocks_eff));
                 for (i, blocks) in sliding.iter().enumerate() {
                     for (j, &bid) in blocks[..table_len(blocks)].iter().enumerate() {
                         bt[i * max_blocks_eff + j] = bid as u32;
@@ -8571,7 +8570,7 @@ impl Worker for MetalWorker {
             // The rows the step samples: every row of a request verifying drafts, any other's last.
             // The forward's logits, its argmax and every row read off them are theirs, in order.
             (sampled_rows.refill(&cu_seqlens_u32[..=num_reqs], |i| {
-                prepared.req_inputs[i].num_drafts > 0
+                prepared.req_inputs[i].has_drafts()
             }))
             .map_err(|e| ExecutorError::WorkerExecution(e.to_string()))?;
             let sampled_rows: &::scratchy_serving_engine::spec_decode::SampledRows = sampled_rows;
@@ -8608,7 +8607,8 @@ impl Worker for MetalWorker {
                             let Some(guide) = self.grammar_states.get_mut(req_id) else {
                                 continue;
                             };
-                            let masks = guide.verify_masks(prepared.drafts(i));
+                            let masks =
+                                guide.verify_masks(prepared.drafts(&prepared.req_inputs[i]));
                             for (row, allowed) in sampled_rows.of_seq(i).zip(masks) {
                                 // `None` => no mask applies (terminated, or thinking); leave the row
                                 // unmasked.
@@ -9104,7 +9104,7 @@ impl Worker for MetalWorker {
                 // A sampled request's verify step samples every row from the target, and the
                 // rejection below keeps its drafts while the sampled tokens equal them: rejection
                 // sampling of one-token (greedy) drafts, whose tokens are the target's distribution.
-                match req_slice.num_drafts == 0 {
+                match !req_slice.has_drafts() {
                     true => fused_sample_jobs.push((i, sampled_rows.last_of(i) as u32)),
                     false => {
                         let rows = sampled_rows.of_seq(i);
@@ -9142,7 +9142,7 @@ impl Worker for MetalWorker {
                         && (self.sampling_params_map.get(req_id))
                             .is_some_and(|p| p.logprobs.is_some())
                 })
-                .flat_map(|(i, _)| match prepared.req_inputs[i].num_drafts == 0 {
+                .flat_map(|(i, _)| match !prepared.req_inputs[i].has_drafts() {
                     true => vec![(i, sampled_rows.last_of(i) as u32)],
                     false => (sampled_rows.of_seq(i))
                         .map(|row| (i, row as u32))
@@ -9217,10 +9217,7 @@ impl Worker for MetalWorker {
                 // fall through to the regular chain in the proposer.
                 let spec9_single_req_eligible: bool = phase9_speculative_chain
                     && num_reqs == 1
-                    && prepared
-                        .req_inputs
-                        .first()
-                        .is_some_and(|r| r.num_drafts > 0)
+                    && prepared.req_inputs.first().is_some_and(|r| r.has_drafts())
                     && q_lens.first().copied().unwrap_or(0) >= 2;
                 let spec9_k: usize = if spec9_single_req_eligible {
                     q_lens[0] - 1
@@ -9721,7 +9718,7 @@ impl Worker for MetalWorker {
             // CB, which copied their tokens over the argmax at their rows.
             for (i, &req_id) in req_ids_in_order.iter().enumerate() {
                 let req_slice = &prepared.req_inputs[i];
-                let drafts = prepared.drafts(i);
+                let drafts = prepared.drafts(req_slice);
                 // Intermediate chunk: the chunk stops short of the end of the
                 // request's history (a prefill chunk, or a resume re-prefilling
                 // what it had generated — `emits_token` false). Such a chunk
@@ -9743,7 +9740,7 @@ impl Worker for MetalWorker {
                     was_spec_decode.push(false);
                     continue;
                 }
-                let row = out.sampled_mut().row_mut(i);
+                let row = &mut out.sampled_mut().rows_mut()[i];
                 if drafts.is_empty() {
                     let at = sampled_rows.last_of(i);
                     debug_assert!(at < total_n as usize);
@@ -9755,19 +9752,20 @@ impl Worker for MetalWorker {
                     let rows = sampled_rows.of_seq(i);
                     debug_assert!(rows.end <= total_n as usize);
                     let target_ids = &argmax_slice[rows];
-                    let num_accepted_drafts = match device_verified(i) {
+                    let kept = match device_verified(i) {
                         Some((retained, accepted)) => {
                             tracing::debug!(
                                 "DFlash2 {req_id}: accepted {accepted} of {} drafts, retained {retained}",
                                 drafts.len()
                             );
-                            (retained as usize).clamp(1, target_ids.len()) - 1
+                            &target_ids[..(retained as usize).clamp(1, target_ids.len())]
                         }
                         None => ::scratchy_serving_engine::spec_decode::greedy_accepted(
                             target_ids, drafts,
                         ),
                     };
-                    row.extend_from_slice(&target_ids[..=num_accepted_drafts]);
+                    row.extend_from_slice(kept);
+                    let num_accepted_drafts = kept.len() - 1;
                     if let Some(alloc) = self.gdn_slot_allocator.as_mut() {
                         alloc.verified(req_id, num_accepted_drafts, drafts.len());
                     }
