@@ -1271,8 +1271,8 @@ pub fn bake_module() -> TokenStream {
             quote::format_ident!("M{lib}"),
         );
         let (library, function, namespace) =
-            (key.library_name, key.kernel_name, kernel.namespace.0);
-        let constants = crate::const_tokens::const_tokens(&key.constants.as_slice())
+            (key.library_name(), key.kernel_name(), kernel.namespace.0);
+        let constants = crate::const_tokens::const_tokens(&key.constants())
             .expect("serialize baked kernel constants");
         statics.push(quote! {
             pub(crate) static #id: __tl::BakedKernel = __tl::BakedKernel {

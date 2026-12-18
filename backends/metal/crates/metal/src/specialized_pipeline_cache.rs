@@ -39,11 +39,16 @@ pub(crate) fn pipeline_build_turn() -> MutexGuard<'static, ()> {
     TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// An owned [`PipelineKeyView`]: a library, a function there, and the constants it is
+/// specialized on. Its identity is the view's — one library, one function, one set, in any order
+/// ([`PipelineKeyView`]'s `Hash`/`Eq`) — so the bake, its dedup and the cache read one definition.
+/// The fields are private: [`PipelineKey::new`] is the only way to build one, and it holds the
+/// constants by slot, the order the bake emits them in.
+#[derive(Clone, Debug)]
 pub struct PipelineKey {
-    pub kernel_name: &'static str,
-    pub library_name: &'static str,
-    pub constants: Vec<ConstantValue>,
+    kernel_name: &'static str,
+    library_name: &'static str,
+    constants: Vec<ConstantValue>,
 }
 
 impl PipelineKey {
@@ -59,7 +64,38 @@ impl PipelineKey {
             constants,
         }
     }
+
+    pub fn library_name(&self) -> &'static str {
+        self.library_name
+    }
+
+    pub fn kernel_name(&self) -> &'static str {
+        self.kernel_name
+    }
+
+    /// The constants, by slot.
+    pub fn constants(&self) -> &[ConstantValue] {
+        &self.constants
+    }
+
+    fn view(&self) -> &(dyn PipelineKeyView + '_) {
+        self
+    }
 }
+
+impl std::hash::Hash for PipelineKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.view().hash(state);
+    }
+}
+
+impl PartialEq for PipelineKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.view() == other.view()
+    }
+}
+
+impl Eq for PipelineKey {}
 
 /// What a pipeline is built for, as [`SpecializedPipelineCache`] matches it: a library, a
 /// function there, and the set of constants it is specialized on, each by its slot. Two views
