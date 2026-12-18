@@ -1,0 +1,15 @@
+{
+  "_comment": "umT5's encoder's constants: the bound names `umt5.py` reads, each from the checkpoint's own config file (diffusers layout: `text_encoder/config.json`, a transformers `UMT5Config`) or from the workload. The feed-forward is umT5's published `gated-gelu` (transformers' `gelu_new`, the prelude's `gelu_tanh`). The workload is Wan2.1's prompt length (WanPipeline's `max_sequence_length`).",
+  "text_encoder": [
+    { "name": "d_model", "from": "d_model" },
+    { "name": "num_heads", "from": "num_heads" },
+    { "name": "d_kv", "from": "d_kv" },
+    { "name": "num_layers", "from": "num_layers" },
+    { "name": "eps", "from": "layer_norm_epsilon" },
+    { "name": "num_buckets", "from": "relative_attention_num_buckets" },
+    { "name": "max_distance", "from": "relative_attention_max_distance" }
+  ],
+  "workload": {
+    "text_len": 512
+  }
+}

@@ -104,3 +104,24 @@ def unpatchify(x, patch, grid):
     x = reshape(x, [f, h, w, pt, ph, pw, -1])
     x = permute(x, [6, 0, 3, 1, 4, 2, 5])
     return reshape(x, [-1, f * pt, h * ph, w * pw])
+
+
+# ── umT5 text encoder ──
+
+
+def relative_bucket(rel, num_buckets, max_distance):
+    """T5's bidirectional relative-position bucket of a key `rel` rows after its query: half the
+    buckets for each direction; in each, offsets below a quarter of the buckets get one apiece,
+    the rest share log-spaced buckets up to `max_distance`, beyond which all share the last."""
+    half = num_buckets // 2
+    exact = half // 2
+    side = half if rel > 0 else 0
+    n = abs(rel)
+    if n < exact:
+        return side + n
+    return side + min(exact + int(log(n / exact) / log(max_distance / exact) * (half - exact)), half - 1)
+
+
+def relative_buckets(length, num_buckets, max_distance):
+    """The bucket of every (query, key) pair of `length` rows, row-major: [length * length]."""
+    return [relative_bucket(k - q, num_buckets, max_distance) for q in range(length) for k in range(length)]
