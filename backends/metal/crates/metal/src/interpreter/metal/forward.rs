@@ -459,16 +459,12 @@ pub struct Deferral {
 }
 
 impl Deferral {
-    /// A deferral for the next step in this one's room: no sampler inputs, no selections, never
+    /// This deferral made the next step's, in its own room: no sampler inputs, no selections, never
     /// committed — the selections' room kept.
-    pub fn recycle(self) -> Self {
-        let mut selections = self.selections;
-        selections.clear();
-        Self {
-            params: None,
-            selections,
-            in_flight: std::sync::OnceLock::new(),
-        }
+    pub fn recycle(&mut self) {
+        self.params = None;
+        self.selections.clear();
+        self.in_flight = std::sync::OnceLock::new();
     }
 
     /// Record the command buffer this forward was committed in.

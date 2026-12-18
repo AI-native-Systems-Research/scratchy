@@ -4072,8 +4072,8 @@ mod tests {
             // SAFETY: `onto` holds this pool's worker.
             unsafe { played.encode_onto(&mut onto, bucket, &then, enc) }
         };
-        let step = |deferral: Deferral| {
-            let mut deferral = deferral.recycle();
+        let step = |mut deferral: Deferral| {
+            deferral.recycle();
             deferral.selections.table(
                 |words| words.copy_from_slice(&[60, 61, 70, 71, 80, 81]),
                 crate::select_rows::Pick {

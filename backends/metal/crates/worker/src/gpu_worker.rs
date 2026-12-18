@@ -100,6 +100,11 @@ struct GrammarMaskGpu<'k> {
     kernels: &'k mut scratchy_target_metal::grammar_mask::GrammarMaskKernels,
 }
 
+/// A deferred step's [`Deferral`] and its device inputs, behind one box from the first deferred
+/// step on: the step that sets it, the forward that commits under it and the room it goes back to
+/// pass the box, never the deferral's bytes.
+type StepDeferral = (Deferral, Vec<DeviceInput>);
+
 /// A worker backed by the GPU runtime (metal) for
 /// zero-allocation inference.
 pub struct MetalWorker {
@@ -311,10 +316,10 @@ pub struct MetalWorker {
     /// This step's [`Deferral`], set by `execute_model` for
     /// `forward_argmax_blocking` to commit the target forward under, with the
     /// input tokens still on the device; `None` for a step the host waits for.
-    deferral: Option<(Deferral, Vec<DeviceInput>)>,
+    deferral: Option<Box<StepDeferral>>,
     /// The room of the last deferred step's [`Deferral`] and device inputs, which the next one's
     /// are refilled in: its selections' tables and list, and its tokens still on the device.
-    deferral_room: Option<(Deferral, Vec<DeviceInput>)>,
+    deferral_room: Option<Box<StepDeferral>>,
     /// The deferred forward `forward_argmax_blocking` committed, back for
     /// `execute_model`.
     committed: Option<(InFlight, Arc<ArgmaxSlot>)>,
@@ -1894,13 +1899,7 @@ impl MetalWorker {
             sampling,
             rings,
             slots: RingSlots::new(slots as u32),
-            cycles: (0..slots)
-                .map(|_| {
-                    Cycle::with_room(Bound::new(
-                        budget.drafts * scratchy_target_metal::dflash2::CANDIDATES as usize,
-                    ))
-                })
-                .collect(),
+            cycles: vec![None; slots],
             captured_row_bytes: taps * target.hidden_size() as usize * elem_bytes,
             cycle_buffer,
             cycle_layout,
@@ -3520,7 +3519,7 @@ impl MetalWorker {
         // (`Self::deferrable`): its rows' policy alone, written on the device.
         let (input_batch, njobs) = (&self.input_batch, jobs.len() as u32);
         let generated = |id| input_batch.num_generated(id);
-        match self.deferral.as_mut() {
+        match self.deferral.as_deref_mut() {
             Some((deferral, _)) => {
                 let rows = scratchy_target_metal::sampling::gather_row_policy(
                     jobs,
@@ -3966,7 +3965,7 @@ impl MetalWorker {
         // without waiting for it). The draft is a separate, text-only, non-GDN model, never
         // deferred: its arm cannot name them. Its weights and device are matched below, together.
         // An MTP head's argmax kernels are the draft's: the forward its passes follow lends them.
-        let (argmax_kernels, head_argmax, then, gdn_state_ref, gdn_pending, mm_pending, deferral) =
+        let (argmax_kernels, head_argmax, then, gdn_state_ref, gdn_pending, mm_pending, room) =
             match forward {
                 Forward::Target(then) => {
                     let gdn_state_ref = self.gdn_state.as_ref();
@@ -4062,10 +4061,8 @@ impl MetalWorker {
 
         // The per-step GDN slot ids / fresh flags, read on the host as the step's other inputs.
         let gdn_inputs = gdn_pending;
-        let (deferral, device_inputs) = match deferral {
-            Some((deferral, inputs)) => (Some(deferral), inputs),
-            None => (None, Vec::new()),
-        };
+        let deferral = room.as_deref().map(|(deferral, _)| deferral);
+        let device_inputs = room.as_deref().map_or(&[][..], |(_, inputs)| &inputs[..]);
         // An MTP head's input hidden rows (host bytes; the forward copies them into its runtime
         // buffer) and the rows of this forward's own final hidden states the caller wants back.
         let view_target_hidden = req.target_hidden.map(|bytes| unsafe {
@@ -4129,8 +4126,8 @@ impl MetalWorker {
             draft_ring: None,
             draft: None,
             sampled_rows,
-            device_inputs: &device_inputs,
-            deferred: deferral.as_ref(),
+            device_inputs,
+            deferred: deferral,
             // A prompt-scoring tile plays its lm_head over the final hidden states it is handed.
             reads: match then {
                 Some(Then::ScorePrompt { .. }) => Reads::LmHead,
@@ -4438,8 +4435,8 @@ impl MetalWorker {
                 host.unwrap_or(f64::NAN),
             );
         }
-        if let Some(mut deferral) = deferral {
-            let in_flight = deferral.take_in_flight().ok_or_else(|| {
+        if let Some(mut room) = room {
+            let in_flight = room.0.take_in_flight().ok_or_else(|| {
                 BackendError::Backend("a deferred forward returned uncommitted".into())
             })?;
             self.committed = Some((in_flight, argmax));
@@ -4451,7 +4448,8 @@ impl MetalWorker {
                 _ => None,
             };
             // Its room is the next deferred step's.
-            self.deferral_room = Some((deferral.recycle(), device_inputs));
+            room.0.recycle();
+            self.deferral_room = Some(room);
             return Ok(Forwarded::default());
         }
 
@@ -5470,11 +5468,9 @@ struct BlockStep {
     saved_after: Vec<Vec<WindowSave>>,
     /// The ring slot of each lane of the block.
     block_slots: Vec<u32>,
-    /// Each lane's verify of the block it drafted last ([`Cycle`]): its policy, and that block's
-    /// candidates and their probabilities.
+    /// Each lane's verify of the block it drafted last: its policy. That block's candidates and
+    /// their probabilities are its ring slot's cycle's, on the device ([`Dflash2::cycles`]).
     verify: Vec<scratchy_target_metal::dflash2::VerifyLane>,
-    candidates: Vec<u32>,
-    q_probs: Vec<f32>,
     /// Each lane's policy for its next block's selection.
     lane_params: Vec<scratchy_target_metal::dflash2::DraftLaneParams>,
 }
@@ -5491,32 +5487,7 @@ impl BlockStep {
             saved_after: Vec::new(),
             block_slots: Vec::new(),
             verify: Vec::new(),
-            candidates: Vec::new(),
-            q_probs: Vec::new(),
             lane_params: Vec::new(),
-        }
-    }
-}
-
-/// A lane's cycle between the step that drafts its block and the one that verifies it (Splash's
-/// one command a cycle, split across two steps here): the block's candidates and their
-/// probabilities, what a sampled lane's acceptance and correction read.
-///
-/// One a ring slot, held for the request holding the slot, its room a block's candidates, taken
-/// when the drafter loads: a cycle's are refilled in place, never allocated.
-struct Cycle {
-    /// The request whose cycle it holds; `None` when it holds none.
-    of: Option<RequestId>,
-    candidates: Bounded<u32>,
-    q_probs: Bounded<f32>,
-}
-
-impl Cycle {
-    fn with_room(candidates: Bound) -> Self {
-        Self {
-            of: None,
-            candidates: Bounded::new(candidates),
-            q_probs: Bounded::new(candidates),
         }
     }
 }
@@ -5562,8 +5533,16 @@ struct Dflash2 {
     sampling: scratchy_target_metal::dflash2::TargetSamplingKernels,
     rings: scratchy_target_metal::dflash2::DraftRingPool,
     slots: RingSlots,
-    /// Each ring slot's cycle, its request's: drafted by one step, verified by the next.
-    cycles: Vec<Cycle>,
+    /// Each ring slot's cycle's request, `None` when it holds none: a lane's cycle between the
+    /// step that drafts its block and the one that verifies it (Splash's one command a cycle, split
+    /// across two steps here). The block's candidates and their probabilities, what a sampled
+    /// lane's acceptance and correction read, stay on the device: kept in the slot's section of
+    /// the cycle buffer by the step that drafts them ([`CycleLayout::keep`]), copied to the lane
+    /// verifying them by the next ([`CycleLayout::verified`]).
+    ///
+    /// [`CycleLayout::keep`]: scratchy_target_metal::dflash2::CycleLayout::keep
+    /// [`CycleLayout::verified`]: scratchy_target_metal::dflash2::CycleLayout::verified
+    cycles: Vec<Option<RequestId>>,
     /// A captured row's bytes: the target's hidden state at each layer the drafter reads.
     captured_row_bytes: usize,
     /// Every cycle's buffer, laid out by `cycle_layout` at the worker's most lanes when the drafter
@@ -5631,7 +5610,7 @@ impl Dflash2 {
     /// What `req_id` holds of the worker's: its ring slot and its cycle.
     fn release(&mut self, req_id: RequestId) {
         if let Some(&slot) = self.slots.by_request.get(&req_id) {
-            self.cycles[slot as usize].of = None;
+            self.cycles[slot as usize] = None;
         }
         self.slots.release(req_id);
         self.contexts.remove(&req_id);
@@ -5689,19 +5668,26 @@ impl<'a> BlockPassesEncoder<'a> {
         let layout = self.layout();
         let base = buffer.gpuAddress();
         // 1. The target's policy over the sampled lanes' verify rows, then the acceptance: their
-        // inputs written by the host first, which mints the step's lanes.
+        // inputs written by the host first, which mints the step's lanes, and each verifying lane's
+        // candidates and their probabilities copied from its ring slot's cycle.
         self.lanes = block.map(|block| {
             let inputs = scratchy_target_metal::dflash2::CycleInputs {
                 verify: &step.verify,
                 drafted: &block.drafted,
-                candidates: &step.candidates,
-                q_probs: &step.q_probs,
             };
             // SAFETY: the buffer is the one laid out by `layout`, and no command buffer reads it
             // (the step before this one is done).
             unsafe { layout.write(&buffer, inputs) }
         });
         if let Some(lanes) = self.lanes {
+            {
+                let mut copies = scratchy_target_metal::dflash2::DeviceCopies::on(enc);
+                for (lane, (l, &slot)) in step.verify.iter().zip(&step.block_slots).enumerate() {
+                    if l.drafts > 0 {
+                        layout.verified(&mut copies, &buffer, lane, slot);
+                    }
+                }
+            }
             if (step.verify.iter()).any(|l| l.sampling != 0 && l.drafts > 0) {
                 let logits = outputs.logits.gpuAddress();
                 let bindings = layout.sampling(base, logits, tokens.gpuAddress());
@@ -5727,7 +5713,7 @@ impl<'a> BlockPassesEncoder<'a> {
                         true => (snapshots, snapshot_at, &**rings, ring_at),
                         false => (&**rings, ring_at, snapshots, snapshot_at),
                     };
-                    scratchy_target_metal::dflash2::WindowCopy {
+                    scratchy_target_metal::dflash2::DeviceCopy {
                         from,
                         from_at,
                         to,
@@ -5738,10 +5724,7 @@ impl<'a> BlockPassesEncoder<'a> {
                 .collect())
         };
         if !step.restores.is_empty() {
-            scratchy_target_metal::dflash2::encode_window_copies(
-                enc,
-                &copies(&step.restores, true)?,
-            );
+            scratchy_target_metal::dflash2::encode_device_copies(enc, copies(&step.restores, true)?);
         }
         for (rebuild, slots) in &step.rebuilds {
             let req = rebuild.request();
@@ -5768,7 +5751,7 @@ impl<'a> BlockPassesEncoder<'a> {
         }
         // 3. The snapshots the step saves take their sequences' windows as the step finds them.
         if !step.saves.is_empty() {
-            scratchy_target_metal::dflash2::encode_window_copies(enc, &copies(&step.saves, false)?);
+            scratchy_target_metal::dflash2::encode_device_copies(enc, copies(&step.saves, false)?);
         }
         // 4. The commits over the step's rows: the target's captured rows, and a cycle's retained
         // counts. After each, the snapshots whose window its rows complete take those rows.
@@ -5832,7 +5815,7 @@ impl<'a> BlockPassesEncoder<'a> {
                 let snapshots = snapshots?;
                 let copies: Vec<_> = (rows.iter())
                     .map(
-                        |&(from_at, to_at, len)| scratchy_target_metal::dflash2::WindowCopy {
+                        |&(from_at, to_at, len)| scratchy_target_metal::dflash2::DeviceCopy {
                             from: rings,
                             from_at,
                             to: snapshots,
@@ -5841,10 +5824,11 @@ impl<'a> BlockPassesEncoder<'a> {
                         },
                     )
                     .collect();
-                scratchy_target_metal::dflash2::encode_window_copies(enc, &copies);
+                scratchy_target_metal::dflash2::encode_device_copies(enc, copies);
             }
         }
-        // 5. The block draft over each lane's next block, its tokens and positions the device's.
+        // 5. The block draft over each lane's next block, its tokens and positions the device's;
+        // then each lane's selection kept in its ring slot's cycle for the step that verifies it.
         if let (Some(block), Some(lanes)) = (block.filter(|b| b.drafts), self.lanes) {
             let bytes = lanes.verify_rows() as usize * size_of::<u32>();
             let at = |section: u64| section as usize;
@@ -5872,6 +5856,13 @@ impl<'a> BlockPassesEncoder<'a> {
                     &outputs,
                 )
             }?;
+            let selection = (self.onto.as_ref())
+                .and_then(|o| o.outputs().draft_selection)
+                .ok_or("a DFlash2 block draft selected nothing")?;
+            let mut copies = scratchy_target_metal::dflash2::DeviceCopies::on(enc);
+            for (lane, &slot) in step.block_slots.iter().enumerate() {
+                layout.keep(&mut copies, &buffer, &selection, lane, slot);
+            }
         }
         match self.onto {
             Some(_) => Ok(()),
@@ -5937,45 +5928,70 @@ impl<'a> BlockPassesEncoder<'a> {
         );
     }
 
-    /// The block draft's selection, a lane's proposals, candidates and candidate probabilities
-    /// (`budget drafts` proposals a lane) and the rows of its block its next verify checks, once
-    /// the command buffer it ran in is done.
-    fn selection_into(
+    /// The block draft's selection the host reads ([`BlockSelection`]), once the command buffer it
+    /// ran in is done. Its candidates and their probabilities stay on the device
+    /// ([`Dflash2::cycles`]).
+    fn selection(
         &self,
         left: scratchy_target_metal::model::OntoOutputs<'_>,
-        out: &mut HeadOutcome,
-    ) {
-        use ::objc2_metal::MTLBuffer as _;
-        let Some(block) = (self.step.passes.block()).filter(|b| b.drafts) else {
-            return;
-        };
-        let Some(selection) = left.draft_selection else {
-            return;
-        };
-        let proposals = block.lanes.len() * self.dflash2.drafter.budget.drafts;
-        let candidates = proposals * scratchy_target_metal::dflash2::CANDIDATES as usize;
-        // SAFETY: the drafter's outputs hold its bucket's lanes' selection, and the command buffer
-        // that wrote them is done.
-        let read = |buffer: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTLBuffer>,
-                    len: usize| unsafe {
-            std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u32>(), len)
+    ) -> Option<BlockSelection> {
+        let block = (self.step.passes.block()).filter(|b| b.drafts)?;
+        let left = left.draft_selection?;
+        let selection = BlockSelection {
+            tokens: retained(left.tokens),
+            verify_rows: retained(left.verify_rows),
+            proposals: block.lanes.len() * self.dflash2.drafter.budget.drafts,
+            lanes: block.lanes.len(),
         };
         if tracing::enabled!(tracing::Level::DEBUG) {
-            let confidence = read(selection.confidence, proposals).iter();
-            let confidence = confidence.map(|&c| f32::from_bits(c)).collect::<Vec<f32>>();
+            // SAFETY: the drafter's outputs hold its bucket's lanes' selection, and the command
+            // buffer that wrote them is done.
+            let confidence = unsafe { BlockSelection::read(left.confidence, selection.proposals) };
+            let confidence = confidence.iter().map(|&c| f32::from_bits(c)).collect::<Vec<f32>>();
             tracing::debug!("DFlash2 confidence {confidence:?}");
         }
-        out.drafts
-            .extend_from_slice(read(selection.tokens, proposals));
-        out.candidates
-            .extend_from_slice(read(selection.candidates, candidates));
-        (out.q_probs).extend(
-            read(selection.q_probs, candidates)
-                .iter()
-                .map(|&q| f32::from_bits(q)),
-        );
-        out.verify_rows
-            .extend_from_slice(read(selection.verify_rows, block.lanes.len()));
+        Some(selection)
+    }
+}
+
+/// A block draft's selection the host reads, where the drafter left it — each lane's proposals
+/// (`budget drafts` a lane) and the rows of its block its next verify checks — read in place,
+/// never copied out: the drafter's outputs, written by the step's command buffer, which is done,
+/// and written again only by a later step's, which a step's [`HeadOutcome`] (cleared at its
+/// start) never outlives.
+struct BlockSelection {
+    tokens: scratchy_target_metal::mtl4_dispatch::Buffer,
+    verify_rows: scratchy_target_metal::mtl4_dispatch::Buffer,
+    proposals: usize,
+    lanes: usize,
+}
+
+impl BlockSelection {
+    /// `len` words at the front of `buffer`.
+    ///
+    /// # Safety
+    /// `buffer` holds `len` words, written by a command buffer that is done, and none writes it
+    /// while the slice lives.
+    unsafe fn read(
+        buffer: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTLBuffer>,
+        len: usize,
+    ) -> &[u32] {
+        use ::objc2_metal::MTLBuffer as _;
+        // SAFETY: the caller's.
+        unsafe { std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u32>(), len) }
+    }
+
+    /// Each lane's proposals, `budget drafts` a lane.
+    fn tokens(&self) -> &[u32] {
+        // SAFETY: the drafter's outputs hold its lanes' proposals, written by the step's command
+        // buffer, which is done; no later step's runs while this step's outcome is read.
+        unsafe { Self::read(&self.tokens, self.proposals) }
+    }
+
+    /// The rows of each lane's block its next verify checks.
+    fn verify_rows(&self) -> &[u32] {
+        // SAFETY: as `Self::tokens`'.
+        unsafe { Self::read(&self.verify_rows, self.lanes) }
     }
 }
 
@@ -6050,9 +6066,7 @@ enum HeadEncoder<'a> {
 #[derive(Default)]
 struct HeadOutcome {
     drafts: Vec<u32>,
-    candidates: Vec<u32>,
-    q_probs: Vec<f32>,
-    verify_rows: Vec<u32>,
+    selection: Option<BlockSelection>,
     verified: Vec<(u32, u32)>,
 }
 
@@ -6060,9 +6074,7 @@ impl HeadOutcome {
     /// None yet, the room kept.
     fn clear(&mut self) {
         self.drafts.clear();
-        self.candidates.clear();
-        self.q_probs.clear();
-        self.verify_rows.clear();
+        self.selection = None;
         self.verified.clear();
     }
 }
@@ -6097,9 +6109,7 @@ impl<'a> HeadEncoder<'a> {
         match self {
             Self::Mtp(h) => h.drafts_into(&mut out.drafts),
             Self::Block(b) => {
-                if let Some(onto) = &b.onto {
-                    b.selection_into(onto.outputs(), out);
-                }
+                out.selection = (b.onto.as_ref()).and_then(|onto| b.selection(onto.outputs()));
                 b.verified_into(&mut out.verified);
             }
         }
@@ -8228,7 +8238,8 @@ impl Worker for MetalWorker {
             // Refilled in the room the deferred steps before it left ([`Self::deferral_room`]).
             self.deferral = match deferrable {
                 true => {
-                    let (deferral, mut inputs) = self.deferral_room.take().unwrap_or_default();
+                    let mut room = self.deferral_room.take().unwrap_or_default();
+                    let inputs = &mut room.1;
                     inputs.clear();
                     inputs.extend((prepared.pending.iter()).filter(|_| !behind).map(|input| {
                         let step = (self.in_flight.back())
@@ -8245,7 +8256,7 @@ impl Worker for MetalWorker {
                             input.flat_index,
                         )
                     }));
-                    Some((deferral, inputs))
+                    Some(room)
                 }
                 false => None,
             };
@@ -8906,13 +8917,9 @@ impl Worker for MetalWorker {
                                 }
                             }
                             let rows = d.drafter.budget.drafts as u32 + 1;
-                            let candidates_a_lane = d.drafter.budget.drafts
-                                * scratchy_target_metal::dflash2::CANDIDATES as usize;
                             step.rebuilds = rebuilds;
                             step.restores = restores;
                             step.verify.clear();
-                            step.candidates.clear();
-                            step.q_probs.clear();
                             step.lane_params.clear();
                             for lane in lanes {
                                 let req_id = req_ids_in_order[lane.step];
@@ -8936,30 +8943,18 @@ impl Worker for MetalWorker {
                                     params.map(|p| p.top_k),
                                     params.map(|p| p.top_p),
                                 );
-                                // The cycle this step verifies: drafted by the step before.
-                                // Taken from its ring slot's row, which then holds none.
+                                // The cycle this step verifies: drafted by the step before, its
+                                // candidates copied on the device from its ring slot's, which then
+                                // holds none. A lane verifying no draft reads none.
                                 let held = (d.slots.by_request.get(&req_id))
                                     .map(|&slot| &mut d.cycles[slot as usize])
-                                    .filter(|c| c.of == Some(req_id));
-                                let cycle = held.map(|c| {
-                                    c.of = None;
-                                    &*c
-                                });
-                                match (lane.drafts, cycle) {
-                                    (0, _) => {
-                                        let (c, q) = (step.candidates.len(), step.q_probs.len());
-                                        step.candidates.resize(c + candidates_a_lane, u32::MAX);
-                                        step.q_probs.resize(q + candidates_a_lane, 0.0);
-                                    }
-                                    (_, Some(cycle)) => {
-                                        step.candidates.extend_from_slice(&cycle.candidates);
-                                        step.q_probs.extend_from_slice(&cycle.q_probs);
-                                    }
-                                    (_, None) => {
-                                        return Err(ExecutorError::WorkerExecution(format!(
-                                            "DFlash2: {req_id} verifies a block no step drafted"
-                                        )));
-                                    }
+                                    .filter(|c| **c == Some(req_id))
+                                    .map(Option::take)
+                                    .is_some();
+                                if lane.drafts > 0 && !held {
+                                    return Err(ExecutorError::WorkerExecution(format!(
+                                        "DFlash2: {req_id} verifies a block no step drafted"
+                                    )));
                                 }
                                 let seed = Dflash2::seed(req_id, params);
                                 step.verify
@@ -9841,25 +9836,15 @@ impl Worker for MetalWorker {
                         let (produced, drafts) = out.sampled_and_drafts();
                         drafts.mark_drafted();
                         if let Some(b) = (step.passes.block()).filter(|b| b.drafts) {
-                            let candidates = d.drafter.budget.drafts
-                                * scratchy_target_metal::dflash2::CANDIDATES as usize;
-                            for (lane, l) in b.lanes.iter().enumerate() {
-                                let span = |n: usize| lane * n..(lane + 1) * n;
+                            for l in &b.lanes {
                                 let req_id = req_ids_in_order[l.step];
-                                // The lane drafted on its ring slot, taken this step at the latest.
-                                let cycle = &mut d.cycles[d.slots.by_request[&req_id] as usize];
-                                cycle.of = Some(req_id);
-                                cycle.candidates.clear();
-                                cycle
-                                    .candidates
-                                    .extend_from_slice(&head_outcome.candidates[span(candidates)]);
-                                cycle.q_probs.clear();
-                                cycle
-                                    .q_probs
-                                    .extend_from_slice(&head_outcome.q_probs[span(candidates)]);
+                                // The lane drafted on its ring slot, taken this step at the latest;
+                                // its step's command buffer kept the block in the slot's cycle.
+                                d.cycles[d.slots.by_request[&req_id] as usize] = Some(req_id);
                             }
-                            let rows = &head_outcome.verify_rows;
-                            let picked = &head_outcome.drafts;
+                            let selection = head_outcome.selection.as_ref();
+                            let picked = selection.map_or(&[][..], BlockSelection::tokens);
+                            let rows = selection.map_or(&[][..], BlockSelection::verify_rows);
                             d.drafter
                                 .drafts(b, picked, rows, &step_rows, produced, drafts);
                         }
@@ -9877,11 +9862,10 @@ impl Worker for MetalWorker {
             // `SpecDecodeBackend` trait. The worker just pre-packages the
             // owned-data the proposer needs into `draft_seed_inputs`; the
             // engine pulls `executor.spec_decode_backend()` and drives the
-            // chain in `finalize_step`.
-            out.draft_seed_inputs = (self.mtp_drafter.is_none()
-                && self.draft.is_some()
-                && self.draft_kv_cache.is_some())
-            .then(|| ::scratchy_serving_engine::spec_decode::DraftSeedInputs {
+            // chain in `finalize_step`. Each arm writes the output in place: a step with no draft
+            // model never builds a bundle to move into it.
+            if self.mtp_drafter.is_none() && self.draft.is_some() && self.draft_kv_cache.is_some() {
+                out.draft_seed_inputs = Some(::scratchy_serving_engine::spec_decode::DraftSeedInputs {
                 input_ids: input_ids_u32.to_vec(),
                 positions: positions_u32.to_vec(),
                 slot_mapping: slot_mapping_u32.to_vec(),
@@ -9907,7 +9891,10 @@ impl Worker for MetalWorker {
                 async_lockstep_done,
                 speculative_seeds: spec9_seeds_final.clone(),
                 speculative_chain_drafts: spec9_drafts_final.clone(),
-            });
+                });
+            } else {
+                out.draft_seed_inputs = None;
+            }
 
             out.logprobs = self.read_logprobs(req_ids_in_order, out.sampled())?;
             self.score_prompt_rows(
