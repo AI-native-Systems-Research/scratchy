@@ -104,3 +104,79 @@ def unpatchify(x, patch, grid):
     x = reshape(x, [f, h, w, pt, ph, pw, -1])
     x = permute(x, [6, 0, 3, 1, 4, 2, 5])
     return reshape(x, [-1, f * pt, h * ph, w * pw])
+
+
+# ── wan-vae lane: video convolutions, layout, clamps ──
+#
+# A convolution is layout plus a gemm: zero padding (a last-axis `concat` over a row-major view),
+# a constant im2col `gather` of every tap's row, and one `gemm` against the stored
+# `[out, C, kt, kh, kw]` weight. The index is a constant, so it is built at expansion.
+
+
+def prod(xs):
+    p = 1
+    for v in xs:
+        p = p * v
+    return p
+
+
+def vector(values):
+    """A constant vector from a list of numbers (a config list such as a latent mean)."""
+    return concat([zeros(1) + v for v in values])
+
+
+def minimum(a, b):
+    return -maximum(-a, -b)
+
+
+def clamp(x, lo, hi):
+    return minimum(maximum(x, lo), hi)
+
+
+def pad(x, axis, before, after):
+    """Zeros before and after `axis`. The axes in front of it are rows and the rest of each row is
+    one row-major run, so the padding is a last-axis `concat`."""
+    s = shape(x)
+    n, run = prod(s[:axis]), prod(s[axis + 1 :])
+    lo = reshape(zeros(n * before * run), [n, before * run])
+    hi = reshape(zeros(n * after * run), [n, after * run])
+    x = concat([lo, reshape(x, [n, s[axis] * run]), hi])
+    return reshape(x, [*s[:axis], s[axis] + before + after, *s[axis + 1 :]])
+
+
+def concat_first(parts):
+    """Concatenation along the first axis: the parts' row-major runs end to end."""
+    return reshape(concat([reshape(p, [-1]) for p in parts]), [-1, *shape(parts[0])[1:]])
+
+
+def axis_index(n, axis, rank):
+    """`arange(n)` laid along `axis` of a rank-`rank` tensor, every other axis of extent 1."""
+    return reshape(arange(n), [n if a == axis else 1 for a in range(rank)])
+
+
+def window_rows(grid, kernel):
+    """[f, h, w, kt * kh * kw]: for each output position of a `grid` and each tap of a `kernel`,
+    the tap's row in the grid padded by `kernel - 1` (row-major, taps in (t, h, w) order)."""
+    f, h, w = grid
+    kt, kh, kw = kernel
+    hp, wp = h + kh - 1, w + kw - 1
+    out = axis_index(f, 0, 3) * (hp * wp) + axis_index(h, 1, 3) * wp + axis_index(w, 2, 3)
+    tap = axis_index(kt, 0, 3) * (hp * wp) + axis_index(kh, 1, 3) * wp + axis_index(kw, 2, 3)
+    return reshape(out, [f, h, w, 1]) + reshape(tap, [1, 1, 1, -1])
+
+
+def causal_conv3d(x, w, kernel):
+    """A stride-1 3-D convolution over channels-last `[F, H, W, C]`, causal in time (kt - 1 zero
+    frames before the first) and same-size in space (zeros on both sides). A per-frame 2-D
+    convolution is the kernel `(1, kh, kw)`."""
+    f, h, wd, c = shape(x)
+    kt, kh, kw = kernel
+    x = pad(pad(pad(x, 0, kt - 1, 0), 1, kh // 2, kh // 2), 2, kw // 2, kw // 2)
+    cols = gather(reshape(x, [-1, c]), window_rows((f, h, wd), kernel))
+    # [f, h, w, taps, C] -> columns in the weight's (C, kt, kh, kw) order
+    return linear(reshape(permute(cols, [0, 1, 2, 4, 3]), [f, h, wd, -1]), w)
+
+
+def frame_local(block):
+    """A mask over rows grouped `block` at a time (a frame's pixels): a row sees its own group."""
+    return Mask(0, 1, block)

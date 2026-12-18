@@ -1,0 +1,19 @@
+{
+  "_comment": "The Wan2.1 VAE decoder's constants: the bound names `wan-vae.py` reads, from the VAE's config as diffusers loads it (`vae/config.json` read by `AutoencoderKLWan`, which fills a key the published file omits, such as `decoder_base_dim` or `out_channels`, with its default). A `from` path is dotted. `temperal_downsample` is the config's own spelling; the decoder upsamples in its reverse order. The workload is the 480p x 81-frame bucket's latent grid (wan2-1.json's).",
+  "vae": [
+    { "name": "z_dim", "from": "z_dim" },
+    { "name": "base_dim", "from": "base_dim" },
+    { "name": "decoder_base_dim", "from": "decoder_base_dim" },
+    { "name": "dim_mult", "from": "dim_mult" },
+    { "name": "num_res_blocks", "from": "num_res_blocks" },
+    { "name": "temporal_downsample", "from": "temperal_downsample" },
+    { "name": "out_channels", "from": "out_channels" },
+    { "name": "latents_mean", "from": "latents_mean" },
+    { "name": "latents_std", "from": "latents_std" }
+  ],
+  "workload": {
+    "latent_frames": 21,
+    "latent_height": 60,
+    "latent_width": 104
+  }
+}
