@@ -1270,8 +1270,9 @@ pub fn bake_module() -> TokenStream {
             quote::format_ident!("{name}"),
             quote::format_ident!("M{lib}"),
         );
-        let (library, function, namespace) =
-            (key.library_name(), key.kernel_name(), kernel.namespace.0);
+        let namespace: proc_macro2::TokenStream = (kernel.namespace.path().parse())
+            .expect("a baked namespace's path is a Rust expression");
+        let (library, function) = (key.library_name(), key.kernel_name());
         let constants = crate::const_tokens::const_tokens(&key.constants())
             .expect("serialize baked kernel constants");
         statics.push(quote! {
@@ -1280,7 +1281,7 @@ pub fn bake_module() -> TokenStream {
                 function: #function,
                 constants: #constants,
                 metallib: &#metallib,
-                namespace: __tl::BakedNamespace(#namespace),
+                namespace: #namespace,
             };
         });
     }

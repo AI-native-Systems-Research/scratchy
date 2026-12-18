@@ -3328,9 +3328,27 @@ impl BakedKernel {
 /// The namespace a bake compile includes one of its kernels in, the `i`-th of its batch: `k<i>`
 /// ([`crate::aot::bake`]), which a metallib's function is named under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct BakedNamespace(pub u16);
+pub struct BakedNamespace(u16);
 
 impl BakedNamespace {
+    /// The `I`-th: what a model's `static` names, as [`Self::path`] spells it.
+    pub const fn of<const I: u16>() -> Self {
+        Self(I)
+    }
+
+    /// The `i`-th of a batch of at most [`u16::MAX`] kernels ([`crate::aot::bake`]).
+    pub(crate) fn nth(i: usize) -> Self {
+        Self(u16::try_from(i).expect("a batch's kernels"))
+    }
+
+    /// It as a Rust expression, as the `#[forward]` macro spells it in a model's `static`.
+    pub fn path(self) -> String {
+        format!(
+            "::scratchy_target_metal::tape::lowered::BakedNamespace::of::<{}>()",
+            self.0
+        )
+    }
+
     /// The name of `function` under it in its metallib.
     pub fn entry(self, function: &str) -> String {
         format!("{self}::{function}")

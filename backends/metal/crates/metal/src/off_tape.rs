@@ -176,7 +176,7 @@ pub trait Tabled<const N: usize>: TabledKernel {}
 /// kernel of another kind is no `Baked<M>`: in a `static` (where the `#[forward]` macro types a
 /// model's kernels) it fails the build.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// use scratchy_target_metal::kernel_bindings::{Argmax, sym};
 /// use scratchy_target_metal::off_tape::Baked;
 /// use scratchy_target_metal::tape::lowered::{BakedDictionary, BakedMetallib, BakedNamespace};
@@ -184,7 +184,7 @@ pub trait Tabled<const N: usize>: TabledKernel {}
 /// static METALLIB: BakedMetallib = BakedMetallib { frame: &[], dictionary: &DICTIONARY, len: 0 };
 /// // The dual-write argmax (4 slots), typed as the argmax (3).
 /// static ARGMAX: Baked<Argmax> =
-///     Baked::new(sym::ArgmaxDualWrite::ARGMAX_F16_DUAL_WRITE, &METALLIB, BakedNamespace(0));
+///     Baked::new(sym::ArgmaxDualWrite::ARGMAX_F16_DUAL_WRITE, &METALLIB, BakedNamespace::of::<0>());
 /// ```
 ///
 /// where the kernel of its kind builds:
@@ -196,7 +196,7 @@ pub trait Tabled<const N: usize>: TabledKernel {}
 /// static DICTIONARY: BakedDictionary = BakedDictionary::new(&[]);
 /// static METALLIB: BakedMetallib = BakedMetallib { frame: &[], dictionary: &DICTIONARY, len: 0 };
 /// static ARGMAX: Baked<Argmax> =
-///     Baked::new(sym::Argmax::ARGMAX_F16, &METALLIB, BakedNamespace(0));
+///     Baked::new(sym::Argmax::ARGMAX_F16, &METALLIB, BakedNamespace::of::<0>());
 /// ```
 pub struct Baked<M: TabledKernel> {
     symbol: M::Symbol,
@@ -641,7 +641,7 @@ impl<const N: usize> OffTapePipeline<N> {
     /// The pipeline of `kernel`, a kernel of a kind whose signature declares `N` slots: a
     /// pipeline of another count does not build.
     ///
-    /// ```compile_fail
+    /// ```compile_fail,E0277
     /// use scratchy_target_metal::kernel_bindings::{ARGMAX, ArgmaxDualWrite};
     /// use scratchy_target_metal::off_tape::{Baked, OffTapePipeline};
     /// use scratchy_target_metal::shader_cache::Device;

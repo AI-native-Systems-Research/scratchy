@@ -220,7 +220,7 @@ pub fn bake(keys: &[PipelineKey]) -> Bake {
                 kept_compile(hash, library, &source, &flags).into()
             });
             let entries = batch.iter().enumerate().map(|(i, (key, _))| {
-                let namespace = BakedNamespace(u16::try_from(i).expect("a batch's kernels"));
+                let namespace = BakedNamespace::nth(i);
                 let entry = namespace.entry(key.kernel_name());
                 let named = metallib.windows(entry.len()).any(|w| w == entry.as_bytes());
                 assert!(
@@ -272,7 +272,7 @@ fn batch_source(library: &str, batch: &[(&PipelineKey, Macros)]) -> String {
         .map(|h| format!("#include {h}\n"))
         .collect();
     for (i, (_, macros)) in batch.iter().enumerate() {
-        let namespace = BakedNamespace(u16::try_from(i).expect("a batch's kernels"));
+        let namespace = BakedNamespace::nth(i);
         let ns = ("SCRATCHY_NS".to_owned(), namespace.to_string());
         let macros = || macros.iter().chain([&ns]);
         source.extend(macros().map(|(name, value)| format!("#define {name} {value}\n")));
