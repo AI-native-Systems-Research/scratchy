@@ -10,6 +10,22 @@
 use anyhow::Result;
 use scratchy_tensors::{DType, PoolMemory};
 
+/// Elements one paged block of one physical tensor takes in each of its K and V stores:
+/// `block_size × num_kv_heads × head_dim`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockElems(usize);
+
+impl BlockElems {
+    /// `elems` elements a block, in each store.
+    pub const fn new(elems: usize) -> Self {
+        Self(elems)
+    }
+    /// The elements.
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
 /// Paged KV cache pool for all transformer layers.
 ///
 /// Allocates persistent device memory for K and V caches. Block
@@ -27,8 +43,9 @@ pub struct KvCachePool<M: PoolMemory> {
     /// scratch bound), the host block-table row stride, and the rope-once
     /// `roped_k_scratch` size — all three MUST read this so they agree.
     pub max_blocks_per_seq: usize,
-    pub num_kv_heads: usize,
-    pub head_dim: usize,
+    /// A paged block's elements in each store, every tensor's unless `per_layer_block_elems`
+    /// states its own.
+    block: BlockElems,
     pub num_layers: usize,
     /// Number of distinct PHYSICAL chunk tensors. Equals `num_layers` for every
     /// uniform model (one tensor per layer). For vLLM's group-shared hybrid
@@ -49,7 +66,7 @@ pub struct KvCachePool<M: PoolMemory> {
     /// for gemma4 SWA (full + N sliding groups). Set from `HybridKvLayout`.
     kv_group_layout: Option<(usize, Vec<u32>)>,
     /// Per-layer `num_kv_heads * block_size * head_dim` overriding the
-    /// uniform `num_kv_heads * block_size * head_dim` when the model's
+    /// uniform `block` when the model's
     /// attention geometry differs per layer class (Gemma4: sliding
     /// layers 8×16×256 = 32768 elems/block, global layers 1×16×512 =
     /// 8192). `None` = uniform (every existing arch).
@@ -99,8 +116,7 @@ impl<M: PoolMemory> KvCachePool<M> {
             // Vision body never reaches paged attention (uses VarlenAttention),
             // so no block-table is ever indexed against this; 0 is inert.
             max_blocks_per_seq: 0,
-            num_kv_heads: 0,
-            head_dim: 0,
+            block: BlockElems::new(0),
             num_layers: 0,
             num_tensors: 0,
             layer_to_tensor: Vec::new(),
@@ -139,8 +155,9 @@ impl<M: PoolMemory> KvCachePool<M> {
         num_layers: usize,
         num_blocks: usize,
         block_size: usize,
-        num_kv_heads: usize,
-        head_dim: usize,
+        // A paged block's elements in each store, every tensor's unless `per_layer_block_elems`
+        // states its own.
+        block: BlockElems,
         // Per-sequence block-table row capacity (see the struct field). Runtime-
         // derived `min(ceil(max_model_len/block_size), num_blocks).max(1)`.
         max_blocks_per_seq: usize,
@@ -170,9 +187,8 @@ impl<M: PoolMemory> KvCachePool<M> {
         }
         let num_chunks = num_blocks.div_ceil(blocks_per_chunk);
         let elem = dtype.size_bytes();
-        // Elements per paged block = kv_blk_stride (num_kv_heads *
-        // block_size * head_dim). A chunk holds `blocks_in_chunk` of these.
-        let per_block_elems = num_kv_heads * block_size * head_dim;
+        // A chunk holds `blocks_in_chunk` paged blocks of `block` elements.
+        let per_block_elems = block.get();
         // Physical tensors: one per layer (uniform), or `group_size` shared
         // tensors (hybrid). `layer_to_tensor` resolves layer → tensor.
         let layer_to_tensor: Vec<usize> =
@@ -245,8 +261,7 @@ impl<M: PoolMemory> KvCachePool<M> {
             num_blocks,
             block_size,
             max_blocks_per_seq,
-            num_kv_heads,
-            head_dim,
+            block,
             num_layers,
             num_tensors,
             layer_to_tensor,
@@ -425,7 +440,7 @@ impl<M: PoolMemory> KvCachePool<M> {
         let target_block = block_id.min(self.num_blocks.saturating_sub(1));
         let num_chunks = self.num_chunks_total();
         let elem = self.cache_dtype.size_bytes();
-        let per_block_elems = self.num_kv_heads * self.block_size * self.head_dim;
+        let per_block_elems = self.block.get();
         let mut grew = 0usize;
         // All layers grow in lockstep, so chunk count == k_chunks[0].len().
         while self.allocated_blocks() <= target_block {
@@ -519,8 +534,7 @@ mod group_shared_tests {
                 num_layers,
                 64,
                 16,
-                8,
-                256,
+                BlockElems::new(8 * 16 * 256),
                 // max_blocks_per_seq: 64 blocks / 16 block_size = 4.
                 4,
                 None,

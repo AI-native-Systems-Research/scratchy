@@ -355,8 +355,7 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
             layers,
             NUM_BLOCKS,
             BLOCK_SIZE,
-            kv_heads,
-            head_dim,
+            scratchy_layers::kv_cache::BlockElems::new(kv_heads * BLOCK_SIZE * head_dim),
             block_cap,
             if hybrid.is_some() {
                 None

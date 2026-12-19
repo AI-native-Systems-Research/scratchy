@@ -147,8 +147,7 @@ fn qwen3_py_carrier_parity() {
             LAYERS,
             NUM_BLOCKS,
             BLOCK_SIZE,
-            KV_HEADS,
-            HEAD_DIM,
+            scratchy_layers::kv_cache::BlockElems::new(KV_HEADS * BLOCK_SIZE * HEAD_DIM),
             NUM_BLOCKS.max(1),
             None, // uniform geometry
             None, // one tensor per layer

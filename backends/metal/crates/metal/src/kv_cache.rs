@@ -11,3 +11,5 @@
 //! needed (unlike the cuda target, whose `driver`-DMA methods ride a
 //! `CudaKvCacheExt`).
 pub type KvCachePool<M = crate::PoolMem> = scratchy_layers::kv_cache::KvCachePool<M>;
+/// A paged block's elements in each store ([`scratchy_layers::kv_cache::BlockElems`]).
+pub use scratchy_layers::kv_cache::BlockElems;

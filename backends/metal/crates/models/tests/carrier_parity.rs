@@ -390,8 +390,7 @@ mod imp {
                 layers,
                 NUM_BLOCKS,
                 BLOCK_SIZE,
-                kv_heads,
-                head_dim,
+                scratchy_layers::kv_cache::BlockElems::new(kv_heads * BLOCK_SIZE * head_dim),
                 NUM_BLOCKS.max(1),
                 // Page-unified elems on the hybrid path (uniform size, so
                 // the pool's default is correct); `None` on the uniform

@@ -694,6 +694,15 @@ fn kv_row(model: &dyn scratchy_target_metal::MetalWeights) -> scratchy_forward_c
         })
 }
 
+/// One paged block of `block_size` tokens of [`kv_row`], in each of the pool's K and V stores.
+fn kv_block_elems(
+    model: &dyn scratchy_target_metal::MetalWeights,
+    block_size: usize,
+) -> scratchy_target_metal::kv_cache::BlockElems {
+    let row = kv_row(model);
+    scratchy_target_metal::kv_cache::BlockElems::new(row.kv_heads * block_size * row.head_size)
+}
+
 /// `kv_bytes_per_token` at `model`'s pool geometry: every layer that holds KV
 /// ([`kv_pool_tensors`]), its KV heads and head_dim, `dense_elem_bytes` wide when
 /// `codec` is dense.
@@ -707,8 +716,7 @@ fn pool_bytes_per_token(
         model
             .kv_cache_layers()
             .map_or(model.num_hidden_layers() as usize, <[u32]>::len),
-        kv_row(model).kv_heads,
-        kv_row(model).head_size,
+        kv_row(model),
         dense_elem_bytes,
     )
 }
@@ -827,10 +835,9 @@ fn draft_block_bytes(
     }
     let lent = match scratch {
         DraftScratch::Own => 0,
-        DraftScratch::Target => scratchy_target_metal::kv_int8::scratch_bytes_per_token(
-            kv_row(model).kv_heads,
-            kv_row(model).head_size,
-        ),
+        DraftScratch::Target => {
+            scratchy_target_metal::kv_int8::scratch_bytes_per_token(kv_row(model))
+        }
     };
     let per_token = pool_bytes_per_token(model, codec, METAL_KV_ELEM_BYTES).saturating_sub(lent);
     block_size.saturating_mul(per_token)
@@ -3164,8 +3171,7 @@ impl MetalWorker {
                 num_layers_draft,
                 draft_blocks,
                 self.config.block_size.get(),
-                kv_row(model.as_ref()).kv_heads,
-                kv_row(model.as_ref()).head_size,
+                kv_block_elems(model.as_ref(), self.config.block_size.get()),
                 draft_block_cap,
                 // Draft pool stays uniform (matching the uniform
                 // store sizing above): spec-decode is not
@@ -6922,8 +6928,7 @@ impl Worker for MetalWorker {
                 num_layers_for_pool,
                 num_gpu_blocks,
                 self.config.block_size.get(),
-                kv_row(model.as_ref()).kv_heads,
-                kv_row(model.as_ref()).head_size,
+                kv_block_elems(model.as_ref(), self.config.block_size.get()),
                 pool_block_cap,
                 // Hybrid: all tensors page-unified → uniform per_block_elems
                 // (None falls back to num_kv_heads·block_size·head_dim, which
