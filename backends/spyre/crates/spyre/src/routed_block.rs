@@ -16,7 +16,9 @@ use scratchy_subtile::subtile_ir::{
     RopeForm, SubOp, SubtileIR, SubtileId, TensorId, TensorShape, insert_sources,
 };
 use scratchy_subtile::tape_folding::ROUTE_TAIL_STAGES;
-use scratchy_triton_splice::{RoutedBlockGeometry, RoutedBlockTensors};
+use scratchy_triton_splice::{
+    RoutedBankTensors, RoutedBlockGeometry, RoutedBlockTensors, RoutedParameter, RoutedParameters,
+};
 
 /// ⭐ THE ROUTER'S NORM AND PROJECTION, STATED AS THE PLAIN OPS THEY ARE — the block's kernel takes
 /// the router logits in (the reference's boundary), so the two router ops ahead of it lower as
@@ -478,12 +480,26 @@ impl RoutedBlocks {
             .copied()
             .find(|s| matches!(ir.nodes[s.index()].op, SubOp::RouteExpertScale { .. }))
             .ok_or_else(|| "a routed block's scores state no RouteExpertScale".to_string())?;
+        // A bank's bundle and the scales its weight type places
+        // (`scratchy_subtile::lower::ExpertWeight::scale_operand`).
+        let bank = |id: SubtileId| {
+            let SubOp::ExpertMatmul { weight, .. } = ir.nodes[id.index()].op else {
+                return Err(format!(
+                    "the routed block's step {} is not an expert projection",
+                    id.index()
+                ));
+            };
+            Ok(RoutedBankTensors {
+                bundle: input(id, 2)?,
+                scales: weight.scale_operand().map(|k| input(id, k)).transpose()?,
+            })
+        };
         Ok(RoutedBlockTensors {
             x: input(nodes.sort, 0)?,
             logits: input(nodes.argsort, 0)?,
-            gate: input(nodes.gate, 2)?,
-            up: input(nodes.up, 2)?,
-            down: input(nodes.down, 2)?,
+            gate: bank(nodes.gate)?,
+            up: bank(nodes.up)?,
+            down: bank(nodes.down)?,
             per_expert_scale: input(expert_scale, 2)?,
             out: &ir.nodes[driver.index()].output,
         })
@@ -526,29 +542,34 @@ impl RoutedBlocks {
             let g = block.geometry;
             let tensors = Self::operands(ir, driver, &block.nodes)?;
             for op in scratchy_triton_splice::ROUTED_BLOCK_ROW_GATHERED {
-                let tid = tensors.get(op).tensor.index() as u32;
                 let rows = g.bank_rows(op)?.ok_or_else(|| {
                     format!(
                         "the routed block at {g:?}: `{}` states no bank rows",
                         op.name()
                     )
                 })?;
-                let t = &ir.tensors[tid as usize];
-                let (r, c) = rows.stated_shape();
-                let stated = (r, u64::from(c.get()));
-                if (t.rows.len() as u64, t.cols.len() as u64) != stated {
-                    return Err(format!(
-                        "the routed block at {g:?}: bank `{}` (t{tid}) is [{}, {}], but its \
-                         {} experts' stated rows are [{}, {}]",
-                        op.name(),
-                        t.rows.len(),
-                        t.cols.len(),
-                        rows.experts(),
-                        stated.0,
-                        stated.1
-                    ));
+                // The bank's codes, and its per-channel scales where its weight type states them.
+                let staged = std::iter::once((tensors.get(op), rows, "bank"))
+                    .chain(tensors.scales(op).map(|s| (s, rows.channels(), "scales")));
+                for (region, rows, what) in staged {
+                    let tid = region.tensor.index() as u32;
+                    let t = &ir.tensors[tid as usize];
+                    let (r, c) = rows.stated_shape();
+                    let stated = (r, u64::from(c.get()));
+                    if (t.rows.len() as u64, t.cols.len() as u64) != stated {
+                        return Err(format!(
+                            "the routed block at {g:?}: `{}`'s {what} (t{tid}) is [{}, {}], but \
+                             its {} experts' stated rows are [{}, {}]",
+                            op.name(),
+                            t.rows.len(),
+                            t.cols.len(),
+                            rows.experts(),
+                            stated.0,
+                            stated.1
+                        ));
+                    }
+                    banks.insert(tid, rows);
                 }
-                banks.insert(tid, rows);
             }
         }
         Ok(banks)
@@ -615,12 +636,15 @@ pub fn compiler_buffer_consts(
             .map(|r| (r.v_rows.get(), r.v_cols.get()))
             .ok_or_else(|| format!("the routed block's parameter {param} states no region"))
     };
-    let first = scratchy_triton_splice::ROUTED_BLOCK_OPERANDS.len();
-    scratchy_triton_splice::routed_block_compiler_buffers(g)?
+    RoutedParameters::of(g)?
         .iter()
         .enumerate()
-        .map(|(i, b)| {
-            let (rows, cols) = frame(first + i)?;
+        .filter_map(|(at, p)| match p {
+            RoutedParameter::Compiler(b) => Some((at, b)),
+            RoutedParameter::Operand(_) | RoutedParameter::Scale(_) => None,
+        })
+        .map(|(at, b)| {
+            let (rows, cols) = frame(at)?;
             Ok((
                 TensorShape {
                     rows: Extent::lit(rows),

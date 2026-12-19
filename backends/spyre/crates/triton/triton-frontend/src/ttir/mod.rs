@@ -555,11 +555,42 @@ pub struct GroupScaled {
     pub group: std::num::NonZeroU32,
 }
 
-/// A kernel parameter stored [`GroupScaled`], by its place among the kernel's parameters.
+/// ⭐ ONE ARGUMENT OF THE KERNEL FUNCTION — what it binds, in argument order ([`Module::args`]):
+/// the one statement of the kernel's arguments every binder reads, never a count of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ScaledParam {
-    pub param: ParamIx,
-    pub storage: GroupScaled,
+pub enum KernelArg {
+    /// The kernel's parameter at its place — a pointer, a runtime scalar, or a group-scaled
+    /// parameter's codes.
+    Param(ParamIx),
+    /// The scales of the group-scaled parameter `of` ([`GroupScaled`]), after every parameter.
+    Scale { of: ParamIx, storage: GroupScaled },
+}
+
+/// What one kernel parameter lays into the kernel function's arguments: one argument, or a
+/// group-scaled parameter's codes and scales ([`GroupScaled`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Laid<T> {
+    One(T),
+    Scaled { codes: T, scales: T },
+}
+
+/// ⭐ THE KERNEL'S ARGUMENT ORDER — the one statement of it, read by every front that lays out a
+/// kernel's arguments (the block arguments, [`Module::args`], an operand census): each parameter
+/// at its place (a group-scaled one by its codes), then every scale, in parameter order.
+pub fn lay_out<T>(params: impl IntoIterator<Item = Laid<T>>) -> Vec<T> {
+    let mut args = Vec::new();
+    let mut scales = Vec::new();
+    for p in params {
+        match p {
+            Laid::One(a) => args.push(a),
+            Laid::Scaled { codes, scales: s } => {
+                args.push(codes);
+                scales.push(s);
+            }
+        }
+    }
+    args.extend(scales);
+    args
 }
 
 /// A whole TTIR module: the value bridge one hands bridge two.
@@ -568,9 +599,8 @@ pub struct Module {
     pub values: Vec<ValueInfo>,
     pub funcs: Vec<Func>,
     pub loc: Loc,
-    /// The kernel's [`GroupScaled`] parameters, in parameter order: the kernel's scale pointers
-    /// follow every parameter it names, one per entry, in this order.
-    pub scaled: Vec<ScaledParam>,
+    /// The kernel function's arguments, in order ([`KernelArg`]).
+    pub args: Vec<KernelArg>,
 }
 
 impl Module {
@@ -585,5 +615,12 @@ impl Module {
     }
     pub fn func(&self, name: &str) -> Option<&Func> {
         self.funcs.iter().find(|f| f.name == name)
+    }
+    /// The kernel's group-scaled parameters, each with its storage, in their scales' order.
+    pub fn scaled(&self) -> impl Iterator<Item = (ParamIx, GroupScaled)> + '_ {
+        self.args.iter().filter_map(|a| match *a {
+            KernelArg::Scale { of, storage } => Some((of, storage)),
+            KernelArg::Param(_) => None,
+        })
     }
 }

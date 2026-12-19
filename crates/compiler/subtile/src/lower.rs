@@ -178,9 +178,15 @@ impl ExpertWeight {
         &self.scheme
     }
 
-    /// Whether its projections bind a scale operand: the scheme states one.
-    pub const fn scaled(&self) -> bool {
-        self.scheme.scale.is_some()
+    /// ⭐ WHERE A [`SubOp::ExpertMatmul`]'S SCALE SITS AMONG ITS `inputs` — after its rows, routing
+    /// and bundle — or `None` for a bank that states no scale. The one statement the tape's writer
+    /// places it by and every reader takes it from.
+    pub const fn scale_operand(&self) -> Option<usize> {
+        if self.scheme.scale.is_some() {
+            Some(3)
+        } else {
+            None
+        }
     }
 }
 

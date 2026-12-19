@@ -1216,12 +1216,37 @@ pub struct Module {
     /// by [`crate::passes::record_gathered_tables`], after every pass that reshapes a gather:
     /// whoever binds the kernel reads how its tables are gathered from here.
     pub gathered_tables: Vec<GatheredTable>,
-    /// ⭐ THE KERNEL'S GROUP-SCALED PARAMETERS, as the front end states them
-    /// ([`triton_frontend::ttir::GroupScaled`]): each parameter passed as its codes at its own
-    /// place, its scales after every parameter the kernel names, in this order — ahead of every
+    /// ⭐ THE KERNEL'S OWN ARGUMENTS, as the front end states them
+    /// ([`triton_frontend::ttir::KernelArg`]): each parameter at its own place, a scaled weight's
+    /// scales after every parameter the kernel names, in this order — ahead of every
     /// [`Module::compiler_buffers`] entry. Whoever binds the kernel binds each weight's codes and
     /// scales from here.
-    pub scaled: Vec<triton_frontend::ttir::ScaledParam>,
+    pub args: Vec<triton_frontend::ttir::KernelArg>,
+}
+
+/// One parameter the compiled kernel takes: its own argument, or a buffer the compiler added.
+///
+/// The kernel's signature is the one list [`Module::parameters`] states — every binder walks it
+/// in order, never a positional count of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Parameter {
+    /// One of the kernel's own arguments, at its place ([`Module::args`]).
+    Kernel(triton_frontend::ttir::KernelArg),
+    /// One buffer the compiler appended, after them ([`Module::compiler_buffers`]).
+    Compiler(CompilerBuffer),
+}
+
+impl Module {
+    /// Every parameter the compiled kernel takes, in signature order: its own arguments first,
+    /// then the buffers the compiler appended.
+    pub fn parameters(&self) -> impl Iterator<Item = Parameter> + '_ {
+        self.args.iter().copied().map(Parameter::Kernel).chain(
+            self.compiler_buffers
+                .iter()
+                .copied()
+                .map(Parameter::Compiler),
+        )
+    }
 }
 
 /// One gather of a kernel parameter's rows ([`Module::gathered_tables`]).

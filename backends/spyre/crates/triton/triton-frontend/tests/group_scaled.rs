@@ -97,9 +97,20 @@ fn the_parameter_is_passed_as_its_codes_and_then_its_scales() {
             ],
             "x, the bank's codes at its own place, out, then the bank's scales"
         );
-        assert_eq!(m.scaled.len(), 1);
-        assert_eq!(m.scaled[0].param.0, 1);
-        assert_eq!(m.scaled[0].storage, storage());
+        use triton_frontend::ttir::{KernelArg, ParamIx};
+        assert_eq!(
+            m.args,
+            [
+                KernelArg::Param(ParamIx(0)),
+                KernelArg::Param(ParamIx(1)),
+                KernelArg::Param(ParamIx(2)),
+                KernelArg::Scale {
+                    of: ParamIx(1),
+                    storage: storage()
+                },
+            ],
+            "each argument states what it binds, in the arguments' order"
+        );
     }
 }
 

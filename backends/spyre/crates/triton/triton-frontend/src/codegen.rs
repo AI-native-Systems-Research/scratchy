@@ -25,14 +25,15 @@
 use std::collections::HashMap;
 
 use crate::py::ast::{
-    AssignTarget, BinOpKind, CmpKind, Expr, FunctionDef, Literal, Pos, PyModule, Stmt, UnaryOpKind,
+    AssignTarget, BinOpKind, CmpKind, Expr, FunctionDef, Literal, Param, Pos, PyModule, Stmt,
+    UnaryOpKind,
 };
 use crate::py::census::{self, CallTarget};
 use crate::semantic::{Bitwise, CmpOp, Semantic, Val};
 use crate::target::Target;
 use crate::ttir::{
-    Ext, FloatKind, Func, GroupScaled, Loc, Module, ParamIx, ScaledParam, Shape, Signedness, Type,
-    Visibility,
+    Ext, FloatKind, Func, GroupScaled, KernelArg, Laid, Loc, Module, ParamIx, Shape, Signedness,
+    Type, Visibility, lay_out,
 };
 use crate::{Error, Result};
 
@@ -61,6 +62,74 @@ impl ArgSpec {
         }
         Ok(ArgSpec::Scalar(parse_dtype(s)?))
     }
+}
+
+/// How a parameter the kernel takes as an argument is stated ([`ArgSpec`] past its constexprs).
+#[derive(Clone, Copy, Debug)]
+pub enum ArgKind<'a> {
+    Ptr(&'a Type),
+    Scalar(&'a Type),
+    Scaled(GroupScaled),
+}
+
+/// One parameter the kernel takes as an argument: its index among the kernel's parameters, the
+/// parameter, and how it is stated.
+#[derive(Clone, Copy, Debug)]
+pub struct StatedArg<'a> {
+    pub ix: ParamIx,
+    pub param: &'a Param,
+    pub kind: ArgKind<'a>,
+}
+
+impl StatedArg<'_> {
+    /// The kernel arguments this parameter lays out ([`lay_out`]).
+    pub fn arg(&self) -> Laid<KernelArg> {
+        match self.kind {
+            ArgKind::Ptr(_) | ArgKind::Scalar(_) => Laid::One(KernelArg::Param(self.ix)),
+            ArgKind::Scaled(storage) => Laid::Scaled {
+                codes: KernelArg::Param(self.ix),
+                scales: KernelArg::Scale {
+                    of: self.ix,
+                    storage,
+                },
+            },
+        }
+    }
+}
+
+/// ⭐ THE PARAMETERS A KERNEL TAKES AS ARGUMENTS — every non-constexpr parameter, in order, as its
+/// signature states it: the one reading of a signature that codegen's block arguments and every
+/// operand census share. A parameter the signature does not state is refused by name.
+pub fn kernel_args<'a>(
+    params: &'a [Param],
+    signature: &'a HashMap<String, ArgSpec>,
+    kernel: &str,
+) -> Result<Vec<StatedArg<'a>>> {
+    let mut args = Vec::new();
+    for (ix, param) in params.iter().enumerate() {
+        let spec = signature.get(&param.name).ok_or_else(|| {
+            Error::new(
+                format!(
+                    "parameter `{}` of kernel `{kernel}` has no entry in the signature",
+                    param.name
+                ),
+                param.pos.line,
+                param.pos.col,
+            )
+        })?;
+        let kind = match spec {
+            ArgSpec::Constexpr => continue,
+            ArgSpec::Ptr(t) => ArgKind::Ptr(t),
+            ArgSpec::Scalar(t) => ArgKind::Scalar(t),
+            ArgSpec::Scaled(s) => ArgKind::Scaled(*s),
+        };
+        args.push(StatedArg {
+            ix: ParamIx(ix as u32),
+            param,
+            kind,
+        });
+    }
+    Ok(args)
 }
 
 /// Triton's dtype spellings, as they appear in a signature dict.
@@ -288,93 +357,71 @@ impl<'a> CodeGen<'a> {
         let func_loc = self.loc_of(f.pos);
         self.sem.loc = func_loc.clone();
 
-        // Bind parameters: a pointer/scalar becomes a block argument, a constexpr becomes a
-        // compile-time value.
-        let mut arg_types = Vec::new();
-        let mut block_args = Vec::new();
-        let mut scaled = Vec::new();
+        // Bind parameters: a constexpr becomes a compile-time value, and every argument the kernel
+        // takes ([`kernel_args`]) a block argument.
+        let args = kernel_args(&f.params, &self.spec.signature, &f.name)?;
         for (ix, p) in f.params.iter().enumerate() {
-            let spec = self.spec.signature.get(&p.name).ok_or_else(|| {
-                Error::new(
-                    format!(
-                        "parameter `{}` of kernel `{}` has no entry in the signature",
-                        p.name, f.name
-                    ),
-                    p.pos.line,
-                    p.pos.col,
-                )
-            })?;
-            match spec {
-                ArgSpec::Constexpr => {
-                    let v = self.spec.constexprs.get(&p.name).ok_or_else(|| {
-                        Error::new(
-                            format!(
-                                "parameter `{}` is declared constexpr but no value was bound \
-                                 for it",
-                                p.name
-                            ),
-                            p.pos.line,
-                            p.pos.col,
-                        )
-                    })?;
-                    // ⭐ AN INTEGER PARAMETER IS BOUND AS ITSELF: its number, and that it is this
-                    // parameter's, so every shape computed from it keeps the arithmetic it was
-                    // computed by.
-                    let v = match v {
-                        Val::Int(n) => i64::try_from(*n).map_or_else(
-                            |_| v.clone(),
-                            |n| Val::Ext(Ext::param(n, ParamIx(ix as u32))),
+            if let Some(ArgSpec::Constexpr) = self.spec.signature.get(&p.name) {
+                let v = self.spec.constexprs.get(&p.name).ok_or_else(|| {
+                    Error::new(
+                        format!(
+                            "parameter `{}` is declared constexpr but no value was bound for it",
+                            p.name
                         ),
-                        other => other.clone(),
-                    };
-                    self.scope.insert(&p.name, v);
-                }
-                ArgSpec::Ptr(elem) => {
-                    let ty = Type::ptr(elem.clone());
-                    // A parameter's location is the FUNCTION's location wrapped in the
-                    // parameter name -- `loc("a_ptr"(#loc))` in the goldens, where `#loc`
-                    // is the `def` line. That is `visit_FunctionDef`'s
-                    // `_maybe_set_loc_to_name(arg_value, arg_name)` applied to a block
-                    // argument whose own loc is the function's.
-                    let id = self.sem.new_block_arg(ty.clone(), func_loc.named(&p.name));
-                    self.scope.insert(&p.name, Val::Ir(id));
-                    arg_types.push(ty);
-                    block_args.push(id);
-                }
-                // The codes at the parameter's own place; its scales follow the kernel's
-                // parameters ([`GroupScaled`]), so the name is bound once both exist.
-                ArgSpec::Scaled(storage) => {
-                    let ty = Type::ptr(Type::Float(storage.codes));
-                    let codes = self.sem.new_block_arg(ty.clone(), func_loc.named(&p.name));
-                    arg_types.push(ty);
-                    block_args.push(codes);
-                    scaled.push((p.name.clone(), codes, *storage, ParamIx(ix as u32)));
-                }
-                ArgSpec::Scalar(t) => {
-                    let id = self.sem.new_block_arg(t.clone(), func_loc.named(&p.name));
-                    self.scope.insert(&p.name, Val::Ir(id));
-                    arg_types.push(t.clone());
-                    block_args.push(id);
-                }
+                        p.pos.line,
+                        p.pos.col,
+                    )
+                })?;
+                // ⭐ AN INTEGER PARAMETER IS BOUND AS ITSELF: its number, and that it is this
+                // parameter's, so every shape computed from it keeps the arithmetic it was
+                // computed by.
+                let v = match v {
+                    Val::Int(n) => i64::try_from(*n).map_or_else(
+                        |_| v.clone(),
+                        |n| Val::Ext(Ext::param(n, ParamIx(ix as u32))),
+                    ),
+                    other => other.clone(),
+                };
+                self.scope.insert(&p.name, v);
             }
         }
-        for (name, codes, storage, param) in scaled {
-            let ty = Type::ptr(Type::Float(storage.value));
-            let scale = self
-                .sem
-                .new_block_arg(ty.clone(), func_loc.named(&format!("{name}.scale")));
-            arg_types.push(ty);
-            block_args.push(scale);
-            self.scope.insert(
-                &name,
-                Val::Scaled {
-                    codes,
-                    scale,
-                    storage,
-                },
-            );
-            self.sem.module.scaled.push(ScaledParam { param, storage });
+        let mut laid = Vec::with_capacity(args.len());
+        for a in &args {
+            let name = &a.param.name;
+            // A parameter's location is the FUNCTION's location wrapped in the parameter name --
+            // `loc("a_ptr"(#loc))` in the goldens, where `#loc` is the `def` line. That is
+            // `visit_FunctionDef`'s `_maybe_set_loc_to_name(arg_value, arg_name)` applied to a
+            // block argument whose own loc is the function's.
+            let mut block_arg = |ty: Type, loc: Loc| (ty.clone(), self.sem.new_block_arg(ty, loc));
+            let (one, val) = match a.kind {
+                ArgKind::Ptr(elem) => {
+                    let (ty, id) = block_arg(Type::ptr(elem.clone()), func_loc.named(name));
+                    (Laid::One((ty, id)), Val::Ir(id))
+                }
+                ArgKind::Scalar(t) => {
+                    let (ty, id) = block_arg(t.clone(), func_loc.named(name));
+                    (Laid::One((ty, id)), Val::Ir(id))
+                }
+                ArgKind::Scaled(storage) => {
+                    let codes =
+                        block_arg(Type::ptr(Type::Float(storage.codes)), func_loc.named(name));
+                    let scales = block_arg(
+                        Type::ptr(Type::Float(storage.value)),
+                        func_loc.named(&format!("{name}.scale")),
+                    );
+                    let val = Val::Scaled {
+                        codes: codes.1,
+                        scale: scales.1,
+                        storage,
+                    };
+                    (Laid::Scaled { codes, scales }, val)
+                }
+            };
+            self.scope.insert(name, val);
+            laid.push(one);
         }
+        let (arg_types, block_args): (Vec<Type>, Vec<_>) = lay_out(laid).into_iter().unzip();
+        self.sem.module.args = lay_out(args.iter().map(StatedArg::arg));
 
         let saved_returns = std::mem::take(&mut self.return_sites);
         self.sem.push_frame();
