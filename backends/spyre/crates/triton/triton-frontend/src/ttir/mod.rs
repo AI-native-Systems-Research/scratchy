@@ -540,12 +540,37 @@ pub struct Func {
     pub loc: Loc,
 }
 
+/// ⭐ A POINTER PARAMETER STORED AS NARROW CODES WITH ONE SCALE PER GROUP — a quantized weight's
+/// storage type: element `j` of a row is `codes[j] · scale[j / group]`, read as `value`. The kernel
+/// names one parameter and computes over its values; it is passed as two pointers, the codes at the
+/// parameter's own place and the scales after every parameter the kernel names, in the order of
+/// [`Module::scaled`]. Every read of it reads both and is their product.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GroupScaled {
+    /// The codes' element type.
+    pub codes: FloatKind,
+    /// The value type a read yields, and the scales' element type.
+    pub value: FloatKind,
+    /// The consecutive row elements one scale covers.
+    pub group: std::num::NonZeroU32,
+}
+
+/// A kernel parameter stored [`GroupScaled`], by its place among the kernel's parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ScaledParam {
+    pub param: ParamIx,
+    pub storage: GroupScaled,
+}
+
 /// A whole TTIR module: the value bridge one hands bridge two.
 #[derive(Clone, Debug, Default)]
 pub struct Module {
     pub values: Vec<ValueInfo>,
     pub funcs: Vec<Func>,
     pub loc: Loc,
+    /// The kernel's [`GroupScaled`] parameters, in parameter order: the kernel's scale pointers
+    /// follow every parameter it names, one per entry, in this order.
+    pub scaled: Vec<ScaledParam>,
 }
 
 impl Module {

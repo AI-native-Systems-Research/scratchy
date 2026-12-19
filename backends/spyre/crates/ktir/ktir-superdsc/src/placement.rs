@@ -287,8 +287,102 @@ pub enum RowOrder {
     /// The row's elements in order — the paged KV cache's rows.
     Elements,
     /// The row is one matmul kernel block, stick-blocked on its `n` ([`StickLayout::kernel_df`]) —
-    /// a dense weight's staged tile, one a row.
-    KernelBlock(StickLayout),
+    /// a dense weight's staged tile, one a row ([`KernelRow`]).
+    KernelBlock(KernelRow),
+}
+
+/// ⭐ ONE ROW OF A BANK OF KERNEL BLOCKS — a `[k, n]` kernel block at the bank's own format,
+/// stick-blocked on `n` at that format's stick ([`StickLayout::kernel_df`]: its `n / stick` stick
+/// columns of `k` sticks one after another). A 16-bit row IS the f16 block a contraction reads,
+/// where it lies; a float8 row is that block only once widened — a gather's `fp8todl16` reads its
+/// `[k, 128]` stick-column pairs and lands each as the f16 block's two `[k, 64]` stick columns, so
+/// the widened row is the f16 `[k, n]` block. Minted by [`Self::of`] alone, the one statement of
+/// the row's law.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelRow {
+    block: StickLayout,
+    held: RowFormat,
+}
+
+/// The formats a bank of kernel rows is held at ([`KernelRowFormat`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowFormat {
+    /// The block's own 16-bit elements.
+    Fp16,
+    /// The block's elements as float8, one byte each.
+    Fp8,
+}
+
+impl RowFormat {
+    /// The device format the bank's bytes are.
+    pub const fn df(self) -> Df {
+        match self {
+            RowFormat::Fp16 => Df::Fp16,
+            RowFormat::Fp8 => Df::Fp8,
+        }
+    }
+}
+
+/// A format a bank of kernel rows is held at — each by name.
+pub trait KernelRowFormat: DataFormat {
+    /// This format as a row's.
+    const FORMAT: RowFormat;
+}
+
+impl KernelRowFormat for crate::superdsc_opspec::Fp16 {
+    const FORMAT: RowFormat = RowFormat::Fp16;
+}
+
+impl KernelRowFormat for crate::superdsc_opspec::Fp8 {
+    const FORMAT: RowFormat = RowFormat::Fp8;
+}
+
+impl KernelRow {
+    /// The row of a `[k, n]` kernel block held at `DF`: `n` whole `DF` sticks, the block's stick
+    /// columns.
+    pub fn of<DF: KernelRowFormat>(
+        k: std::num::NonZeroU32,
+        n: std::num::NonZeroU32,
+    ) -> Result<Self, SuperDscError> {
+        if !n.get().is_multiple_of(DF::ELEMS_PER_STICK) {
+            return Err(SuperDscError(format!(
+                "a `[{k}, {n}]` kernel block held at {}: its `n` must be whole {}-element sticks",
+                DF::DF.dataformat(),
+                DF::ELEMS_PER_STICK,
+            )));
+        }
+        Ok(KernelRow {
+            block: StickLayout::kernel_df(k.get() as usize, n.get() as usize, DF::DF),
+            held: DF::FORMAT,
+        })
+    }
+
+    /// The kernel block the row is, at the format it is held at.
+    pub fn block(self) -> StickLayout {
+        self.block
+    }
+
+    /// The format the bank holds the row at.
+    pub fn held(self) -> RowFormat {
+        self.held
+    }
+
+    /// The row's whole-stick column blocks ([`StickLayout::column_block`]) held as the row is.
+    pub fn column_row(self, elems: u64) -> Option<Self> {
+        Some(KernelRow {
+            block: self.block.column_block(elems)?,
+            held: self.held,
+        })
+    }
+
+    /// The block where the bank's bytes ARE it — a 16-bit row, read where it lies; `None` for a
+    /// row held narrower, whose bytes are the block only once widened.
+    pub fn in_place(self) -> Option<StickLayout> {
+        match self.held {
+            RowFormat::Fp16 => Some(self.block),
+            RowFormat::Fp8 => None,
+        }
+    }
 }
 
 /// Every row-outermost buffer's [`RowOrder`], written only by its allocation
@@ -2098,30 +2192,29 @@ impl BundleLayout {
 
     /// ⭐ A BUFFER ALLOCATED AS ROWS OF MATMUL KERNEL BLOCKS — row-outermost
     /// ([`Self::allocate_row_outermost`]: each row one contiguous run, so a gather of a row is one
-    /// copy), each row one `[k, n]` kernel block stick-blocked on `n` ([`StickLayout::kernel_df`]):
-    /// the layout a dense weight is staged in ([`crate::superdsc_opspec::DeviceTileLayout`]'s
-    /// `["in", "out"]` tile), one block a row. A contraction reads a row where it lies, as its kernel,
-    /// and a gather of rows lands the blocks a batched contraction reads. The buffer's elements must
-    /// be whole blocks, and `n` whole `DF` sticks.
-    pub fn allocate_kernel_rows<DF: DataFormat>(
+    /// copy), each row one `[k, n]` kernel block held at `DF` ([`KernelRow::of`]): the layout a
+    /// dense weight is staged in ([`crate::superdsc_opspec::DeviceTileLayout`]'s `["in", "out"]`
+    /// tile), one block a row. A contraction reads a 16-bit row where it lies, as its kernel, and a
+    /// gather of rows lands the blocks a batched contraction reads. The buffer's elements must be
+    /// whole blocks.
+    pub fn allocate_kernel_rows<DF: KernelRowFormat>(
         &self,
         tid: u32,
         k: std::num::NonZeroU32,
         n: std::num::NonZeroU32,
     ) -> Result<(), SuperDscError> {
-        let block = StickLayout::kernel_df(k.get() as usize, n.get() as usize, DF::DF);
+        let row = KernelRow::of::<DF>(k, n).map_err(|e| SuperDscError(format!("t{tid}: {e}")))?;
         let held = self.row_outermost_layout(tid, DF::DF)?;
         let elems = (held.rows * held.cols) as u64;
         let block_elems = u64::from(k.get()) * u64::from(n.get());
-        if !n.get().is_multiple_of(DF::ELEMS_PER_STICK) || !elems.is_multiple_of(block_elems) {
+        if !elems.is_multiple_of(block_elems) {
             return Err(SuperDscError(format!(
-                "t{tid}: {elems} {} elements as rows of `[{k}, {n}]` kernel blocks — a block's `n` \
-                 must be whole {}-element sticks and the buffer whole blocks",
+                "t{tid}: {elems} {} elements as rows of `[{k}, {n}]` kernel blocks — the buffer \
+                 is whole blocks",
                 DF::DF.dataformat(),
-                DF::ELEMS_PER_STICK
             )));
         }
-        self.allocate_rows::<DF>(tid, RowOrder::KernelBlock(block))
+        self.allocate_rows::<DF>(tid, RowOrder::KernelBlock(row))
     }
 
     /// The one statement of a row-outermost allocation: the arrangement, and the order of each row.
@@ -2146,19 +2239,22 @@ impl BundleLayout {
     }
 
     /// Every buffer allocated as rows of kernel blocks ([`Self::allocate_kernel_rows`]): its tid,
-    /// its `[k, n]` block, and its row count — the placement's elements over the block's, whole by
-    /// the allocation.
-    pub fn kernel_row_banks(&self) -> Result<Vec<(u32, StickLayout, u32)>, SuperDscError> {
+    /// its row, and its row count — the placement's elements over the block's, whole by the
+    /// allocation.
+    pub fn kernel_row_banks(&self) -> Result<Vec<(u32, KernelRow, u32)>, SuperDscError> {
         let mut banks = Vec::new();
         for (&tid, order) in self.row_orders.0.borrow().iter() {
-            let RowOrder::KernelBlock(block) = order else {
+            let RowOrder::KernelBlock(row) = order else {
                 continue;
             };
-            let held = self.row_outermost_layout(tid, block.df)?;
+            let (held, block) = (
+                self.row_outermost_layout(tid, row.held().df())?,
+                row.block(),
+            );
             let rows = u32::try_from((held.rows * held.cols) / (block.rows * block.cols)).map_err(
-                |_| SuperDscError(format!("t{tid}: more `{block:?}` rows than a u32 counts")),
+                |_| SuperDscError(format!("t{tid}: more `{row:?}` rows than a u32 counts")),
             )?;
-            banks.push((tid, *block, rows));
+            banks.push((tid, *row, rows));
         }
         Ok(banks)
     }

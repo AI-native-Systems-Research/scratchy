@@ -2985,6 +2985,31 @@ fn kernel_retile(
     }
 }
 
+/// ⭐ A BANK OF KERNEL ROWS' RE-TILE — rows of `row` ([`ktir_superdsc::placement::KernelRow`]: each
+/// a `[k, n]` kernel block stick-blocked on `n` at the bank's format) are the `[k, n]` kernel's
+/// `["in", "out"]` tile at that format over all of them, its checkpoint's `[n, k]` weights in disk
+/// order.
+fn bank_retile(
+    row: ktir_superdsc::placement::KernelRow,
+    in_k: u32,
+    out_n: u32,
+) -> Result<RetileDescriptor, SuperDscError> {
+    fn at<DF: DataFormat>(in_k: u32, out_n: u32) -> Result<RetileDescriptor, SuperDscError> {
+        let tile =
+            DeviceTileLayout::<DF>::new(&["in", "out"], "out", &[in_k as u64, out_n as u64])?;
+        Ok(RetileDescriptor {
+            device_size: tile.device_size(),
+            stride_map: tile.stride_map_disk_order(),
+            stick_size: DF::ELEMS_PER_STICK,
+            word_length: DF::WORD_LENGTH,
+        })
+    }
+    match row.held() {
+        ktir_superdsc::placement::RowFormat::Fp16 => at::<Fp16>(in_k, out_n),
+        ktir_superdsc::placement::RowFormat::Fp8 => at::<Fp8>(in_k, out_n),
+    }
+}
+
 /// The bytes a re-tile stages: `prod(device_size) · word_length`.
 fn retile_bytes(desc: &RetileDescriptor) -> u64 {
     desc.device_size.iter().product::<u64>() * u64::from(desc.word_length)
@@ -3884,9 +3909,10 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // reader of the bank takes) are the `[k, rows·n]` kernel's tile, and its checkpoint's
     // `[rows·n, k]` weights that kernel's `[out, in]` disk order: the dense weight's re-tile
     // ([`kernel_retile`]) over those extents, read off the allocation, never restated.
-    for (tid, block, rows) in bundle_layout.kernel_row_banks()? {
+    for (tid, row, rows) in bundle_layout.kernel_row_banks()? {
+        let block = row.block();
         let (k, n) = (block.rows as u32, rows * block.cols as u32);
-        let desc = kernel_retile(tid, k, n, block.df)?;
+        let desc = bank_retile(row, k, n)?;
         slot_holds(bundle_layout.placements.get(&tid), &desc).map_err(|what| {
             SuperDscError(format!(
                 "reroll-superdsc: bank t{tid} of `[{k}, {}]` kernel blocks re-tiles as a `[{k}, \

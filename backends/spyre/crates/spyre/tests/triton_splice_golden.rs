@@ -4305,6 +4305,8 @@ mod routed_block_lockstep {
             top_k: b.top_k,
             route_scale: ROUTE_SCALE,
             group: ExpertGroup::ONE,
+            // The fixture's checkpoint is dense values, every bank of it.
+            banks: scratchy_triton_splice::RoutedBanks::DENSE,
         }
         .grouped()
         .unwrap_or_else(|e| panic!("{} ranks: {e}", T::RANKS));

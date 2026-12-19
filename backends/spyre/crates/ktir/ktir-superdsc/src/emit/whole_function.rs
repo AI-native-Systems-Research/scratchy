@@ -1103,7 +1103,12 @@ fn gelu_chain_from(
     while let Some(cur) = stack.pop() {
         // A leaf needs no defining op — `x` is a function ARGUMENT (or any value this
         // function did not compute here), and the splat is a `tensor.splat`, not a multiply.
-        // Only a MULTIPLY continues the tree.
+        // Only a MULTIPLY continues the tree, and `x` is a leaf by identity whatever computed
+        // it: a gelu of a product is still a gelu of that product.
+        if cur == x {
+            leaves.push(cur);
+            continue;
+        }
         match def_of(cur) {
             Some(op) if op.op_type == OpKind::ArithMulf => {
                 if readers(cur).count() != 1 {
@@ -1315,28 +1320,62 @@ fn sole_reader_in<'f>(deep: &[&'f Operation<'static>], v: Ssa) -> Option<&'f Ope
 
 /// ⭐ ROWS OF KERNEL BLOCKS ARE A BATCHED CONTRACTION'S KERNEL WHERE THEY LIE — the one statement
 /// every reader of a buffer allocated as rows of `[k, n]` kernel blocks takes
-/// ([`crate::placement::RowOrder::KernelBlock`]; a gather of its rows, a load of it whole): `res`,
-/// a reshape of `b` such rows into `[b, n, k]`, read only by the `[0, 2, 1]` transpose into
-/// `[b, k, n]`. Each row's bytes ARE batch `i`'s f16 `[k, n]` kernel block, so the two shape ops
-/// move no byte. The transpose's result where `res` is that pair; `None` otherwise.
+/// ([`crate::placement::RowOrder::KernelBlock`]; a gather of its rows, a load of it whole): a
+/// reshape of `b` such rows into `[b, n, k]` (`to`), read — as itself, or as its widen to f16
+/// where the bank is narrower ([`RowRead::held`]) — as `held`, read only by the `[0, 2, 1]`
+/// transpose into `[b, k, n]`. Each row's elements ARE batch `i`'s f16 `[k, n]` kernel block
+/// ([`crate::placement::KernelRow`]), so the two shape ops move no byte. The transpose's result
+/// where `held` is that pair; `None` otherwise.
 fn kernel_block_pair(
     f: &IRFunction<'static>,
-    res: Ssa,
+    held: Ssa,
     to: &[i64],
     block: &crate::sdsc_abstract::StickLayout,
     b: i64,
 ) -> Option<Ssa> {
     let (bk, bn) = (block.rows as i64, block.cols as i64);
     let deep = f.ops_deep();
-    let transpose = sole_reader_in(&deep, res).filter(|o| {
+    let transpose = sole_reader_in(&deep, held).filter(|o| {
         o.op_type == OpKind::LinalgTranspose
             && o.attributes.iter().any(|(key, v)| {
                 matches!((key, v), (AttrKey::Permutation, Attr::IntList(p)) if *p == [0, 2, 1])
             })
     })?;
-    (to == [b, bn, bk] && block.df == Df::Fp16)
-        .then_some(transpose.result)
-        .flatten()
+    (to == [b, bn, bk]).then_some(transpose.result).flatten()
+}
+
+/// ⭐ HOW A GATHER READS A BANK OF KERNEL ROWS AT THE BANK'S FORMAT — the row's format
+/// ([`crate::placement::RowFormat`]) as the [`PageFormat`] its gather is, read once: the value the
+/// landed blocks are held as, and the landing that fills them.
+struct RowRead<T: crate::collective::Tp> {
+    /// The value the gathered rows are read as ([`PageFormat::held`]).
+    held: fn(&IRFunction<'static>, Ssa) -> Result<Ssa, Error>,
+    /// The frame the gathered rows land in ([`PageFormat::kernel_frame`]).
+    frame: fn(i64, i64, i64) -> Vec<i64>,
+    /// A run of whole rows, read as f16 blocks ([`PageFormat::kernel_run`]).
+    run: fn(RunCx<'_, T>, Region, crate::sdsc_abstract::StickLayout) -> Result<Region, Error>,
+    /// The landing of the gathered rows ([`land_page`]).
+    land:
+        fn(PageCx<'_, T>, &Gather, crate::superdsc_opspec::LandingFrame, Ssa) -> Result<(), Error>,
+}
+
+impl<T: crate::collective::Tp> RowRead<T> {
+    /// The read of a row held at `held`, each format by name.
+    fn of(held: crate::placement::RowFormat) -> Self {
+        match held {
+            crate::placement::RowFormat::Fp16 => Self::at::<crate::superdsc_opspec::Fp16>(),
+            crate::placement::RowFormat::Fp8 => Self::at::<crate::superdsc_opspec::Fp8>(),
+        }
+    }
+
+    fn at<P: PageFormat>() -> Self {
+        RowRead {
+            held: P::held,
+            frame: P::kernel_frame,
+            run: P::kernel_run::<T>,
+            land: land_page::<P, T>,
+        }
+    }
 }
 
 /// ⭐ GATHERED KERNEL BLOCKS A CONTRACTION OF ONE ROW AN ENTRY READS — the device's token-plane
@@ -2513,9 +2552,15 @@ fn convert_kind_of(
         (OpKind::ArithTruncf, Some(DType::F16), Some(DType::Fp8E4m3)) => {
             Ok(Some(ConvertKind::Fp16ToFp8))
         }
+        // The float8 widen: a float8 e4m3 value → the fp16 it encodes, `fp8todl16`, the
+        // narrowing's inverse — a group-scaled weight's codes read as values.
+        (OpKind::ArithExtf, Some(DType::Fp8E4m3), Some(DType::F16)) => {
+            Ok(Some(ConvertKind::Fp8ToDl16))
+        }
         _ => err(format!(
             "{}: `{:?}` {:?} → {:?} is not one of the dtype-converts this door lowers. The \
-             device's convert OpFuncs spell exactly five recipes reachable from a Triton kernel: \
+             device's convert OpFuncs spell exactly six recipes reachable from a Triton kernel: \
+             `arith.extf` f8E4M3FN → f16 (`fp8todl16`, the float8 widen), \
              `arith.extf` f16 → f32 (`dl16tofp32`, the fp32 island's entrance), \
              `arith.fptosi` f32 → i32 (`fp32toint32`, its exit — an fp16 value must stage \
              through the widen first; the direct fp16→u32 cast is DDL-refused), \
@@ -5966,12 +6011,16 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // contraction reads the run's blocks where they lie, as it reads a gather's landed rows
             // (below), and the load and both shape ops move no byte. The run is the bank's own
             // frame windowed at its first block, so the contraction addresses each block from the
-            // bank's base.
+            // bank's base. A bank held narrower is read through its widen ([`RowRead`]): the run
+            // is widened into the f16 blocks, and the contraction reads them there.
             if !gathered_loads.contains_key(&src)
+                && let Some(l) = layout
                 && let Some(r) = region_for_operand(k, src, layout)?
-                && let Some(crate::placement::RowOrder::KernelBlock(block)) =
-                    layout.and_then(|l| l.row_order(r.tid))
+                && let Some(crate::placement::RowOrder::KernelBlock(row)) = l.row_order(r.tid)
             {
+                let block = row.block();
+                let read = RowRead::<T>::of(row.held());
+                let read_as = (read.held)(f, res)?;
                 let block_elems = (block.rows * block.cols) as i64;
                 let numel: i64 = from.iter().product();
                 let row_elems = i64::from(r.v_cols.get());
@@ -5981,7 +6030,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     && row_elems % block_elems == 0;
                 let b = numel / block_elems;
                 let pair = (whole_rows && numel % block_elems == 0)
-                    .then(|| kernel_block_pair(f, res, &to, &block, b))
+                    .then(|| kernel_block_pair(f, read_as, &to, &block, b))
                     .flatten();
                 let row_blocks = row_elems / block_elems;
                 let frame_rows =
@@ -5993,14 +6042,16 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     frame_rows(i64::from(r.v_rows.get())),
                 ) else {
                     return err(format!(
-                        "{}: t{}'s rows of `[{}, {}]` kernel blocks are read as {to:?} through a \
-                         `[{}, {}]` window of its `[{}, {}]` — a bank of kernel blocks is read by \
-                         whole rows, as the `[b, {}, {}]` f16 reshape the `[0, 2, 1]` transpose \
-                         alone reads, the batched contraction's kernel",
+                        "{}: t{}'s rows of `[{}, {}]` kernel blocks held at {:?} are read as \
+                         {to:?} through a `[{}, {}]` window of its `[{}, {}]` — a bank of kernel \
+                         blocks is read by whole rows, as the `[b, {}, {}]` reshape the `[0, 2, \
+                         1]` transpose alone reads (through the reshape's widen to f16, where the \
+                         bank is narrower), the batched contraction's kernel",
                         f.name,
                         r.tid,
                         block.rows,
                         block.cols,
+                        row.held(),
                         r.r_len.get(),
                         r.c_len.get(),
                         r.v_rows.get(),
@@ -6013,12 +6064,26 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     Region { is_out: false, ..r },
                     lit_frame([bank_rows, block.cols as u32]),
                 );
-                let blocks = Region {
-                    r_start: first,
-                    r_len: crate::extent::Extent::lit(rows),
-                    r_cover: (first, first + rows),
-                    ..bank
-                };
+                let blocks = (read.run)(
+                    RunCx {
+                        k,
+                        layout: l,
+                        floor,
+                        res: read_as,
+                        sym_id_base: &mut *sym_id_base,
+                        out: &mut out,
+                    },
+                    Region {
+                        r_start: first,
+                        r_len: crate::extent::Extent::lit(rows),
+                        r_cover: (first, first + rows),
+                        ..bank
+                    },
+                    block,
+                )?;
+                if read_as != res {
+                    widened.insert(read_as);
+                }
                 batch_blocks.insert(blocks.tid, block.cols as u32);
                 inter.insert(t_res, blocks);
                 head_major_skip.insert(t_res);
@@ -6779,12 +6844,16 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     // A gathered row narrower than the bank's block is one of its whole-stick
                     // column blocks ([`crate::sdsc_abstract::StickLayout::column_block`]): the
                     // block the gather reads is the one its plane holds.
-                    if let Some(crate::placement::RowOrder::KernelBlock(bank_block)) =
+                    // A bank held narrower than its blocks is read through its widen
+                    // ([`RowRead`]): the gather lands the blocks widened, and the contraction
+                    // reads them there.
+                    if let Some(crate::placement::RowOrder::KernelBlock(bank_row)) =
                         layout.row_order(gathers[gi].value_tid)
                     {
-                        let Some(block) = bank_block.column_block(plane.elems()) else {
+                        let bank_block = bank_row.block();
+                        let Some(row) = bank_row.column_row(plane.elems()) else {
                             return err(format!(
-                                "{}: a gather of {}-element rows of t{}'s `[{}, {}]` f16 kernel \
+                                "{}: a gather of {}-element rows of t{}'s `[{}, {}]` kernel \
                                  blocks — a gathered row of kernel blocks is a block's whole-stick \
                                  column block, `k · n'` elements with `n'` whole sticks dividing `n`",
                                 f.name,
@@ -6794,15 +6863,21 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                 bank_block.cols
                             ));
                         };
+                        let block = row.block();
+                        let read = RowRead::<T>::of(row.held());
                         let (bk, bn) = (block.rows as i64, block.cols as i64);
                         let b = i64::from(entries.get());
-                        let Some(t_res) = kernel_block_pair(f, res, &to, &block, b) else {
+                        let read_as = (read.held)(f, res)?;
+                        let Some(t_res) = kernel_block_pair(f, read_as, &to, &block, b) else {
                             return err(format!(
-                                "{}: a gather of t{}'s rows of `[{bk}, {bn}]` f16 kernel blocks is \
-                                 read as {to:?} — rows of kernel blocks are read as the `[{b}, \
-                                 {bn}, {bk}]` f16 reshape the `[0, 2, 1]` transpose alone reads, \
+                                "{}: a gather of t{}'s rows of `[{bk}, {bn}]` kernel blocks held \
+                                 at {:?} is read as {to:?} — rows of kernel blocks are read as the \
+                                 `[{b}, {bn}, {bk}]` reshape the `[0, 2, 1]` transpose alone reads \
+                                 (through the reshape's widen to f16, where the bank is narrower), \
                                  the batched contraction's kernel",
-                                f.name, gathers[gi].value_tid
+                                f.name,
+                                gathers[gi].value_tid,
+                                row.held()
                             ));
                         };
                         // ⭐ READ ONE ROW AN ENTRY, THE BLOCKS STAY WHERE THEY LIE
@@ -6833,16 +6908,15 @@ fn lower_function_folded<T: crate::collective::Tp>(
                             gather_carried[gi] = true;
                             continue;
                         }
-                        let stick = i64::from(crate::work::FP16_ELEMS_PER_STICK);
                         let frame = crate::superdsc_opspec::LandingFrame::of(
-                            &[b * bk * bn / stick, stick],
+                            &(read.frame)(b, bk, bn),
                             plane,
                             entries,
                         )
                         .map_err(|e| Error {
                             message: format!("{}: `{:?}` {}", f.name, op.op_type, e),
                         })?;
-                        land_page::<crate::superdsc_opspec::Fp16, T>(
+                        (read.land)(
                             PageCx {
                                 k,
                                 layout,
@@ -6857,7 +6931,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                             frame,
                             res,
                         )?;
-                        let Some(&landed) = inter.get(&res) else {
+                        let Some(&landed) = inter.get(&read_as) else {
                             return err(format!(
                                 "{}: the gathered kernel rows landed in no buffer",
                                 f.name
@@ -10363,6 +10437,20 @@ trait PageFormat: crate::superdsc_opspec::DataFormat {
     /// The value the 16-bit landing holds: the reshape's own result, or its widen's.
     fn held(f: &IRFunction<'static>, reshape: Ssa) -> Result<Ssa, Error>;
 
+    /// The frame `b` gathered `[k, n]` kernel rows at this format land in as the f16 `[k, n]`
+    /// blocks a batched contraction reads, one after another
+    /// ([`crate::placement::KernelRow`]).
+    fn kernel_frame(b: i64, k: i64, n: i64) -> Vec<i64>;
+
+    /// ⭐ A RUN OF WHOLE KERNEL ROWS, READ AS THE F16 BLOCKS A BATCHED CONTRACTION READS — `run`,
+    /// the run in its bank's `[rows · k, n]` frame of `[k, n]` blocks (`block`,
+    /// [`crate::placement::KernelRow`]), as the region holding those f16 blocks one after another.
+    fn kernel_run<T: crate::collective::Tp>(
+        cx: RunCx<'_, T>,
+        run: Region,
+        block: crate::sdsc_abstract::StickLayout,
+    ) -> Result<Region, Error>;
+
     /// The ops that fill the 16-bit landing's bytes from the gather: one [`Self::Leg`] a leg
     /// ([`page_legs`]), over the frame at this format ([`LandingFrame::in_format`] — the type that
     /// refuses a row not whole sticks of it).
@@ -10393,6 +10481,21 @@ impl PageFormat for crate::superdsc_opspec::Fp16 {
 
     fn held(_: &IRFunction<'static>, reshape: Ssa) -> Result<Ssa, Error> {
         Ok(reshape)
+    }
+
+    /// The rows land as they lie: one-stick rows, the blocks' sticks in order.
+    fn kernel_frame(b: i64, k: i64, n: i64) -> Vec<i64> {
+        let stick = i64::from(<Self as crate::superdsc_opspec::DataFormat>::ELEMS_PER_STICK);
+        vec![b * k * n / stick, stick]
+    }
+
+    /// The run's bytes ARE the f16 blocks: the contraction reads them where they lie.
+    fn kernel_run<T: crate::collective::Tp>(
+        _: RunCx<'_, T>,
+        run: Region,
+        _: crate::sdsc_abstract::StickLayout,
+    ) -> Result<Region, Error> {
+        Ok(run)
     }
 }
 
@@ -10425,6 +10528,71 @@ impl PageFormat for crate::superdsc_opspec::Fp8 {
             )),
         }
     }
+
+    /// Each row's `n / 128` stick columns of `k` float8 sticks are `[k, 128]` blocks, landed one
+    /// after another stick-major at f16 — each block the f16 block's next two `[k, 64]` stick
+    /// columns, so the landing is the f16 `[k, n]` blocks.
+    fn kernel_frame(b: i64, k: i64, n: i64) -> Vec<i64> {
+        let stick = i64::from(<Self as crate::superdsc_opspec::DataFormat>::ELEMS_PER_STICK);
+        vec![b, n / stick, k, stick]
+    }
+
+    /// The run of `b` float8 `[k, n]` blocks from block `first` IS the bank's float8 `[k, B · n]`
+    /// kernel, stick-blocked on its out axis, at columns `first · n..` (whole sticks: `n` is), so
+    /// one `fp8todl16` over that window widens it into the f16 `[k, b · n]` kernel — the `b` f16
+    /// `[k, n]` blocks one after another.
+    fn kernel_run<T: crate::collective::Tp>(
+        cx: RunCx<'_, T>,
+        run: Region,
+        block: crate::sdsc_abstract::StickLayout,
+    ) -> Result<Region, Error> {
+        let lit = crate::extent::Extent::lit;
+        let (rows, n) = (block.rows as u32, block.cols as u32);
+        let (first, b, total) = (
+            run.r_start / rows,
+            run.r_len.get() / rows,
+            run.v_rows.get() / rows,
+        );
+        let kernel = Region {
+            c_start: first * n,
+            c_len: lit(b * n),
+            c_cover: (first * n, (first + b) * n),
+            ..reframed(run, lit_frame([rows, total * n]))
+        };
+        let tid = mint_inter(cx.k, cx.layout, cx.floor, cx.res);
+        let widened = stick_major_region(
+            tid,
+            lit(rows),
+            lit(b * n / crate::work::FP16_ELEMS_PER_STICK),
+            cx.layout,
+        );
+        cx.out.extend(super::lower_ktir_to_superdsc::convert::<T>(
+            cx.k.func.name,
+            super::lower_ktir_to_superdsc::ConvertKind::Fp8ToDl16,
+            &[kernel, widened],
+            cx.sym_id_base,
+            Some(cx.layout),
+        )?);
+        Ok(reframed(
+            Region {
+                is_out: false,
+                ..widened
+            },
+            lit_frame([b * rows, n]),
+        ))
+    }
+}
+
+/// What a run of whole kernel rows is read with ([`PageFormat::kernel_run`]): the walk's node,
+/// layout and mint floor, the value the run is read as (`res`, whose buffer a widen mints), and
+/// the ops it emits.
+struct RunCx<'a, T: crate::collective::Tp> {
+    k: &'a KtirNode,
+    layout: &'a BundleLayout,
+    floor: u32,
+    res: Ssa,
+    sym_id_base: &'a mut i64,
+    out: &'a mut Vec<super::EmittedOp<T>>,
 }
 
 /// ⭐ ONE PAGE GATHER'S LEGS — one [`index_select`] op a run of one index stick (the frame's own
@@ -14140,6 +14308,34 @@ mod gelu_chain_tests {
             Deg::Cubic,
             false,
         )
+    }
+
+    /// A gelu of a PRODUCT — its input itself a multiply (a contraction's output scaled per
+    /// channel): the input is a leaf of the cubic by identity, never one of its interiors, and is
+    /// not the fold's to destroy.
+    #[test]
+    fn a_gelu_of_a_product_is_one_gelu() {
+        let a: &'static Arena = Arena::global();
+        let base = matching();
+        let mut ops = vec![Operation::new(
+            a,
+            Some(Ssa(0)),
+            OpKind::ArithMulf,
+            &[Ssa(1), Ssa(20)],
+        )];
+        ops.extend(base.operations.iter().copied());
+        let f = IRFunction {
+            arguments: a.args(vec![(Ssa(1), IrType::Index), (Ssa(20), IrType::Index)]),
+            operations: a.ops(ops),
+            ..base
+        };
+        let cs = program_gelu_chains(&f).expect("a gelu of a product is recognised");
+        assert_eq!(cs.len(), 1, "one `arith.negf` heads one chain");
+        assert_eq!(cs[0].x, Ssa(0), "the product is the gelu's input");
+        assert!(
+            !cs[0].consumed.contains(&Ssa(0)),
+            "the input is the program's value, never the fold's interior"
+        );
     }
 
     /// THE CONTROL. Without this passing, every refusal below could be a broken builder rather

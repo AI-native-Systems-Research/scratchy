@@ -1216,6 +1216,12 @@ pub struct Module {
     /// by [`crate::passes::record_gathered_tables`], after every pass that reshapes a gather:
     /// whoever binds the kernel reads how its tables are gathered from here.
     pub gathered_tables: Vec<GatheredTable>,
+    /// ⭐ THE KERNEL'S GROUP-SCALED PARAMETERS, as the front end states them
+    /// ([`triton_frontend::ttir::GroupScaled`]): each parameter passed as its codes at its own
+    /// place, its scales after every parameter the kernel names, in this order — ahead of every
+    /// [`Module::compiler_buffers`] entry. Whoever binds the kernel binds each weight's codes and
+    /// scales from here.
+    pub scaled: Vec<triton_frontend::ttir::ScaledParam>,
 }
 
 /// One gather of a kernel parameter's rows ([`Module::gathered_tables`]).

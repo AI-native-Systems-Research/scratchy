@@ -22,6 +22,8 @@ pub mod record_gathered_tables;
 /// A row vector reshaped into a column, lowered to the identity contraction (early in `make_ktir`).
 pub mod relayout_reduced_vectors;
 pub mod relayout_row_vectors;
+/// A contraction whose kernel is scaled along its output axis, as its output scaled.
+pub mod scale_contractions;
 /// A row top-k stated as its rounds, selected as the device's top-k pair (runs first in `make_ktir`).
 pub mod select_topk;
 /// An op over broadcasts, run once over their sources and broadcast (early in `make_ktir`).

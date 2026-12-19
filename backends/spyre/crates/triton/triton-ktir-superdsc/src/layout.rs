@@ -148,7 +148,7 @@ pub fn allocate_param_row_outermost(
     rows: ParamRows,
     layout: &BundleLayout,
 ) -> Result<(), String> {
-    fn at<DF: ktir_superdsc::superdsc_opspec::DataFormat>(
+    fn at<DF: ktir_superdsc::placement::KernelRowFormat>(
         layout: &BundleLayout,
         tid: u32,
         rows: ParamRows,

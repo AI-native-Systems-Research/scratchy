@@ -68,6 +68,20 @@ pub enum Val {
         shape: Vec<ValueId>,
         strides: Vec<ValueId>,
     },
+    /// A [`GroupScaled`](crate::ttir::GroupScaled) kernel parameter: its codes pointer and its
+    /// scales pointer.
+    Scaled {
+        codes: ValueId,
+        scale: ValueId,
+        storage: crate::ttir::GroupScaled,
+    },
+    /// A tensor descriptor over a [`Val::Scaled`] parameter: the codes' descriptor handle and the
+    /// scales' over the same rows, each scale column covering `storage.group` codes columns.
+    ScaledDesc {
+        codes: ValueId,
+        scale: ValueId,
+        storage: crate::ttir::GroupScaled,
+    },
 }
 
 impl Val {
@@ -112,7 +126,14 @@ impl Val {
     /// A `language.tuple` IS a base value even when all its members are constexpr, so a
     /// sequence counts -- it simply flattens to no handles.
     pub fn is_triton_value(&self) -> bool {
-        matches!(self, Val::Ir(_) | Val::Desc { .. } | Val::Seq(_))
+        matches!(
+            self,
+            Val::Ir(_)
+                | Val::Desc { .. }
+                | Val::Scaled { .. }
+                | Val::ScaledDesc { .. }
+                | Val::Seq(_)
+        )
     }
 
     /// `flatten_values_to_ir`: the IR handles this value contributes, IN ORDER.
@@ -132,6 +153,9 @@ impl Val {
                 out.extend_from_slice(shape);
                 out.extend_from_slice(strides);
                 out
+            }
+            Val::Scaled { codes, scale, .. } | Val::ScaledDesc { codes, scale, .. } => {
+                vec![*codes, *scale]
             }
             Val::Seq(items) => items.iter().flat_map(|v| v.ir_handles()).collect(),
             _ => Vec::new(),
@@ -168,6 +192,8 @@ impl Val {
             Val::Seq(_) => "sequence",
             Val::Slice => "slice",
             Val::Desc { .. } => "tensor descriptor",
+            Val::Scaled { .. } => "group-scaled pointer",
+            Val::ScaledDesc { .. } => "group-scaled tensor descriptor",
         }
     }
 }
@@ -1463,6 +1489,45 @@ impl Semantic {
             shape: shape.to_vec(),
             strides: strides.to_vec(),
         })
+    }
+
+    /// ⭐ THE VALUE OF A [`GroupScaled`](crate::ttir::GroupScaled) READ — the one statement of
+    /// that storage's meaning: `codes [.., n]` widened to the value type, each run of `group`
+    /// consecutive columns times its column of `scale [.., n / group]`.
+    pub fn group_scaled(
+        &mut self,
+        codes: ValueId,
+        scale: ValueId,
+        storage: crate::ttir::GroupScaled,
+    ) -> Result<ValueId> {
+        let value = Type::Float(storage.value);
+        let shape = self.ty(codes).shape().to_vec();
+        let group = i64::from(storage.group.get());
+        let (Some((&n, lead)), scale_shape) = (shape.split_last(), self.ty(scale).shape().to_vec())
+        else {
+            return Err(Error::new("a group-scaled read of a scalar", 0, 0));
+        };
+        let runs = n / group;
+        let want: Vec<i64> = lead.iter().copied().chain([runs]).collect();
+        if n % group != 0 || scale_shape != want {
+            return Err(Error::new(
+                format!(
+                    "a group-scaled read of codes {shape:?} at a group of {group} takes scales \
+                     {want:?}, got {scale_shape:?}"
+                ),
+                0,
+                0,
+            ));
+        }
+        let stated = self.ty(codes).shape_ext();
+        // The codes in runs, then widened: the read's rows re-framed where they were read, before
+        // any value is computed from them.
+        let runs_shape: Vec<i64> = lead.iter().copied().chain([runs, group]).collect();
+        let runs_codes = self.reshape(codes, &Shape::from(runs_shape))?;
+        let wide = self.cast(runs_codes, &value)?;
+        let scale = self.expand_dims(scale, want.len() as i64)?;
+        let scaled = self.mul(&Val::Ir(wide), &Val::Ir(scale), false)?;
+        self.reshape(scaled, &stated)
     }
 
     /// `desc.load(offsets)` -> `tt.descriptor_load`.

@@ -4,7 +4,7 @@
 //! allocates them ([`allocate_routed_block_banks`]).
 
 use scratchy_triton_splice::{
-    ExpertGroup, RoutedBlockGeometry, lower_routed_block_alone, routed_block_kernel,
+    ExpertGroup, RoutedBanks, RoutedBlockGeometry, lower_routed_block_alone, routed_block_kernel,
 };
 
 type Op = ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>;
@@ -19,6 +19,7 @@ fn small(tokens: u32) -> RoutedBlockGeometry {
         top_k: 8,
         route_scale: 0.25,
         group: ExpertGroup::ONE,
+        banks: RoutedBanks::DENSE,
     }
 }
 
@@ -33,6 +34,7 @@ fn gemma_4_26b(tokens: u32) -> RoutedBlockGeometry {
         top_k: 8,
         route_scale: 0.25,
         group: ExpertGroup::ONE,
+        banks: RoutedBanks::DENSE,
     }
 }
 
@@ -82,6 +84,86 @@ fn the_gathered_entry_point_lowers_to_superdsc() {
     let h = histogram(&ops);
     eprintln!("moe_gathered: {} descriptors {h:?}", ops.len());
     assert!(!ops.is_empty(), "moe_gathered emitted no ops");
+}
+
+/// Every bank at `fp8-per-channel-dynamic`'s own facts (e4m3 codes, one scale a `[1, K]` block,
+/// the activation quantized per row at forward time — a fact the routed bank's door does not
+/// read): the small geometry.
+fn small_fp8(tokens: u32) -> RoutedBlockGeometry {
+    use scratchy_subtile::lower::ExpertWeight;
+    use scratchy_subtile::lower::facts::{
+        ActQuant, ActScale, Axis, Block, CodesElem, Extent, Number, ScaleElem, Scheme,
+    };
+    const E4M3: Number = Number::Float {
+        signed: true,
+        exp: 4,
+        man: 3,
+    };
+    const PER_ROW: [Extent; 2] = [Extent::Count(1), Extent::Whole(Axis::K)];
+    const PER_CHANNEL: Scheme = Scheme {
+        codes: CodesElem::Stated {
+            elem: E4M3,
+            word: E4M3,
+        },
+        scale: Some(Block {
+            elem: ScaleElem::Checkpoint,
+            block: PER_ROW,
+        }),
+        offset: None,
+        act: Some(ActQuant {
+            elem: E4M3,
+            block: PER_ROW,
+            scale: ActScale::Computed,
+        }),
+    };
+    let bank = || ExpertWeight::mint(PER_CHANNEL, 128, 64).expect("the small geometry tiles");
+    RoutedBlockGeometry {
+        banks: RoutedBanks {
+            gate: bank(),
+            up: bank(),
+            down: bank(),
+        },
+        ..small(tokens)
+    }
+}
+
+/// A bank whose scheme states one scale per output channel is taken as its codes with that
+/// scale, a run of its projection's contraction width along the expert's row: `hidden` for the
+/// gate and up, the bound intermediate for the down; an operand that is no bank as `*fp16`.
+#[test]
+fn a_scaled_bank_is_taken_as_codes_with_a_scale_per_output_channel() {
+    use triton_frontend::codegen::ArgSpec;
+    use triton_frontend::ttir::{FloatKind, GroupScaled};
+    let g = small_fp8(1);
+    let k = routed_block_kernel(g).unwrap_or_else(|e| panic!("{e}"));
+    let scaled = |group: u32| {
+        ArgSpec::Scaled(GroupScaled {
+            codes: FloatKind::F8E4M3FN,
+            value: FloatKind::F16,
+            group: std::num::NonZeroU32::new(group).expect("a width is not zero"),
+        })
+    };
+    for (p, want) in [
+        ("gate", scaled(g.hidden)),
+        ("up", scaled(g.hidden)),
+        (
+            "down",
+            scaled(g.bound_inter().unwrap_or_else(|e| panic!("{e}"))),
+        ),
+        ("x", ArgSpec::parse("*fp16").expect("a signature spelling")),
+    ] {
+        assert_eq!(k.spec.signature.get(p), Some(&want), "`{p}`");
+    }
+}
+
+/// Both entry points lower to SuperDSC with scaled banks.
+#[test]
+fn both_entry_points_lower_with_scaled_banks() {
+    for tokens in [1, 64] {
+        let ops = lowered(small_fp8(tokens))
+            .unwrap_or_else(|e| panic!("moe.py at {tokens} rows, scaled banks: {e}"));
+        assert!(!ops.is_empty());
+    }
 }
 
 #[test]

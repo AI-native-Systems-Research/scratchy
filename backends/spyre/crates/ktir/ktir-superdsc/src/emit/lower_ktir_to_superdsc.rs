@@ -4352,6 +4352,9 @@ pub enum ConvertKind {
     /// W8A8 activation quantizer's convert ([`assemble_convert`]) and the reverse recipe of the
     /// `fp8todl16` page widen: its output is the QFP8CH in-stick order that widen reads.
     Fp16ToFp8,
+    /// `arith.extf` f8E4M3FN → f16. `OpFunc::Fp8ToDl16`, dxp `"fp8todl16"` — the float8 widen,
+    /// [`ConvertKind::Fp16ToFp8`]'s inverse: a float8 value read as the 16-bit value it encodes.
+    Fp8ToDl16,
 }
 
 impl ConvertKind {
@@ -4365,6 +4368,7 @@ impl ConvertKind {
             ConvertKind::Int32ToFp32 => "int32tofp32",
             ConvertKind::Fp32ToDl16 => "fp32todl16",
             ConvertKind::Fp16ToFp8 => "qfp8ch",
+            ConvertKind::Fp8ToDl16 => "fp8todl16",
         }
     }
 
@@ -4379,6 +4383,7 @@ impl ConvertKind {
             ConvertKind::Int32ToFp32 => ktir_core::ddl_binds::DeviceOp::Int32ToFp32,
             ConvertKind::Fp32ToDl16 => ktir_core::ddl_binds::DeviceOp::Fp32ToDl16,
             ConvertKind::Fp16ToFp8 => ktir_core::ddl_binds::DeviceOp::Qfp8ch,
+            ConvertKind::Fp8ToDl16 => ktir_core::ddl_binds::DeviceOp::Fp8ToDl16,
         }
     }
 
@@ -4396,6 +4401,8 @@ impl ConvertKind {
             ConvertKind::Fp32ToDl16 => Df::Fp16,
             // fp16 in, float8 out — the float8 output's 128-element stick is the wider basis.
             ConvertKind::Fp16ToFp8 => Df::Fp8,
+            // float8 in, fp16 out — the float8 input's 128-element stick, the same basis.
+            ConvertKind::Fp8ToDl16 => Df::Fp8,
         }
     }
 
@@ -6471,11 +6478,14 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
     // ⛔ A WEIGHT IN A ROW-OUTERMOST BUFFER IS READ AS ITS ROWS ARE ALLOCATED. The kernel law above
     // addresses `[k_full, n_full]` stick-blocked on n. Rows of `[k, n]` kernel blocks
     // ([`crate::placement::RowOrder::KernelBlock`]), n whole sticks, ARE that law's bytes over
-    // `[k, rows·n]`, so a weight read from them at `k_full == k` lies where the law reads it. Rows
-    // of elements in order ([`crate::placement::RowOrder::Elements`]) are not kernel bytes at all.
+    // `[k, rows·n]`, so a weight read from them at `k_full == k` lies where the law reads it — a
+    // 16-bit row ([`crate::placement::KernelRow::in_place`]; a narrower one is the block only once
+    // widened). Rows of elements in order ([`crate::placement::RowOrder::Elements`]) are not
+    // kernel bytes at all.
     if let Some(order) = layout.and_then(|l| l.row_order(w.tid)) {
         match order {
-            crate::placement::RowOrder::KernelBlock(block) if block.rows == k_full as usize => {}
+            crate::placement::RowOrder::KernelBlock(row)
+                if row.in_place().is_some_and(|b| b.rows == k_full as usize) => {}
             other => {
                 return err(format!(
                     "{name}: weight (W) t{} is read as a `[{k_full}, {n_full}]` kernel, but its \

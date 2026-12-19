@@ -369,6 +369,17 @@ impl RoutedBlocks {
         let SubOp::ExpertMatmul { n: inter, .. } = *op(nodes.gate) else {
             return Err("a routed block's gate is not an expert projection".to_string());
         };
+        let weight = |id: SubtileId, role: &str| match *op(id) {
+            SubOp::ExpertMatmul { weight, .. } => Ok(weight),
+            _ => Err(format!(
+                "a routed block's {role} is not an expert projection"
+            )),
+        };
+        let banks = scratchy_triton_splice::RoutedBanks {
+            gate: weight(nodes.gate, "gate")?,
+            up: weight(nodes.up, "up")?,
+            down: weight(nodes.down, "down")?,
+        };
         let SubOp::ExpertSort { experts, k, .. } = *op(nodes.sort) else {
             return Err("a routed block's sort is not an expert sort".to_string());
         };
@@ -389,6 +400,7 @@ impl RoutedBlocks {
             top_k: k.get(),
             route_scale,
             group: scratchy_triton_splice::ExpertGroup::ONE,
+            banks,
         })
     }
 

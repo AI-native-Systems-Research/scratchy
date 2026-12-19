@@ -31,7 +31,8 @@ use crate::py::census::{self, CallTarget};
 use crate::semantic::{Bitwise, CmpOp, Semantic, Val};
 use crate::target::Target;
 use crate::ttir::{
-    Ext, FloatKind, Func, Loc, Module, ParamIx, Shape, Signedness, Type, Visibility,
+    Ext, FloatKind, Func, GroupScaled, Loc, Module, ParamIx, ScaledParam, Shape, Signedness, Type,
+    Visibility,
 };
 use crate::{Error, Result};
 
@@ -40,6 +41,9 @@ use crate::{Error, Result};
 pub enum ArgSpec {
     /// A pointer argument, e.g. Triton's `"*fp16"`.
     Ptr(Type),
+    /// A pointer argument stored as codes with a group scale ([`GroupScaled`]): the kernel reads
+    /// its values, the caller passes its codes here and its scales after the kernel's parameters.
+    Scaled(GroupScaled),
     /// A runtime scalar, e.g. `"i32"`.
     Scalar(Type),
     /// A compile-time constant, bound from [`KernelSpec::constexprs`].
@@ -288,6 +292,7 @@ impl<'a> CodeGen<'a> {
         // compile-time value.
         let mut arg_types = Vec::new();
         let mut block_args = Vec::new();
+        let mut scaled = Vec::new();
         for (ix, p) in f.params.iter().enumerate() {
             let spec = self.spec.signature.get(&p.name).ok_or_else(|| {
                 Error::new(
@@ -336,6 +341,15 @@ impl<'a> CodeGen<'a> {
                     arg_types.push(ty);
                     block_args.push(id);
                 }
+                // The codes at the parameter's own place; its scales follow the kernel's
+                // parameters ([`GroupScaled`]), so the name is bound once both exist.
+                ArgSpec::Scaled(storage) => {
+                    let ty = Type::ptr(Type::Float(storage.codes));
+                    let codes = self.sem.new_block_arg(ty.clone(), func_loc.named(&p.name));
+                    arg_types.push(ty);
+                    block_args.push(codes);
+                    scaled.push((p.name.clone(), codes, *storage, ParamIx(ix as u32)));
+                }
                 ArgSpec::Scalar(t) => {
                     let id = self.sem.new_block_arg(t.clone(), func_loc.named(&p.name));
                     self.scope.insert(&p.name, Val::Ir(id));
@@ -343,6 +357,23 @@ impl<'a> CodeGen<'a> {
                     block_args.push(id);
                 }
             }
+        }
+        for (name, codes, storage, param) in scaled {
+            let ty = Type::ptr(Type::Float(storage.value));
+            let scale = self
+                .sem
+                .new_block_arg(ty.clone(), func_loc.named(&format!("{name}.scale")));
+            arg_types.push(ty);
+            block_args.push(scale);
+            self.scope.insert(
+                &name,
+                Val::Scaled {
+                    codes,
+                    scale,
+                    storage,
+                },
+            );
+            self.sem.module.scaled.push(ScaledParam { param, storage });
         }
 
         let saved_returns = std::mem::take(&mut self.return_sites);
@@ -1495,6 +1526,70 @@ impl<'a> CodeGen<'a> {
         _kw: &[(String, Val)],
         pos: Pos,
     ) -> Result<Val> {
+        // A group-scaled descriptor is read, never written: `.load` and `.gather` read its codes
+        // and its scales at the same rows and are their value.
+        if let Val::ScaledDesc {
+            codes,
+            scale,
+            storage,
+        } = recv
+        {
+            let (c, s) = match method {
+                "load" => {
+                    let Some(Val::Seq(offs)) = args.first() else {
+                        return Err(Error::new(
+                            "a group-scaled `.load` needs an offsets list",
+                            pos.line,
+                            pos.col,
+                        ));
+                    };
+                    let mut scale_offs = offs.clone();
+                    if let Some(l) = scale_offs.last_mut() {
+                        *l = self.scaled_offset(offs.last(), storage, pos)?;
+                    }
+                    let co = self.offsets_arg(args, 0, pos)?;
+                    let so = self.offsets_arg(&[Val::Seq(scale_offs)], 0, pos)?;
+                    let c = self.sem.descriptor_load(codes, &co);
+                    let s = self.sem.descriptor_load(scale, &so);
+                    (c, s)
+                }
+                "gather" => {
+                    let (Some(x), Some(y)) = (args.first(), args.get(1)) else {
+                        return Err(Error::new(
+                            "a group-scaled `.gather` needs an index vector and a column offset",
+                            pos.line,
+                            pos.col,
+                        ));
+                    };
+                    let sy = self.scaled_offset(Some(y), storage, pos)?;
+                    let x = self.sem.to_tensor(x).map_err(|e| Self::located(e, pos))?;
+                    let cy = self.make_scalar(y, Type::i32(), pos)?;
+                    let c = self.sem.descriptor_gather(codes, x, cy);
+                    let sy = self.make_scalar(&sy, Type::i32(), pos)?;
+                    let s = self.sem.descriptor_gather(scale, x, sy);
+                    (c, s)
+                }
+                other => {
+                    return Err(Error::new(
+                        format!(
+                            "`.{other}` on a group-scaled tensor descriptor: it is read by \
+                             `.load` and `.gather` alone"
+                        ),
+                        pos.line,
+                        pos.col,
+                    ));
+                }
+            };
+            let (c, s) = (
+                c.map_err(|e| Self::located(e, pos))?,
+                s.map_err(|e| Self::located(e, pos))?,
+            );
+            return self
+                .sem
+                .group_scaled(c, s, storage)
+                .map(Val::Ir)
+                .map_err(|e| Self::located(e, pos));
+        }
         // `.load` / `.store` take only the descriptor HANDLE; the shape and stride values a
         // descriptor also carries (see `Val::Desc`) matter only when it crosses a function
         // boundary.
@@ -1912,6 +2007,17 @@ impl<'a> CodeGen<'a> {
                             strides: new_strides,
                         },
                     );
+                }
+                Val::Scaled { .. } | Val::ScaledDesc { .. } => {
+                    return Err(Error::new(
+                        format!(
+                            "`{}` passes a {} to a helper: it is read where the kernel names it",
+                            p.name,
+                            v.kind_name()
+                        ),
+                        pos.line,
+                        pos.col,
+                    ));
                 }
                 other => {
                     self.scope.insert(&p.name, other.clone());
@@ -2902,6 +3008,19 @@ impl<'a> CodeGen<'a> {
         };
         let base = match get(0, "base") {
             Some(Val::Ir(id)) => id,
+            Some(Val::Scaled {
+                codes,
+                scale,
+                storage,
+            }) => {
+                return self.make_scaled_descriptor(
+                    codes,
+                    scale,
+                    storage,
+                    [get(1, "shape"), get(2, "strides"), get(3, "block_shape")],
+                    pos,
+                );
+            }
             _ => {
                 return Err(Error::new(
                     "tl.make_tensor_descriptor needs a pointer as its first argument",
@@ -3053,6 +3172,119 @@ impl<'a> CodeGen<'a> {
                 described,
             )
             .map_err(|e| Self::located(e, pos))
+    }
+
+    /// `tl.make_tensor_descriptor` over a [`GroupScaled`] parameter: the codes' descriptor as
+    /// stated, and the scales' over the same rows, its columns, block columns and every stride
+    /// but the unit one each `group` times fewer.
+    fn make_scaled_descriptor(
+        &mut self,
+        codes: crate::ttir::ValueId,
+        scale: crate::ttir::ValueId,
+        storage: GroupScaled,
+        [shape, strides, block]: [Option<Val>; 3],
+        pos: Pos,
+    ) -> Result<Val> {
+        let group = Val::Int(i128::from(storage.group.get()));
+        let per_group = |v: &Val, what: &str| -> Result<Val> {
+            match (v.as_int(), fold_binary(BinOpKind::FloorDiv, v, &group)) {
+                (Some(n), Some(q)) if n % i128::from(storage.group.get()) == 0 => Ok(q),
+                _ => Err(Error::new(
+                    format!(
+                        "a group-scaled descriptor's {what} {v:?} is not a compile-time multiple \
+                         of its group of {}",
+                        storage.group
+                    ),
+                    pos.line,
+                    pos.col,
+                )),
+            }
+        };
+        let list = |v: &Option<Val>, what: &str| -> Result<Vec<Val>> {
+            match v {
+                Some(Val::Seq(items)) if !items.is_empty() => Ok(items.clone()),
+                _ => Err(Error::new(
+                    format!("a group-scaled descriptor's `{what}` must be a non-empty list"),
+                    pos.line,
+                    pos.col,
+                )),
+            }
+        };
+        let (shape_v, strides_v, block_v) = (
+            list(&shape, "shape")?,
+            list(&strides, "strides")?,
+            list(&block, "block_shape")?,
+        );
+        let last = |items: &[Val], what: &str| -> Result<Vec<Val>> {
+            let (l, lead) = items
+                .split_last()
+                .map_or((None, &[][..]), |(l, r)| (Some(l), r));
+            let mut out = lead.to_vec();
+            out.push(per_group(l.unwrap_or(&Val::None), what)?);
+            Ok(out)
+        };
+        let scale_strides = match strides_v.split_last() {
+            Some((unit, lead)) => {
+                let mut out = lead
+                    .iter()
+                    .map(|s| per_group(s, "stride"))
+                    .collect::<Result<Vec<_>>>()?;
+                out.push(unit.clone());
+                out
+            }
+            None => Vec::new(),
+        };
+        let scale_args = [
+            Val::Ir(scale),
+            Val::Seq(last(&shape_v, "columns")?),
+            Val::Seq(scale_strides),
+            Val::Seq(last(&block_v, "block columns")?),
+        ];
+        let codes_args = [
+            Val::Ir(codes),
+            Val::Seq(shape_v),
+            Val::Seq(strides_v),
+            Val::Seq(block_v),
+        ];
+        let handle = |v: Val| match v {
+            Val::Desc { handle, .. } => Ok(handle),
+            other => Err(Error::new(
+                format!("a descriptor built as a {}", other.kind_name()),
+                pos.line,
+                pos.col,
+            )),
+        };
+        let codes = handle(self.make_tensor_descriptor(&codes_args, &[], pos)?)?;
+        let scale = handle(self.make_tensor_descriptor(&scale_args, &[], pos)?)?;
+        Ok(Val::ScaledDesc {
+            codes,
+            scale,
+            storage,
+        })
+    }
+
+    /// The scales' column offset of a group-scaled read at the codes' column offset `v`: `group`
+    /// times fewer.
+    fn scaled_offset(&self, v: Option<&Val>, storage: GroupScaled, pos: Pos) -> Result<Val> {
+        let v = v.ok_or_else(|| {
+            Error::new(
+                "a group-scaled read needs its column offset",
+                pos.line,
+                pos.col,
+            )
+        })?;
+        let g = i128::from(storage.group.get());
+        match v.as_int() {
+            Some(n) if n % g == 0 => Ok(Val::Int(n / g)),
+            _ => Err(Error::new(
+                format!(
+                    "a group-scaled read's column offset {v:?} is not a compile-time multiple of \
+                     its group of {g}"
+                ),
+                pos.line,
+                pos.col,
+            )),
+        }
     }
 }
 

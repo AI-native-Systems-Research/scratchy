@@ -197,7 +197,7 @@ pub type Pass = fn(&mut Module, &[i64]) -> Result<()>;
 /// without a verify line following it and none can be quietly skipped. A row's
 /// comment says why the pass sits where it sits.
 pub fn make_ktir(module: &mut Module, grid: &[i64]) -> Result<()> {
-    let pipeline: [(&'static str, Pass); 16] = [
+    let pipeline: [(&'static str, Pass); 17] = [
         // FIRST, while the lane ramps are still `tt.make_range`: a row top-k's rounds are proven
         // over the ramps they read, and the selection leaves none of them behind.
         ("make_ktir:select_topk", |m, _| passes::select_topk::run(m)),
@@ -205,6 +205,11 @@ pub fn make_ktir(module: &mut Module, grid: &[i64]) -> Result<()> {
         // `tt.make_range`.
         ("make_ktir:fold_ramp_selects", |m, _| {
             passes::fold_ramp_selects::run(m)
+        }),
+        // A contraction's kernel scaled along its output axis scales the output instead — before
+        // the sink, which then takes the scale's spread along the output rows with the rest.
+        ("make_ktir:scale_contractions", |m, _| {
+            passes::scale_contractions::run(m)
         }),
         // An op over broadcasts runs once over their sources, before any pass lowers an op at the
         // broadcast shape: the selections above have taken the broadcasts their rounds read.

@@ -731,10 +731,10 @@ pub fn gathered_column_blocks(entries: u32, n: u32, word_bytes: u64) -> Option<u
 /// `None` for an empty axis or no entries.
 pub fn gathered_column_width(entries: u32, n: u32, word_bytes: u64) -> Option<u32> {
     let stick = stick_elems(word_bytes);
-    if entries == 0 || n == 0 {
+    if entries == 0 {
         return None;
     }
-    let sticks = n.div_ceil(stick);
+    let sticks = stick_padded(n, word_bytes)? / stick;
     let per_core = |w: u32| w / gathered_column_blocks(entries, w * stick, word_bytes).unwrap_or(1);
     (sticks..=2 * sticks)
         .min_by_key(|&w| (per_core(w), w))
