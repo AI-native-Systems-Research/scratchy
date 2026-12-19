@@ -151,11 +151,10 @@ pub struct Region {
     /// first used after the output's view (a matmul's zero seed, read by `splat_zero` only once the
     /// contraction is built) lands after it. The store is what says which buffer is written.
     pub is_out: bool,
-    /// This parameter's view declares `Fp8E4m3` elements — one byte each.
-    ///
-    /// ⭐ THE fp8-NESS IS A VIEW FACT, not an arity guess: the fp8 matmul builds its weight
-    /// through `view_fp8`, which writes `Dtype = Fp8E4m3` on the `ktdp.construct_memory_view`.
-    pub is_fp8: bool,
+    /// This parameter's view's element type — the `Dtype` its `ktdp.construct_memory_view`
+    /// states, `F16` for a view that states none. The one format fact every door reads; `Fp8E4m3`
+    /// is one value of it, never a bool beside it.
+    pub elem: ktir_core::dtypes::DType,
     /// ⭐⭐⭐ THE FLUSH ROW BAND a per-core uniform row corner states — `None` for every
     /// ordinary region. See [`RowBand`]: the launch's own tiles tile this region's rows
     /// flush, so a swept op over it must hold the BAND's height, not one core's tile —
@@ -216,7 +215,7 @@ impl Region {
             r_cover: (0, rows.get()),
             c_cover: (0, cols.get()),
             is_out,
-            is_fp8: false,
+            elem: ktir_core::dtypes::DType::F16,
             band: None,
         }
     }
@@ -1216,16 +1215,8 @@ pub fn load_scatters<T: crate::collective::Tp>(
     {
         let RunExtent { e0, s0, total } = run_extent(name, &mut pieces)?;
         let (src, dst, index) = (region(src_tid)?, region(dst_tid)?, region(index.tid())?);
-        // ⭐ THE RUN MOVES BYTES AT THE FORMAT ITS VIEWS STATE — one match over the destination
-        // view's element type ([`Region::is_fp8`]) into the run's type, at the arm that reads it. A
-        // scatter copies; a source at another format than its destination is no scatter.
-        if src.is_fp8 != dst.is_fp8 {
-            return err(format!(
-                "{name}: rows of t{src_tid} (float8: {}) are scattered into t{dst_tid} (float8: \
-                 {}) — a scatter copies its rows, it converts none",
-                src.is_fp8, dst.is_fp8
-            ));
-        }
+        // ⭐ THE RUN MOVES BYTES AT THE TYPE ITS VIEWS STATE ([`Region::elem`]): a scatter copies,
+        // so its source and destination are one type, and the run is lowered at it.
         let run = RunAt {
             src,
             dst,
@@ -1236,10 +1227,19 @@ pub fn load_scatters<T: crate::collective::Tp>(
             total,
             value,
         };
-        ops.extend(if dst.is_fp8 {
-            run.at::<crate::superdsc_opspec::Fp8, T>(name, k, layout, sym_id_base)?
-        } else {
-            run.at::<Fp16, T>(name, k, layout, sym_id_base)?
+        ops.extend(match (src.elem, dst.elem) {
+            (ktir_core::dtypes::DType::Fp8E4m3, ktir_core::dtypes::DType::Fp8E4m3) => {
+                run.at::<crate::superdsc_opspec::Fp8, T>(name, k, layout, sym_id_base)?
+            }
+            (ktir_core::dtypes::DType::F16, ktir_core::dtypes::DType::F16) => {
+                run.at::<Fp16, T>(name, k, layout, sym_id_base)?
+            }
+            (s, d) => {
+                return err(format!(
+                    "{name}: rows of t{src_tid} ({s:?}) are scattered into t{dst_tid} ({d:?}) — a \
+                     scatter copies rows of one type"
+                ));
+            }
         });
     }
     Ok(ops)
@@ -1808,15 +1808,14 @@ pub fn regions(k: &KtirNode) -> Result<Vec<Region>, Error> {
             })
             .unwrap_or((0, cols));
         let is_out = written.contains(tid.get());
-        let is_fp8 = view.attributes.iter().any(|(key, v)| {
-            matches!(
-                (key, v),
-                (
-                    AttrKey::Dtype,
-                    Attr::Dtype(ktir_core::dtypes::DType::Fp8E4m3)
-                )
-            )
-        });
+        let elem = view
+            .attributes
+            .iter()
+            .find_map(|(key, v)| match (key, v) {
+                (AttrKey::Dtype, Attr::Dtype(d)) => Some(*d),
+                _ => None,
+            })
+            .unwrap_or(ktir_core::dtypes::DType::F16);
         out.push(Region {
             tid: tid.get(),
             v_rows: rows_e,
@@ -1828,7 +1827,7 @@ pub fn regions(k: &KtirNode) -> Result<Vec<Region>, Error> {
             r_cover,
             c_cover,
             is_out,
-            is_fp8,
+            elem,
             band: None,
         });
     }
@@ -6194,15 +6193,20 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
         .copied()
         .filter(|x| !x.is_out && scale_idx_of(layout, x.tid).is_none())
         .collect();
-    if ins.len() != 2 && ins.len() != 3 {
-        return err(format!(
-            "MatmulTile {name} expects 2 inputs (A, W) or 3 (A, W_fp8, w_scale for fp8 W8A8), \
-             found {}",
-            ins.len()
-        ));
-    }
-    let a = ins[0];
-    let w = ins[1];
+    // ⭐ THE CONTRACTION IS LOWERED AT ITS WEIGHT'S TYPE ([`Region::elem`]): an f16 weight is
+    // `[A, W]`, an f8E4M3FN weight `[A, W, w_scale]` — its codes and their per-column scale.
+    use ktir_core::dtypes::DType;
+    let (a, w, ws) = match ins[..] {
+        [a, w] if w.elem == DType::F16 => (a, w, None),
+        [a, w, ws] if w.elem == DType::Fp8E4m3 => (a, w, Some(ws)),
+        _ => {
+            return err(format!(
+                "MatmulTile {name}: operands {:?} — an f16 weight contracts as `[A, W]`, an \
+                 f8E4M3FN weight as `[A, W, w_scale]`",
+                ins.iter().map(|x| (x.tid, x.elem)).collect::<Vec<_>>()
+            ));
+        }
+    };
     // ⛔ THE ACTIVATION IS READ AT THE BASE, so a stated row corner has nowhere to go. This is the
     // exact operand whose corner was discarded: `rb(&a.name(), m, k)` below addresses the tensor, and
     // the mq>1 lm-head tail used to arrive here with `r_start = mq-1`. It now arrives with the row
@@ -6235,18 +6239,6 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
     };
     rcol(&a, "activation (A)")?;
     rcol(&out, "output")?;
-    // ⭐ THE PRECISION IS THE WEIGHT VIEW'S ELEMENT TYPE, and arity agrees with it by construction:
-    // `KtirFunc::matmul_fp8` was the only builder that viewed a weight through `view_fp8`, and it is
-    // the only one that binds a third input (the checkpoint's per-column `w_scale`). Disagreement
-    // between the two is a malformed program and says so rather than picking one.
-    if w.is_fp8 != (ins.len() == 3) {
-        return err(format!(
-            "MatmulTile {name}: the weight view declares {} but the program binds {} input(s) — \
-             a packed fp8 weight comes with its per-column `w_scale` and an fp16 one does not",
-            if w.is_fp8 { "Fp8E4m3" } else { "f16" },
-            ins.len()
-        ));
-    }
     // m/k/n as the program states them: the stored output tile is `[m, n]` and the activation tile
     // `[m, k]`.
     let (m, n) = (out.r_len.get(), out.c_len.get());
@@ -6265,20 +6257,19 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
     //
     // ⛔ AND THE WIDTH AND PRECISION ARE THE HANDOFF'S OWN. The fact was minted from the bundle's
     // attention-output row count and the fp8 W8A8 o matmul the dataflow walk found; `m` here and
-    // `w.is_fp8` here are that same pair stated by the program. A swap at any other width or
+    // `w.elem` here are that same pair stated by the program. A swap at any other width or
     // precision reads slab-major bytes against an unpermuted weight (or the reverse) — half a
     // restructure, fluent and wrong — so a disagreement is refused here rather than baked.
     let w_name = match proof.headmajor {
         Some(h) if h.oproj_wtid == w.tid => {
-            if m != 1 || !w.is_fp8 {
+            if m != 1 || w.elem != DType::Fp8E4m3 {
                 return err(format!(
                     "MatmulTile {name}: the bundle states the head-major o_proj handoff for weight \
-                     t{}, but this program states m={m} over an {} weight — the handoff is minted \
+                     t{}, but this program states m={m} over a {:?} weight — the handoff is minted \
                      for the single-row fp8 W8A8 o matmul (mq == 1 over a multi-slab head dim). \
                      Half a restructure is a slab-major activation read against an unpermuted \
                      weight: fix the bundle's statement, not the emission.",
-                    w.tid,
-                    if w.is_fp8 { "fp8" } else { "f16" },
+                    w.tid, w.elem,
                 ));
             }
             crate::place::act_name(crate::reserved_tids::oproj_headmajor_tid(w.tid))
@@ -6290,7 +6281,7 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
     //    quantized act (`Df::Fp8` via `synth_df` + the qfp8ch convert's output) and the weight/act matmul
     //    operands (`set_df(Df::Fp8)`) carry SEN143_FP8 residency (½ f16) + drive the `matmulfp8` opFunc —
     //    no name suffix.
-    if let [_, _, ws] = ins[..] {
+    if let Some(ws) = ws {
         // ⭐ THE EXTENTS, AS THE PRODUCER DECLARED THEM: the node's rows and columns and its
         // activation's columns.
         let (m_e, n_e, k_e) = (out.r_len, out.c_len, a.c_len);
@@ -8679,7 +8670,7 @@ mod elementwise_tests {
             r_cover: (0, rows),
             c_cover: (0, cols),
             is_out,
-            is_fp8: false,
+            elem: ktir_core::dtypes::DType::F16,
             band: None,
         }
     }
@@ -8702,7 +8693,7 @@ mod elementwise_tests {
             r_cover: (0, v_rows),
             c_cover: (0, cols),
             is_out: false,
-            is_fp8: false,
+            elem: ktir_core::dtypes::DType::F16,
             band: None,
         }
     }
@@ -10405,7 +10396,7 @@ mod elementwise_tests {
             r_cover: (0, rows),
             c_cover: (c_start, c_start + c_len),
             is_out,
-            is_fp8: false,
+            elem: ktir_core::dtypes::DType::F16,
             band: None,
         }
     }
@@ -11232,7 +11223,7 @@ mod proofs {
             r_cover: (0, rows),
             c_cover: (0, cols),
             is_out,
-            is_fp8: false,
+            elem: ktir_core::dtypes::DType::F16,
             band: None,
         }
     }

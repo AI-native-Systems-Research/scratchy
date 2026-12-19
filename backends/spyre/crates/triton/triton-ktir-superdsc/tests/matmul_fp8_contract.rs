@@ -5,7 +5,7 @@
 //! # WHAT THIS MEASURES
 //!
 //! `matmul_oriented`'s arity-3 fp8 arm (vendored `lower_ktir_to_superdsc.rs:3690`) reads
-//! ONLY the region list: A, an `is_fp8` W, and a w_scale — and then lowers the W8A8
+//! ONLY the region list: A, an `Fp8E4m3` W, and a w_scale — and then lowers the W8A8
 //! QUANTIZE-DEQUANTIZE CHAIN whatever the kernel's compute says. The device quantizes the
 //! activation (abs → amax → clamp ±448 → qfp8ch), multiplies by `a_scale[m]` AND
 //! `w_scale[n]`, and the emitted `batchmatmulfp8` runs in that frame. If the KERNEL spells
@@ -17,8 +17,9 @@
 //! (`verify_canonical_fp8_matmul_kernel`) requires exactly
 //! `{1 tt.dot, 3 tt.descriptor_load, 1 arith.mulf, 1 tt.descriptor_store}` with the mulf
 //! traced to the THIRD parameter's `[1, N]` load and the store bound to the FOURTH, and the
-//! vendored arity/is_fp8 agreement guard (`:3673`) makes `is_fp8 == (ins.len() == 3)` a
-//! build error rather than a reinterpretation.
+//! door's one match over the weight's element type and the operands (`[A, W]` for f16,
+//! `[A, W, w_scale]` for f8E4M3FN) makes any other pairing a build error rather than a
+//! reinterpretation.
 //!
 //! # WHY EACH REFUSAL IS A CORRECTNESS FACT AND NOT A STYLE RULE
 //!
@@ -83,7 +84,7 @@ fn sig_fp8() -> HashMap<String, codegen::ArgSpec> {
     sig_with_w("*fp8e4nv")
 }
 
-/// [`sig_fp8`] with the weight pointer's element type swapped — the arity/is_fp8 mismatch
+/// [`sig_fp8`] with the weight pointer's element type swapped — the type/operand mismatch
 /// controls are both ONE word away from the real signature.
 fn sig_with_w(w: &str) -> HashMap<String, codegen::ArgSpec> {
     HashMap::from([
@@ -232,8 +233,8 @@ fn the_canonical_fp8_kernel_bakes_and_emits_the_w8a8_chain() {
     }
 }
 
-/// AN f16 WEIGHT WITH A w_scale PARAMETER. The intended backstop is the vendored
-/// arity/is_fp8 agreement guard (`lower_ktir_to_superdsc.rs:3673`), but OUR verifier
+/// AN f16 WEIGHT WITH A w_scale PARAMETER. The intended backstop is the door's match over
+/// the weight's element type and operands, but OUR verifier
 /// refuses first, MEASURED: with an f16 descriptor the spelled `.to(tl.float16)` is an
 /// IDENTITY cast, and the frontend's `cast()` elides a same-dtype cast outright
 /// (`semantic.rs`, `src == dst_sca → Ok(v)`) -- so no stray `arith.extf` ever reaches
@@ -286,10 +287,10 @@ fn a_k_tiled_kernel_is_refused_naming_the_k_contract() {
     refuses_with("block_k_half", "fp8 matmul does not tile K here");
 }
 
-/// AN fp8 WEIGHT WITH THE SCALE DROPPED — the arity/is_fp8 mismatch, fp8 side: the
+/// AN fp8 WEIGHT WITH THE SCALE DROPPED — the type/operand mismatch, fp8 side: the
 /// kernel dequantizes nothing and multiplies by no row, but the W's view still says
-/// `Fp8E4m3`, so the door would read three inputs into a two-input list (or vice
-/// versa) and the vendored `:3673` guard refuses. OUR side refuses EARLIER and for the
+/// `Fp8E4m3`, so the door's match finds no `[A, W, w_scale]` and refuses. OUR side
+/// refuses EARLIER and for the
 /// right reason: with no ws load and no mulf, the kernel is not
 /// `{1 dot, 3 loads, 1 mulf, 1 store}`, and the counts check red-stops it before any
 /// buffer is bound. Either refusal is correct; the first one is pinned.
@@ -325,7 +326,7 @@ fn an_fp8_weight_with_the_scale_dropped_is_refused_by_the_counts() {
         err.contains("fp8 kernel is not exactly")
             || err.contains("states no width")
             || err.contains("every_parameter_states_its_width")
-            || err.contains("expects 2 inputs (A, W) or 3"),
+            || err.contains("an f8E4M3FN weight as `[A, W, w_scale]`"),
         "expected the dropped-scale refusal (counts, width, or arity), got: {err:?}"
     );
 }

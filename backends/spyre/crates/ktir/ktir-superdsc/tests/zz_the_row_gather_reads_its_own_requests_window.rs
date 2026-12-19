@@ -64,7 +64,7 @@ fn region(tid: u32, rows: u32, cols: u32, is_out: bool) -> Region {
         r_cover: (0, rows),
         c_cover: (0, cols),
         is_out,
-        is_fp8: false,
+        elem: ktir_core::dtypes::DType::F16,
         band: None,
     }
 }

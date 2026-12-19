@@ -1190,7 +1190,7 @@ fn gather_table_dims(f: &IRFunction<'static>, g: &Gather) -> Result<(u32, u32), 
 /// `r`'s buffer read in the `[rows, cols]` frame of the same card bytes.
 fn reframed(r: Region, frame: [crate::extent::Extent; 2]) -> Region {
     Region {
-        is_fp8: r.is_fp8,
+        elem: r.elem,
         band: r.band,
         ..Region::whole(r.tid, frame, r.is_out)
     }
@@ -8492,7 +8492,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
         if stored.is_none()
             && matches!(program, Lowering::Node(Program::Matmul))
             && per_op.len() >= 2
-            && per_op[1].is_fp8
+            && per_op[1].elem == ktir_core::dtypes::DType::Fp8E4m3
         {
             let Some(dot) = op.result else {
                 return err(format!(
@@ -12618,7 +12618,7 @@ mod presented_flat_tests {
             r_cover: (0, rows),
             c_cover: (0, cols),
             is_out: false,
-            is_fp8: false,
+            elem: ktir_core::dtypes::DType::F16,
             band: None,
         }
     }
@@ -12697,7 +12697,7 @@ mod swept_window_law_tests {
             r_cover: (0, rows),
             c_cover: (0, cols),
             is_out: false,
-            is_fp8: false,
+            elem: ktir_core::dtypes::DType::F16,
             band: None,
         }
     }

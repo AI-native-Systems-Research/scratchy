@@ -115,7 +115,7 @@ pub fn write_placements(
     // ⛔⛔⛔ THE fp8 W8A8 CLAMP CONSTS, same gap as the scalarmul scales above. The fp8
     // activation-quantize chain reads three `[1, stick]` fp16 reserved consts — ±448 (E4M3
     // clamp bounds) and 1/448 (the amax reciprocal) — placed by `layout::for_regions` iff
-    // a region states `is_fp8`. A `places` row says WHERE they live but not WHAT GOES IN
+    // a region's element type is `Fp8E4m3`. A `places` row says WHERE they live but not WHAT GOES IN
     // THEM, and scratchy's own producer records the cost of leaving them unbound: "clamp
     // consts never bound ⇒ garbage quant" (every clamp collapses to `min(x, 0)` and the
     // reciprocal to `recip(0) = inf`). The VALUES are the device's own E4M3 constants,

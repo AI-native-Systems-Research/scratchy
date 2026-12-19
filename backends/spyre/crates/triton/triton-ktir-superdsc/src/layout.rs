@@ -389,7 +389,7 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
         // buffer's element width anywhere in the program — read by [`param_view_dtype`] through
         // the SAME tid→parameter join [`regions`] itself uses. The mapping is one-to-one onto the
         // formats the device has: F16→Fp16, F32→Fp32 (4 B / 32-stick), Fp8E4m3→Fp8 (which is what
-        // `Region::is_fp8` states, so the two readers agree by construction), I32→SenUint32 (4 B —
+        // `Region::elem` states, so the two readers agree by construction), I32→SenUint32 (4 B —
         // the gather-index law below, now reached by the view's own dtype rather than by tid, and
         // covering an `*i32` OUTPUT like argmax's `idx_ptr` exactly as it always covered the index).
         // A view that states NO dtype is placed at fp16: that is the behavior-preserving reading
@@ -610,8 +610,7 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
     // `resolve_seg_base`'s panic on `t4294967281`-and-friends (MEASURED: the first fp8 bake died
     // exactly there). Scratchy's own producer places them under the same rule this arm copies
     // (`lower_subtile_tape_to_superdsc.rs:809`): iff the tape has an fp8 (arity-3) MatmulTile —
-    // here, iff any region states `is_fp8`, which `regions()` stamps iff the view's dtype is
-    // `Fp8E4m3`.
+    // here, iff a region's element type ([`Region::elem`]) is `Fp8E4m3`.
     //
     // Each is `[1, stick]` fp16 (64 elems × 2 B = 128 B, one granule), worker-bound in the
     // ACTIVATION segment exactly like the scalarmul scales — the same placement role scratchy's
@@ -619,7 +618,9 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
     // records them beside `scalarmul_scales` so the launcher binds them rather than leaving them
     // at whatever the segment held (scratchy's own comment on the unbound state: "clamp consts
     // never bound ⇒ garbage quant").
-    if r.iter().any(|reg| reg.is_fp8) {
+    if r.iter()
+        .any(|reg| reg.elem == ktir_core::dtypes::DType::Fp8E4m3)
+    {
         for tid in [
             ktir_superdsc::reserved_tids::FP8_POS448_TID,
             ktir_superdsc::reserved_tids::FP8_NEG448_TID,

@@ -69,7 +69,7 @@ fn band_add(p: u32, r: u32, c: u32) -> (Vec<serde_json::Value>, u64, u64) {
         c_len: ktir_superdsc::extent::Extent::lit(c),
         c_cover: (0, c),
         is_out: false,
-        is_fp8: false,
+        elem: ktir_core::dtypes::DType::F16,
         band: None,
     };
     let o = Region {
@@ -83,7 +83,7 @@ fn band_add(p: u32, r: u32, c: u32) -> (Vec<serde_json::Value>, u64, u64) {
         c_len: ktir_superdsc::extent::Extent::lit(c),
         c_cover: (0, c),
         is_out: true,
-        is_fp8: false,
+        elem: ktir_core::dtypes::DType::F16,
         band: None,
     };
     let mut sym = 0i64;

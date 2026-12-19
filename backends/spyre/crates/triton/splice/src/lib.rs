@@ -88,8 +88,7 @@
 //! threaded BUNDLE-WIDE by the door's callers, which run DOWNSTREAM of the splice: both
 //! producers' `EmittedOp`s flow through the SAME door call, and `matmul_fp8_descriptors`
 //! dedups there. The splice only has to mint a `Program::Matmul` `KtirNode` whose weight
-//! view is fp8 and whose bindings are arity-3; fp8-ness is recognized from the weight
-//! view's `is_fp8`, cross-checked against arity, exactly as the builder's program is.
+//! view's element type is f8E4M3FN; the door lowers the contraction at that type.
 
 use std::collections::HashMap;
 
@@ -230,9 +229,9 @@ pub fn matmul_row(weight: &GemmWeight) -> TritonKernelRow {
         }
     } else if E4M3_PER_CHANNEL_ROW.accepts(scheme) {
         // THE fp8 W8A8 ROW — the delivery target (granite 8b fp8). Same
-        // `Program::Matmul` classification as dense: the DOOR discriminates fp8 from
-        // the weight view's `is_fp8` + arity-3 bindings, never from the program kind,
-        // so both rows reach the same `matmul` door arm. The kernel's spelled
+        // `Program::Matmul` classification as dense: the DOOR lowers the contraction at
+        // the weight view's element type, never at the program kind, so both rows reach
+        // the same `matmul` door arm. The kernel's spelled
         // `* w_scale` epilogue is what the ladder's
         // `verify_canonical_fp8_matmul_kernel` requires.
         TritonKernelRow::Spliced {

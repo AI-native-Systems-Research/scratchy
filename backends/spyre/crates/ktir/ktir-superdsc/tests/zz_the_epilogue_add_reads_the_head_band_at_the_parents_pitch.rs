@@ -59,7 +59,7 @@ fn band(j: u32, c: u32) -> Region {
         c_len: ktir_superdsc::extent::Extent::lit(STICK),
         c_cover: (c * STICK, (c + 1) * STICK),
         is_out: false,
-        is_fp8: false,
+        elem: ktir_core::dtypes::DType::F16,
         band: None,
     }
 }
@@ -78,7 +78,7 @@ fn out_piece(c: u32) -> Region {
         c_len: ktir_superdsc::extent::Extent::lit(STICK),
         c_cover: (c * STICK, (c + 1) * STICK),
         is_out: true,
-        is_fp8: false,
+        elem: ktir_core::dtypes::DType::F16,
         band: None,
     }
 }
