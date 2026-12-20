@@ -1548,7 +1548,7 @@
 1	backends/spyre/crates/triton/splice/src/lib.rs	PagedStepTids::is_walked_source
 1	backends/spyre/crates/triton/splice/src/lib.rs	PagedStepTids::of_class
 1	backends/spyre/crates/triton/splice/src/lib.rs	PagedStepTids::walked_sources
-6	backends/spyre/crates/triton/splice/src/lib.rs	RoutedBlockGeometry
+2	backends/spyre/crates/triton/splice/src/lib.rs	RoutedBlockGeometry
 1	backends/spyre/crates/triton/splice/src/lib.rs	TripWalk::blocks
 1	backends/spyre/crates/triton/splice/src/lib.rs	TripWalk::of
 1	backends/spyre/crates/triton/splice/src/lib.rs	TripWalk::trips

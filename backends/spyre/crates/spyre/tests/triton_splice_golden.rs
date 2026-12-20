@@ -4191,7 +4191,7 @@ fn the_tall_wide_hidden_rmsnorm_mean_splits_through_the_door() {
 #[cfg(feature = "spyre-emu")]
 mod routed_block_lockstep {
     use scratchy_subtile::fixtures::routed_block_at::{DOWN, GATE, GATE_OP, LOGITS_OP, UP, X};
-    use scratchy_subtile::subtile_ir::{SourceShape, SubOp};
+    use scratchy_subtile::subtile_ir::{NumExperts, SourceShape, SubOp, TopK};
     use scratchy_subtile::tensor_parallel::{
         Placement, Rank, SourceShard, TpWorld, World, cut_box, pairwise_tree, ranks, shard,
     };
@@ -4297,12 +4297,15 @@ mod routed_block_lockstep {
         let SubOp::ExpertMatmul { n: inter_local, .. } = sf.local.ops[sf.op_map[GATE_OP]].op else {
             panic!("the gate is an expert projection on every rank");
         };
+        fn nz(n: u32) -> std::num::NonZeroU32 {
+            std::num::NonZeroU32::new(n).unwrap()
+        }
         let g = RoutedBlockGeometry {
             tokens: b.tokens,
-            hidden: b.hidden,
-            inter: inter_local,
-            experts: b.experts,
-            top_k: b.top_k,
+            hidden: nz(b.hidden),
+            inter: nz(inter_local),
+            experts: NumExperts::new(nz(b.experts)),
+            top_k: TopK::new(nz(b.top_k)),
             route_scale: ROUTE_SCALE,
             group: ExpertGroup::ONE,
             // The fixture's checkpoint is dense values, every bank of it.
@@ -4329,15 +4332,16 @@ mod routed_block_lockstep {
     ) -> Vec<f32> {
         use scratchy_target_spyre::HostBytes;
         use scratchy_tensors::DType;
-        let node = scratchy_triton_splice::routed_block_kernel(g)
-            .and_then(|k| k.program())
+        let k = scratchy_triton_splice::routed_block_kernel(g).unwrap_or_else(|e| panic!("{e}"));
+        let node = k.program().unwrap_or_else(|e| panic!("{e}"));
+        let module = scratchy_triton_splice::compile_kernel(k.src, &k.spec, &[1])
             .unwrap_or_else(|e| panic!("{e}"));
-        let params = RoutedParameters::of(g).unwrap_or_else(|e| panic!("{e}"));
+        let params = RoutedParameters::compiled(&k, &module).unwrap_or_else(|e| panic!("{e}"));
         let tid = |op: RoutedOperand| -> u64 {
             u64::from(
                 params
                     .bound(&node, RoutedParameter::Operand(op))
-                    .unwrap_or_else(|e| panic!("{e}")),
+                    .unwrap_or_else(|| panic!("{}: no binding for {op:?}", node.func.name)),
             )
         };
         let f16 = |v: &[f32]| -> Vec<u8> {
@@ -4371,7 +4375,7 @@ mod routed_block_lockstep {
             tid(RoutedOperand::PerExpertScale) as usize,
             HostBytes::Owned(f16(&c.scale)),
             DType::F16,
-            vec![1, g.experts as usize],
+            vec![1, g.experts.get() as usize],
         ));
         let consts = scratchy_target_spyre::routed_block::compiler_buffer_consts(g)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -4390,7 +4394,11 @@ mod routed_block_lockstep {
             ));
         }
         let out = tid(RoutedOperand::Out);
-        let (t, h, e) = (g.tokens as usize, g.hidden as usize, g.experts as usize);
+        let (t, h, e) = (
+            g.tokens as usize,
+            g.hidden.get() as usize,
+            g.experts.get() as usize,
+        );
         let mut session = scratchy_target_spyre::runner::SpyreSession::new_multi(
             &[(&[super::ktir_node_group(&node)], &[out])],
             weights,

@@ -548,13 +548,19 @@ fn check_scaled_banks(g: Geometry, seed: u64) {
             scale: ActScale::Computed,
         }),
     };
-    let bank = || ExpertWeight::mint(PER_CHANNEL, g.h as u32, g.i as u32).expect("the block tiles");
+    let bank = || {
+        scratchy_triton_splice::RoutedBankForm::of(
+            ExpertWeight::mint(PER_CHANNEL, g.h as u32, g.i as u32).expect("the block tiles"),
+        )
+        .expect("a stated bank form")
+    };
+    let nz = |n: u32| std::num::NonZeroU32::new(n).unwrap();
     let rg = scratchy_triton_splice::RoutedBlockGeometry {
         tokens: g.tokens as u32,
-        hidden: g.h as u32,
-        inter: g.i as u32,
-        experts: g.e as u32,
-        top_k: g.k as u32,
+        hidden: nz(g.h as u32),
+        inter: nz(g.i as u32),
+        experts: scratchy_subtile::subtile_ir::NumExperts::new(nz(g.e as u32)),
+        top_k: scratchy_subtile::subtile_ir::TopK::new(nz(g.k as u32)),
         route_scale: ROUTE_SCALE as f32,
         group: scratchy_triton_splice::ExpertGroup::ONE,
         banks: scratchy_triton_splice::RoutedBanks {
@@ -563,7 +569,7 @@ fn check_scaled_banks(g: Geometry, seed: u64) {
             down: bank(),
         },
     };
-    let inter = rg.bound_inter().unwrap_or_else(|e| panic!("{e}")) as usize;
+    let inter = rg.bound_inter().unwrap_or_else(|e| panic!("{e}")).get() as usize;
     let k = scratchy_triton_splice::routed_block_kernel(rg).unwrap_or_else(|e| panic!("{e}"));
     let mut tt = codegen::compile(k.src, &k.spec, Target::spyre())
         .unwrap_or_else(|e| panic!("codegen refused the kernel: {e}"));

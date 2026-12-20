@@ -735,6 +735,11 @@ macro_rules! nonzero_count {
             pub const fn get(self) -> u32 {
                 self.0.get()
             }
+            /// The count as the nonzero it is — a reader that holds one of these types
+            /// re-derives no nonzero of it.
+            pub const fn nonzero(self) -> std::num::NonZeroU32 {
+                self.0
+            }
         }
     )*};
 }

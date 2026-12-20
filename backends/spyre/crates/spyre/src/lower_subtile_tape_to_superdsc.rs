@@ -845,10 +845,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             }
         }
         // A routed block's kernel spans its steps, so its operands are stated by the block.
-        for (tid, df) in blocks
-            .operand_dfs(ir)
-            .map_err(|e| SuperDscError(e.to_string()))?
-        {
+        for (tid, df) in blocks.operand_dfs(ir)? {
             if df != Df::Fp16 {
                 m.insert(tid, df);
             }

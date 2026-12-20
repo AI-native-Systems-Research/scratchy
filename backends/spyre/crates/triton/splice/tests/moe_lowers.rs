@@ -3,20 +3,25 @@
 //! Triton source to SuperDSC through the whole-function door, their banks allocated as the bake
 //! allocates them ([`allocate_routed_block_banks`]).
 
+use scratchy_subtile::subtile_ir::{NumExperts, TopK};
 use scratchy_triton_splice::{
     ExpertGroup, RoutedBanks, RoutedBlockGeometry, lower_routed_block_alone, routed_block_kernel,
 };
 
 type Op = ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>;
 
+fn nz(n: u32) -> std::num::NonZeroU32 {
+    std::num::NonZeroU32::new(n).unwrap()
+}
+
 /// The emulator tests' small geometry, with whole-stick expert lanes, at `tokens` rows.
 fn small(tokens: u32) -> RoutedBlockGeometry {
     RoutedBlockGeometry {
         tokens,
-        hidden: 128,
-        inter: 64,
-        experts: 64,
-        top_k: 8,
+        hidden: nz(128),
+        inter: nz(64),
+        experts: NumExperts::new(nz(64)),
+        top_k: TopK::new(nz(8)),
         route_scale: 0.25,
         group: ExpertGroup::ONE,
         banks: RoutedBanks::DENSE,
@@ -28,10 +33,10 @@ fn small(tokens: u32) -> RoutedBlockGeometry {
 fn gemma_4_26b(tokens: u32) -> RoutedBlockGeometry {
     RoutedBlockGeometry {
         tokens,
-        hidden: 2816,
-        inter: 704,
-        experts: 128,
-        top_k: 8,
+        hidden: nz(2816),
+        inter: nz(704),
+        experts: NumExperts::new(nz(128)),
+        top_k: TopK::new(nz(8)),
         route_scale: 0.25,
         group: ExpertGroup::ONE,
         banks: RoutedBanks::DENSE,
@@ -93,7 +98,7 @@ mod per_channel {
     use scratchy_subtile::lower::facts::{
         ActQuant, ActScale, Axis, Block, CodesElem, Extent, Number, ScaleElem, Scheme,
     };
-    use scratchy_triton_splice::RoutedBanks;
+    use scratchy_triton_splice::{RoutedBankForm, RoutedBanks};
     const E4M3: Number = Number::Float {
         signed: true,
         exp: 4,
@@ -119,7 +124,12 @@ mod per_channel {
 
     /// Every bank at the scheme, at a block's `[hidden, inter]` extents.
     pub fn banks(hidden: u32, inter: u32) -> RoutedBanks {
-        let bank = || ExpertWeight::mint(PER_CHANNEL, hidden, inter).expect("the block tiles");
+        let bank = || {
+            RoutedBankForm::of(
+                ExpertWeight::mint(PER_CHANNEL, hidden, inter).expect("the block tiles"),
+            )
+            .expect("a stated bank form")
+        };
         RoutedBanks {
             gate: bank(),
             up: bank(),
@@ -145,11 +155,11 @@ fn a_scaled_bank_is_taken_as_codes_with_a_scale_per_output_channel() {
     use triton_frontend::ttir::{FloatKind, GroupScaled};
     let g = small_fp8(1);
     let k = routed_block_kernel(g).unwrap_or_else(|e| panic!("{e}"));
-    let scaled = |group: u32| {
+    let scaled = |group: std::num::NonZeroU32| {
         ArgSpec::Scaled(GroupScaled {
             codes: FloatKind::F8E4M3FN,
             value: FloatKind::F16,
-            group: std::num::NonZeroU32::new(group).expect("a width is not zero"),
+            group,
         })
     };
     for (p, want) in [
@@ -187,7 +197,7 @@ fn the_persistent_form_lowers_scaled_banks_at_every_group() {
     };
     let cores = ktir_superdsc::device_gen::BUILD_CORES;
     let failed: Vec<String> = std::iter::once(ExpertGroup::ONE)
-        .chain((2..=cores).filter_map(|w| ExpertGroup::new(w, at.experts, cores)))
+        .chain((2..=cores).filter_map(|w| ExpertGroup::new(w, at.experts.get(), cores)))
         .filter_map(|group| {
             let g = RoutedBlockGeometry { group, ..at };
             match lowered(g) {
@@ -279,7 +289,7 @@ fn the_gathered_form_reads_its_experts_where_they_lie() {
 fn a_tokens_spray_does_not_grow_with_the_hidden_width() {
     let copies = |hidden: u32| {
         let ops = lowered(RoutedBlockGeometry {
-            hidden,
+            hidden: nz(hidden),
             ..gemma_4_26b(4)
         })
         .unwrap_or_else(|e| panic!("moe_gathered at hidden {hidden}: {e}"));
@@ -323,7 +333,7 @@ fn a_gathered_down_block_is_read_in_column_blocks() {
     for tokens in [1, 16, 17, 64] {
         assert_eq!(
             gemma_4_26b(tokens).bound_inter(),
-            Ok(768),
+            Ok(nz(768)),
             "{tokens} tokens"
         );
     }
@@ -333,12 +343,12 @@ fn a_gathered_down_block_is_read_in_column_blocks() {
 /// (one stick) and a 768.
 #[test]
 fn an_intermediate_the_cores_divide_binds_as_it_is() {
-    assert_eq!(small(1).bound_inter(), Ok(64));
+    assert_eq!(small(1).bound_inter(), Ok(nz(64)));
     let g = RoutedBlockGeometry {
-        inter: 768,
+        inter: nz(768),
         ..gemma_4_26b(1)
     };
-    assert_eq!(g.bound_inter(), Ok(768));
+    assert_eq!(g.bound_inter(), Ok(nz(768)));
     assert_eq!(
         contractions(g),
         [vec![32, 1, 192], vec![32, 1, 192], vec![32, 1, 704]]
@@ -351,10 +361,10 @@ fn an_intermediate_the_cores_divide_binds_as_it_is() {
 #[test]
 fn a_gathered_block_past_fp16_exact_rows_is_read_whole() {
     let g = RoutedBlockGeometry {
-        experts: 1024,
+        experts: NumExperts::new(nz(1024)),
         ..gemma_4_26b(1)
     };
-    assert_eq!(g.bound_inter(), Ok(704));
+    assert_eq!(g.bound_inter(), Ok(nz(704)));
     assert_eq!(
         contractions(g),
         [vec![8, 1, 704], vec![8, 1, 704], vec![8, 1, 2816]]

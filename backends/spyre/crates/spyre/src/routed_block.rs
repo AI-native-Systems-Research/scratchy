@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ktir_superdsc::superdsc_error::SuperDscError;
 use scratchy_subtile::extent::Extent;
 use scratchy_subtile::lower::{InputRef, LoweringInput};
 use scratchy_subtile::ops::SubOpKind;
@@ -372,7 +373,10 @@ impl RoutedBlocks {
             return Err("a routed block's gate is not an expert projection".to_string());
         };
         let weight = |id: SubtileId, role: &str| match *op(id) {
-            SubOp::ExpertMatmul { weight, .. } => Ok(weight),
+            SubOp::ExpertMatmul { weight, .. } => {
+                scratchy_triton_splice::RoutedBankForm::of(weight)
+                    .map_err(|e| format!("a routed block's {role} bank: {e}"))
+            }
             _ => Err(format!(
                 "a routed block's {role} is not an expert projection"
             )),
@@ -394,12 +398,17 @@ impl RoutedBlocks {
                 _ => None,
             })
             .ok_or_else(|| "a routed block's scores state no RouteScale".to_string())?;
+        // The DSL states the projection widths as bare counts; a geometry is not an empty one.
+        let nz = |n: u32, what: &str| {
+            std::num::NonZeroU32::new(n)
+                .ok_or_else(|| format!("a routed block states an empty {what}"))
+        };
         Ok(RoutedBlockGeometry {
             tokens: combine.output.region.rows.len(),
-            hidden,
-            inter,
-            experts: experts.get(),
-            top_k: k.get(),
+            hidden: nz(hidden, "hidden width")?,
+            inter: nz(inter, "intermediate width")?,
+            experts,
+            top_k: k,
             route_scale,
             group: scratchy_triton_splice::ExpertGroup::ONE,
             banks,
@@ -525,7 +534,9 @@ impl RoutedBlocks {
                     tensors
                         .parameter(p)
                         .map(|t| t.tensor.index() as u32)
-                        .map_err(|e| format!("the routed block at {g:?}: {e}"))
+                        .ok_or_else(|| {
+                            format!("the routed block at {g:?}: {p:?} states no graph tensor")
+                        })
                 },
                 layout,
             )?;
@@ -536,28 +547,30 @@ impl RoutedBlocks {
     /// ⭐ EVERY BLOCK'S STATED OPERANDS AT THE FORMAT ITS KERNEL STATES THEM
     /// ([`scratchy_triton_splice::routed_parameter_df`]) — each operand, and each bank's scales
     /// where its weight type states them: the census every spliced kernel's operands are sized by,
-    /// so a bank is reserved at the bytes its allocation reads its elements at. Each refusal is
-    /// the block's own, as facts ([`scratchy_triton_splice::RoutedBlockError`]); a deeper one
+    /// so a bank is reserved at the bytes its allocation reads its elements at. A deeper refusal
     /// (an operand's step in the graph) is carried verbatim.
     pub fn operand_dfs<F: RopeForm>(
         &self,
         ir: &SubtileIR<F>,
-    ) -> Result<
-        Vec<(u32, ktir_superdsc::superdsc_opspec::Df)>,
-        scratchy_triton_splice::RoutedBlockError,
-    > {
+    ) -> Result<Vec<(u32, ktir_superdsc::superdsc_opspec::Df)>, SuperDscError> {
         use scratchy_triton_splice::RoutedParameter;
         let mut dfs = Vec::new();
         for (&driver, block) in &self.by_driver {
             let g = block.geometry;
-            let tensors = Self::operands(ir, driver, &block.nodes)
-                .map_err(scratchy_triton_splice::RoutedBlockError::Source)?;
+            let tensors = Self::operands(ir, driver, &block.nodes).map_err(SuperDscError)?;
             for op in scratchy_triton_splice::ROUTED_BLOCK_OPERANDS {
-                let scale = tensors.scales(op).map(|_| RoutedParameter::Scale(op));
-                for p in std::iter::once(RoutedParameter::Operand(op)).chain(scale) {
-                    let tid = tensors.parameter(p)?.tensor.index() as u32;
-                    let df = scratchy_triton_splice::routed_parameter_df(g, p)?;
-                    dfs.push((tid, df));
+                let scales = tensors
+                    .scales(op)
+                    .map(|r| (r, RoutedParameter::Scale(op)));
+                for (region, p) in std::iter::once((tensors.get(op), RoutedParameter::Operand(op)))
+                    .chain(scales)
+                {
+                    // A stated operand's parameter, never a compiler buffer's — which states no
+                    // operand type — so its format is stated.
+                    let Some(df) = scratchy_triton_splice::routed_parameter_df(g, p) else {
+                        continue;
+                    };
+                    dfs.push((region.tensor.index() as u32, df));
                 }
             }
         }
@@ -578,13 +591,12 @@ impl RoutedBlocks {
         for (&driver, block) in &self.by_driver {
             let g = block.geometry;
             let tensors = Self::operands(ir, driver, &block.nodes)?;
-            for op in scratchy_triton_splice::ROUTED_BLOCK_ROW_GATHERED {
-                let rows = g.bank_rows(op)?.ok_or_else(|| {
-                    format!(
-                        "the routed block at {g:?}: `{}` states no bank rows",
-                        op.name()
-                    )
-                })?;
+            for op in scratchy_triton_splice::ROUTED_BLOCK_OPERANDS {
+                // An operand that is no bank states no rows; a bank is every one of its
+                // kernel's whole-row gathers.
+                let Some(rows) = g.bank_rows(op)? else {
+                    continue;
+                };
                 // The bank's codes as their stated rows, and its per-channel scales where its weight
                 // type states them: one value per stated row, the `[E·n, 1]` column the tape binds.
                 let (r, c) = rows.stated_shape();
@@ -659,8 +671,10 @@ pub fn compiler_buffer_consts(
     g: RoutedBlockGeometry,
 ) -> Result<Vec<(TensorShape, crate::wiring::LoadConst)>, String> {
     use ktir_superdsc::emit::lower_ktir_to_superdsc as lk;
-    let node = scratchy_triton_splice::routed_block_kernel(g)
-        .and_then(|k| k.program())
+    let k = scratchy_triton_splice::routed_block_kernel(g)
+        .map_err(|e| format!("the routed block at {g:?}: {e}"))?;
+    let node = k
+        .program()
         .map_err(|e| format!("the routed block at {g:?}: {e}"))?;
     let regions = lk::regions(&node).map_err(|e| format!("{e:?}"))?;
     let frame = |param: usize| -> Result<(u32, u32), String> {
@@ -675,7 +689,8 @@ pub fn compiler_buffer_consts(
             .map(|r| (r.v_rows.get(), r.v_cols.get()))
             .ok_or_else(|| format!("the routed block's parameter {param} states no region"))
     };
-    RoutedParameters::of(g)
+    let module = scratchy_triton_splice::compile_kernel(k.src, &k.spec, &[1])?;
+    RoutedParameters::compiled(&k, &module)
         .map_err(|e| e.to_string())?
         .iter()
         .enumerate()

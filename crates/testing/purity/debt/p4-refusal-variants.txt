@@ -26,7 +26,6 @@
 6	backends/spyre/crates/spyre/src/boot_walk.rs	WalkRefusal
 2	backends/spyre/crates/spyre/src/host_buf.rs	HostBufError
 5	backends/spyre/crates/spyre/src/wiring.rs	SliceRefusal
-14	backends/spyre/crates/triton/splice/src/lib.rs	RoutedBlockError
 1	crates/compiler/frontend/src/weights_manifest.rs	ManifestError
 3	crates/compiler/macros/src/cfg.rs	CfgError
 10	crates/compiler/macros/src/config.rs	ConfigError

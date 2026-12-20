@@ -4741,7 +4741,7 @@ pub(crate) fn dump_wavefront_mega(
                     .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
                 let mut groups: Vec<(u32, u32, u32)> = blocks
                     .geometries()
-                    .map(|g| (g.group.get(), g.experts, g.tokens))
+                    .map(|g| (g.group.get(), g.experts.get(), g.tokens))
                     .collect();
                 groups.dedup();
                 let groups: Vec<String> = groups
