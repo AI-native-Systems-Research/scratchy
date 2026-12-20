@@ -582,12 +582,7 @@ fn guard_conditionals(sources: &[PathBuf]) {
                         k += 1;
                         cond.push_str(lines[k].trim().trim_end_matches('\\'));
                     }
-                    open.push(
-                        !cond.starts_with("def")
-                            && cond
-                                .split("||")
-                                .all(|c| c.trim().starts_with("SCRATCHY_COMPILES(")),
-                    );
+                    open.push(!cond.starts_with("def") && cond.split("||").all(compiles_probe));
                 } else if d.starts_with("el") {
                     if let Some(top) = open.last_mut() {
                         *top = false;
@@ -615,6 +610,18 @@ fn guard_conditionals(sources: &[PathBuf]) {
          `#if SCRATCHY_COMPILES(…)` and include guards may hold one):\n  {}",
         offenders.join("\n  ")
     );
+}
+
+/// Whether `piece` of an `#if` condition is exactly `SCRATCHY_COMPILES(<symbol>)`, nothing beside
+/// it: the one probe the listing reads as true and the bake as true for that kernel alone. Any
+/// other term (`&& !defined(…)`, a negation) could hold in one and not the other.
+fn compiles_probe(piece: &str) -> bool {
+    (piece.trim().strip_prefix("SCRATCHY_COMPILES("))
+        .and_then(|rest| rest.strip_suffix(')'))
+        .is_some_and(|sym| {
+            let sym = sym.trim();
+            !sym.is_empty() && sym.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        })
 }
 
 /// Every `#define NAME(…) body` of `text` (continuation lines joined), as (NAME, body).
