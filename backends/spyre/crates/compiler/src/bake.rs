@@ -1389,14 +1389,32 @@ fn emit_superdsc_wiring(
             };
             let id = u32l(*id);
             let experts = nz(rows.experts());
-            let [s0, s1] = rows.stated().map(nz);
-            let [t0, t1] = rows.staged().map(nz);
-            quote! {
-                (#id, ::scratchy_target_spyre::wiring::BankRows::new(
-                    #experts,
-                    [#s0, #s1],
-                    [#t0, #t1],
-                ).unwrap())
+            // A channels bank is its rows bank's `channels()`: that bank's per-expert rows over one
+            // column, so the static is the same mint the wiring made.
+            use scratchy_target_spyre::wiring::BankForm;
+            match rows.form() {
+                BankForm::Rows => {
+                    let [s0, s1] = rows.stated().map(nz);
+                    let [t0, t1] = rows.staged().map(nz);
+                    quote! {
+                        (#id, ::scratchy_target_spyre::wiring::BankRows::new(
+                            #experts,
+                            [#s0, #s1],
+                            [#t0, #t1],
+                        ).unwrap())
+                    }
+                }
+                BankForm::Channels => {
+                    let (s, t) = (nz(rows.stated()[1]), nz(rows.staged()[1]));
+                    let one = nz(std::num::NonZeroU32::MIN);
+                    quote! {
+                        (#id, ::scratchy_target_spyre::wiring::BankRows::new(
+                            #experts,
+                            [#s, #one],
+                            [#t, #one],
+                        ).unwrap().channels())
+                    }
+                }
             }
         })
         .collect::<Vec<_>>();
@@ -1661,10 +1679,15 @@ impl BootInputs {
                     let v = u32l(v.get());
                     quote! { ::core::num::NonZeroU32::new(#v).unwrap() }
                 });
+                // Bound first: a law that is a struct variant (`GroupRows { .. }`) cannot head a
+                // `match` scrutinee.
                 quote! {
-                    match #share.staged(#e, #s, #t) {
-                        ::core::result::Result::Ok(b) => b,
-                        ::core::result::Result::Err(_) => panic!("a baked bank does not stage"),
+                    {
+                        let share = #share;
+                        match share.staged(#e, #s, #t) {
+                            ::core::result::Result::Ok(b) => b,
+                            ::core::result::Result::Err(_) => panic!("a baked bank does not stage"),
+                        }
                     }
                 }
             }
@@ -1908,18 +1931,15 @@ fn boot_traversal<T: scratchy_target_spyre::bundle_code::collective::Tp>(
             ),
             None => (SourceShard::Whole, (rows as u32, cols as u32)),
         };
-        // ⭐ A BANK'S ONE-RANK SHAPE IS ITS STATED FRAME ([`BankRows::stated_frame`]) — its
-        // tensor's elements, in their order, framed as the bank reads them (a per-channel scale
-        // column read an expert a row): a bank is minted only over a tensor that is those rows
-        // (`RoutedBlocks::banks`), so its share is stepped as its kernel binds it.
+        // ⭐ A BANK'S ONE-RANK TENSOR, IN ITS KERNEL'S FRAME ([`bank_frame`]) — the tensor and
+        // its slice law as the bank's frame reads them (a per-channel scale column read an
+        // expert a row), so its share is stepped as its kernel binds it.
         //
-        // [`BankRows::stated_frame`]: scratchy_target_spyre::wiring::BankRows::stated_frame
-        let whole = match bank {
-            Some(b) => {
-                let [r, c] = b.stated_frame();
-                (r, c)
-            }
-            None => whole,
+        // [`bank_frame`]: scratchy_target_spyre::wiring::bank_frame
+        let (whole, shard) = match bank {
+            Some(b) => scratchy_target_spyre::wiring::bank_frame(&b, whole, shard)
+                .unwrap_or_else(|e| refuse(stem, format!("weight {place}: {e:?}"))),
+            None => (whole, shard),
         };
         let (shape, shard) = scratchy_target_spyre::wiring::share_law::<T>(shard, id, whole, disk)
             .unwrap_or_else(|e| refuse(stem, format!("weight {place}: {e}")));

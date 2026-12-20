@@ -30,7 +30,7 @@ pub use ktir_superdsc::element_arrangement::{
 use ktir_superdsc::sdsc_abstract::SchedulerBlockTokens;
 use ktir_superdsc::superdsc_opspec::Df;
 use scratchy_tensors::GpuTensor;
-pub use scratchy_triton_splice::BankRows;
+pub use scratchy_triton_splice::{BankForm, BankRows};
 // The sampler's table names — [`LoadConst::SampleTable`]'s literal names one through this prefix.
 pub use scratchy_subtile::subtile_ir::SampleTable;
 
@@ -159,6 +159,61 @@ pub fn bank_box(
 ) -> Result<scratchy_subtile::tensor_parallel::ShareBox, UnstagedRows> {
     let [experts, stated, staged] = rows.row_groups();
     share.staged(experts, stated, staged)
+}
+
+/// A one-rank tensor no frame of its bank reads, with its numbers ([`bank_frame`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnframedBank {
+    pub form: BankForm,
+    pub experts: u32,
+    pub tensor: (u32, u32),
+    pub law: SourceShard,
+}
+
+/// ⭐ A BANK'S ONE-RANK TENSOR, IN THE FRAME ITS KERNEL READS ([`BankRows::form`]) — `whole`,
+/// the tensor the forward's one-rank world holds, and `law`, the slice of it each rank loads, as
+/// that frame and the same slice of it. A [`BankForm::Rows`] bank's tensor is its frame. A
+/// [`BankForm::Channels`] bank's is the column `[experts · n, 1]`, row-major the frame
+/// `[experts, n]`: whole is whole, and a block of every expert's `n` rows of the column
+/// ([`SourceShard::GroupRows`] at `n`) is that block of every row of the frame
+/// ([`SourceShard::ColBlocks`]), zeros past `n` alike. The one reading of a bank's form; the boot
+/// walk steps the share it gives.
+///
+/// # Errors
+/// [`UnframedBank`] for a channels bank over a tensor that is not `experts` groups of a column,
+/// or cut by any other law.
+pub fn bank_frame(
+    rows: &BankRows,
+    whole: (u32, u32),
+    law: SourceShard,
+) -> Result<((u32, u32), SourceShard), UnframedBank> {
+    let experts = rows.experts().get();
+    let refusal = UnframedBank {
+        form: rows.form(),
+        experts,
+        tensor: whole,
+        law,
+    };
+    match rows.form() {
+        BankForm::Rows => Ok((whole, law)),
+        BankForm::Channels => {
+            let (column, 1) = whole else {
+                return Err(refusal);
+            };
+            if !column.is_multiple_of(experts) {
+                return Err(refusal);
+            }
+            let n = column / experts;
+            let framed = match law {
+                SourceShard::Whole => SourceShard::Whole,
+                SourceShard::GroupRows { group, block } if group.get() == n => {
+                    SourceShard::ColBlocks { block }
+                }
+                _ => return Err(refusal),
+            };
+            Ok(((experts, n), framed))
+        }
+    }
 }
 
 /// ⭐ A WHOLE BANK'S CHECKPOINT BYTES, STAGED AS ITS KERNEL BINDS THEM — the cut ([`cut_box`])
@@ -3113,6 +3168,41 @@ mod bank_pad_tests {
         let rows = BankRows::new(half, [nz(1), nz(4)], [nz((1 << 16) - 1), nz(8)]).unwrap();
         assert_eq!(rows.stated_frame(), [1 << 16, 4]);
         assert_eq!(rows.staged_frame(), [(1 << 16) * ((1 << 16) - 1), 8]);
+    }
+
+    /// ⭐ A CHANNELS BANK'S FRAME CUTS THE SAME ELEMENTS ITS COLUMN DOES. Two experts' 3-row
+    /// banks: their scale column `[6, 1]` cut a 2-row block of every expert's 3 rows at tp/2 is,
+    /// on each rank, the frame `[2, 3]` cut a 2-column block of every row — zeros past the 3
+    /// alike. A rows bank's tensor is its frame, at any law.
+    #[test]
+    fn a_channels_bank_frames_its_column_and_its_cut() {
+        use crate::bundle_code::collective::{Rank, TpWorld};
+        use scratchy_subtile::tensor_parallel::slice_source;
+        let codes = BankRows::new(nz(2), [nz(3), nz(4)], [nz(3), nz(4)]).unwrap();
+        let scales = codes.channels();
+        assert_eq!(scales.form(), BankForm::Channels);
+        let law = SourceShard::GroupRows {
+            group: nz(3),
+            block: nz(2),
+        };
+        let (frame, framed) = bank_frame(&scales, (6, 1), law).unwrap();
+        assert_eq!(frame, (2, 3));
+        assert_eq!(framed, SourceShard::ColBlocks { block: nz(2) });
+        let column: Vec<f32> = (0..6).map(|v| v as f32).collect();
+        for r in [Rank::<TpWorld<2>>::of::<0>(), Rank::<TpWorld<2>>::of::<1>()] {
+            assert_eq!(
+                slice_source(&column, SourceShape::lit(6, 1), law, r),
+                slice_source(&column, SourceShape::lit(2, 3), framed, r),
+            );
+        }
+        assert_eq!(
+            bank_frame(&scales, (6, 1), SourceShard::Whole),
+            Ok(((2, 3), SourceShard::Whole))
+        );
+        assert!(bank_frame(&scales, (6, 2), SourceShard::Whole).is_err());
+        assert!(bank_frame(&scales, (6, 1), SourceShard::Rows).is_err());
+        assert_eq!(codes.form(), BankForm::Rows);
+        assert_eq!(bank_frame(&codes, (6, 4), law), Ok(((6, 4), law)));
     }
 }
 

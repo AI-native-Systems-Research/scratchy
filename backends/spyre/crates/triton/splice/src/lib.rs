@@ -3347,6 +3347,18 @@ pub struct BankRows {
     experts: std::num::NonZeroU32,
     stated: [std::num::NonZeroU32; 2],
     staged: [std::num::NonZeroU32; 2],
+    form: BankForm,
+}
+
+/// How a bank's tensor holds the elements of its frame ([`BankRows::stated_frame`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BankForm {
+    /// The tensor IS the frame: `experts` stacked blocks of one expert's rows.
+    Rows,
+    /// The tensor is the column `[experts · n, 1]` of one value per channel of a bank's `n`
+    /// rows an expert, and the frame reads each expert's `n` values as one row
+    /// ([`BankRows::channels`]) — the same elements in the same order.
+    Channels,
 }
 
 impl BankRows {
@@ -3370,6 +3382,7 @@ impl BankRows {
             experts,
             stated,
             staged,
+            form: BankForm::Rows,
         })
     }
 
@@ -3383,8 +3396,14 @@ impl BankRows {
         BankRows {
             experts: self.experts,
             stated: [one, self.stated[0]],
-            staged: [one, self.stated[0]],
+            staged: [one, self.staged[0]],
+            form: BankForm::Channels,
         }
+    }
+
+    /// How the bank's tensor holds its frame's elements.
+    pub fn form(&self) -> BankForm {
+        self.form
     }
 
     /// How many experts' rows the bank holds.
