@@ -1259,8 +1259,14 @@ impl<T: World> Weave<'_, T> {
     /// ([`SourceShard::GroupRows`]). Over a GROUP-SPLIT `rows` whose group is the bank's
     /// contracted width, each rank contracts its block of it against those columns of the bank —
     /// zero past the width, so a padded block's lanes contribute nothing whatever they hold — and
-    /// the result is partial. A bank read with a scale operand keeps its scale's own layout and is
-    /// replicated.
+    /// the result is partial.
+    ///
+    /// A bank's scale ([`crate::lower::ExpertWeight::scale_operand`]) follows its bank when it is
+    /// one value per output channel — a source of the bank's rows, one column, the same value for
+    /// every contracted column: the bank's [`SourceShard::GroupRows`] under an N-split, whole
+    /// under a K-split, where the partial sums scale exactly as the whole one does. A scale of any
+    /// other form keeps the op replicated, at N as at K, so a block whose down projection cannot
+    /// split never has its gate and up split either.
     fn group_contract(&mut self, i: usize, desc: &OpDesc) -> Result<Decision, ShardRefusal> {
         let (
             SubOp::ExpertMatmul {
@@ -1270,38 +1276,59 @@ impl<T: World> Weave<'_, T> {
                 weight,
                 bundle,
             },
-            [rows, routing, InputRef::Ext(bank)],
+            [rows, routing, InputRef::Ext(bank), ..],
         ) = (desc.op, desc.inputs.as_slice())
         else {
             return self.replicate(i);
         };
         let (rows, routing, bank) = (*rows, *routing, *bank);
         let (bank_rows, bank_cols) = self.src_shape(bank);
+        let scale = match weight.scale_operand().map(|s| desc.inputs.get(s)) {
+            None => None,
+            Some(Some(&InputRef::Ext(se))) if self.src_shape(se) == (bank_rows, 1) => Some(se),
+            Some(_) => return self.replicate(i),
+        };
+        // The op's operands with `rows` and `routing` as placed; the bank and its scale as stated.
+        let inputs = |rows: InputRef, routing: InputRef| {
+            let mut v = vec![rows, routing, InputRef::Ext(bank)];
+            v.extend(scale.map(InputRef::Ext));
+            v
+        };
         if let Placement::Split(Axis::Groups { group, block }) = self.place_of(rows) {
             let law = if block.get() * T::RANKS == group.get() {
                 SourceShard::Cols
             } else {
                 SourceShard::ColBlocks { block }
             };
-            if bank_cols != group.get() || !self.can_adopt(bank, law) {
+            if bank_cols != group.get()
+                || !self.can_adopt(bank, law)
+                || !scale.is_none_or(|se| self.can_adopt(se, SourceShard::Whole))
+            {
                 return self.replicate(i);
             }
             let routing = self.whole(routing)?;
+            let mut adopt = vec![(bank, law)];
+            adopt.extend(scale.map(|se| (se, SourceShard::Whole)));
             return Ok(Decision {
                 op: desc.op,
                 out: Placement::Partial,
-                inputs: vec![self.as_is(rows), routing, InputRef::Ext(bank)],
-                adopt: vec![(bank, law)],
+                inputs: inputs(self.as_is(rows), routing),
+                adopt,
             });
         }
         let (Some(group), Some(block)) = (NonZeroU32::new(n), self.group_block(n)) else {
             return self.replicate(i);
         };
         let law = SourceShard::GroupRows { group, block };
-        if !bank_rows.is_multiple_of(n) || !self.can_adopt(bank, law) {
+        if !bank_rows.is_multiple_of(n)
+            || !self.can_adopt(bank, law)
+            || !scale.is_none_or(|se| self.can_adopt(se, law))
+        {
             return self.replicate(i);
         }
         let (rows, routing) = (self.whole(rows)?, self.whole(routing)?);
+        let mut adopt = vec![(bank, law)];
+        adopt.extend(scale.map(|se| (se, law)));
         Ok(Decision {
             op: SubOp::ExpertMatmul {
                 proj,
@@ -1311,8 +1338,8 @@ impl<T: World> Weave<'_, T> {
                 bundle,
             },
             out: Placement::Split(Axis::Groups { group, block }),
-            inputs: vec![rows, routing, InputRef::Ext(bank)],
-            adopt: vec![(bank, law)],
+            inputs: inputs(rows, routing),
+            adopt,
         })
     }
 
@@ -4014,6 +4041,97 @@ mod tests {
             }
         );
         assert_eq!(sf.sources[4], SourceShard::Cols);
+    }
+
+    /// [`routed_block`] over scaled banks: each projection's 4th operand a source of its bank's
+    /// rows, `cols` wide, its bank stored at a scheme that states a scale
+    /// ([`crate::lower::test_schemes::E4M3_PER_CHANNEL`]).
+    fn scaled_routed_block(cols: u32) -> LoweringInput {
+        use crate::fixtures::routed_block_at::{DOWN, GATE, UP};
+        let (hidden, inter, experts) = (128, 176, 4);
+        let mut input = routed_block(hidden, inter, experts, 2);
+        for (bank, rows) in [
+            (GATE, experts * inter),
+            (UP, experts * inter),
+            (DOWN, experts * hidden),
+        ] {
+            let scale = input.sources.len();
+            input.sources.push(SourceShape::lit(rows, cols));
+            let op = input
+                .ops
+                .iter_mut()
+                .find(|o| o.inputs.get(2) == Some(&InputRef::Ext(bank)))
+                .expect("every bank has its projection");
+            let SubOp::ExpertMatmul { weight, .. } = &mut op.op else {
+                panic!("a bank is read by an expert projection")
+            };
+            *weight = crate::lower::ExpertWeight::mint(
+                crate::lower::test_schemes::E4M3_PER_CHANNEL,
+                hidden,
+                inter,
+            )
+            .expect("the block tiles");
+            op.inputs.push(InputRef::Ext(scale));
+        }
+        input
+    }
+
+    /// ⭐ A SCALED BANK SPLITS AS ITS BANK DOES. Its per-channel scale is a source of the bank's
+    /// rows: gate's and up's take their banks' row-group law, and down's, one value per output
+    /// channel for every contracted column, stays whole under down's K-split — so the scaled
+    /// block is the dense block's split, with the same one all-reduce.
+    #[test]
+    fn a_scaled_bank_splits_as_its_bank_and_its_scale_follows() {
+        let nz = |v: u32| NonZeroU32::new(v).expect("nonzero");
+        let sf = shard::<TpWorld<4>>(
+            &scaled_routed_block(1),
+            SplitGranule::of::<64>(),
+            PartialSettle::AllReduce,
+            &[],
+        )
+        .unwrap();
+        let rows = SourceShard::GroupRows {
+            group: nz(176),
+            block: nz(64),
+        };
+        use SourceShard::*;
+        assert_eq!(
+            sf.sources,
+            vec![
+                Whole,
+                Whole,
+                rows,
+                rows,
+                ColBlocks { block: nz(64) },
+                Whole,
+                rows,
+                rows,
+                Whole
+            ]
+        );
+        assert_eq!(kinds(&sf), vec![CollectiveKind::AllReduce]);
+        for i in [6, 7, 9] {
+            assert_eq!(sf.local.ops[sf.op_map[i]].inputs.len(), 4, "op {i}");
+        }
+    }
+
+    /// Scales that vary along the contracted columns (two values a channel) are not one value per
+    /// output channel: no projection of the block splits, every bank and scale loads whole, and
+    /// the block needs no collective — never a gate and up split whose down cannot close it.
+    #[test]
+    fn a_scale_varying_along_k_keeps_the_block_whole() {
+        let sf = shard::<TpWorld<4>>(
+            &scaled_routed_block(2),
+            SplitGranule::of::<64>(),
+            PartialSettle::AllReduce,
+            &[],
+        )
+        .unwrap();
+        for i in [6, 7, 9] {
+            assert_eq!(sf.placements[i], Placement::Whole, "op {i}");
+        }
+        assert!(sf.sources.iter().all(|s| *s == SourceShard::Whole));
+        assert!(kinds(&sf).is_empty());
     }
 
     /// The row-group law: rows `[r·b, (r+1)·b)` of every group, zero rows past the group.
