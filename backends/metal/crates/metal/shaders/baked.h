@@ -44,6 +44,66 @@
 // What a family of instantiations is (`build_declare.rs` reads it as text): nothing to the compiler.
 #define SCRATCHY_DECLARE(...)
 
+// What an axis of a family's symbols takes, each value's tag in a symbol beside its Rust value
+// (`build_declare.rs` reads it as text): nothing to the compiler. `Name: u32` declares a numeric
+// axis, its Rust enum emitted from this list; `Name = Type` another spelling of a Rust enum's.
+#define SCRATCHY_AXIS(...)
+
+SCRATCHY_AXIS(CastDtype, f16 = F16, bf16 = Bf16, f32 = F32)
+SCRATCHY_AXIS(MetalDtype, f16 = F16, bf16 = Bf16)
+SCRATCHY_AXIS(DequantDtype, f16 = F16, bf16 = Bf16)
+SCRATCHY_AXIS(ScaleDtype, f16 = F16, bf16 = Bf16)
+// The MSL spellings, where a symbol carries its type's.
+SCRATCHY_AXIS(CastTypeName = CastDtype, float16 = F16, bfloat16 = Bf16, float32 = F32)
+SCRATCHY_AXIS(MetalTypeName = MetalDtype, float16 = F16, bfloat16 = Bf16)
+
+// MLX-affine bits per quantized weight: the code widths the affine kernels are instantiated at
+// (the packing stride is `32 / bits` elements a word).
+SCRATCHY_AXIS(PackedBits: u32, 2 = B2, 3 = B3, 4 = B4, 8 = B8)
+// MLX-affine quantization group size: the groups the affine kernels are instantiated at.
+SCRATCHY_AXIS(PackedGroupSize: u32, 32 = G32, 64 = G64, 128 = G128)
+// The group size of an MLX-affine kernel on the matrix unit (the W4A8 GEMMs, the NAX GEMMs, a
+// planes layout): its K tile is 64, so a group under it has no loader.
+SCRATCHY_AXIS(NaxGroupSize: u32, 64 = G64, 128 = G128)
+// The width of an MLX-affine kernel instantiated for int4 codes alone (the split-K GEMM, the
+// mixed-compute GEMMs, the small-M tiles, `qvm`).
+SCRATCHY_AXIS(Int4Bits: u32, 4 = B4)
+// The widths whose codes divide a lane's 16-value chunk (`qmv_tiny`, `qmv_quad`): a power of two.
+SCRATCHY_AXIS(Pow2Bits: u32, 2 = B2, 4 = B4, 8 = B8)
+// The widths `qmm_n` reads a byte of codes at (`qmm_n_impl_inline`).
+SCRATCHY_AXIS(QmmNBits: u32, 4 = B4, 8 = B8)
+// The block a router's per-row sort runs at (`bn<bn>`, MLX's `arg_block_sort`): `bn * tn` covers
+// the experts it ranks.
+SCRATCHY_AXIS(SortBlock: u32, 32 = Bn32, 64 = Bn64)
+// Whether a GEMM's N is whole tiles (`alN_true`): its stores need no column guard.
+SCRATCHY_AXIS(AlignedN, false = Ragged, true = Whole)
+
+// Every (activation, scale) dtype pair a dequantizing kernel is instantiated at:
+// `M(args…, act_tag, act_type, scale_tag, scale_type)` each.
+#define SCRATCHY_EACH_DEQUANT_PAIR(M, ...)                                              \
+  M(__VA_ARGS__, f16, half, f16, half) M(__VA_ARGS__, f16, half, bf16, bfloat)          \
+  M(__VA_ARGS__, bf16, bfloat, f16, half) M(__VA_ARGS__, bf16, bfloat, bf16, bfloat)
+// Every affine format, `PackedGroupSize` × `PackedBits`: `M(args…, group, bits)` each.
+#define SCRATCHY_EACH_AFFINE_FORMAT(M, ...)                                             \
+  M(__VA_ARGS__, 32, 2) M(__VA_ARGS__, 32, 3) M(__VA_ARGS__, 32, 4) M(__VA_ARGS__, 32, 8)  \
+  M(__VA_ARGS__, 64, 2) M(__VA_ARGS__, 64, 3) M(__VA_ARGS__, 64, 4) M(__VA_ARGS__, 64, 8)  \
+  M(__VA_ARGS__, 128, 2) M(__VA_ARGS__, 128, 3) M(__VA_ARGS__, 128, 4) M(__VA_ARGS__, 128, 8)
+// Every power-of-two affine format, `PackedGroupSize` × `Pow2Bits`: `M(args…, group, bits)`.
+#define SCRATCHY_EACH_POW2_FORMAT(M, ...)                                               \
+  M(__VA_ARGS__, 32, 2) M(__VA_ARGS__, 32, 4) M(__VA_ARGS__, 32, 8)                    \
+  M(__VA_ARGS__, 64, 2) M(__VA_ARGS__, 64, 4) M(__VA_ARGS__, 64, 8)                    \
+  M(__VA_ARGS__, 128, 2) M(__VA_ARGS__, 128, 4) M(__VA_ARGS__, 128, 8)
+// Every matrix-unit affine format, `NaxGroupSize` × `PackedBits`: `M(args…, group, bits)`.
+#define SCRATCHY_EACH_NAX_FORMAT(M, ...)                                                \
+  M(__VA_ARGS__, 64, 2) M(__VA_ARGS__, 64, 3) M(__VA_ARGS__, 64, 4) M(__VA_ARGS__, 64, 8)  \
+  M(__VA_ARGS__, 128, 2) M(__VA_ARGS__, 128, 3) M(__VA_ARGS__, 128, 4) M(__VA_ARGS__, 128, 8)
+// Every `PackedGroupSize`: `M(args…, group)`.
+#define SCRATCHY_EACH_AFFINE_GROUP(M, ...) M(__VA_ARGS__, 32) M(__VA_ARGS__, 64) M(__VA_ARGS__, 128)
+// Every `NaxGroupSize`: `M(args…, group)`.
+#define SCRATCHY_EACH_NAX_GROUP(M, ...) M(__VA_ARGS__, 64) M(__VA_ARGS__, 128)
+// Both `AlignedN`s: `M(args…, tag, value)`.
+#define SCRATCHY_EACH_ALIGNED_N(M, ...) M(__VA_ARGS__, true, true) M(__VA_ARGS__, false, false)
+
 #ifdef SCRATCHY_LIST_KERNELS
 // The listing `build_declare.rs` runs the preprocessor for: each instantiation as a marker, every
 // kernel's compile-only code in.

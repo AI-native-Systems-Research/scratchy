@@ -260,9 +260,9 @@ pub fn gemm_pipeline(
     }
     // The kernel, the outputs a threadgroup covers along N (and M), and its threads.
     use crate::tape::kernels as k;
-    let blocked = (body == GemmBody::Blocked)
-        .then(|| k::gemm_blocked(dtype))
-        .flatten();
+    // The blocked body is instantiated for bf16 alone.
+    let blocked = (body == GemmBody::Blocked && dtype == crate::tape::lowered::MetalDtype::Bf16)
+        .then(k::gemm_blocked);
     let (symbol, tile, threads) = match (gemv, blocked) {
         (true, _) => (k::gemv(dtype), GEMV_ROWS, 256),
         (false, Some(blocked)) => (blocked, 32, 128),
@@ -436,7 +436,9 @@ mod tests {
             KernelId::AttentionPrefillSdpaPaged => k::attention_prefill_sdpa_v2_paged(dtype),
             KernelId::RopeOnceNax => k::rope_once_nax(dtype),
             // A representative hd64 (SmolLM) instantiation: production keys on the command's own.
-            KernelId::RopeOnceSteel => k::rope_once_steel_tiled(dtype, 64).expect("hd64"),
+            KernelId::RopeOnceSteel => {
+                k::rope_once_steel_tiled(dtype, crate::steel_paged::SteelPagedHead::Hd64)
+            }
             KernelId::RopeOnceGqaShared => k::rope_once_gqa_shared(dtype),
             KernelId::Add => k::residual_add(dtype),
             KernelId::ScalarMul => k::scalar_mul(dtype),

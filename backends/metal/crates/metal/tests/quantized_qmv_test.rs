@@ -300,7 +300,10 @@ fn qmv_dispatcher_routes_test_shapes_correctly() {
     // qmv_quad sample: K=128
     assert!(matches!(
         pick_qmv_kernel(64, 128, 4),
-        QmvKernel::Quad { d: 128 }
+        QmvKernel::Quad {
+            d: scratchy_target_metal::tape::kernels::QuadDim::D128,
+            ..
+        }
     ));
     // qmv_fast sample: K=512, N=64
     assert_eq!(pick_qmv_kernel(64, 512, 4), QmvKernel::Fast);
@@ -1159,7 +1162,10 @@ fn a_narrow_projection_fast_matvec_row_is_the_one_row_bits() {
             "{m} rows: the fast matvec's"
         );
         assert_eq!(run_fast(0, m), alone[..m * n], "{m} rows: the one-row bits");
-        let nax = QmmTKernel::Nax(NaxDequant::Loader);
+        let nax = QmmTKernel::Nax(
+            NaxDequant::Loader,
+            scratchy_target_metal::tape::ids::NaxGroupSize::of(gs as u32),
+        );
         let nax_pso = baked_pipeline(
             &device,
             "quantized_qmm_nax",
@@ -1169,7 +1175,7 @@ fn a_narrow_projection_fast_matvec_row_is_the_one_row_bits() {
                 ScaleDtype::F16,
                 PackedBits::new(4).unwrap(),
                 PackedGroupSize::new(gs as u32).unwrap(),
-                false,
+                scratchy_target_metal::tape::quantized::AlignedN::Ragged,
             )
             .function,
             [

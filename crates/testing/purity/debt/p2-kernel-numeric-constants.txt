@@ -105,9 +105,9 @@
 2	backends/metal/crates/metal/shaders/quantized_qmm.metal	BN
 2	backends/metal/crates/metal/shaders/quantized_qmm.metal	WM
 2	backends/metal/crates/metal/shaders/quantized_qmm.metal	WN
-8	backends/metal/crates/metal/shaders/quantized_qmm_nax.metal	BK
+7	backends/metal/crates/metal/shaders/quantized_qmm_nax.metal	BK
 4	backends/metal/crates/metal/shaders/quantized_qmm_nax.metal	BM
-8	backends/metal/crates/metal/shaders/quantized_qmm_nax.metal	BN
+7	backends/metal/crates/metal/shaders/quantized_qmm_nax.metal	BN
 1	backends/metal/crates/metal/shaders/quantized_qmm_nax.metal	FRAG_ROWS
 1	backends/metal/crates/metal/shaders/quantized_qmm_nax.metal	G
 3	backends/metal/crates/metal/shaders/quantized_qmm_nax.metal	SK

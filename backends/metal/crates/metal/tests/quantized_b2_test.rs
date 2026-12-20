@@ -201,7 +201,10 @@ fn run_case_bf16(op: Op, m: usize, n: usize, k: usize, group_size: usize, seed: 
                 matches!(kernel, QmmTKernel::Standard),
                 "b2 must route to Standard (got {kernel:?})"
             );
-            let aligned_n = (n as u32).is_multiple_of(32);
+            let aligned_n = match (n as u32).is_multiple_of(32) {
+                true => scratchy_target_metal::tape::quantized::AlignedN::Whole,
+                false => scratchy_target_metal::tape::quantized::AlignedN::Ragged,
+            };
             let name = qmm_t_kernel(
                 kernel,
                 DequantDtype::Bf16,
@@ -224,8 +227,14 @@ fn run_case_bf16(op: Op, m: usize, n: usize, k: usize, group_size: usize, seed: 
             (ComputePipelineState::clone(p), tg, tpg)
         }
         Op::QmmTNax(dequant) => {
-            let kernel = QmmTKernel::Nax(dequant);
-            let aligned_n = (n as u32).is_multiple_of(64);
+            let kernel = QmmTKernel::Nax(
+                dequant,
+                scratchy_target_metal::tape::ids::NaxGroupSize::of(group_size as u32),
+            );
+            let aligned_n = match (n as u32).is_multiple_of(64) {
+                true => scratchy_target_metal::tape::quantized::AlignedN::Whole,
+                false => scratchy_target_metal::tape::quantized::AlignedN::Ragged,
+            };
             let name = qmm_t_kernel(
                 kernel,
                 DequantDtype::Bf16,
@@ -307,7 +316,10 @@ fn qmv_b2_quad_is_live_at_pow2_tiny_k() {
     }
     for (k, d) in [(64u32, 64u32), (128, 128)] {
         let kernel = pick_qmv_kernel(512, k, 2);
-        assert_eq!(kernel, QmvKernel::Quad { d }, "K={k} bits=2 must pick quad");
+        assert!(
+            matches!(kernel, QmvKernel::Quad { d: dim, .. } if dim.get() == d),
+            "K={k} bits=2 must pick quad"
+        );
     }
     run_case_bf16(Op::Qmv, 1, 512, 64, 64, 19, 0.02);
     run_case_bf16(Op::Qmv, 1, 512, 128, 64, 23, 0.02);

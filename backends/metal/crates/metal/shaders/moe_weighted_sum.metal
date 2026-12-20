@@ -70,4 +70,4 @@ INSTANTIATE_MWS(float32, float)
 // The experts' weighted sum.
 SCRATCHY_DECLARE(moe_weighted_sum, kernel(MoeWeightedSum), work(Computes), seq_scope(AllRows),
                  symbol(moe_weighted_sum_{act}),
-                 act: CastDtype[float16 = F16, bfloat16 = Bf16, float32 = F32])
+                 act: CastTypeName)

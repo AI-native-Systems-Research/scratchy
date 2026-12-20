@@ -242,7 +242,7 @@ INST_NORM_ADD_SCALAR_MUL(f16,  half,   bf16, bfloat)
 // Residual add + RMSNorm.
 SCRATCHY_DECLARE(fused_add_rmsnorm, kernel(FusedAddRmsNorm), work(Computes), seq_scope(AllRows),
                  symbol(fused_add_rmsnorm_{act}_s_{scale}_specialized), act: MetalDtype,
-                 scale: ScaleDtype)
+                 scale: ScaleDtype, twin(quantizing, fused_add_rmsnorm_w4a8q))
 
 // Residual add + RMSNorm, quantizing its output for a W4A8 reader.
 SCRATCHY_DECLARE(fused_add_rmsnorm_w4a8q, kernel(FusedAddRmsNorm), work(Computes),

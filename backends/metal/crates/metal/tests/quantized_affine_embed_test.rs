@@ -279,7 +279,6 @@ fn dispatch_affine_embed(
         scratchy_target_metal::tape::ids::PackedGroupSize::of(group_size),
         scratchy_target_metal::tape::ids::PackedBits::B4,
     )
-    .expect("a 4-bit embed at the group")
     .function;
     // `hidden_size` is constant slot 0 — see `AFFINE_EMBED_HIDDEN_SIZE`
     // in `quantized_dequantize.metal`.
@@ -516,7 +515,6 @@ fn dispatch_affine_embed_b2<TScale: Copy>(
         scratchy_target_metal::tape::ids::PackedGroupSize::of(group_size),
         scratchy_target_metal::tape::ids::PackedBits::of(2),
     )
-    .expect("a 2-bit embed at the group")
     .function;
     // `hidden_size` is constant slot 0 — see `AFFINE_EMBED_HIDDEN_SIZE`
     // in `quantized_dequantize.metal`.

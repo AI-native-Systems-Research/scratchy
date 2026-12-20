@@ -53,8 +53,8 @@ SCRATCHY_DECLARE(attention_steel_paged, kernel(AttentionPrefillSdpaPaged), work(
 // Prefill attention, steel tiles at a fixed head dim.
 SCRATCHY_DECLARE(attention_steel_paged_tiled, kernel(AttentionPrefillSdpaPaged), work(Computes),
                  seq_scope(AllRows),
-                 symbol(attention_steel_paged_{act}_bq32_bk{bk}_bd{bd}_wm4_wn1_bs16),
-                 act: MetalDtype, bk: u32, bd: u32)
+                 symbol(attention_steel_paged_{act}_bq32_{head}_wm4_wn1_bs16), act: MetalDtype,
+                 head: SteelPagedHead)
 
 // Rope the cached keys once, steel.
 SCRATCHY_DECLARE(rope_once_steel, kernel(RopeOnceSteel), work(Computes), seq_scope(RowZero),
@@ -62,4 +62,4 @@ SCRATCHY_DECLARE(rope_once_steel, kernel(RopeOnceSteel), work(Computes), seq_sco
 
 // Rope the cached keys once, steel, at a fixed head dim.
 SCRATCHY_DECLARE(rope_once_steel_tiled, kernel(RopeOnceSteel), work(Computes), seq_scope(RowZero),
-                 symbol(rope_once_steel_{act}_bd{bd}_bs16), act: MetalDtype, bd: u32)
+                 symbol(rope_once_steel_{act}_{head}_bs16), act: MetalDtype, head: SteelRopeHead)

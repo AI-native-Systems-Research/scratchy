@@ -303,7 +303,7 @@ use scratchy_tensors::typed::{
     B2, B3, B4, B8, Bits, Dim, DimN, G32, G64, G128, Group, QShape2, Shape2,
 };
 
-use super::ids::{LayerId, PackedBits, PackedGroupSize, SourceIx};
+use super::ids::{AFFINE_BITS, AFFINE_GROUP_SIZES, LayerId, PackedBits, PackedGroupSize, SourceIx};
 
 /// A code width the MLX-affine kernels are instantiated for, as a type: its [`PackedBits`].
 pub trait PackedBitsOf: Bits {
@@ -322,14 +322,12 @@ pub trait Int4: PackedBitsOf {}
 /// A group the matrix-unit kernels (`quantized_qmm_nax`) are instantiated for.
 pub trait NaxGroup: PackedGroupOf {}
 
-/// ⭐ A KERNEL SET, STATED ONCE: the marker types a kernel family is instantiated for, each
-/// implementing its trait, and the table of their numbers the refined value type
-/// ([`PackedBits`], …) is minted against. The impls and the table are one list.
+/// ⭐ A KERNEL SET AS TYPES: the marker types a kernel family is instantiated for, each
+/// implementing its trait; a marker's number is minted as the shaders' value type ([`PackedBits`],
+/// …) in a const item, so a marker the kernels lack fails the build.
 macro_rules! kernel_set {
-    ($(#[$m:meta])* $table:ident: $carrier:ident, $set:ident { $($marker:ident),+ }
+    ($(#[$m:meta])* $carrier:ident, $set:ident { $($marker:ident),+ }
         $(=> $assoc:ident: $value:ident)?) => {
-        $(#[$m])*
-        pub const $table: &[u32] = &[$(<$marker as DimN>::N),+];
         kernel_set!(@impls $set [$($assoc $value)?] $carrier $($marker)+);
     };
     (@impls $set:ident [] $carrier:ident $($marker:ident)+) => {
@@ -344,11 +342,11 @@ macro_rules! kernel_set {
 
 kernel_set! {
     /// The widths the affine kernels are instantiated for (`_b_{2,3,4,8}` in `quantized*.metal`).
-    AFFINE_BITS: Bits, PackedBitsOf { B2, B3, B4, B8 } => BITS: PackedBits
+    Bits, PackedBitsOf { B2, B3, B4, B8 } => BITS: PackedBits
 }
 kernel_set! {
     /// The groups the affine kernels are instantiated for (`_gs_{32,64,128}`).
-    AFFINE_GROUP_SIZES: Group, PackedGroupOf { G32, G64, G128 } => GROUP: PackedGroupSize
+    Group, PackedGroupOf { G32, G64, G128 } => GROUP: PackedGroupSize
 }
 /// The kernel row of an MLX-affine kernel instantiated at the code numbers `$elems` and the groups
 /// `$groups`: those codes packed in `u32` words, a scale and an offset of the checkpoint's element
@@ -433,11 +431,11 @@ pub const EXPERT_KERNEL_ROWS: [scratchy_tensors::stored::Row;
 
 kernel_set! {
     /// The width the int4-only kernels are instantiated for.
-    INT4_BITS: Bits, Int4 { B4 }
+    Bits, Int4 { B4 }
 }
 kernel_set! {
     /// The groups the matrix-unit kernels are instantiated for.
-    NAX_GROUP_SIZES: Group, NaxGroup { G64, G128 }
+    Group, NaxGroup { G64, G128 }
 }
 
 /// A weight family of model `Model`: its index in the model's source manifest, the typed handle its

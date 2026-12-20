@@ -167,16 +167,6 @@ template <typename T_act, typename T_scale, const int group_size>
         w, scales, biases, indices, out, AFFINE_EMBED_HIDDEN_SIZE, index);
 }
 
-#define DEFINE_AFFINE_EMBED_B4(act_tag, act_type, scale_tag, scale_type, gs) \
-  SCRATCHY_KERNEL(affine_embed_##act_tag##_s_##scale_tag##_gs_##gs##_b_4,    \
-                  affine_embed_b4<act_type, scale_type, gs>)
-
-DEFINE_AFFINE_EMBED_B4(f16,  half,   f16, half,    32)
-DEFINE_AFFINE_EMBED_B4(f16,  half,   f16, half,    64)
-DEFINE_AFFINE_EMBED_B4(f16,  half,   f16, half,   128)
-DEFINE_AFFINE_EMBED_B4(bf16, bfloat, f16, half,    32)
-DEFINE_AFFINE_EMBED_B4(bf16, bfloat, f16, half,    64)
-DEFINE_AFFINE_EMBED_B4(bf16, bfloat, f16, half,   128)
 
 // affine_embed_b8_kernel — 8-bit sibling of the b4 gather+dequant, for
 // MLX-native mixed/dynamic quant (OptiQ) whose `embed_tokens` ships at
@@ -221,32 +211,8 @@ template <typename T_act, typename T_scale, const int group_size>
         w, scales, biases, indices, out, AFFINE_EMBED_HIDDEN_SIZE, index);
 }
 
-#define DEFINE_AFFINE_EMBED_B8(act_tag, act_type, scale_tag, scale_type, gs) \
-  SCRATCHY_KERNEL(affine_embed_##act_tag##_s_##scale_tag##_gs_##gs##_b_8,    \
-                  affine_embed_b8<act_type, scale_type, gs>)
-
-DEFINE_AFFINE_EMBED_B8(f16,  half,   f16, half,    32)
-DEFINE_AFFINE_EMBED_B8(f16,  half,   f16, half,    64)
-DEFINE_AFFINE_EMBED_B8(f16,  half,   f16, half,   128)
-DEFINE_AFFINE_EMBED_B8(bf16, bfloat, f16, half,    32)
-DEFINE_AFFINE_EMBED_B8(bf16, bfloat, f16, half,    64)
-DEFINE_AFFINE_EMBED_B8(bf16, bfloat, f16, half,   128)
-// bf16-scale variants — Qwen3-MoE / `torch_dtype: bfloat16` ships BF16
-// scales/biases.
-DEFINE_AFFINE_EMBED_B4(bf16, bfloat, bf16, bfloat, 32)
-DEFINE_AFFINE_EMBED_B4(bf16, bfloat, bf16, bfloat, 64)
-DEFINE_AFFINE_EMBED_B4(bf16, bfloat, bf16, bfloat, 128)
-DEFINE_AFFINE_EMBED_B4(f16,  half,   bf16, bfloat, 32)
-DEFINE_AFFINE_EMBED_B4(f16,  half,   bf16, bfloat, 64)
-DEFINE_AFFINE_EMBED_B4(f16,  half,   bf16, bfloat, 128)
 
 // bf16-scale 8-bit embed (Gemma4 / OptiQ ships bf16 scales).
-DEFINE_AFFINE_EMBED_B8(bf16, bfloat, bf16, bfloat, 32)
-DEFINE_AFFINE_EMBED_B8(bf16, bfloat, bf16, bfloat, 64)
-DEFINE_AFFINE_EMBED_B8(bf16, bfloat, bf16, bfloat, 128)
-DEFINE_AFFINE_EMBED_B8(f16,  half,   bf16, bfloat, 32)
-DEFINE_AFFINE_EMBED_B8(f16,  half,   bf16, bfloat, 64)
-DEFINE_AFFINE_EMBED_B8(f16,  half,   bf16, bfloat, 128)
 
 // affine_embed_b3_kernel — 3-bit sibling (GLM-4.5-Air-3bit ships a
 // quantized embed at bits=3). MLX's 3-bit packing is a continuous
@@ -310,13 +276,6 @@ template <typename T_act, typename T_scale, const int group_size>
         w, scales, biases, indices, out, AFFINE_EMBED_HIDDEN_SIZE, index);
 }
 
-#define DEFINE_AFFINE_EMBED_B3(act_tag, act_type, scale_tag, scale_type, gs) \
-  SCRATCHY_KERNEL(affine_embed_##act_tag##_s_##scale_tag##_gs_##gs##_b_3,    \
-                  affine_embed_b3<act_type, scale_type, gs>)
-
-// GLM-4.5-Air-3bit ships bf16 activations + bf16 scales, gs=64.
-DEFINE_AFFINE_EMBED_B3(bf16, bfloat, bf16, bfloat, 64)
-DEFINE_AFFINE_EMBED_B3(f16,  half,   f16,  half,   64)
 
 // affine_embed_b2_kernel — 2-bit sibling (gpt-oss-120b-mlx-2Bit ships a
 // quantized embed at bits=2). MLX's 2-bit packing is a continuous
@@ -375,22 +334,23 @@ template <typename T_act, typename T_scale, const int group_size>
         w, scales, biases, indices, out, AFFINE_EMBED_HIDDEN_SIZE, index);
 }
 
-#define DEFINE_AFFINE_EMBED_B2(act_tag, act_type, scale_tag, scale_type, gs) \
-  SCRATCHY_KERNEL(affine_embed_##act_tag##_s_##scale_tag##_gs_##gs##_b_2,    \
-                  affine_embed_b2<act_type, scale_type, gs>)
 
-// gpt-oss-120b-mlx-2Bit ships bf16 activations + bf16 scales, gs=64.
-DEFINE_AFFINE_EMBED_B2(bf16, bfloat, bf16, bfloat, 64)
-DEFINE_AFFINE_EMBED_B2(f16,  half,   f16,  half,   64)
+// The embedding gather at every affine format and dtype pair: each width its own body
+// (`affine_embed_b<bits>`), each group-generic.
+#define INST_AFFINE_EMBED_FORMAT(act_tag, act_type, scale_tag, scale_type, gs, bits) \
+  SCRATCHY_KERNEL(affine_embed_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits,       \
+                  affine_embed_b##bits<act_type, scale_type, gs>)
+#define INST_AFFINE_EMBED_PAIR(unused, act_tag, act_type, scale_tag, scale_type)     \
+  SCRATCHY_EACH_AFFINE_FORMAT(INST_AFFINE_EMBED_FORMAT, act_tag, act_type, scale_tag, scale_type)
+SCRATCHY_EACH_DEQUANT_PAIR(INST_AFFINE_EMBED_PAIR, ~)
 
 // ── What each family of this library's kernels is (`build_declare.rs`) ──
 
-// Dequantize affine codes.
-SCRATCHY_DECLARE(affine_dequantize, symbol(affine_dequantize_{act}_s_{scale}_gs_{group}_b_{bits}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32))
+// Dequantize int4 affine codes with f16 scales.
+SCRATCHY_DECLARE(affine_dequantize, symbol(affine_dequantize_{act}_s_f16_gs_{group}_b_4),
+                 act: DequantDtype, group: PackedGroupSize)
 
 // An affine-coded embedding gather.
 SCRATCHY_DECLARE(affine_embed, kernel(PackedEmbed), work(Computes), seq_scope(AllRows),
                  symbol(affine_embed_{act}_s_{scale}_gs_{group}_b_{bits}), act: DequantDtype,
-                 scale: ScaleDtype, group: PackedGroupSize(u32), bits: PackedBits(u32))
+                 scale: ScaleDtype, group: PackedGroupSize, bits: PackedBits)

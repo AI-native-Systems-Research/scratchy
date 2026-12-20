@@ -1637,172 +1637,46 @@ template <
 }
 
 // ─────────────────────────────────────────────────────────────────
-// Instantiations — bits=4, gs in {32, 64, 128}, dtype in {f16, bf16}
+// Instantiations — every family at every value of its axes (`baked.h`'s `SCRATCHY_EACH_*`): the
+// bake compiles only the kernels a tape names, so an instantiation costs nothing until a model
+// reads it. The bodies are MLX's bits-generic packings (`{2, 3, 4, 8}`); `qmv_tiny` and
+// `qmv_quad` split a lane's 16-value chunk by bytes, so they take the power-of-two widths.
+// batch_0 alone: no tape runs a batched matvec.
 // ─────────────────────────────────────────────────────────────────
 
-#define INST_QMV_BATCHED(name, act_tag, act_type, scale_tag, scale_type, gs, bits, batched) \
-  SCRATCHY_KERNEL(name##_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_batch_##batched,  \
-                  name<act_type, scale_type, gs, bits, batched>)
-
-#define INST_QMV_QUAD(name, act_tag, act_type, scale_tag, scale_type, gs, bits, D, batched) \
-  SCRATCHY_KERNEL(                                                                          \
-      name##_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_d_##D##_batch_##batched,      \
-      name<act_type, scale_type, gs, bits, D, batched>)
-
-// The fold twin: `affine_qmv_fast` at MLX's 4 rows a simdgroup (8-row threadgroups), for the
-// m>=2 buckets a pre-gen-15 GPU decodes with — the small-M wide band that would take them needs
-// gen-15+ (ours gates it at M5). The fold streams each matrix's weights once per row at either
-// tile, and there the 4-row tile only doubles the threadgroup count. batch_0 only: the fold is
-// a decode-batch shape, never an MoE weight batch.
-#define INST_QMV_FAST_T8(act_tag, act_type, scale_tag, scale_type, gs, bits)                  \
-  SCRATCHY_KERNEL(                                                                            \
-      affine_qmv_fast_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_t8_batch_0,            \
-      affine_qmv_fast<act_type, scale_type, gs, bits, /*batched=*/false, /*rows a simdgroup=*/4>)
-
-#define INST_QMV_ALL(act_tag, act_type, scale_tag, scale_type, gs)                          \
-  INST_QMV_BATCHED(affine_qmv_fast, act_tag, act_type, scale_tag, scale_type, gs, 4, 0)     \
-  INST_QMV_BATCHED(affine_qmv_fast, act_tag, act_type, scale_tag, scale_type, gs, 4, 1)     \
-  INST_QMV_FAST_T8(act_tag, act_type, scale_tag, scale_type, gs, 4)                         \
-  INST_QMV_BATCHED(affine_qmv,      act_tag, act_type, scale_tag, scale_type, gs, 4, 0)     \
-  INST_QMV_BATCHED(affine_qmv,      act_tag, act_type, scale_tag, scale_type, gs, 4, 1)     \
-  INST_QMV_BATCHED(affine_qmv_tiny, act_tag, act_type, scale_tag, scale_type, gs, 4, 0)     \
-  INST_QMV_QUAD(affine_qmv_quad,    act_tag, act_type, scale_tag, scale_type, gs, 4, 64, 0) \
-  INST_QMV_QUAD(affine_qmv_quad,    act_tag, act_type, scale_tag, scale_type, gs, 4, 64, 1) \
-  INST_QMV_QUAD(affine_qmv_quad,    act_tag, act_type, scale_tag, scale_type, gs, 4, 128,0) \
-  INST_QMV_QUAD(affine_qmv_quad,    act_tag, act_type, scale_tag, scale_type, gs, 4, 128,1)
-
-// Coverage: T_scale=half always (every sampled mlx-community 4bit ships
-// F16 scales — `INT4_PARITY_PROBES.md:73,287`). T_act per `torch_dtype`.
-// The `bfloat × bfloat` family that P1-P6 shipped (loader-cast F16→BF16)
-// is removed here — that was the regression site `INT4_PARITY_PROBES.md`
-// §7 `Decision: in-register cast` repays.
-INST_QMV_ALL(f16,  half,   f16, half,    32)
-INST_QMV_ALL(f16,  half,   f16, half,    64)
-INST_QMV_ALL(f16,  half,   f16, half,   128)
-INST_QMV_ALL(bf16, bfloat, f16, half,    32)
-// bf16-scale instantiations — Qwen3-MoE (and any `torch_dtype: bfloat16`
-// mlx-community 4bit) ships scales/biases as BF16, not F16. Matches
-// MLX's `INSTANTIATE_QUANTIZED_FUNCTIONS(T_scale=bfloat16_t)` surface.
-INST_QMV_ALL(bf16, bfloat, bf16, bfloat, 32)
-INST_QMV_ALL(bf16, bfloat, bf16, bfloat, 64)
-INST_QMV_ALL(bf16, bfloat, bf16, bfloat, 128)
-INST_QMV_ALL(f16,  half,   bf16, bfloat, 32)
-INST_QMV_ALL(f16,  half,   bf16, bfloat, 64)
-INST_QMV_ALL(f16,  half,   bf16, bfloat, 128)
-
-// 8-bit instantiations (Gemma4 MLP projections: 8-bit g64). The qmv /
-// qdot template bodies are bits-generic (faithful MLX port — bits ∈
-// {2,3,4,5,6,8} branches); only the entry-point symbols were 4-bit
-// until now. bf16/bf16 = the Gemma4 production combo; f16/f16 kept
-// for unit tests. batch_0 only (the decode/prefill paths never use
-// the batched variants for the MLP).
-#define INST_QMV_ALL_B8(act_tag, act_type, scale_tag, scale_type, gs)                       \
-  INST_QMV_BATCHED(affine_qmv_fast, act_tag, act_type, scale_tag, scale_type, gs, 8, 0)     \
-  INST_QMV_FAST_T8(act_tag, act_type, scale_tag, scale_type, gs, 8)                         \
-  INST_QMV_BATCHED(affine_qmv,      act_tag, act_type, scale_tag, scale_type, gs, 8, 0)     \
-  INST_QMV_BATCHED(affine_qmv_tiny, act_tag, act_type, scale_tag, scale_type, gs, 8, 0)     \
-  INST_QMV_QUAD(affine_qmv_quad,    act_tag, act_type, scale_tag, scale_type, gs, 8, 64, 0) \
-  INST_QMV_QUAD(affine_qmv_quad,    act_tag, act_type, scale_tag, scale_type, gs, 8, 128,0)
-
-INST_QMV_ALL_B8(bf16, bfloat, bf16, bfloat, 64)
-INST_QMV_ALL_B8(f16,  half,   f16,  half,   64)
-
-// 3-bit instantiations (GLM-4.5-Air-3bit: 3-bit g64). Same story as the
-// 8-bit family above: the template bodies already carry the MLX bits==3
-// packing (a continuous LSB-first bitstream — 8 elements per 3 bytes, so
-// packed cols are ceil(K*3/32), NOT K/(32/3)); only the entry points were
-// missing. bf16/bf16 = the GLM production combo; f16/f16 for unit tests.
-// batch_0 + batch_1 for the fast/plain qmv (attention projections decode
-// at both). NO quad rows: qmv_quad_impl's `pack_factor = 32 / bits` index
-// math is only exact for power-of-two bits — MLX never dispatches quad at
-// odd widths (`dispatch_qmv` gates on `is_power_of_2(bits)`) and neither
-// do we (`pick_qmv_kernel_wide`'s `pow2_bits`).
-#define INST_QMV_ALL_B3(act_tag, act_type, scale_tag, scale_type, gs)                       \
-  INST_QMV_BATCHED(affine_qmv_fast, act_tag, act_type, scale_tag, scale_type, gs, 3, 0)     \
-  INST_QMV_BATCHED(affine_qmv_fast, act_tag, act_type, scale_tag, scale_type, gs, 3, 1)     \
-  INST_QMV_FAST_T8(act_tag, act_type, scale_tag, scale_type, gs, 3)                         \
-  INST_QMV_BATCHED(affine_qmv,      act_tag, act_type, scale_tag, scale_type, gs, 3, 0)     \
-  INST_QMV_BATCHED(affine_qmv,      act_tag, act_type, scale_tag, scale_type, gs, 3, 1)
-
-INST_QMV_ALL_B3(bf16, bfloat, bf16, bfloat, 64)
-INST_QMV_ALL_B3(f16,  half,   f16,  half,   64)
-
-// 2-bit instantiations (gpt-oss-120b-mlx-2Bit: 2-bit g64). The template
-// bodies carry the MLX bits==2 packing (a continuous LSB-first bitstream —
-// 4 codes per byte, so packed cols are K/16). Unlike b3, the QUAD rows
-// exist: qmv_quad_impl's `pack_factor = 32 / bits` index math is exact at
-// power-of-two bits, and `pick_qmv_kernel_wide` selects Quad for pow2 bits
-// at K∈{64,128} — the 120b itself never hits it (every affine K is
-// 2880/4096) but a parity-tiny config can shrink K into the quad band.
-// bf16/bf16 = the gpt-oss production combo; f16/f16 for unit tests.
-// batch_0 + batch_1 for the fast/plain qmv (attention projections decode
-// at both).
-#define INST_QMV_ALL_B2(act_tag, act_type, scale_tag, scale_type, gs)                       \
-  INST_QMV_BATCHED(affine_qmv_fast, act_tag, act_type, scale_tag, scale_type, gs, 2, 0)     \
-  INST_QMV_BATCHED(affine_qmv_fast, act_tag, act_type, scale_tag, scale_type, gs, 2, 1)     \
-  INST_QMV_FAST_T8(act_tag, act_type, scale_tag, scale_type, gs, 2)                         \
-  INST_QMV_BATCHED(affine_qmv,      act_tag, act_type, scale_tag, scale_type, gs, 2, 0)     \
-  INST_QMV_BATCHED(affine_qmv,      act_tag, act_type, scale_tag, scale_type, gs, 2, 1)     \
-  INST_QMV_BATCHED(affine_qmv_tiny, act_tag, act_type, scale_tag, scale_type, gs, 2, 0)     \
-  INST_QMV_QUAD(affine_qmv_quad,    act_tag, act_type, scale_tag, scale_type, gs, 2, 64, 0) \
-  INST_QMV_QUAD(affine_qmv_quad,    act_tag, act_type, scale_tag, scale_type, gs, 2, 64, 1) \
-  INST_QMV_QUAD(affine_qmv_quad,    act_tag, act_type, scale_tag, scale_type, gs, 2, 128,0) \
-  INST_QMV_QUAD(affine_qmv_quad,    act_tag, act_type, scale_tag, scale_type, gs, 2, 128,1)
-
-INST_QMV_ALL_B2(bf16, bfloat, bf16, bfloat, 64)
-INST_QMV_ALL_B2(f16,  half,   f16,  half,   64)
-
-// qmv_wide instantiations — the small-M band (2 ≤ M < vector_limit).
-// k_lanes=8 (the affine pick, quantized.cpp:567): 4 output rows per
-// simdgroup × 2 simdgroups = 8 rows per threadgroup. vecs_per_tg in
-// {2,3,4,5} covers the decode buckets (bucket_m 2..8 on one tile, 16
-// on 4×4). bits 4 and 8, gs in {32, 64, 128} (every MLX-affine preset
-// group size, as MLX's `instantiate_quantized_groups`), batch_0 only —
-// the band is a decode-batch shape, never an MoE weight batch.
-#define INST_QMV_WIDE(name, act_tag, act_type, scale_tag, scale_type, gs, bits, nv, kl)       \
-  SCRATCHY_KERNEL(                                                                        \
-      name##_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_nv_##nv##_kl_##kl##_batch_0, \
-      name<act_type, scale_type, gs, bits, nv, kl>)
-
-#define INST_QMV_WIDE_ALL(act_tag, act_type, scale_tag, scale_type, gs)              \
-  INST_QMV_WIDE(affine_qmv_wide, act_tag, act_type, scale_tag, scale_type, gs, 4, 2, 8)  \
-  INST_QMV_WIDE(affine_qmv_wide, act_tag, act_type, scale_tag, scale_type, gs, 4, 3, 8)  \
-  INST_QMV_WIDE(affine_qmv_wide, act_tag, act_type, scale_tag, scale_type, gs, 4, 4, 8)  \
-  INST_QMV_WIDE(affine_qmv_wide, act_tag, act_type, scale_tag, scale_type, gs, 4, 5, 8)  \
-  INST_QMV_WIDE(affine_qmv_wide, act_tag, act_type, scale_tag, scale_type, gs, 8, 2, 8)  \
-  INST_QMV_WIDE(affine_qmv_wide, act_tag, act_type, scale_tag, scale_type, gs, 8, 3, 8)  \
-  INST_QMV_WIDE(affine_qmv_wide, act_tag, act_type, scale_tag, scale_type, gs, 8, 4, 8)  \
-  INST_QMV_WIDE(affine_qmv_wide, act_tag, act_type, scale_tag, scale_type, gs, 8, 5, 8)
-
-INST_QMV_WIDE_ALL(bf16, bfloat, f16, half, 32)
-INST_QMV_WIDE_ALL(bf16, bfloat, f16, half, 64)
-INST_QMV_WIDE_ALL(bf16, bfloat, f16, half, 128)
-INST_QMV_WIDE_ALL(bf16, bfloat, bf16, bfloat, 32)
-INST_QMV_WIDE_ALL(bf16, bfloat, bf16, bfloat, 64)
-INST_QMV_WIDE_ALL(bf16, bfloat, bf16, bfloat, 128)
-INST_QMV_WIDE_ALL(f16, half, f16, half, 32)
-INST_QMV_WIDE_ALL(f16, half, f16, half, 64)
-INST_QMV_WIDE_ALL(f16, half, f16, half, 128)
-
-// 3-bit wide rows (GLM-4.5-Air-3bit): same decode band, b_3 packing.
-#define INST_QMV_WIDE_ALL_B3(act_tag, act_type, scale_tag, scale_type, gs)          \
-  INST_QMV_WIDE(affine_qmv_wide, act_tag, act_type, scale_tag, scale_type, gs, 3, 2, 8)  \
-  INST_QMV_WIDE(affine_qmv_wide, act_tag, act_type, scale_tag, scale_type, gs, 3, 3, 8)  \
-  INST_QMV_WIDE(affine_qmv_wide, act_tag, act_type, scale_tag, scale_type, gs, 3, 4, 8)  \
-  INST_QMV_WIDE(affine_qmv_wide, act_tag, act_type, scale_tag, scale_type, gs, 3, 5, 8)
-
-INST_QMV_WIDE_ALL_B3(bf16, bfloat, bf16, bfloat, 64)
-INST_QMV_WIDE_ALL_B3(f16, half, f16, half, 64)
-
-// 2-bit wide rows (gpt-oss-120b-mlx-2Bit): same decode band, b_2 packing.
-#define INST_QMV_WIDE_ALL_B2(act_tag, act_type, scale_tag, scale_type, gs)          \
-  INST_QMV_WIDE(affine_qmv_wide, act_tag, act_type, scale_tag, scale_type, gs, 2, 2, 8)  \
-  INST_QMV_WIDE(affine_qmv_wide, act_tag, act_type, scale_tag, scale_type, gs, 2, 3, 8)  \
-  INST_QMV_WIDE(affine_qmv_wide, act_tag, act_type, scale_tag, scale_type, gs, 2, 4, 8)  \
-  INST_QMV_WIDE(affine_qmv_wide, act_tag, act_type, scale_tag, scale_type, gs, 2, 5, 8)
-
-INST_QMV_WIDE_ALL_B2(bf16, bfloat, bf16, bfloat, 64)
-INST_QMV_WIDE_ALL_B2(f16, half, f16, half, 64)
+// The fold twin (`_t8`): `affine_qmv_fast` at MLX's 4 rows a simdgroup (8-row threadgroups), for
+// the m>=2 buckets a pre-gen-15 GPU decodes with — the small-M wide band that would take them
+// needs gen-15+ (ours gates it at M5). The fold streams each matrix's weights once per row at
+// either tile, and there the 4-row tile only doubles the threadgroup count.
+//
+// `qmv_wide`: the small-M band (2 ≤ M < vector_limit). k_lanes=8 (the affine pick,
+// quantized.cpp:567): 4 output rows per simdgroup × 2 simdgroups = 8 rows per threadgroup;
+// vecs_per_tg in {2,3,4,5} covers the decode buckets (bucket_m 2..8 on one tile, 16 on 4×4).
+#define INST_QMV_WIDE(act_tag, act_type, scale_tag, scale_type, gs, bits, nv)                   \
+  SCRATCHY_KERNEL(affine_qmv_wide_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_nv_##nv##_kl_8_batch_0, \
+                  affine_qmv_wide<act_type, scale_type, gs, bits, nv, 8>)
+#define INST_QMV_FORMAT(act_tag, act_type, scale_tag, scale_type, gs, bits)                     \
+  SCRATCHY_KERNEL(affine_qmv_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_batch_0,           \
+                  affine_qmv<act_type, scale_type, gs, bits, 0>)                                 \
+  SCRATCHY_KERNEL(affine_qmv_fast_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_batch_0,      \
+                  affine_qmv_fast<act_type, scale_type, gs, bits, 0>)                            \
+  SCRATCHY_KERNEL(affine_qmv_fast_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_t8_batch_0,   \
+                  affine_qmv_fast<act_type, scale_type, gs, bits, /*batched=*/false, /*rows a simdgroup=*/4>) \
+  INST_QMV_WIDE(act_tag, act_type, scale_tag, scale_type, gs, bits, 2)                          \
+  INST_QMV_WIDE(act_tag, act_type, scale_tag, scale_type, gs, bits, 3)                          \
+  INST_QMV_WIDE(act_tag, act_type, scale_tag, scale_type, gs, bits, 4)                          \
+  INST_QMV_WIDE(act_tag, act_type, scale_tag, scale_type, gs, bits, 5)
+#define INST_QMV_POW2_FORMAT(act_tag, act_type, scale_tag, scale_type, gs, bits)                \
+  SCRATCHY_KERNEL(affine_qmv_tiny_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_batch_0,      \
+                  affine_qmv_tiny<act_type, scale_type, gs, bits, 0>)                            \
+  SCRATCHY_KERNEL(affine_qmv_quad_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_d_64_batch_0, \
+                  affine_qmv_quad<act_type, scale_type, gs, bits, 64, 0>)                        \
+  SCRATCHY_KERNEL(affine_qmv_quad_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_d_128_batch_0, \
+                  affine_qmv_quad<act_type, scale_type, gs, bits, 128, 0>)
+#define INST_QMV_PAIR(unused, act_tag, act_type, scale_tag, scale_type)                         \
+  SCRATCHY_EACH_AFFINE_FORMAT(INST_QMV_FORMAT, act_tag, act_type, scale_tag, scale_type)         \
+  SCRATCHY_EACH_POW2_FORMAT(INST_QMV_POW2_FORMAT, act_tag, act_type, scale_tag, scale_type)
+SCRATCHY_EACH_DEQUANT_PAIR(INST_QMV_PAIR, ~)
 
 // ─────────────────────────────────────────────────────────────────
 // affine_gather_qmv_{fast,} — quantized.h:1899-2021 (MoE rhs gather)
@@ -2219,11 +2093,16 @@ template <typename T_act, typename T_scale, int group_size, int bits, bool fast,
   SCRATCHY_KERNEL(name##_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits,                        \
                   name<act_type, scale_type, gs, bits, false>)
 
-#define INST_GATHER_QMV_ALL(act_tag, act_type, scale_tag, scale_type, gs) \
-  INST_GATHER_QMV(affine_gather_qmv,         act_tag, act_type, scale_tag, scale_type, gs, 4) \
-  INST_GATHER_QMV(affine_gather_qmv_gated,   act_tag, act_type, scale_tag, scale_type, gs, 4) \
-  INST_GATHER_QMV(affine_qmv_gated,          act_tag, act_type, scale_tag, scale_type, gs, 4) \
-  INST_GATHER_QMV(affine_gather_qmv_combine, act_tag, act_type, scale_tag, scale_type, gs, 4)
+// One affine format's gathered matvecs, and the dense gated one (`affine_qmv_gated`, the same
+// body at one expert).
+#define INST_GATHER_QMV_FORMAT(act_tag, act_type, scale_tag, scale_type, gs, bits)                 \
+  INST_GATHER_QMV(affine_gather_qmv,         act_tag, act_type, scale_tag, scale_type, gs, bits) \
+  INST_GATHER_QMV(affine_gather_qmv_gated,   act_tag, act_type, scale_tag, scale_type, gs, bits) \
+  INST_GATHER_QMV(affine_qmv_gated,          act_tag, act_type, scale_tag, scale_type, gs, bits) \
+  INST_GATHER_QMV(affine_gather_qmv_combine, act_tag, act_type, scale_tag, scale_type, gs, bits)
+#define INST_GATHER_QMV_PAIR(unused, act_tag, act_type, scale_tag, scale_type)                     \
+  SCRATCHY_EACH_AFFINE_FORMAT(INST_GATHER_QMV_FORMAT, act_tag, act_type, scale_tag, scale_type)
+SCRATCHY_EACH_DEQUANT_PAIR(INST_GATHER_QMV_PAIR, ~)
 
 // MXFP4 gather-qmv (gpt-oss OptiQ's experts): the same bodies at `MX`, E8M0 byte scales.
 #define INST_GATHER_QMV_MX(name, act_tag, act_type, scale_tag, scale_type)                     \
@@ -2231,157 +2110,111 @@ template <typename T_act, typename T_scale, int group_size, int bits, bool fast,
                   affine_##name<act_type, scale_type, 32, 4, true, true>)                      \
   SCRATCHY_KERNEL(mxfp4_##name##_##act_tag##_s_##scale_tag##_gs_32_b_4,                        \
                   affine_##name<act_type, scale_type, 32, 4, false, true>)
-
-#define INST_GATHER_QMV_ALL_MX(act_tag, act_type, scale_tag, scale_type) \
-  INST_GATHER_QMV_MX(gather_qmv,         act_tag, act_type, scale_tag, scale_type) \
-  INST_GATHER_QMV_MX(gather_qmv_gated,   act_tag, act_type, scale_tag, scale_type) \
+#define INST_GATHER_QMV_PAIR_MX(unused, act_tag, act_type, scale_tag, scale_type)              \
+  INST_GATHER_QMV_MX(gather_qmv,         act_tag, act_type, scale_tag, scale_type)             \
+  INST_GATHER_QMV_MX(gather_qmv_gated,   act_tag, act_type, scale_tag, scale_type)             \
   INST_GATHER_QMV_MX(gather_qmv_combine, act_tag, act_type, scale_tag, scale_type)
-INST_GATHER_QMV_ALL_MX(f16,  half,   f16,  half)
-INST_GATHER_QMV_ALL_MX(bf16, bfloat, f16,  half)
-INST_GATHER_QMV_ALL_MX(bf16, bfloat, bf16, bfloat)
-INST_GATHER_QMV_ALL_MX(f16,  half,   bf16, bfloat)
-
-INST_GATHER_QMV_ALL(f16,  half,   f16, half,    32)
-INST_GATHER_QMV_ALL(f16,  half,   f16, half,    64)
-INST_GATHER_QMV_ALL(f16,  half,   f16, half,   128)
-INST_GATHER_QMV_ALL(bf16, bfloat, f16, half,    32)
-INST_GATHER_QMV_ALL(bf16, bfloat, f16, half,    64)
-INST_GATHER_QMV_ALL(bf16, bfloat, f16, half,   128)
-// bf16-scale variants — see the bf16-scale block under INST_QMV_ALL.
-INST_GATHER_QMV_ALL(bf16, bfloat, bf16, bfloat, 32)
-INST_GATHER_QMV_ALL(bf16, bfloat, bf16, bfloat, 64)
-INST_GATHER_QMV_ALL(bf16, bfloat, bf16, bfloat, 128)
-INST_GATHER_QMV_ALL(f16,  half,   bf16, bfloat, 32)
-INST_GATHER_QMV_ALL(f16,  half,   bf16, bfloat, 64)
-INST_GATHER_QMV_ALL(f16,  half,   bf16, bfloat, 128)
-
-// 8-bit gather-qmv (MoE decode) for MLX-native mixed/dynamic quant
-// (OptiQ), whose sensitive edge layers ship 8-bit switch_glu experts.
-#define INST_GATHER_QMV_ALL_B8(act_tag, act_type, scale_tag, scale_type, gs) \
-  INST_GATHER_QMV(affine_gather_qmv,         act_tag, act_type, scale_tag, scale_type, gs, 8) \
-  INST_GATHER_QMV(affine_gather_qmv_gated,   act_tag, act_type, scale_tag, scale_type, gs, 8) \
-  INST_GATHER_QMV(affine_qmv_gated,          act_tag, act_type, scale_tag, scale_type, gs, 8) \
-  INST_GATHER_QMV(affine_gather_qmv_combine, act_tag, act_type, scale_tag, scale_type, gs, 8)
-INST_GATHER_QMV_ALL_B8(f16,  half,   f16, half,    32)
-INST_GATHER_QMV_ALL_B8(f16,  half,   f16, half,    64)
-INST_GATHER_QMV_ALL_B8(f16,  half,   f16, half,   128)
-INST_GATHER_QMV_ALL_B8(bf16, bfloat, f16, half,    32)
-INST_GATHER_QMV_ALL_B8(bf16, bfloat, f16, half,    64)
-INST_GATHER_QMV_ALL_B8(bf16, bfloat, f16, half,   128)
-INST_GATHER_QMV_ALL_B8(bf16, bfloat, bf16, bfloat, 32)
-INST_GATHER_QMV_ALL_B8(bf16, bfloat, bf16, bfloat, 64)
-INST_GATHER_QMV_ALL_B8(bf16, bfloat, bf16, bfloat, 128)
-INST_GATHER_QMV_ALL_B8(f16,  half,   bf16, bfloat, 32)
-INST_GATHER_QMV_ALL_B8(f16,  half,   bf16, bfloat, 64)
-INST_GATHER_QMV_ALL_B8(f16,  half,   bf16, bfloat, 128)
-INST_QMV_ALL(bf16, bfloat, f16, half,  64)
-INST_QMV_ALL(bf16, bfloat, f16, half, 128)
-
-// 3-bit gather-qmv (GLM-4.5-Air-3bit MoE decode). Template bodies carry
-// the MLX bits==3 packing; only entry points were missing.
-#define INST_GATHER_QMV_ALL_B3(act_tag, act_type, scale_tag, scale_type, gs) \
-  INST_GATHER_QMV(affine_gather_qmv,         act_tag, act_type, scale_tag, scale_type, gs, 3) \
-  INST_GATHER_QMV(affine_gather_qmv_gated,   act_tag, act_type, scale_tag, scale_type, gs, 3) \
-  INST_GATHER_QMV(affine_qmv_gated,          act_tag, act_type, scale_tag, scale_type, gs, 3) \
-  INST_GATHER_QMV(affine_gather_qmv_combine, act_tag, act_type, scale_tag, scale_type, gs, 3)
-INST_GATHER_QMV_ALL_B3(f16,  half,   f16, half,    64)
-INST_GATHER_QMV_ALL_B3(bf16, bfloat, f16, half,    64)
-INST_GATHER_QMV_ALL_B3(bf16, bfloat, bf16, bfloat, 64)
-INST_GATHER_QMV_ALL_B3(f16,  half,   bf16, bfloat, 64)
-
-// 2-bit gather-qmv (gpt-oss-120b-mlx-2Bit MoE decode). Same story: the
-// bodies carry the MLX bits==2 packing (4 codes per byte), only entry
-// points were missing.
-#define INST_GATHER_QMV_ALL_B2(act_tag, act_type, scale_tag, scale_type, gs) \
-  INST_GATHER_QMV(affine_gather_qmv,         act_tag, act_type, scale_tag, scale_type, gs, 2) \
-  INST_GATHER_QMV(affine_gather_qmv_gated,   act_tag, act_type, scale_tag, scale_type, gs, 2) \
-  INST_GATHER_QMV(affine_qmv_gated,          act_tag, act_type, scale_tag, scale_type, gs, 2) \
-  INST_GATHER_QMV(affine_gather_qmv_combine, act_tag, act_type, scale_tag, scale_type, gs, 2)
-INST_GATHER_QMV_ALL_B2(f16,  half,   f16, half,    64)
-INST_GATHER_QMV_ALL_B2(bf16, bfloat, f16, half,    64)
-INST_GATHER_QMV_ALL_B2(bf16, bfloat, bf16, bfloat, 64)
-INST_GATHER_QMV_ALL_B2(f16,  half,   bf16, bfloat, 64)
+SCRATCHY_EACH_DEQUANT_PAIR(INST_GATHER_QMV_PAIR_MX, ~)
 
 // ── What each family of this library's kernels is (`build_declare.rs`) ──
 
-// `<mode>_gather_qmv`: every packed-code family's.
-SCRATCHY_DECLARE(gather_qmv, kernel(PackedGatherQmv), work(Computes), seq_scope(AllRows),
-                 symbol({mode}_gather_qmv_{act}_s_{scale}_gs_{group}_b_{bits}), mode: CodesFormat,
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32))
+// The vectors a wide matvec's threadgroup takes (`vecs_per_tg`).
+SCRATCHY_AXIS(WideVectors: u32, 2 = V2, 3 = V3, 4 = V4, 5 = V5)
+// The K a quadgroup matvec is instantiated at: the whole row (`D`).
+SCRATCHY_AXIS(QuadDim: u32, 64 = D64, 128 = D128)
 
-// `<mode>_gather_qmv_fast`: every packed-code family's.
-SCRATCHY_DECLARE(gather_qmv_fast, kernel(PackedGatherQmvFast), work(Computes), seq_scope(AllRows),
-                 symbol({mode}_gather_qmv_fast_{act}_s_{scale}_gs_{group}_b_{bits}),
-                 mode: CodesFormat, act: DequantDtype, scale: ScaleDtype,
-                 group: PackedGroupSize(u32), bits: PackedBits(u32))
+// Affine gathered (MoE) qmv.
+SCRATCHY_DECLARE(affine_gather_qmv, kernel(PackedGatherQmv), work(Computes), seq_scope(AllRows),
+                 symbol(affine_gather_qmv_{act}_s_{scale}_gs_{group}_b_{bits}), act: DequantDtype,
+                 scale: ScaleDtype, group: PackedGroupSize, bits: PackedBits)
 
-// `<mode>_gather_qmv_gated`: every packed-code family's.
-SCRATCHY_DECLARE(gather_qmv_gated, kernel(MoeGateUpAct), work(Computes), seq_scope(AllRows),
-                 symbol({mode}_gather_qmv_gated_{act}_s_{scale}_gs_{group}_b_{bits}),
-                 mode: CodesFormat, act: DequantDtype, scale: ScaleDtype,
-                 group: PackedGroupSize(u32), bits: PackedBits(u32))
+// Affine gathered qmv, fast body.
+SCRATCHY_DECLARE(affine_gather_qmv_fast, kernel(PackedGatherQmvFast), work(Computes), seq_scope(AllRows),
+                 symbol(affine_gather_qmv_fast_{act}_s_{scale}_gs_{group}_b_{bits}), act: DequantDtype,
+                 scale: ScaleDtype, group: PackedGroupSize, bits: PackedBits)
 
-// `<mode>_gather_qmv_gated_fast`: every packed-code family's.
-SCRATCHY_DECLARE(gather_qmv_gated_fast, kernel(MoeGateUpAct), work(Computes), seq_scope(AllRows),
-                 symbol({mode}_gather_qmv_gated_fast_{act}_s_{scale}_gs_{group}_b_{bits}),
-                 mode: CodesFormat, act: DequantDtype, scale: ScaleDtype,
-                 group: PackedGroupSize(u32), bits: PackedBits(u32))
+// Affine gathered gate/up qmv and its activation.
+SCRATCHY_DECLARE(affine_gather_qmv_gated, kernel(MoeGateUpAct), work(Computes), seq_scope(AllRows),
+                 symbol(affine_gather_qmv_gated_{act}_s_{scale}_gs_{group}_b_{bits}), act: DequantDtype,
+                 scale: ScaleDtype, group: PackedGroupSize, bits: PackedBits)
 
-// `<mode>_gather_qmv_combine`: every packed-code family's.
-SCRATCHY_DECLARE(gather_qmv_combine, kernel(MoeDownCombine), work(Computes), seq_scope(AllRows),
-                 symbol({mode}_gather_qmv_combine_{act}_s_{scale}_gs_{group}_b_{bits}),
-                 mode: CodesFormat, act: DequantDtype, scale: ScaleDtype,
-                 group: PackedGroupSize(u32), bits: PackedBits(u32))
+// The same, fast body.
+SCRATCHY_DECLARE(affine_gather_qmv_gated_fast, kernel(MoeGateUpAct), work(Computes), seq_scope(AllRows),
+                 symbol(affine_gather_qmv_gated_fast_{act}_s_{scale}_gs_{group}_b_{bits}), act: DequantDtype,
+                 scale: ScaleDtype, group: PackedGroupSize, bits: PackedBits)
 
-// `<mode>_gather_qmv_combine_fast`: every packed-code family's.
-SCRATCHY_DECLARE(gather_qmv_combine_fast, kernel(MoeDownCombine), work(Computes),
-                 seq_scope(AllRows),
-                 symbol({mode}_gather_qmv_combine_fast_{act}_s_{scale}_gs_{group}_b_{bits}),
-                 mode: CodesFormat, act: DequantDtype, scale: ScaleDtype,
-                 group: PackedGroupSize(u32), bits: PackedBits(u32))
+// Affine gathered down qmv and the score-weighted combine.
+SCRATCHY_DECLARE(affine_gather_qmv_combine, kernel(MoeDownCombine), work(Computes), seq_scope(AllRows),
+                 symbol(affine_gather_qmv_combine_{act}_s_{scale}_gs_{group}_b_{bits}), act: DequantDtype,
+                 scale: ScaleDtype, group: PackedGroupSize, bits: PackedBits)
 
+// The same, fast body.
+SCRATCHY_DECLARE(affine_gather_qmv_combine_fast, kernel(MoeDownCombine), work(Computes), seq_scope(AllRows),
+                 symbol(affine_gather_qmv_combine_fast_{act}_s_{scale}_gs_{group}_b_{bits}), act: DequantDtype,
+                 scale: ScaleDtype, group: PackedGroupSize, bits: PackedBits)
+
+// Affine gate/up qmv and its activation, one expert.
 SCRATCHY_DECLARE(affine_qmv_gated, kernel(PackedQmvGated), work(Computes), seq_scope(AllRows),
                  symbol(affine_qmv_gated_{act}_s_{scale}_gs_{group}_b_{bits}), act: DequantDtype,
-                 scale: ScaleDtype, group: PackedGroupSize(u32), bits: PackedBits(u32))
+                 scale: ScaleDtype, group: PackedGroupSize, bits: PackedBits)
 
+// The same, fast body.
 SCRATCHY_DECLARE(affine_qmv_gated_fast, kernel(PackedQmvGated), work(Computes), seq_scope(AllRows),
-                 symbol(affine_qmv_gated_fast_{act}_s_{scale}_gs_{group}_b_{bits}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32))
+                 symbol(affine_qmv_gated_fast_{act}_s_{scale}_gs_{group}_b_{bits}), act: DequantDtype,
+                 scale: ScaleDtype, group: PackedGroupSize, bits: PackedBits)
+
+// MXFP4 gathered (MoE) qmv.
+SCRATCHY_DECLARE(mxfp4_gather_qmv, kernel(PackedGatherQmv), work(Computes), seq_scope(AllRows),
+                 symbol(mxfp4_gather_qmv_{act}_s_{scale}_gs_32_b_4), act: DequantDtype, scale: ScaleDtype)
+
+// MXFP4 gathered qmv, fast body.
+SCRATCHY_DECLARE(mxfp4_gather_qmv_fast, kernel(PackedGatherQmvFast), work(Computes), seq_scope(AllRows),
+                 symbol(mxfp4_gather_qmv_fast_{act}_s_{scale}_gs_32_b_4), act: DequantDtype, scale: ScaleDtype)
+
+// MXFP4 gathered gate/up qmv and its activation.
+SCRATCHY_DECLARE(mxfp4_gather_qmv_gated, kernel(MoeGateUpAct), work(Computes), seq_scope(AllRows),
+                 symbol(mxfp4_gather_qmv_gated_{act}_s_{scale}_gs_32_b_4), act: DequantDtype, scale: ScaleDtype)
+
+// The same, fast body.
+SCRATCHY_DECLARE(mxfp4_gather_qmv_gated_fast, kernel(MoeGateUpAct), work(Computes), seq_scope(AllRows),
+                 symbol(mxfp4_gather_qmv_gated_fast_{act}_s_{scale}_gs_32_b_4), act: DequantDtype, scale: ScaleDtype)
+
+// MXFP4 gathered down qmv and the score-weighted combine.
+SCRATCHY_DECLARE(mxfp4_gather_qmv_combine, kernel(MoeDownCombine), work(Computes), seq_scope(AllRows),
+                 symbol(mxfp4_gather_qmv_combine_{act}_s_{scale}_gs_32_b_4), act: DequantDtype, scale: ScaleDtype)
+
+// The same, fast body.
+SCRATCHY_DECLARE(mxfp4_gather_qmv_combine_fast, kernel(MoeDownCombine), work(Computes), seq_scope(AllRows),
+                 symbol(mxfp4_gather_qmv_combine_fast_{act}_s_{scale}_gs_32_b_4), act: DequantDtype, scale: ScaleDtype)
 
 // Affine qmv.
 SCRATCHY_DECLARE(affine_qmv, kernel(PackedQmv), work(Computes), seq_scope(AllRows),
-                 symbol(affine_qmv_{act}_s_{scale}_gs_{group}_b_{bits}_batch_{batch}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32), batch: u32)
+                 symbol(affine_qmv_{act}_s_{scale}_gs_{group}_b_{bits}_batch_0),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize, bits: PackedBits)
 
 // Affine qmv, fast body.
 SCRATCHY_DECLARE(affine_qmv_fast, kernel(PackedQmvFast), work(Computes), seq_scope(AllRows),
-                 symbol(affine_qmv_fast_{act}_s_{scale}_gs_{group}_b_{bits}_batch_{batch}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32), batch: u32)
+                 symbol(affine_qmv_fast_{act}_s_{scale}_gs_{group}_b_{bits}_batch_0),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize, bits: PackedBits)
 
 // Affine qmv, fast body, its fold twin.
 SCRATCHY_DECLARE(affine_qmv_fast_t8, kernel(PackedQmvFast), work(Computes), seq_scope(AllRows),
-                 symbol(affine_qmv_fast_{act}_s_{scale}_gs_{group}_b_{bits}_t8_batch_{batch}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32), batch: u32)
+                 symbol(affine_qmv_fast_{act}_s_{scale}_gs_{group}_b_{bits}_t8_batch_0),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize, bits: PackedBits)
 
 // Affine qmv by quadgroups.
 SCRATCHY_DECLARE(affine_qmv_quad, kernel(PackedQmvQuad), work(Computes), seq_scope(AllRows),
-                 symbol(affine_qmv_quad_{act}_s_{scale}_gs_{group}_b_{bits}_d_{d}_batch_{batch}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32), d: u32, batch: u32)
+                 symbol(affine_qmv_quad_{act}_s_{scale}_gs_{group}_b_{bits}_d_{d}_batch_0),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize, bits: Pow2Bits,
+                 d: QuadDim)
 
 // Affine qmv, tiny rows.
 SCRATCHY_DECLARE(affine_qmv_tiny, kernel(PackedQmvTiny), work(Computes), seq_scope(AllRows),
-                 symbol(affine_qmv_tiny_{act}_s_{scale}_gs_{group}_b_{bits}_batch_{batch}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32), batch: u32)
+                 symbol(affine_qmv_tiny_{act}_s_{scale}_gs_{group}_b_{bits}_batch_0),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize, bits: Pow2Bits)
 
 // Affine qmv, several vectors.
 SCRATCHY_DECLARE(affine_qmv_wide, kernel(PackedQmvWide), work(Computes), seq_scope(AllRows),
-                 symbol(affine_qmv_wide_{act}_s_{scale}_gs_{group}_b_{bits}_nv_{nv}_kl_8_batch_{batch}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32), nv: u32, batch: u32)
+                 symbol(affine_qmv_wide_{act}_s_{scale}_gs_{group}_b_{bits}_nv_{nv}_kl_8_batch_0),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize, bits: PackedBits,
+                 nv: WideVectors)

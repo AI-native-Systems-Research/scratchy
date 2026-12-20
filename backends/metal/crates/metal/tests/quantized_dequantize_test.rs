@@ -12,7 +12,7 @@ mod common;
 use objc2_metal::{MTLComputePipelineState, MTLSize};
 use scratchy_target_metal::aot::baked_pipeline;
 use scratchy_target_metal::device::detect_device;
-use scratchy_target_metal::quantized::{DequantDtype, ScaleDtype};
+use scratchy_target_metal::quantized::DequantDtype;
 
 /// CPU reference: `out[oindex] = scale * nibble + bias` with FMA-style
 /// single-rounding semantics (f32 multiply + add, then one round to the
@@ -182,11 +182,8 @@ fn run_affine_dequant(
 
     let kernel_name = scratchy_target_metal::tape::kernels::affine_dequantize(
         dtype,
-        ScaleDtype::F16,
         scratchy_target_metal::tape::ids::PackedGroupSize::of(group_size),
-        scratchy_target_metal::tape::ids::PackedBits::B4,
     )
-    .expect("a 4-bit dequantize at the group")
     .function;
     let pipeline = baked_pipeline(&device, "quantized_dequantize", kernel_name, Vec::new())
         .expect("dequant pipeline");

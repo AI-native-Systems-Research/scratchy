@@ -633,7 +633,7 @@ INST_GEMV_NORMED_ROWS(f16, half, bf16, bfloat)
 // ── What each family of this library's kernels is (`build_declare.rs`) ──
 
 // Dense GEMM, blocked body.
-SCRATCHY_DECLARE(gemm_blocked, symbol(gemm_{act}_blocked), act: MetalDtype)
+SCRATCHY_DECLARE(gemm_blocked, symbol(gemm_bf16_blocked))
 
 // Dense GEMM.
 SCRATCHY_DECLARE(gemm, symbol(gemm_{act}_specialized), act: MetalDtype)

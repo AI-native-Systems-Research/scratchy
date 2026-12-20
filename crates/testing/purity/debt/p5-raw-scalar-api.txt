@@ -146,7 +146,6 @@
 1	backends/metal/crates/metal/src/lib.rs	steel_paged::SteelWideTile::bq
 2	backends/metal/crates/metal/src/lib.rs	steel_paged::SteelWideTile::of
 1	backends/metal/crates/metal/src/lib.rs	steel_paged::SteelWideTile::threads
-1	backends/metal/crates/metal/src/lib.rs	steel_paged::rope_once_steel_kernel
 1	backends/metal/crates/metal/src/logprobs.rs	LogprobsKernels::row_bytes
 7	backends/metal/crates/metal/src/logprobs.rs	LogprobsLayout
 3	backends/metal/crates/metal/src/logprobs.rs	LogprobsLayout::addresses

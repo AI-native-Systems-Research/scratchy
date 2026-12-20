@@ -51,4 +51,4 @@ SCRATCHY_KERNEL(take_along_axis_2d_contig_bfloat16, take_along_axis_2d_contig<bf
 // MLX `take_along_axis` over contiguous rows.
 SCRATCHY_DECLARE(take_along_axis_2d_contig, kernel(TakeAlongAxis), work(Moves), seq_scope(AllRows),
                  symbol(take_along_axis_2d_contig_{act}),
-                 act: MetalDtype[float16 = F16, bfloat16 = Bf16])
+                 act: MetalTypeName)

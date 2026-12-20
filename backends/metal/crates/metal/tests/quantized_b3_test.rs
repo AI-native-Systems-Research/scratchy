@@ -199,7 +199,10 @@ fn run_case_bf16(op: Op, m: usize, n: usize, k: usize, group_size: usize, seed: 
                 matches!(kernel, QmmTKernel::Standard),
                 "b3 must route to Standard (got {kernel:?})"
             );
-            let aligned_n = (n as u32).is_multiple_of(32);
+            let aligned_n = match (n as u32).is_multiple_of(32) {
+                true => scratchy_target_metal::tape::quantized::AlignedN::Whole,
+                false => scratchy_target_metal::tape::quantized::AlignedN::Ragged,
+            };
             let name = qmm_t_kernel(
                 kernel,
                 DequantDtype::Bf16,
@@ -222,8 +225,14 @@ fn run_case_bf16(op: Op, m: usize, n: usize, k: usize, group_size: usize, seed: 
             (ComputePipelineState::clone(p), tg, tpg)
         }
         Op::QmmTNax(dequant) => {
-            let kernel = QmmTKernel::Nax(dequant);
-            let aligned_n = (n as u32).is_multiple_of(64);
+            let kernel = QmmTKernel::Nax(
+                dequant,
+                scratchy_target_metal::tape::ids::NaxGroupSize::of(group_size as u32),
+            );
+            let aligned_n = match (n as u32).is_multiple_of(64) {
+                true => scratchy_target_metal::tape::quantized::AlignedN::Whole,
+                false => scratchy_target_metal::tape::quantized::AlignedN::Ragged,
+            };
             let name = qmm_t_kernel(
                 kernel,
                 DequantDtype::Bf16,

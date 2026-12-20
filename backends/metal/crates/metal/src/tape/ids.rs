@@ -352,87 +352,63 @@ macro_rules! f32_newtype {
     )*}
 }
 
-/// Whether `table` holds `v`: a kernel's instantiation table as a `const fn` law.
-const fn instantiated(table: &[u32], v: u32) -> bool {
-    let mut i = 0;
-    while i < table.len() {
-        if table[i] == v {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
+/// The values an instantiated kernel takes, each its own enum, minted from the shaders'
+/// `SCRATCHY_AXIS` declarations (`build_declare.rs`): a family's function matches every variant,
+/// so no command is built with a value its kernel lacks, and nothing downstream re-checks it.
+pub use super::kernels::{Int4Bits, NaxGroupSize, PackedBits, PackedGroupSize, Pow2Bits, QmmNBits};
 
-pub use super::typed::{AFFINE_BITS, AFFINE_GROUP_SIZES, INT4_BITS, NAX_GROUP_SIZES};
-
-/// A value an instantiated kernel takes, refined by the table of the values it is instantiated
-/// for — each table the marker types of [`super::typed`] its kernels are instantiated for: the
-/// table is the type's constructor, so no command is built with a value its kernel lacks, and
-/// nothing downstream re-checks it.
-macro_rules! refined_u32 {
-    ($($(#[$m:meta])* $name:ident: $table:ident;)*) => {$(
-        $(#[$m])*
-        #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, serde::Serialize)]
-        pub struct $name(u32);
-        impl $name {
-            #[doc = concat!("`v` as a [`", stringify!($name), "`]; `None` for a value no kernel is instantiated for.")]
-            pub const fn new(v: u32) -> Option<Self> {
-                match instantiated($table, v) {
-                    true => Some(Self(v)),
-                    false => None,
-                }
-            }
-            pub const fn get(self) -> u32 {
-                self.0
-            }
-            #[doc = concat!("`v` as a [`", stringify!($name), "`], for a const context: a value no kernel is instantiated for fails the build there.")]
-            pub const fn of(v: u32) -> Self {
-                match Self::new(v) {
-                    Some(x) => x,
-                    None => panic!(concat!("no kernel is instantiated for this ", stringify!($name))),
-                }
-            }
-        }
-    )*};
-}
-
-refined_u32! {
-    /// MLX-affine bits per quantized weight: the widths the affine kernels are instantiated for
-    /// (`_b_{2,3,4,8}` in `quantized*.metal`; the packing stride is `32 / bits` elements a word).
-    PackedBits: AFFINE_BITS;
-    /// MLX-affine quantization group size: the groups the affine kernels are instantiated for
-    /// (`_gs_{32,64,128}`).
-    PackedGroupSize: AFFINE_GROUP_SIZES;
-    /// The group size of an MLX-affine kernel on the matrix unit (`quantized_qmm_nax`: the W4A8
-    /// GEMMs, the NAX gather GEMM, a planes layout): those are instantiated for 64 and 128 only.
-    NaxGroupSize: NAX_GROUP_SIZES;
-    /// The width of an MLX-affine kernel instantiated for int4 codes alone (`qmm_t_splitk`, `qmm_n`,
-    /// `qvm`): 4.
-    Int4Bits: INT4_BITS;
-}
+/// The widths the affine kernels are instantiated at ([`PackedBits::VALUES`]).
+pub const AFFINE_BITS: &[u32] = &PackedBits::VALUES;
+/// The groups the affine kernels are instantiated at ([`PackedGroupSize::VALUES`]).
+pub const AFFINE_GROUP_SIZES: &[u32] = &PackedGroupSize::VALUES;
+/// The width the int4-only kernels are instantiated at ([`Int4Bits::VALUES`]).
+pub const INT4_BITS: &[u32] = &Int4Bits::VALUES;
+/// The groups the matrix-unit kernels are instantiated at ([`NaxGroupSize::VALUES`]).
+pub const NAX_GROUP_SIZES: &[u32] = &NaxGroupSize::VALUES;
 
 impl PackedBits {
-    /// Four bits a weight: the width the int4-only kernels (the small-M tiles, W4A8, split-K) take.
-    pub const B4: Self = Self(4);
-
     /// The width as the int4-only kernels take it; `None` for any other.
     pub const fn int4(self) -> Option<Int4Bits> {
-        Int4Bits::new(self.0)
+        Int4Bits::new(self.get())
+    }
+
+    /// The width as the kernels that split a lane's chunk by bytes take it (`qmv_tiny`,
+    /// `qmv_quad`); `None` for a width that is no power of two.
+    pub const fn pow2(self) -> Option<Pow2Bits> {
+        Pow2Bits::new(self.get())
+    }
+
+    /// The width as `qmm_n` takes it; `None` for one its byte reads lack.
+    pub const fn qmm_n(self) -> Option<QmmNBits> {
+        QmmNBits::new(self.get())
     }
 }
 
 impl Int4Bits {
     /// The width as every affine kernel takes it.
     pub const fn affine(self) -> PackedBits {
-        PackedBits(self.0)
+        PackedBits::of(self.get())
+    }
+}
+
+impl QmmNBits {
+    /// The width as every affine kernel takes it.
+    pub const fn affine(self) -> PackedBits {
+        PackedBits::of(self.get())
+    }
+}
+
+impl NaxGroupSize {
+    /// The group as every affine kernel takes it.
+    pub const fn affine(self) -> PackedGroupSize {
+        PackedGroupSize::of(self.get())
     }
 }
 
 impl PackedGroupSize {
     /// The group as the matrix-unit kernels take it; `None` for a group they lack.
     pub const fn nax(self) -> Option<NaxGroupSize> {
-        NaxGroupSize::new(self.0)
+        NaxGroupSize::new(self.get())
     }
 }
 

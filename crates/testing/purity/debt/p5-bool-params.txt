@@ -14,7 +14,6 @@
 1	backends/metal/crates/metal/src/tape/lowering.rs	decode_cache
 1	backends/metal/crates/metal/src/tape/lowering.rs	draft_constants
 1	backends/metal/crates/metal/src/tape/lowering.rs	fused_gate_up_mul_cmd
-1	backends/metal/crates/metal/src/tape/lowering.rs	gather_qmm_t_kernel
 1	backends/metal/crates/metal/src/tape/lowering.rs	int8_decode_commands
 1	backends/metal/crates/metal/src/tape/lowering.rs	lower_one
 1	backends/metal/crates/metal/src/tape/lowering.rs	mla_attend
@@ -24,8 +23,6 @@
 1	backends/metal/crates/metal/src/tape/quantized.rs	pick_qmm_t_batch_kernel
 1	backends/metal/crates/metal/src/tape/quantized.rs	pick_qmm_t_kernel
 1	backends/metal/crates/metal/src/tape/quantized.rs	pick_qmv_kernel_wide
-1	backends/metal/crates/metal/src/tape/quantized.rs	qmm_t_kernel
-1	backends/metal/crates/metal/src/tape/quantized.rs	qmm_t_kernel_with_compute
 1	backends/metal/crates/metal/src/tape/step.rs	RotaryTables::of
 1	backends/metal/crates/power-sampler/src/main.rs	sample_csv
 1	backends/metal/crates/tui/src/lib.rs	itl_hist_lines

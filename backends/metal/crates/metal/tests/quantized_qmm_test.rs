@@ -57,9 +57,9 @@ fn build_qmm_t_pipeline(
     scale_dtype: ScaleDtype,
     codes: CodesLayout,
 ) -> BakedPipeline {
-    let aligned_n = match kernel {
-        QmmTKernel::Nax(_) => n.is_multiple_of(64),
-        _ => n.is_multiple_of(32),
+    let aligned_n = match (n).is_multiple_of(kernel.tile()) {
+        true => scratchy_target_metal::tape::quantized::AlignedN::Whole,
+        false => scratchy_target_metal::tape::quantized::AlignedN::Ragged,
     };
     let kernel_name = qmm_t_kernel(
         kernel,
@@ -83,7 +83,7 @@ fn build_qmm_t_pipeline(
     }
     constants.extend(codes.constant());
     let library = match kernel {
-        QmmTKernel::Nax(_) => "quantized_qmm_nax",
+        QmmTKernel::Nax(..) => "quantized_qmm_nax",
         _ => "quantized_qmm",
     };
     baked_pipeline(device, library, kernel_name, constants).expect("qmm_t pipeline")
@@ -217,7 +217,7 @@ fn run_qmm_t_bf16_codes(
     let (out_elements, split_k) = match expected_kernel {
         QmmTKernel::Standard => (m * n, 1u32),
         QmmTKernel::SplitK { split_k, .. } => (split_k as usize * m * n, split_k),
-        QmmTKernel::Nax(_) => (m * n, 1u32),
+        QmmTKernel::Nax(..) => (m * n, 1u32),
     };
     let y_buf = zeroed_buffer(&device, out_elements * std::mem::size_of::<half::bf16>());
 
@@ -782,7 +782,10 @@ fn affine_qmm_t_nax_b4_bf16_matches_cpu_reference() {
     let y_buf = zeroed_buffer(&device, m * n * std::mem::size_of::<half::bf16>());
 
     for dequant in NaxDequant::ALL {
-        let kernel = QmmTKernel::Nax(dequant);
+        let kernel = QmmTKernel::Nax(
+            dequant,
+            scratchy_target_metal::tape::ids::NaxGroupSize::of(group_size as u32),
+        );
         let pipeline = build_qmm_t_pipeline(
             &device,
             kernel,
@@ -905,7 +908,11 @@ fn affine_qmm_t_b4_offset8_codes_match_cpu_reference() {
         ),
     ];
     if scratchy_target_metal::targets::is_nax_capable(dev.profile.generation) {
-        kernels.extend(NaxDequant::ALL.map(QmmTKernel::Nax));
+        kernels.extend(
+            NaxDequant::ALL.map(|d| {
+                QmmTKernel::Nax(d, scratchy_target_metal::tape::ids::NaxGroupSize::of(gs))
+            }),
+        );
     }
     let (packed, scales, biases, x) = make_inputs_bf16(0x0FF5E7, n, k, m, gs as usize);
     let expected = cpu_qmm_t_bf16(&packed, &scales, &biases, &x, m, n, k, gs as usize);
@@ -977,7 +984,10 @@ fn affine_qmm_t_nax_k_steps_and_tails_match_cpu_reference() {
                 &biases,
                 &x,
                 (m, n, k, gs as u32),
-                QmmTKernel::Nax(dequant),
+                QmmTKernel::Nax(
+                    dequant,
+                    scratchy_target_metal::tape::ids::NaxGroupSize::of(gs as u32),
+                ),
                 codes,
             )
             .expect("MTL4 queue");

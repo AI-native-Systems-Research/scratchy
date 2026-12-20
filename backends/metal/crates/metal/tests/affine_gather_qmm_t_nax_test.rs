@@ -13,7 +13,6 @@ use scratchy_target_metal::mtl4_dispatch::{Mtl4DispatchBatch, shared_slice};
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
-use scratchy_target_metal::tape::codes::{CodesFormat, KernelScale};
 use scratchy_target_metal::tape::kernel_constants::CodesLayout;
 use scratchy_target_metal::tape::quantized::{DequantDtype::Bf16, NaxDequant};
 
@@ -79,34 +78,17 @@ fn every_live_row_is_written_past_32k_padded_rows() {
     );
     let ix = shared_slice(&device, &indices);
     for dequant in NaxDequant::ALL {
-        let (format, ks, gs) = (
-            CodesFormat::Affine,
-            KernelScale::Bf16,
-            scratchy_target_metal::tape::ids::PackedGroupSize::of(GROUP as u32),
+        use scratchy_target_metal::tape::kernels as k;
+        let (gs, b4, whole) = (
+            scratchy_target_metal::tape::ids::NaxGroupSize::of(GROUP as u32),
+            scratchy_target_metal::tape::ids::PackedBits::B4,
+            scratchy_target_metal::tape::quantized::AlignedN::Whole,
         );
+        let sd = scratchy_target_metal::tape::quantized::ScaleDtype::Bf16;
         let kernel = match dequant {
-            NaxDequant::Loader => scratchy_target_metal::tape::kernels::gather_qmm_t_nax(
-                format,
-                Bf16,
-                ks,
-                gs,
-                scratchy_target_metal::tape::ids::PackedBits::B4,
-                true,
-                0,
-            ),
-            NaxDequant::Producer => {
-                scratchy_target_metal::tape::kernels::gather_qmm_t_nax_producer(
-                    format,
-                    Bf16,
-                    ks,
-                    gs,
-                    scratchy_target_metal::tape::ids::PackedBits::B4,
-                    true,
-                    0,
-                )
-            }
-        }
-        .expect("a grouped NAX qmm at the group");
+            NaxDequant::Loader => k::affine_gather_qmm_t_nax(Bf16, sd, gs, b4, whole),
+            NaxDequant::Producer => k::affine_gather_qmm_t_nax_producer(Bf16, sd, gs, b4, whole),
+        };
         let symbol = kernel.function;
         let mut constants = vec![
             ConstantValue::int(0, k as i32),

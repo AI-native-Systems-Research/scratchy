@@ -272,6 +272,7 @@ fn qmv_wide_against_small_m_twin_by_bucket() {
                 DequantDtype::Bf16,
                 ScaleDtype::Bf16,
                 scratchy_target_metal::tape::ids::PackedGroupSize::of(GROUP),
+                scratchy_target_metal::tape::ids::Int4Bits::B4,
                 tile,
             )
             .function;
@@ -569,14 +570,20 @@ fn narrow_projection_at_verify_buckets() {
             .flat_map(|w| [2u32, 8, 16, 32, 64, 128, 512, 2048].map(|m| (w, m)))
         {
             let mut cells = Vec::new();
-            let nax = QmmTKernel::Nax(NaxDequant::Loader);
+            let nax = QmmTKernel::Nax(
+                NaxDequant::Loader,
+                scratchy_target_metal::tape::ids::NaxGroupSize::of(GROUP),
+            );
             let name = qmm_t_kernel(
                 nax,
                 DequantDtype::Bf16,
                 ScaleDtype::Bf16,
                 PackedBits::new(4).unwrap(),
                 PackedGroupSize::new(GROUP).unwrap(),
-                n.is_multiple_of(64),
+                match (n).is_multiple_of(64) {
+                    true => scratchy_target_metal::tape::quantized::AlignedN::Whole,
+                    false => scratchy_target_metal::tape::quantized::AlignedN::Ragged,
+                },
             )
             .function;
             let c: Vec<ConstantValue> = PackedQmmTConstants {
@@ -596,6 +603,7 @@ fn narrow_projection_at_verify_buckets() {
                     DequantDtype::Bf16,
                     ScaleDtype::Bf16,
                     scratchy_target_metal::tape::ids::PackedGroupSize::of(GROUP),
+                    scratchy_target_metal::tape::ids::Int4Bits::B4,
                     tile,
                 )
                 .function;

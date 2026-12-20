@@ -44,10 +44,8 @@ fn qmm_n_pipeline(
         dtype,
         scale_dtype,
         scratchy_target_metal::tape::ids::PackedGroupSize::of(group_size),
-        scratchy_target_metal::tape::ids::PackedBits::B4,
-        0,
+        scratchy_target_metal::tape::ids::QmmNBits::B4,
     )
-    .expect("a qmm_n at the group")
     .function;
     let constants = vec![
         ConstantValue::int(0, k as i32),

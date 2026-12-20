@@ -44,8 +44,41 @@ impl DequantDtype {
 /// `interpreter::metal::mod` re-export) keep resolving via this path.
 pub use scratchy_tensors::ScaleDtype;
 
-use crate::tape::ids::{Int4Bits, PackedBits, PackedGroupSize};
-use crate::tape::kernels::Kernel;
+use crate::tape::ids::{Int4Bits, NaxGroupSize, PackedBits, PackedGroupSize, Pow2Bits};
+use crate::tape::kernels::{Kernel, QuadDim, WideVectors};
+
+/// Whether a GEMM's N is whole tiles of its kernel's (`alN_true`): its stores need no column
+/// guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AlignedN {
+    /// The last column tile is partial: the stores guard their columns.
+    Ragged,
+    /// Every column tile is whole.
+    Whole,
+}
+
+impl AlignedN {
+    /// `n` columns over tiles of `tile`.
+    pub(crate) const fn of(n: u32, tile: u32) -> Self {
+        match n.is_multiple_of(tile) {
+            true => Self::Whole,
+            false => Self::Ragged,
+        }
+    }
+}
+
+impl WideVectors {
+    /// The vectors a wide matvec's threadgroup takes at `m ≥ 2` rows: `ceil(M / ceil(M/5))`,
+    /// at most 5 (`quantized.cpp:555`), at least 2 at two rows or more.
+    const fn for_rows(m: u32) -> Self {
+        match m.div_ceil(m.div_ceil(5)) {
+            0..=2 => Self::V2,
+            3 => Self::V3,
+            4 => Self::V4,
+            _ => Self::V5,
+        }
+    }
+}
 
 // ─────────────────────────────────────────────────────────────────
 // Decode-bucket qmv dispatcher — port of `quantized.cpp:1365
@@ -59,7 +92,7 @@ pub enum QmvKernel {
     /// `affine_qmv_quad_*_d_<d>_*` — K must equal 64 or 128, bits must
     /// be a power of two. Most efficient on tiny K (e.g. head_dim
     /// projections). MLX `qmv_quad`.
-    Quad { d: u32 },
+    Quad { d: QuadDim, bits: Pow2Bits },
     /// `affine_qmv_fast_*` — [`qmv_fast_covers`]: whole 8-row tiles, a row of whole lane
     /// chunks. The decode hot path for Llama / Qwen / Gemma. MLX `qmv_fast`, which takes only
     /// whole 512-value blocks; ours finishes the row's last partial block too.
@@ -83,7 +116,7 @@ pub enum QmvKernel {
     /// threadgroup (64 lanes), combines the partials through threadgroup
     /// memory. MLX dispatches its `qmv` here; the divergence is the same
     /// class as #326 — measured faster, same math.
-    Tiny,
+    Tiny { bits: Pow2Bits },
     /// `affine_qmv_wide_*_nv_<nv>_kl_8` — the small-M band (`2 ≤ M <
     /// vector_limit`): each weight group is dequantized once and
     /// reused across `nv` input vectors, so weight traffic is
@@ -91,7 +124,7 @@ pub enum QmvKernel {
     /// per row. MLX `qmv_wide` (gen-15+ for affine). `nv` is the
     /// per-threadgroup vector tile, `ceil(M / ceil(M/5))` capped at 5
     /// (`quantized.cpp:555`).
-    Wide { nv: u32 },
+    Wide { nv: WideVectors },
 }
 
 impl QmvKernel {
@@ -99,8 +132,10 @@ impl QmvKernel {
     /// vector tile, every other kernel once a row.
     pub fn weight_streams(self, rows: u32) -> u32 {
         match self {
-            Self::Wide { nv } => rows.div_ceil(nv),
-            Self::Quad { .. } | Self::Fast | Self::FastFold | Self::Generic | Self::Tiny => rows,
+            Self::Wide { nv } => rows.div_ceil(nv.get()),
+            Self::Quad { .. } | Self::Fast | Self::FastFold | Self::Generic | Self::Tiny { .. } => {
+                rows
+            }
         }
     }
 }
@@ -122,22 +157,20 @@ impl QmvKernel {
 /// fold twin (`FastFold`) instead — MLX's 8-row threadgroups, not the one-row
 /// kernel's 4 ([`QMV_FAST_TILE_ROWS`]).
 pub fn pick_qmv_kernel_wide(n: u32, k: u32, bits: u32, m: u32, wide_ok: bool) -> QmvKernel {
-    let pow2_bits = bits != 0 && (bits & (bits - 1)) == 0;
-    if (k == 64 || k == 128) && pow2_bits {
-        QmvKernel::Quad { d: k }
+    let pow2 = PackedBits::new(bits).and_then(PackedBits::pow2);
+    if let (Some(d), Some(bits)) = (QuadDim::new(k), pow2) {
+        QmvKernel::Quad { d, bits }
     } else if m >= 2 && wide_ok {
-        // vecs_per_tg = ceil(M / ceil(M/5)) capped at 5 (quantized.cpp:555).
-        let n_tiles = m.div_ceil(5);
         QmvKernel::Wide {
-            nv: m.div_ceil(n_tiles),
+            nv: WideVectors::for_rows(m),
         }
-    } else if m == 1 && n < 8 && matches!(bits, 2 | 4 | 8) && k.is_multiple_of(16) {
+    } else if let (1, true, true, Some(bits)) = (m, n < 8, k.is_multiple_of(16), pow2) {
         // Sub-tile N at one row: the generic kernel's guarded path parks a
         // whole simdgroup and serializes K — the tiny kernel puts both to
         // work. Power-of-two bits only: the 3/5/6-bit packings' word
         // indexing doesn't divide by lane; K a whole multiple of the
         // 16-value lane chunk, so no bounds-checked tail is needed.
-        QmvKernel::Tiny
+        QmvKernel::Tiny { bits }
     } else if qmv_fast_covers(n, k) {
         if m >= 2 {
             QmvKernel::FastFold
@@ -238,7 +271,7 @@ pub fn qmv_dispatch_shape(
         QmvKernel::Fast => ((m, n.div_ceil(QMV_FAST_TILE_ROWS), b), (32, 2, 1)),
         QmvKernel::FastFold => ((m, n.div_ceil(QMV_FAST_FOLD_TILE_ROWS), b), (32, 2, 1)),
         QmvKernel::Generic => ((m, n.div_ceil(8), b), (32, 2, 1)),
-        QmvKernel::Tiny => {
+        QmvKernel::Tiny { .. } => {
             // One threadgroup per (row, batch): all of N lives in it, both
             // simdgroups splitting K (the reduce crosses them through
             // threadgroup memory).
@@ -249,9 +282,11 @@ pub fn qmv_dispatch_shape(
             // simdgroups = 8; group (32, 2, 1); grid
             // (ceil(M / nv), ceil(N / 8), B). The M axis does NOT take
             // an m_scaling — nv is baked per bucket so the grid is exact.
-            let _ = nv;
             let rows_per_tg: u32 = 8;
-            ((m.div_ceil(nv), n.div_ceil(rows_per_tg), b), (32, 2, 1))
+            (
+                (m.div_ceil(nv.get()), n.div_ceil(rows_per_tg), b),
+                (32, 2, 1),
+            )
         }
     }
 }
@@ -267,14 +302,13 @@ pub fn qmv_kernel(
     use super::kernels as k;
     let (d, s, gs, b) = (dtype, scale_dtype, group_size, bits);
     match kernel {
-        QmvKernel::Quad { d: dim } => k::affine_qmv_quad(d, s, gs, b, dim, 0),
-        QmvKernel::Fast => k::affine_qmv_fast(d, s, gs, b, 0),
-        QmvKernel::FastFold => k::affine_qmv_fast_t8(d, s, gs, b, 0),
-        QmvKernel::Generic => k::affine_qmv(d, s, gs, b, 0),
-        QmvKernel::Tiny => k::affine_qmv_tiny(d, s, gs, b, 0),
-        QmvKernel::Wide { nv } => k::affine_qmv_wide(d, s, gs, b, nv, 0),
+        QmvKernel::Quad { d: dim, bits } => k::affine_qmv_quad(d, s, gs, bits, dim),
+        QmvKernel::Fast => k::affine_qmv_fast(d, s, gs, b),
+        QmvKernel::FastFold => k::affine_qmv_fast_t8(d, s, gs, b),
+        QmvKernel::Generic => k::affine_qmv(d, s, gs, b),
+        QmvKernel::Tiny { bits } => k::affine_qmv_tiny(d, s, gs, bits),
+        QmvKernel::Wide { nv } => k::affine_qmv_wide(d, s, gs, b, nv),
     }
-    .expect("a qmv is instantiated at the affine formats a model stores")
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -426,8 +460,9 @@ pub enum QmmTKernel {
     /// `affine_qmm_t_nax_*_alN_<bool>_batch_0` — NAX (Apple9 / M4+)
     /// MMA path using `MetalPerformancePrimitives matmul2d`. Only
     /// selected when `is_nax == true` AND `K % 64 == 0`.
-    /// 64×64×64 tile, no split-K (MLX NAX path at `quantized.cpp:695`).
-    Nax(NaxDequant),
+    /// 64×64×64 tile, no split-K (MLX NAX path at `quantized.cpp:695`). At the matrix unit's
+    /// group it was picked for.
+    Nax(NaxDequant, NaxGroupSize),
 }
 
 /// The output rows and columns one threadgroup's tile of a matrix-unit `qmm` takes (`BM`, `BN` of
@@ -439,7 +474,7 @@ impl QmmTKernel {
     /// [`NAX_QMM_TILE`], the simdgroup kernels' 32.
     pub fn tile(self) -> u32 {
         match self {
-            QmmTKernel::Nax(_) => NAX_QMM_TILE,
+            QmmTKernel::Nax(..) => NAX_QMM_TILE,
             QmmTKernel::Standard | QmmTKernel::SplitK { .. } => 32,
         }
     }
@@ -497,10 +532,10 @@ pub fn pick_qmm_t_kernel(
     is_nax: bool,
 ) -> QmmTKernel {
     let group_size = group.get();
-    if let QmmTBatchKernel::Nax(dequant) =
+    if let QmmTBatchKernel::Nax(dequant, group) =
         pick_qmm_t_batch_kernel(m, fewest_rows, n, k, group, is_nax)
     {
-        return QmmTKernel::Nax(dequant);
+        return QmmTKernel::Nax(dequant, group);
     }
     // Split-K is instantiated for int4 codes alone: any other width takes the standard kernel.
     if let (1, Some(bits)) = (b, bits.int4()) {
@@ -521,14 +556,14 @@ pub fn pick_qmm_t_kernel(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QmmTBatchKernel {
     Standard,
-    Nax(NaxDequant),
+    Nax(NaxDequant, NaxGroupSize),
 }
 
 impl From<QmmTBatchKernel> for QmmTKernel {
     fn from(k: QmmTBatchKernel) -> Self {
         match k {
             QmmTBatchKernel::Standard => Self::Standard,
-            QmmTBatchKernel::Nax(dequant) => Self::Nax(dequant),
+            QmmTBatchKernel::Nax(dequant, group) => Self::Nax(dequant, group),
         }
     }
 }
@@ -550,9 +585,14 @@ pub fn pick_qmm_t_batch_kernel(
     // (Belt-and-suspenders: the production qmm_t buckets start at 64,
     // so this threshold isn't normally reached.)
     const NAX_MIN_M: u32 = 32;
-    match is_nax && m >= NAX_MIN_M && k.is_multiple_of(64) && group.nax().is_some() {
-        true => QmmTBatchKernel::Nax(NaxDequant::for_shape(fewest_rows, n, k)),
-        false => QmmTBatchKernel::Standard,
+    match (
+        is_nax && m >= NAX_MIN_M && k.is_multiple_of(64),
+        group.nax(),
+    ) {
+        (true, Some(group)) => {
+            QmmTBatchKernel::Nax(NaxDequant::for_shape(fewest_rows, n, k), group)
+        }
+        _ => QmmTBatchKernel::Standard,
     }
 }
 
@@ -572,7 +612,7 @@ pub fn qmm_t_dispatch_shape(
     let (n_tiles, m_tiles) = (n.div_ceil(kernel.tile()), m.div_ceil(kernel.tile()));
     match kernel {
         // The threads follow the W-dequant schedule.
-        QmmTKernel::Nax(dequant) => ((n_tiles, m_tiles, b), dequant.threads()),
+        QmmTKernel::Nax(dequant, _) => ((n_tiles, m_tiles, b), dequant.threads()),
         QmmTKernel::Standard => ((n_tiles, m_tiles, b), (32, 2, 2)),
         QmmTKernel::SplitK { split_k, .. } => ((n_tiles, m_tiles, split_k), (32, 2, 2)),
     }
@@ -586,23 +626,21 @@ pub fn qmm_t_kernel(
     scale_dtype: ScaleDtype,
     bits: PackedBits,
     group: PackedGroupSize,
-    aligned_n: bool,
+    aligned_n: AlignedN,
 ) -> Kernel {
     use super::kernels as k;
     let (d, s, gs, al) = (dtype, scale_dtype, group, aligned_n);
     match kernel {
-        QmmTKernel::Standard => k::affine_qmm_t(d, s, gs, bits, al, 0),
-        QmmTKernel::SplitK { bits, .. } => k::affine_qmm_t_splitk(d, s, gs, bits.affine(), al),
-        QmmTKernel::Nax(NaxDequant::Loader) => k::affine_qmm_t_nax(d, s, gs, bits, al, 0),
-        QmmTKernel::Nax(NaxDequant::Producer) => {
-            k::affine_qmm_t_nax_producer(d, s, gs, bits, al, 0)
-        }
+        QmmTKernel::Standard => k::affine_qmm_t(d, s, gs, bits, al),
+        QmmTKernel::SplitK { bits, .. } => k::affine_qmm_t_splitk(d, s, gs, bits, al),
+        QmmTKernel::Nax(NaxDequant::Loader, g) => k::affine_qmm_t_nax(d, s, g, bits, al),
+        QmmTKernel::Nax(NaxDequant::Producer, g) => k::affine_qmm_t_nax_producer(d, s, g, bits, al),
     }
-    .expect("a qmm_t is instantiated at the affine formats a model stores")
 }
 
-/// The `qmm_n` instantiation tables `build.rs` generates beside the `.metal` lines it emits
-/// (`QMM_N_FORMATS` / `QMM_N_NAX_FORMATS`): one list, read by the kernels and by Rust.
+/// The `qmm_n` instantiation tables `build.rs` generates beside the `.metal` lines it emits, from
+/// the shaders' `QmmNBits` × `PackedGroupSize` / `NaxGroupSize` axes: one list, read by the
+/// kernels and by Rust.
 pub mod qmm_n {
     include!(concat!(env!("OUT_DIR"), "/qmm_n_kernels_generated.rs"));
 }
@@ -621,14 +659,14 @@ impl QmmN {
 
     /// Its weight's width and group.
     pub fn format(self) -> (PackedBits, PackedGroupSize) {
-        qmm_n::AFFINE_QMM_N_TYPED[self.0]
+        let (bits, group) = qmm_n::AFFINE_QMM_N_TYPED[self.0];
+        (bits.affine(), group)
     }
 
     /// `affine_qmm_n_<act>_s_<scale>_gs_<gs>_b_<bits>_batch_0`.
     pub fn kernel(self, dtype: DequantDtype, scale: ScaleDtype) -> Kernel {
-        let (bits, group) = self.format();
-        super::kernels::affine_qmm_n(dtype, scale, group, bits, 0)
-            .expect("a qmm_n format row is instantiated")
+        let (bits, group) = qmm_n::AFFINE_QMM_N_TYPED[self.0];
+        super::kernels::affine_qmm_n(dtype, scale, group, bits)
     }
 }
 
@@ -646,13 +684,13 @@ impl QmmNNax {
     /// The matrix unit's kernel at the simdgroup one's format, for an `n`-wide, `k`-deep matmul;
     /// `None` where it takes no such matmul.
     pub fn at(n: u32, k: u32, simdgroup: QmmN) -> Option<Self> {
-        let format = qmm_n::AFFINE_QMM_N_TYPED[simdgroup.0];
+        let (bits, group) = qmm_n::AFFINE_QMM_N_TYPED[simdgroup.0];
         let whole = n.is_multiple_of(Self::TILE) && k.is_multiple_of(Self::TILE);
         whole
             .then(|| {
                 qmm_n::AFFINE_QMM_N_NAX_TYPED
                     .iter()
-                    .position(|f| *f == format)
+                    .position(|&(b, g)| b == bits && Some(g) == group.nax())
             })
             .flatten()
             .map(Self)
@@ -667,8 +705,7 @@ impl QmmNNax {
     /// `affine_qmm_n_nax_<act>_s_<scale>_gs_<gs>_b_<bits>_batch_0`.
     pub fn kernel(self, dtype: DequantDtype, scale: ScaleDtype) -> Kernel {
         let (bits, group) = qmm_n::AFFINE_QMM_N_NAX_TYPED[self.0];
-        super::kernels::affine_qmm_n_nax(dtype, scale, group, bits, 0)
-            .expect("a NAX qmm_n format row is instantiated")
+        super::kernels::affine_qmm_n_nax(dtype, scale, group, bits)
     }
 }
 
@@ -733,12 +770,10 @@ pub fn small_m_kernel(
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
     group_size: PackedGroupSize,
+    bits: Int4Bits,
     tile: SmallMTile,
 ) -> Kernel {
-    let (tm, tn, nsg) = (tile.rows(), SMALL_M_TILE_COLS, SMALL_M_SIMDGROUPS);
-    let b4 = PackedBits::B4;
-    super::kernels::affine_qmm_small_m(dtype, scale_dtype, group_size, b4, tm, tn, nsg)
-        .expect("small-M qmm is instantiated at every affine group size")
+    super::kernels::affine_qmm_small_m(dtype, scale_dtype, group_size, bits, tile)
 }
 
 /// Rows of one W4A8 GEMM threadgroup (`affine_qmm_w4a8_*`, TM). Tiles of
@@ -972,7 +1007,7 @@ impl W4a8Gemm {
         self,
         dtype: DequantDtype,
         scale_dtype: ScaleDtype,
-        group_size: PackedGroupSize,
+        group_size: NaxGroupSize,
     ) -> Kernel {
         match self {
             Self::Tiled(tile) => {
@@ -1039,21 +1074,15 @@ pub fn qmm_w4a8_kernel(
     rows: W4a8Rows,
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
-    group_size: PackedGroupSize,
+    group_size: NaxGroupSize,
     tile: W4a8Tile,
 ) -> Kernel {
-    let (d, s, gs, tn, nsg) = (
-        dtype,
-        scale_dtype,
-        group_size,
-        tile.cols(),
-        tile.simdgroups(),
-    );
     match rows {
-        W4a8Rows::Dense => super::kernels::affine_qmm_w4a8(d, s, gs, tn, nsg),
-        W4a8Rows::Grouped => super::kernels::affine_gather_qmm_w4a8(d, s, gs, tn, nsg),
+        W4a8Rows::Dense => super::kernels::affine_qmm_w4a8(dtype, scale_dtype, group_size, tile),
+        W4a8Rows::Grouped => {
+            super::kernels::affine_gather_qmm_w4a8(dtype, scale_dtype, group_size, tile)
+        }
     }
-    .expect("the tiled W4A8 qmm is instantiated at every affine group size")
 }
 
 /// The output columns a split-K MXFP4 W4A8 threadgroup covers (`mxfp4_gather_qmm_w4a8_splitk`):
@@ -1066,14 +1095,8 @@ pub const MXFP4_SPLITK_COLS: u32 = 32;
 pub const MXFP4_GROUPED_SPLIT: W4a8SplitK = W4a8SplitK::Ways4;
 
 /// The grouped split-K W4A8 qmm over MXFP4 codes.
-pub fn mxfp4_gather_qmm_w4a8_splitk_kernel(
-    dtype: DequantDtype,
-    codes: crate::tape::codes::Codes,
-    split: W4a8SplitK,
-) -> Kernel {
-    let gs = codes.group();
-    super::kernels::mxfp4_gather_qmm_w4a8_splitk(dtype, gs, MXFP4_SPLITK_COLS, split.ways())
-        .expect("the MXFP4 grouped split-K qmm is instantiated at its splits")
+pub fn mxfp4_gather_qmm_w4a8_splitk_kernel(dtype: DequantDtype, split: W4a8SplitK) -> Kernel {
+    super::kernels::mxfp4_gather_qmm_w4a8_splitk(dtype, split)
 }
 
 /// The ways [`qmm_w8a8_splitk_kernel`]'s GEMM splits K. Base M5, µs at 2 / 4 / 8 ways
@@ -1088,35 +1111,26 @@ pub const W8A8_SPLIT: W4a8SplitK = W4a8SplitK::Ways4;
 pub fn qmm_w8a8_splitk_kernel(
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
-    group_size: PackedGroupSize,
+    group_size: NaxGroupSize,
     split: W4a8SplitK,
 ) -> Kernel {
-    let tn = W4A8_SPLIT_K_COLS;
-    super::kernels::affine_qmm_w8a8_splitk(dtype, scale_dtype, group_size, tn, split.ways())
-        .expect("the split-K W8A8 qmm is instantiated at its splits")
+    super::kernels::affine_qmm_w8a8_splitk(dtype, scale_dtype, group_size, split)
 }
 
 /// The split-K W4A8 qmm at its rows.
 pub fn qmm_w4a8_splitk_kernel(
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
-    group_size: PackedGroupSize,
+    group_size: NaxGroupSize,
     split: W4a8SplitK,
     rows: W4a8SplitRows,
 ) -> Kernel {
     use super::kernels as k;
-    let (d, s, gs, tn, ks) = (
-        dtype,
-        scale_dtype,
-        group_size,
-        W4A8_SPLIT_K_COLS,
-        split.ways(),
-    );
+    let (d, s, gs) = (dtype, scale_dtype, group_size);
     match rows {
-        W4a8SplitRows::Bucket => k::affine_qmm_w4a8_splitk(d, s, gs, tn, ks),
-        W4a8SplitRows::SmallM => k::affine_qmm_w4a8_splitk_tm(d, s, gs, W4A8_SMALL_M_ROWS, tn, ks),
+        W4a8SplitRows::Bucket => k::affine_qmm_w4a8_splitk(d, s, gs, split),
+        W4a8SplitRows::SmallM => k::affine_qmm_w4a8_splitk_tm(d, s, gs, split),
     }
-    .expect("the split-K W4A8 qmm is instantiated at its splits")
 }
 
 /// [`qmm_t_kernel`] computing at `compute_dtype`: the bf16 activations' f16-compute instantiation
@@ -1128,19 +1142,18 @@ pub fn qmm_t_kernel_with_compute(
     scale_dtype: ScaleDtype,
     bits: PackedBits,
     group_size: PackedGroupSize,
-    aligned_n: bool,
+    aligned_n: AlignedN,
 ) -> Kernel {
     use super::kernels as k;
-    let (gs, al, b4) = (group_size, aligned_n, PackedBits::B4);
-    let mixed = match kernel {
-        _ if compute_dtype == act_dtype || bits != PackedBits::B4 => None,
-        QmmTKernel::Standard => {
-            k::affine_qmm_t_compute(act_dtype, compute_dtype, scale_dtype, gs, b4, al, 0)
+    let (s, gs, al) = (scale_dtype, group_size, aligned_n);
+    let mixed = match (act_dtype, compute_dtype, bits.int4(), kernel) {
+        (DequantDtype::Bf16, DequantDtype::F16, Some(b4), QmmTKernel::Standard) => {
+            Some(k::affine_qmm_t_compute(s, gs, b4, al))
         }
-        QmmTKernel::SplitK { .. } => {
-            k::affine_qmm_t_splitk_compute(act_dtype, compute_dtype, scale_dtype, gs, b4, al)
+        (DequantDtype::Bf16, DequantDtype::F16, Some(b4), QmmTKernel::SplitK { .. }) => {
+            Some(k::affine_qmm_t_splitk_compute(s, gs, b4, al))
         }
-        QmmTKernel::Nax(_) => None,
+        _ => None,
     };
     mixed.unwrap_or_else(|| qmm_t_kernel(kernel, act_dtype, scale_dtype, bits, group_size, al))
 }
@@ -1257,15 +1270,14 @@ pub fn qvm_kernel(
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
     group_size: PackedGroupSize,
-    bits: PackedBits,
+    bits: Int4Bits,
 ) -> crate::tape::kernels::Symbol {
     match kernel {
-        QvmKernel::Standard => super::kernels::affine_qvm(dtype, scale_dtype, group_size, bits, 0),
+        QvmKernel::Standard => super::kernels::affine_qvm(dtype, scale_dtype, group_size, bits),
         QvmKernel::SplitK { .. } => {
             super::kernels::affine_qvm_split_k(dtype, scale_dtype, group_size, bits)
         }
     }
-    .expect("the qvm is instantiated at the affine formats a model stores")
 }
 
 #[cfg(test)]
@@ -1276,8 +1288,20 @@ mod tests {
     #[test]
     fn qmv_kernel_pick_follows_mlx_dispatch_qmv() {
         // K==64 + pow2 bits → quad
-        assert_eq!(pick_qmv_kernel(2048, 64, 4), QmvKernel::Quad { d: 64 });
-        assert_eq!(pick_qmv_kernel(2048, 128, 4), QmvKernel::Quad { d: 128 });
+        assert_eq!(
+            pick_qmv_kernel(2048, 64, 4),
+            QmvKernel::Quad {
+                d: QuadDim::D64,
+                bits: Pow2Bits::B4
+            }
+        );
+        assert_eq!(
+            pick_qmv_kernel(2048, 128, 4),
+            QmvKernel::Quad {
+                d: QuadDim::D128,
+                bits: Pow2Bits::B4
+            }
+        );
         // K==96 → fast, not quad: a partial block of six lane chunks
         assert_eq!(pick_qmv_kernel(2048, 96, 4), QmvKernel::Fast);
         // bits=3 (not power of 2) at K=64 → not quad
@@ -1341,11 +1365,20 @@ mod tests {
         // generic kernel here and leaves a whole simdgroup parked (the same
         // class of measured divergence as the NAX floor, #326).
         // Qwen3.6's shared-expert gate: N=1, K=2048, 8-bit.
-        assert_eq!(pick_qmv_kernel_wide(1, 2048, 8, 1, false), QmvKernel::Tiny);
+        assert_eq!(
+            pick_qmv_kernel_wide(1, 2048, 8, 1, false),
+            QmvKernel::Tiny { bits: Pow2Bits::B8 }
+        );
         // odd sub-tile N at 4-bit, whole second K pass
-        assert_eq!(pick_qmv_kernel_wide(7, 2048, 4, 1, false), QmvKernel::Tiny);
+        assert_eq!(
+            pick_qmv_kernel_wide(7, 2048, 4, 1, false),
+            QmvKernel::Tiny { bits: Pow2Bits::B4 }
+        );
         // partial second pass: K = 1024 + 8 lane chunks
-        assert_eq!(pick_qmv_kernel_wide(1, 1152, 4, 1, false), QmvKernel::Tiny);
+        assert_eq!(
+            pick_qmv_kernel_wide(1, 1152, 4, 1, false),
+            QmvKernel::Tiny { bits: Pow2Bits::B4 }
+        );
         // the 3-bit packing's word indexing doesn't divide by lane
         assert_eq!(
             pick_qmv_kernel_wide(1, 2048, 3, 1, false),
@@ -1366,12 +1399,16 @@ mod tests {
         // quad still wins its K band first
         assert_eq!(
             pick_qmv_kernel_wide(1, 128, 4, 1, false),
-            QmvKernel::Quad { d: 128 }
+            QmvKernel::Quad {
+                d: QuadDim::D128,
+                bits: Pow2Bits::B4
+            }
         );
 
         // One threadgroup per (row, batch): all of N lives in it, both
         // simdgroups splitting K.
-        let ((tx, ty, tz), (gx, gy, gz)) = qmv_dispatch_shape(QmvKernel::Tiny, 1, 7, 3);
+        let ((tx, ty, tz), (gx, gy, gz)) =
+            qmv_dispatch_shape(QmvKernel::Tiny { bits: Pow2Bits::B4 }, 1, 7, 3);
         assert_eq!((tx, ty, tz), (1, 1, 3));
         assert_eq!((gx, gy, gz), (32, 2, 1));
     }
@@ -1379,8 +1416,15 @@ mod tests {
     #[test]
     fn qmv_dispatch_shape_matches_mlx_grid_dims() {
         // qmv_quad: bn = 64
-        let ((tx, ty, tz), (gx, gy, gz)) =
-            qmv_dispatch_shape(QmvKernel::Quad { d: 64 }, 1, 2048, 1);
+        let ((tx, ty, tz), (gx, gy, gz)) = qmv_dispatch_shape(
+            QmvKernel::Quad {
+                d: QuadDim::D64,
+                bits: Pow2Bits::B4,
+            },
+            1,
+            2048,
+            1,
+        );
         assert_eq!((tx, ty, tz), (1, 2048u32.div_ceil(64), 1));
         assert_eq!((gx, gy, gz), (32, 1, 1));
 
@@ -1490,11 +1534,11 @@ mod tests {
         // mapping is from simdgroup_index, so (32,2,2) is bit-identical to
         // a flat (128,1,1) but ~7% faster on the MPP matmul2d scheduler.
         // The producer schedule adds a fifth simdgroup.
-        let shared = QmmTKernel::Nax(NaxDequant::Loader);
+        let shared = QmmTKernel::Nax(NaxDequant::Loader, NaxGroupSize::G64);
         let ((tx, ty, tz), (gx, gy, gz)) = qmm_t_dispatch_shape(shared, 128, 2048, 1);
         assert_eq!((tx, ty, tz), (32, 2, 1));
         assert_eq!((gx, gy, gz), (32, 2, 2));
-        let producer = QmmTKernel::Nax(NaxDequant::Producer);
+        let producer = QmmTKernel::Nax(NaxDequant::Producer, NaxGroupSize::G64);
         assert_eq!(
             qmm_t_dispatch_shape(producer, 128, 2048, 1),
             ((32, 2, 1), (32, 5, 1))
@@ -1540,8 +1584,14 @@ mod tests {
                 true,
             )
         };
-        assert_eq!(pick(fewest), QmmTKernel::Nax(NaxDequant::Producer));
-        assert_eq!(pick(65), QmmTKernel::Nax(NaxDequant::Loader));
+        assert_eq!(
+            pick(fewest),
+            QmmTKernel::Nax(NaxDequant::Producer, NaxGroupSize::G64)
+        );
+        assert_eq!(
+            pick(65),
+            QmmTKernel::Nax(NaxDequant::Loader, NaxGroupSize::G64)
+        );
         // Gemma 4's router (128 outputs) stays on the loader at any length.
         assert_eq!(
             pick_qmm_t_kernel(
@@ -1554,7 +1604,7 @@ mod tests {
                 PackedBits::new(4).unwrap(),
                 true
             ),
-            QmmTKernel::Nax(NaxDequant::Loader)
+            QmmTKernel::Nax(NaxDequant::Loader, NaxGroupSize::G64)
         );
     }
 

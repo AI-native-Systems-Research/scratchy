@@ -473,6 +473,7 @@ fn staged_tiles_on_a_chip_emulated_by_width() {
             DequantDtype::Bf16,
             ScaleDtype::Bf16,
             scratchy_target_metal::tape::ids::PackedGroupSize::of(GROUP as u32),
+            scratchy_target_metal::tape::ids::Int4Bits::B4,
             tile,
         )
         .function;
@@ -1106,6 +1107,7 @@ fn register_tile_on_a_chip_emulated_by_width() {
             DequantDtype::Bf16,
             ScaleDtype::Bf16,
             scratchy_target_metal::tape::ids::PackedGroupSize::of(GROUP as u32),
+            scratchy_target_metal::tape::ids::Int4Bits::B4,
             tile,
         )
         .function;

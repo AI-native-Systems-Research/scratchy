@@ -84,11 +84,15 @@ template <typename T, typename T_scale>
 #define INST_VISION_LAYERNORM(dtype_tag, mtl_type, scale_tag, mtl_scale) \
   SCRATCHY_KERNEL(vision_layernorm_##dtype_tag##_s_##scale_tag, vision_layernorm<mtl_type, mtl_scale>)
 
-INST_VISION_LAYERNORM(f16,  half,   f16,  half)
-INST_VISION_LAYERNORM(f16,  half,   bf16, bfloat)
-INST_VISION_LAYERNORM(bf16, bfloat, f16,  half)
-INST_VISION_LAYERNORM(bf16, bfloat, bf16, bfloat)
-INST_VISION_LAYERNORM(f32,  float,  f32,  float)
+#define INST_VISION_LAYERNORM_GAIN(dtype_tag, mtl_type)  \
+  INST_VISION_LAYERNORM(dtype_tag, mtl_type, f16, half)  \
+  INST_VISION_LAYERNORM(dtype_tag, mtl_type, bf16, bfloat) \
+  INST_VISION_LAYERNORM(dtype_tag, mtl_type, f32, float)
+
+// Every activation dtype at every gain dtype.
+INST_VISION_LAYERNORM_GAIN(f16, half)
+INST_VISION_LAYERNORM_GAIN(bf16, bfloat)
+INST_VISION_LAYERNORM_GAIN(f32, float)
 
 // ── What each family of this library's kernels is (`build_declare.rs`) ──
 

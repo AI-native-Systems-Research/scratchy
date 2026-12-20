@@ -86,8 +86,8 @@ impl SamplerStage {
         match self {
             Self::SoftmaxReduce => k::sample_softmax_reduce(cast),
             Self::SoftmaxMaterialize => k::sample_softmax_materialize(),
-            Self::DescentRound1 => k::sample_descent_round(1).expect("round 1"),
-            Self::DescentRound2 => k::sample_descent_round(2).expect("round 2"),
+            Self::DescentRound1 => k::sample_descent_round_1(),
+            Self::DescentRound2 => k::sample_descent_round_2(),
             Self::CountCompact => k::sample_count_compact(),
             Self::Finalize => k::sample_finalize(),
         }

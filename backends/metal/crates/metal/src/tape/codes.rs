@@ -23,15 +23,6 @@ pub enum CodesScale {
     E8m0,
 }
 
-/// A family's scales as its kernels are instantiated at: the checkpoint's float dtype, or E8M0
-/// exponents (the `_s_<scale>` of a symbol, `build_declare.rs`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum KernelScale {
-    F16,
-    Bf16,
-    E8m0,
-}
-
 /// The scale binding of a family's `row`: a checkpoint-dtype float, or an unsigned E8M0
 /// exponent. Read in a const item, so a row of any other scale fails the build.
 const fn scale_of(row: Row) -> CodesScale {
@@ -96,16 +87,6 @@ macro_rules! codes {
             /// How its per-group scale is stored.
             pub const fn scale(self) -> CodesScale {
                 Self::SCALES[self as usize]
-            }
-
-            /// Its scales as its kernels are instantiated at, for a model whose float scales are
-            /// `scale`.
-            pub const fn kernel_scale(self, scale: scratchy_tensors::ScaleDtype) -> KernelScale {
-                match (self.scale(), scale) {
-                    (CodesScale::Float, scratchy_tensors::ScaleDtype::F16) => KernelScale::F16,
-                    (CodesScale::Float, scratchy_tensors::ScaleDtype::Bf16) => KernelScale::Bf16,
-                    (CodesScale::E8m0, _) => KernelScale::E8m0,
-                }
             }
 
             /// Whether it stores a per-group offset beside each scale.

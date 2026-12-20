@@ -14,11 +14,12 @@
 // is allowed for the same shader-table lookup return tuples.
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
-/// Compile-time-generated kernel instantiation tables. The
-/// `STEEL_PAGED_HEAD_DIMS` slice in here is emitted by `build.rs` from the same head-dim list
-/// that produces `attention_steel_paged_instantiations.h`; [`steel_paged_kernel`] reads it. The
-/// dispatcher in `scratchy-forward-compiler/.../lowering.rs` must consume
-/// these — never hand-list head dims at the call site.
+/// Compile-time-generated kernel instantiation tables: [`SteelPagedHead`] and
+/// `STEEL_PAGED_HEAD_DIMS`, emitted by `build.rs` from the same head-dim list that produces
+/// `attention_steel_paged_instantiations.h`. The dispatcher must consume these — never hand-list
+/// head dims at the call site.
+///
+/// [`SteelPagedHead`]: steel_paged::SteelPagedHead
 pub mod steel_paged {
     include!(concat!(
         env!("OUT_DIR"),
@@ -30,28 +31,34 @@ pub mod steel_paged {
         act: crate::tape::lowered::MetalDtype,
         head_dim: scratchy_ir::model_facts::HeadDim,
     ) -> Option<crate::tape::kernels::Kernel> {
-        let bd = head_dim.get();
-        let row = STEEL_PAGED_HEAD_DIMS.iter().position(|&d| d == bd)?;
-        crate::tape::kernels::attention_steel_paged_tiled(act, STEEL_PAGED_KEY_TILES[row], bd)
+        SteelPagedHead::of(head_dim).map(|head| head.kernel(act))
     }
 
-    /// A head dim the steel paged attention is instantiated at: a row of
-    /// [`STEEL_PAGED_HEAD_DIMS`], so its symbol is total.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SteelPagedHead(usize);
-
     impl SteelPagedHead {
+        /// The head at `head_dim`; `None` at one the steel attention is not instantiated at.
+        pub fn of(head_dim: scratchy_ir::model_facts::HeadDim) -> Option<Self> {
+            Self::ALL
+                .into_iter()
+                .find(|h| h.head_dim() == head_dim.get())
+        }
+
         /// The head at a row of [`STEEL_PAGED_HEAD_DIMS`], the table Metal's un-absorbed MLA fold
         /// declares its head dims by.
         pub fn at(row: scratchy_subtile::tape_folding::TableRow) -> Self {
-            Self(row.get())
+            Self::ALL[row.get()]
         }
 
         /// The kernel at an activation dtype.
         pub fn kernel(self, act: crate::tape::lowered::MetalDtype) -> crate::tape::kernels::Kernel {
-            let (bk, bd) = (STEEL_PAGED_KEY_TILES[self.0], STEEL_PAGED_HEAD_DIMS[self.0]);
-            crate::tape::kernels::attention_steel_paged_tiled(act, bk, bd)
-                .expect("a row of `STEEL_PAGED_HEAD_DIMS` is instantiated")
+            crate::tape::kernels::attention_steel_paged_tiled(act, self)
+        }
+
+        /// Its rope-once kernel at an activation dtype.
+        pub fn rope_once_kernel(
+            self,
+            act: crate::tape::lowered::MetalDtype,
+        ) -> crate::tape::kernels::Kernel {
+            crate::tape::kernels::rope_once_steel_tiled(act, self)
         }
     }
 
@@ -272,9 +279,9 @@ pub mod steel_paged {
     /// falls back to the in-kernel path / SDPA.
     pub fn rope_once_steel_kernel(
         act: crate::tape::lowered::MetalDtype,
-        head_dim: u32,
+        head_dim: scratchy_ir::model_facts::HeadDim,
     ) -> Option<crate::tape::kernels::Kernel> {
-        crate::tape::kernels::rope_once_steel_tiled(act, head_dim)
+        SteelPagedHead::of(head_dim).map(|head| head.rope_once_kernel(act))
     }
 
     /// The spans rope-once kernel on the GQA-COOPERATIVE shared prefill path

@@ -136,7 +136,7 @@ fn w4a8_against_split_k_at_qwen38_27b_shapes() {
                         g.kernel(
                             act,
                             scale,
-                            scratchy_target_metal::tape::ids::PackedGroupSize::of(GROUP),
+                            scratchy_target_metal::tape::ids::NaxGroupSize::of(GROUP),
                         )
                         .function,
                         g.cols(),

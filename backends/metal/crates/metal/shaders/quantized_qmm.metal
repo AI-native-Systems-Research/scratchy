@@ -1166,256 +1166,118 @@ template <typename T_act, typename T_scale, int group_size, int bits>
 }
 
 // ─────────────────────────────────────────────────────────────────
-// Instantiations — one symbol per (dtype, group_size, aligned_N)
-// for affine_qmm_t (batched=0 only) and affine_qmm_t_splitk, plus
-// one symbol per (dtype, group_size) for affine_qmm_n (batched=0).
-// Matches the MLX dispatcher's `concatenate(...)` kernel-name pattern
-// at `quantized.cpp:728-737` (qmm_t / qmm_n) and `:830-838` (splitk).
+// Instantiations — every family at every value of its axes (`baked.h`'s `SCRATCHY_EACH_*`): the
+// bake compiles only the kernels a tape names, so an instantiation costs nothing until a model
+// reads it. MLX's dispatcher names them the same way (`quantized.cpp:728-737`, `:830-838`).
 // ─────────────────────────────────────────────────────────────────
 
-// INST_QMM_T_C: explicit compute-dtype instantiation. Symbol carries
-// `_c_<compute_tag>` after `_<act_tag>` so existing `_s_<scale_tag>_gs_..`
-// suffix parsing keeps working. Existing INST_QMM_T (below) is a thin
-// wrapper that fixes T_compute = T_act, preserving every legacy symbol.
-#define INST_QMM_T_C(act_tag, act_type, ctag, ctype, scale_tag, scale_type, gs, aln_tag, aln_val) \
-  SCRATCHY_KERNEL(affine_qmm_t_##act_tag##_c_##ctag##_s_##scale_tag##_gs_##gs##_b_4_alN_##aln_tag##_batch_0, affine_qmm_t_kernel<act_type, ctype, scale_type, gs, 4, aln_val>)
+// `affine_qmm_t` / `affine_gather_qmm_t` (`T_compute = T_act`) at an affine format and N
+// alignment: `M(…, group, bits)` of `SCRATCHY_EACH_AFFINE_FORMAT`.
+#define INST_QMM_T_ALIGNED(act_tag, act_type, scale_tag, scale_type, gs, bits, aln_tag, aln_val) \
+  SCRATCHY_KERNEL(affine_qmm_t_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_alN_##aln_tag##_batch_0, \
+                  affine_qmm_t_kernel<act_type, act_type, scale_type, gs, bits, aln_val>)           \
+  SCRATCHY_KERNEL(affine_gather_qmm_t_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_alN_##aln_tag##_batch_0, \
+                  affine_gather_qmm_t_kernel<act_type, act_type, scale_type, gs, bits, aln_val>)
+#define INST_QMM_T_FORMAT(act_tag, act_type, scale_tag, scale_type, gs, bits)                \
+  SCRATCHY_EACH_ALIGNED_N(INST_QMM_T_ALIGNED, act_tag, act_type, scale_tag, scale_type, gs, bits)
+#define INST_QMM_T_PAIR(unused, act_tag, act_type, scale_tag, scale_type)                    \
+  SCRATCHY_EACH_AFFINE_FORMAT(INST_QMM_T_FORMAT, act_tag, act_type, scale_tag, scale_type)
+SCRATCHY_EACH_DEQUANT_PAIR(INST_QMM_T_PAIR, ~)
 
-#define INST_QMM_T_SPLITK_C(act_tag, act_type, ctag, ctype, scale_tag, scale_type, gs, aln_tag, aln_val) \
-  SCRATCHY_KERNEL(affine_qmm_t_splitk_##act_tag##_c_##ctag##_s_##scale_tag##_gs_##gs##_b_4_alN_##aln_tag, affine_qmm_t_splitk_kernel<act_type, ctype, scale_type, gs, 4, aln_val>)
+// The int4 split-K `affine_qmm_t_splitk` at a group and N alignment.
+#define INST_QMM_T_SPLITK_ALIGNED(act_tag, act_type, scale_tag, scale_type, gs, aln_tag, aln_val) \
+  SCRATCHY_KERNEL(affine_qmm_t_splitk_##act_tag##_s_##scale_tag##_gs_##gs##_b_4_alN_##aln_tag,  \
+                  affine_qmm_t_splitk_kernel<act_type, act_type, scale_type, gs, 4, aln_val>)
+#define INST_QMM_T_SPLITK_GROUP(act_tag, act_type, scale_tag, scale_type, gs)                  \
+  SCRATCHY_EACH_ALIGNED_N(INST_QMM_T_SPLITK_ALIGNED, act_tag, act_type, scale_tag, scale_type, gs)
+#define INST_QMM_T_SPLITK_PAIR(unused, act_tag, act_type, scale_tag, scale_type)               \
+  SCRATCHY_EACH_AFFINE_GROUP(INST_QMM_T_SPLITK_GROUP, act_tag, act_type, scale_tag, scale_type)
+SCRATCHY_EACH_DEQUANT_PAIR(INST_QMM_T_SPLITK_PAIR, ~)
 
-// Legacy INST_QMM_T: T_compute = T_act. Emits the old symbol name
-// (no `_c_` segment) so existing pipeline-cache lookups keep hitting.
-#define INST_QMM_T(act_tag, act_type, scale_tag, scale_type, gs, aln_tag, aln_val) \
-  SCRATCHY_KERNEL(affine_qmm_t_##act_tag##_s_##scale_tag##_gs_##gs##_b_4_alN_##aln_tag##_batch_0, affine_qmm_t_kernel<act_type, act_type, scale_type, gs, 4, aln_val>)
+// Apple7 (M1) fast path: bf16 activations and output, the MMA run in f16 — the bf16 simdgroup
+// multiply-accumulate is emulated there (~1.7× faster on M1 Max prefill). Int4 alone: the
+// mixed-compute W loader is nibble-specialized. The dense, split-K and grouped expert GEMMs, at
+// either scale dtype, every group and N alignment.
+#define INST_QMM_T_C_ALIGNED(scale_tag, scale_type, gs, aln_tag, aln_val)                      \
+  SCRATCHY_KERNEL(affine_qmm_t_bf16_c_f16_s_##scale_tag##_gs_##gs##_b_4_alN_##aln_tag##_batch_0, \
+                  affine_qmm_t_kernel<bfloat, half, scale_type, gs, 4, aln_val>)                 \
+  SCRATCHY_KERNEL(affine_qmm_t_splitk_bf16_c_f16_s_##scale_tag##_gs_##gs##_b_4_alN_##aln_tag,   \
+                  affine_qmm_t_splitk_kernel<bfloat, half, scale_type, gs, 4, aln_val>)          \
+  SCRATCHY_KERNEL(affine_gather_qmm_t_bf16_c_f16_s_##scale_tag##_gs_##gs##_b_4_alN_##aln_tag##_batch_0, \
+                  affine_gather_qmm_t_kernel<bfloat, half, scale_type, gs, 4, aln_val>)
+#define INST_QMM_T_C_GROUP(scale_tag, scale_type, gs)                                          \
+  SCRATCHY_EACH_ALIGNED_N(INST_QMM_T_C_ALIGNED, scale_tag, scale_type, gs)
+SCRATCHY_EACH_AFFINE_GROUP(INST_QMM_T_C_GROUP, f16, half)
+SCRATCHY_EACH_AFFINE_GROUP(INST_QMM_T_C_GROUP, bf16, bfloat)
 
-// MoE grouped expert GEMM (T_compute = T_act). Extra buffer(5) = the
-// padded, expert-sorted per-row expert index.
-#define INST_GATHER_QMM_T(act_tag, act_type, scale_tag, scale_type, gs, aln_tag, aln_val) \
-  SCRATCHY_KERNEL(affine_gather_qmm_t_##act_tag##_s_##scale_tag##_gs_##gs##_b_4_alN_##aln_tag##_batch_0, affine_gather_qmm_t_kernel<act_type, act_type, scale_type, gs, 4, aln_val>)
+// The MXFP4 grouped expert GEMM: E2M1 codes in groups of 32, E8M0 scales.
+#define INST_MXFP4_GATHER_QMM_T(act_tag, act_type, aln_tag, aln_val)                            \
+  SCRATCHY_KERNEL(mxfp4_gather_qmm_t_##act_tag##_s_e8m0_gs_32_b_4_alN_##aln_tag##_batch_0,      \
+                  affine_gather_qmm_t_kernel<act_type, act_type, uint8_t, 32, 4, aln_val, true>)
+#define INST_MXFP4_GATHER_QMM_T_C(aln_tag, aln_val)                                             \
+  SCRATCHY_KERNEL(mxfp4_gather_qmm_t_bf16_c_f16_s_e8m0_gs_32_b_4_alN_##aln_tag##_batch_0,       \
+                  affine_gather_qmm_t_kernel<bfloat, half, uint8_t, 32, 4, aln_val, true>)
+SCRATCHY_EACH_ALIGNED_N(INST_MXFP4_GATHER_QMM_T, f16, half)
+SCRATCHY_EACH_ALIGNED_N(INST_MXFP4_GATHER_QMM_T, bf16, bfloat)
+#define INST_MXFP4_GATHER_QMM_T_C_(unused, aln_tag, aln_val) INST_MXFP4_GATHER_QMM_T_C(aln_tag, aln_val)
+SCRATCHY_EACH_ALIGNED_N(INST_MXFP4_GATHER_QMM_T_C_, ~)
 
-// INST_GATHER_QMM_T_C: explicit compute-dtype instantiation of the MoE
-// grouped expert GEMM — the gather twin of INST_QMM_T_C. Symbol carries
-// `_c_<compute_tag>` after `_<act_tag>`, b4 only (the mixed-compute W
-// loader is nibble-specialized). Used on Apple7 (M1), where bf16
-// simdgroup MMA is software emulation: the kernel reads bf16 x / writes
-// bf16 y, casts to f16 on threadgroup-tile populate, runs the MMA in
-// f16 (~1.7× faster), casts back on store — the same flip qmm_t got,
-// extended to the grouped expert GEMM that dominates MoE prefill.
-#define INST_GATHER_QMM_T_C(act_tag, act_type, ctag, ctype, scale_tag, scale_type, gs, aln_tag, aln_val) \
-  SCRATCHY_KERNEL(affine_gather_qmm_t_##act_tag##_c_##ctag##_s_##scale_tag##_gs_##gs##_b_4_alN_##aln_tag##_batch_0, affine_gather_qmm_t_kernel<act_type, ctype, scale_type, gs, 4, aln_val>)
-
-#define INST_QMM_T_SPLITK(act_tag, act_type, scale_tag, scale_type, gs, aln_tag, aln_val) \
-  SCRATCHY_KERNEL(affine_qmm_t_splitk_##act_tag##_s_##scale_tag##_gs_##gs##_b_4_alN_##aln_tag, affine_qmm_t_splitk_kernel<act_type, act_type, scale_type, gs, 4, aln_val>)
-
-// `affine_qmm_n_<dtype>_s_<scale_dtype>_gs_<gs>_b_<bits>_batch_0`, at build.rs's `QMM_N_FORMATS`
-// (the generated `quantized_qmm_n_instantiations.h`, included below).
+// `affine_qmm_n` at every format of `QmmNBits` × `PackedGroupSize` (build.rs generates the lines
+// from those axes: `quantized_qmm_n_instantiations.h`).
 #define INST_QMM_N(act_tag, act_type, scale_tag, scale_type, gs, bits) \
   SCRATCHY_KERNEL(affine_qmm_n_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_batch_0, affine_qmm_n_kernel<act_type, scale_type, gs, bits>)
-
-#define INST_QMM_ALL(act_tag, act_type, scale_tag, scale_type, gs)             \
-  INST_QMM_T(act_tag, act_type, scale_tag, scale_type, gs, true,  true)        \
-  INST_QMM_T(act_tag, act_type, scale_tag, scale_type, gs, false, false)       \
-  INST_GATHER_QMM_T(act_tag, act_type, scale_tag, scale_type, gs, true,  true) \
-  INST_GATHER_QMM_T(act_tag, act_type, scale_tag, scale_type, gs, false, false)\
-  INST_QMM_T_SPLITK(act_tag, act_type, scale_tag, scale_type, gs, true,  true) \
-  INST_QMM_T_SPLITK(act_tag, act_type, scale_tag, scale_type, gs, false, false)
-
-// Coverage: see header note in `quantized_qmv.metal` — T_scale=half
-// (every mlx-community 4bit ships F16 scales), T_act per `torch_dtype`.
-// `bfloat × bfloat` is removed — that was the P1-P6 regression path.
-INST_QMM_ALL(f16,  half,   f16, half,  32)
-INST_QMM_ALL(f16,  half,   f16, half,  64)
-INST_QMM_ALL(f16,  half,   f16, half, 128)
-INST_QMM_ALL(bf16, bfloat, f16, half,  32)
-INST_QMM_ALL(bf16, bfloat, f16, half,  64)
-INST_QMM_ALL(bf16, bfloat, f16, half, 128)
-
-// bf16-scale variants — Qwen3-MoE / `torch_dtype: bfloat16` ships BF16
-// scales/biases. Mirrors MLX's `T_scale = bfloat16_t` instantiations.
-INST_QMM_ALL(bf16, bfloat, bf16, bfloat,  32)
-INST_QMM_ALL(bf16, bfloat, bf16, bfloat,  64)
-INST_QMM_ALL(bf16, bfloat, bf16, bfloat, 128)
-INST_QMM_ALL(f16,  half,   bf16, bfloat,  32)
-INST_QMM_ALL(f16,  half,   bf16, bfloat,  64)
-INST_QMM_ALL(f16,  half,   bf16, bfloat, 128)
-
-// Apple7 (M1) fast-path: bf16 device dtype, f16 compute. Skips the
-// slow bf16 simdgroup_multiply_accumulate emulation and runs the MMA
-// in half — ~1.7× faster on M1 Max for prefill matmuls. Output stays
-// bf16 so the residual stream's bf16 dynamic range is preserved.
-// Only qmm_t (not qmm_n; qmm_n isn't on the prefill hot path).
-// 8-bit Standard qmm_t (Gemma4 MLP projections: 8-bit g64 with bf16
-// activations + bf16 scales; f16/f16 combo kept for unit tests). Only
-// the Standard kernel family — NAX static_asserts bits==4 and the
-// 8-bit path never routes to SplitK (`pick_qmm_t_kernel` gate in the
-// lowering). Same-compute only: the mixed-compute inline W loader is
-// nibble-specialized.
-#define INST_QMM_T_B8(act_tag, act_type, scale_tag, scale_type, gs, aln_tag, aln_val) \
-  SCRATCHY_KERNEL(affine_qmm_t_##act_tag##_s_##scale_tag##_gs_##gs##_b_8_alN_##aln_tag##_batch_0, affine_qmm_t_kernel<act_type, act_type, scale_type, gs, 8, aln_val>)
-
-INST_QMM_T_B8(bf16, bfloat, bf16, bfloat, 64, true,  true)
-INST_QMM_T_B8(bf16, bfloat, bf16, bfloat, 64, false, false)
-INST_QMM_T_B8(f16,  half,   f16,  half,   64, true,  true)
-INST_QMM_T_B8(f16,  half,   f16,  half,   64, false, false)
-// MLA's un-absorbed form: each head's keys out of the latent, through `embed_q` read untransposed.
 #include "quantized_qmm_n_instantiations.h"
-
-// 8-bit MoE grouped expert GEMM (non-NAX). OptiQ / mixed-bit Gemma4 ships
-// 8-bit SwitchGLU experts on edge layers; M5 runs them through the NAX gather
-// (which has b8), but the non-NAX path here was b4-only, so the 8-bit expert
-// PREFILL requested a nil function on M1 → `computeFunction must not be nil`.
-// The kernel body is already bits-generic (get_pack_factor<bits,8> +
-// qmm_t_impl_inline<...,bits,...>, same as the dense b8 above); only the
-// instantiation was missing. gs=64 (OptiQ experts are group_size 64).
-#define INST_GATHER_QMM_T_B8(act_tag, act_type, scale_tag, scale_type, gs, aln_tag, aln_val) \
-  SCRATCHY_KERNEL(affine_gather_qmm_t_##act_tag##_s_##scale_tag##_gs_##gs##_b_8_alN_##aln_tag##_batch_0, affine_gather_qmm_t_kernel<act_type, act_type, scale_type, gs, 8, aln_val>)
-
-INST_GATHER_QMM_T_B8(bf16, bfloat, bf16, bfloat, 64, true,  true)
-INST_GATHER_QMM_T_B8(bf16, bfloat, bf16, bfloat, 64, false, false)
-INST_GATHER_QMM_T_B8(f16,  half,   f16,  half,   64, true,  true)
-INST_GATHER_QMM_T_B8(f16,  half,   f16,  half,   64, false, false)
-
-// 3-bit Standard qmm_t + MoE grouped expert GEMM (GLM-4.5-Air-3bit:
-// 3-bit g64 with bf16 activations + bf16 scales; f16/f16 for unit
-// tests). Same-kernel-family story as b8: the bodies are bits-generic
-// (the MLX bits==3 packing — 8 elements per 3 bytes), only entry
-// points were missing. Standard + gather only, no SplitK (the
-// splitk family is b4-only; the lowering downgrades 3-bit SplitK to
-// Standard) and no qmm_n / mixed-compute (both nibble-specialized).
-#define INST_QMM_T_B3(act_tag, act_type, scale_tag, scale_type, gs, aln_tag, aln_val) \
-  SCRATCHY_KERNEL(affine_qmm_t_##act_tag##_s_##scale_tag##_gs_##gs##_b_3_alN_##aln_tag##_batch_0, affine_qmm_t_kernel<act_type, act_type, scale_type, gs, 3, aln_val>)
-
-#define INST_GATHER_QMM_T_B3(act_tag, act_type, scale_tag, scale_type, gs, aln_tag, aln_val) \
-  SCRATCHY_KERNEL(affine_gather_qmm_t_##act_tag##_s_##scale_tag##_gs_##gs##_b_3_alN_##aln_tag##_batch_0, affine_gather_qmm_t_kernel<act_type, act_type, scale_type, gs, 3, aln_val>)
-
-INST_QMM_T_B3(bf16, bfloat, bf16, bfloat, 64, true,  true)
-INST_QMM_T_B3(bf16, bfloat, bf16, bfloat, 64, false, false)
-INST_QMM_T_B3(f16,  half,   f16,  half,   64, true,  true)
-INST_QMM_T_B3(f16,  half,   f16,  half,   64, false, false)
-INST_GATHER_QMM_T_B3(bf16, bfloat, bf16, bfloat, 64, true,  true)
-INST_GATHER_QMM_T_B3(bf16, bfloat, bf16, bfloat, 64, false, false)
-INST_GATHER_QMM_T_B3(f16,  half,   f16,  half,   64, true,  true)
-INST_GATHER_QMM_T_B3(f16,  half,   f16,  half,   64, false, false)
-
-// 2-bit Standard qmm_t + MoE grouped expert GEMM (gpt-oss-120b-mlx-2Bit:
-// 2-bit g64 with bf16 activations + bf16 scales; f16/f16 for unit
-// tests). Same-kernel-family story as b3/b8: the bodies are bits-generic
-// (the MLX bits==2 packing — 4 codes per byte, so packed cols are K/16),
-// only entry points were missing. Standard + gather only, no SplitK (the
-// splitk family is b4-only; the lowering downgrades 2-bit SplitK to
-// Standard) and no qmm_n / mixed-compute (both nibble-specialized).
-#define INST_QMM_T_B2(act_tag, act_type, scale_tag, scale_type, gs, aln_tag, aln_val) \
-  SCRATCHY_KERNEL(affine_qmm_t_##act_tag##_s_##scale_tag##_gs_##gs##_b_2_alN_##aln_tag##_batch_0, affine_qmm_t_kernel<act_type, act_type, scale_type, gs, 2, aln_val>)
-
-#define INST_GATHER_QMM_T_B2(act_tag, act_type, scale_tag, scale_type, gs, aln_tag, aln_val) \
-  SCRATCHY_KERNEL(affine_gather_qmm_t_##act_tag##_s_##scale_tag##_gs_##gs##_b_2_alN_##aln_tag##_batch_0, affine_gather_qmm_t_kernel<act_type, act_type, scale_type, gs, 2, aln_val>)
-
-INST_QMM_T_B2(bf16, bfloat, bf16, bfloat, 64, true,  true)
-INST_QMM_T_B2(bf16, bfloat, bf16, bfloat, 64, false, false)
-INST_QMM_T_B2(f16,  half,   f16,  half,   64, true,  true)
-INST_QMM_T_B2(f16,  half,   f16,  half,   64, false, false)
-INST_GATHER_QMM_T_B2(bf16, bfloat, bf16, bfloat, 64, true,  true)
-INST_GATHER_QMM_T_B2(bf16, bfloat, bf16, bfloat, 64, false, false)
-INST_GATHER_QMM_T_B2(f16,  half,   f16,  half,   64, true,  true)
-INST_GATHER_QMM_T_B2(f16,  half,   f16,  half,   64, false, false)
-
-INST_QMM_T_C(bf16, bfloat, f16, half, f16, half,  64, true,  true)
-INST_QMM_T_C(bf16, bfloat, f16, half, f16, half,  64, false, false)
-INST_QMM_T_C(bf16, bfloat, f16, half, f16, half,  32, true,  true)
-INST_QMM_T_C(bf16, bfloat, f16, half, f16, half,  32, false, false)
-INST_QMM_T_C(bf16, bfloat, f16, half, f16, half, 128, true,  true)
-INST_QMM_T_C(bf16, bfloat, f16, half, f16, half, 128, false, false)
-INST_QMM_T_SPLITK_C(bf16, bfloat, f16, half, f16, half,  64, true,  true)
-INST_QMM_T_SPLITK_C(bf16, bfloat, f16, half, f16, half,  64, false, false)
-INST_QMM_T_SPLITK_C(bf16, bfloat, f16, half, f16, half,  32, true,  true)
-INST_QMM_T_SPLITK_C(bf16, bfloat, f16, half, f16, half,  32, false, false)
-INST_QMM_T_SPLITK_C(bf16, bfloat, f16, half, f16, half, 128, true,  true)
-INST_QMM_T_SPLITK_C(bf16, bfloat, f16, half, f16, half, 128, false, false)
-
-INST_QMM_T_C(bf16, bfloat, f16, half, bf16, bfloat,  64, true,  true)
-INST_QMM_T_C(bf16, bfloat, f16, half, bf16, bfloat,  64, false, false)
-INST_QMM_T_C(bf16, bfloat, f16, half, bf16, bfloat,  32, true,  true)
-INST_QMM_T_C(bf16, bfloat, f16, half, bf16, bfloat,  32, false, false)
-INST_QMM_T_C(bf16, bfloat, f16, half, bf16, bfloat, 128, true,  true)
-INST_QMM_T_C(bf16, bfloat, f16, half, bf16, bfloat, 128, false, false)
-INST_QMM_T_SPLITK_C(bf16, bfloat, f16, half, bf16, bfloat,  64, true,  true)
-INST_QMM_T_SPLITK_C(bf16, bfloat, f16, half, bf16, bfloat,  64, false, false)
-INST_QMM_T_SPLITK_C(bf16, bfloat, f16, half, bf16, bfloat,  32, true,  true)
-INST_QMM_T_SPLITK_C(bf16, bfloat, f16, half, bf16, bfloat,  32, false, false)
-INST_QMM_T_SPLITK_C(bf16, bfloat, f16, half, bf16, bfloat, 128, true,  true)
-INST_QMM_T_SPLITK_C(bf16, bfloat, f16, half, bf16, bfloat, 128, false, false)
-
-// Apple7 (M1) fast-path for the MoE grouped expert GEMM: bf16 device
-// dtype, f16 compute — the gather twin of the INST_QMM_T_C sets above.
-INST_GATHER_QMM_T_C(bf16, bfloat, f16, half, f16, half,  64, true,  true)
-INST_GATHER_QMM_T_C(bf16, bfloat, f16, half, f16, half,  64, false, false)
-INST_GATHER_QMM_T_C(bf16, bfloat, f16, half, f16, half,  32, true,  true)
-INST_GATHER_QMM_T_C(bf16, bfloat, f16, half, f16, half,  32, false, false)
-INST_GATHER_QMM_T_C(bf16, bfloat, f16, half, f16, half, 128, true,  true)
-INST_GATHER_QMM_T_C(bf16, bfloat, f16, half, f16, half, 128, false, false)
-
-INST_GATHER_QMM_T_C(bf16, bfloat, f16, half, bf16, bfloat,  64, true,  true)
-INST_GATHER_QMM_T_C(bf16, bfloat, f16, half, bf16, bfloat,  64, false, false)
-INST_GATHER_QMM_T_C(bf16, bfloat, f16, half, bf16, bfloat,  32, true,  true)
-INST_GATHER_QMM_T_C(bf16, bfloat, f16, half, bf16, bfloat,  32, false, false)
-INST_GATHER_QMM_T_C(bf16, bfloat, f16, half, bf16, bfloat, 128, true,  true)
-INST_GATHER_QMM_T_C(bf16, bfloat, f16, half, bf16, bfloat, 128, false, false)
-
-// MXFP4 grouped expert GEMM (gpt-oss OptiQ's experts): the gather wrapper at `fp4`, its scales
-// E8M0 bytes as written (`s_e8m0`), group 32, b4 — same-compute and the M1 f16-compute twin.
-#define INST_MXFP4_GATHER_QMM_T(act_tag, act_type, aln_tag, aln_val) \
-  SCRATCHY_KERNEL(mxfp4_gather_qmm_t_##act_tag##_s_e8m0_gs_32_b_4_alN_##aln_tag##_batch_0, affine_gather_qmm_t_kernel<act_type, act_type, uint8_t, 32, 4, aln_val, true>)
-#define INST_MXFP4_GATHER_QMM_T_C(act_tag, act_type, ctag, ctype, aln_tag, aln_val) \
-  SCRATCHY_KERNEL(mxfp4_gather_qmm_t_##act_tag##_c_##ctag##_s_e8m0_gs_32_b_4_alN_##aln_tag##_batch_0, affine_gather_qmm_t_kernel<act_type, ctype, uint8_t, 32, 4, aln_val, true>)
-INST_MXFP4_GATHER_QMM_T(f16, half, true, true)
-INST_MXFP4_GATHER_QMM_T(f16, half, false, false)
-INST_MXFP4_GATHER_QMM_T(bf16, bfloat, true, true)
-INST_MXFP4_GATHER_QMM_T(bf16, bfloat, false, false)
-INST_MXFP4_GATHER_QMM_T_C(bf16, bfloat, f16, half, true, true)
-INST_MXFP4_GATHER_QMM_T_C(bf16, bfloat, f16, half, false, false)
 
 // ── What each family of this library's kernels is (`build_declare.rs`) ──
 
 // Affine qmm, transposed weights.
 SCRATCHY_DECLARE(affine_qmm_t, kernel(PackedQmmT), work(Computes), seq_scope(AllRows),
-                 symbol(affine_qmm_t_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_{batch}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32), aligned: bool, batch: u32)
+                 symbol(affine_qmm_t_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_0),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize, bits: PackedBits,
+                 aligned: AlignedN)
 
-// Affine qmm, transposed weights. At a compute dtype.
+// Affine qmm, transposed weights: bf16 activations, f16 compute.
 SCRATCHY_DECLARE(affine_qmm_t_compute, kernel(PackedQmmT), work(Computes), seq_scope(AllRows),
-                 symbol(affine_qmm_t_{act}_c_{compute}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_{batch}),
-                 act: DequantDtype, compute: DequantDtype, scale: ScaleDtype,
-                 group: PackedGroupSize(u32), bits: PackedBits(u32), aligned: bool, batch: u32)
+                 symbol(affine_qmm_t_bf16_c_f16_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_0),
+                 scale: ScaleDtype, group: PackedGroupSize, bits: Int4Bits, aligned: AlignedN)
 
-// `<mode>_gather_qmm_t`: every packed-code family's gathered qmm, transposed weights.
-SCRATCHY_DECLARE(gather_qmm_t, kernel(PackedGatherQmmT), work(Computes), seq_scope(AllRows),
-                 symbol({mode}_gather_qmm_t_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_{batch}),
-                 mode: CodesFormat, act: DequantDtype, scale: KernelScale,
-                 group: PackedGroupSize(u32), bits: PackedBits(u32), aligned: bool, batch: u32)
+// Affine grouped expert GEMM, transposed weights (buffer 5: the padded, expert-sorted per-row
+// expert index).
+SCRATCHY_DECLARE(affine_gather_qmm_t, kernel(PackedGatherQmmT), work(Computes), seq_scope(AllRows),
+                 symbol(affine_gather_qmm_t_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_0),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize, bits: PackedBits,
+                 aligned: AlignedN)
 
-// `<mode>_gather_qmm_t`: every packed-code family's gathered qmm, transposed weights, at a compute dtype.
-SCRATCHY_DECLARE(gather_qmm_t_compute, kernel(PackedGatherQmmT), work(Computes), seq_scope(AllRows),
-                 symbol({mode}_gather_qmm_t_{act}_c_{compute}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_{batch}),
-                 mode: CodesFormat, act: DequantDtype, compute: DequantDtype, scale: KernelScale,
-                 group: PackedGroupSize(u32), bits: PackedBits(u32), aligned: bool, batch: u32)
+// Affine grouped expert GEMM: bf16 activations, f16 compute.
+SCRATCHY_DECLARE(affine_gather_qmm_t_compute, kernel(PackedGatherQmmT), work(Computes),
+                 seq_scope(AllRows),
+                 symbol(affine_gather_qmm_t_bf16_c_f16_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_0),
+                 scale: ScaleDtype, group: PackedGroupSize, bits: Int4Bits, aligned: AlignedN)
+
+// MXFP4 grouped expert GEMM.
+SCRATCHY_DECLARE(mxfp4_gather_qmm_t, kernel(PackedGatherQmmT), work(Computes), seq_scope(AllRows),
+                 symbol(mxfp4_gather_qmm_t_{act}_s_e8m0_gs_32_b_4_alN_{aligned}_batch_0),
+                 act: DequantDtype, aligned: AlignedN)
+
+// MXFP4 grouped expert GEMM: bf16 activations, f16 compute.
+SCRATCHY_DECLARE(mxfp4_gather_qmm_t_compute, kernel(PackedGatherQmmT), work(Computes),
+                 seq_scope(AllRows),
+                 symbol(mxfp4_gather_qmm_t_bf16_c_f16_s_e8m0_gs_32_b_4_alN_{aligned}_batch_0),
+                 aligned: AlignedN)
 
 // Affine qmm, split over K.
 SCRATCHY_DECLARE(affine_qmm_t_splitk, kernel(PackedQmmTSplitK), work(Computes), seq_scope(AllRows),
                  symbol(affine_qmm_t_splitk_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32), aligned: bool)
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize, bits: Int4Bits,
+                 aligned: AlignedN)
 
-// Affine qmm, split over K, at a compute dtype.
+// Affine qmm, split over K: bf16 activations, f16 compute.
 SCRATCHY_DECLARE(affine_qmm_t_splitk_compute, kernel(PackedQmmTSplitK), work(Computes),
                  seq_scope(AllRows),
-                 symbol(affine_qmm_t_splitk_{act}_c_{compute}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}),
-                 act: DequantDtype, compute: DequantDtype, scale: ScaleDtype,
-                 group: PackedGroupSize(u32), bits: PackedBits(u32), aligned: bool)
+                 symbol(affine_qmm_t_splitk_bf16_c_f16_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}),
+                 scale: ScaleDtype, group: PackedGroupSize, bits: Int4Bits, aligned: AlignedN)
 
 // Affine qmm, untransposed weights.
 SCRATCHY_DECLARE(affine_qmm_n, kernel(PackedQmmT), work(Computes), seq_scope(AllRows),
-                 symbol(affine_qmm_n_{act}_s_{scale}_gs_{group}_b_{bits}_batch_{batch}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32), batch: u32)
-
+                 symbol(affine_qmm_n_{act}_s_{scale}_gs_{group}_b_{bits}_batch_0),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize, bits: QmmNBits)

@@ -283,6 +283,7 @@ fn run(device: &Device, cache: &SpecializedPipelineCache, g: &Gemm) -> Vec<f32> 
                 g.act.act(),
                 g.scale.scale(),
                 scratchy_target_metal::tape::ids::PackedGroupSize::of(gs as u32),
+                scratchy_target_metal::tape::ids::Int4Bits::B4,
                 tile,
             )
             .function;
@@ -315,7 +316,7 @@ fn run(device: &Device, cache: &SpecializedPipelineCache, g: &Gemm) -> Vec<f32> 
                 .kernel(
                     g.act.act(),
                     g.scale.scale(),
-                    scratchy_target_metal::tape::ids::PackedGroupSize::of(gs as u32),
+                    scratchy_target_metal::tape::ids::NaxGroupSize::of(gs as u32),
                 )
                 .function;
             batch.encode(
@@ -343,7 +344,7 @@ fn run(device: &Device, cache: &SpecializedPipelineCache, g: &Gemm) -> Vec<f32> 
             let name = qmm_w8a8_splitk_kernel(
                 g.act.act(),
                 g.scale.scale(),
-                scratchy_target_metal::tape::ids::PackedGroupSize::of(gs as u32),
+                scratchy_target_metal::tape::ids::NaxGroupSize::of(gs as u32),
                 split,
             )
             .function;
@@ -991,7 +992,7 @@ fn run_grouped_at(
                 W4a8Rows::Grouped,
                 act.act(),
                 scale.scale(),
-                scratchy_target_metal::tape::ids::PackedGroupSize::of(gs as u32),
+                scratchy_target_metal::tape::ids::NaxGroupSize::of(gs as u32),
                 tile,
             )
             .function,
@@ -999,15 +1000,7 @@ fn run_grouped_at(
             32 * tile.simdgroups(),
         ),
         Some(split) => (
-            mxfp4_gather_qmm_w4a8_splitk_kernel(
-                act.act(),
-                (format.row().only())
-                    .and_then(|scheme| format.instantiate(&scheme))
-                    .filter(|codes| codes.group().get() as usize == gs)
-                    .expect("the family's one scheme, at this group"),
-                split,
-            )
-            .function,
+            mxfp4_gather_qmm_w4a8_splitk_kernel(act.act(), split).function,
             MXFP4_SPLITK_COLS,
             32 * split.ways(),
         ),

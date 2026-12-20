@@ -54,4 +54,4 @@ INST_MPES(bfloat16, bfloat)
 // Scale each expert's output.
 SCRATCHY_DECLARE(moe_per_expert_scale, kernel(MoePerExpertScale), work(Computes),
                  seq_scope(AllRows), symbol(moe_per_expert_scale_{act}),
-                 act: MetalDtype[float16 = F16, bfloat16 = Bf16])
+                 act: MetalTypeName)

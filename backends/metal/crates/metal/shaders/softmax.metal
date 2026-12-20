@@ -97,8 +97,8 @@ SCRATCHY_KERNEL(topk_renorm_bfloat16, topk_renorm_single_row<bfloat, float, MLX_
 // Softmax over a row, precise.
 SCRATCHY_DECLARE(block_softmax_precise, kernel(Softmax), work(Computes), seq_scope(AllRows),
                  symbol(block_softmax_precise_{act}),
-                 act: MetalDtype[float16 = F16, bfloat16 = Bf16])
+                 act: MetalTypeName)
 
 // Renormalize a top-k.
 SCRATCHY_DECLARE(topk_renorm, kernel(Softmax), work(Computes), seq_scope(AllRows),
-                 symbol(topk_renorm_{act}), act: MetalDtype[float16 = F16, bfloat16 = Bf16])
+                 symbol(topk_renorm_{act}), act: MetalTypeName)

@@ -22,9 +22,10 @@ use crate::tape::facts::{
     kernel_window, masked, q_heads, rope_on_read, target, vision, vocab,
 };
 use crate::tape::ids::ArenaSlotIdx as Slot;
-use crate::tape::ids::{QSize, RowStride, SourceIx};
+use crate::tape::ids::{Int4Bits, NaxGroupSize, QSize, RowStride, SourceIx};
 use crate::tape::kernel_bindings::{CosSinTable, source};
 use crate::tape::kernel_constants::{QueryRows, RopeLanes, norm_threads};
+use crate::tape::kernels::SortBlock;
 use crate::tape::step::{
     AttnMask, CuSeqlens, ExpertBundle, ExpertMatmul, ExpertProj, GainOffset, GatedAct,
     GatherIndices, HiddenSize, IntermediateSize, KDim, KvOperand, KvWrite, LayerId, LogitOp,
@@ -48,12 +49,12 @@ fn attention_blocks_per_chunk(chunked: bool) -> u32 {
 }
 use crate::op_abi::GuardRun;
 use crate::quantized::{
-    DequantDtype, NaxDequant, QmmNNax, QmmTKernel, QmvKernel, SMALL_M_TILE_COLS, ScaleDtype,
-    SmallMTile, W4A8_GROUPED_TILE, W4A8_SMALL_M_ROWS, W4A8_TILE_ROWS, W4a8Act, W4a8Gemm, W4a8Rows,
-    W4a8Tile, get_qmv_batch_limit, narrow_matvec, pick_qmm_t_batch_kernel, pick_qmm_t_kernel,
-    pick_qmv_kernel, pick_qmv_kernel_wide, qmm_t_dispatch_shape, qmm_t_kernel_with_compute,
-    qmm_w4a8_kernel, qmv_dispatch_shape, qmv_kernel, small_m_kernel, w4a8_act_quant_kernel,
-    w4a8_quant_kernel, w4a8_scratch_bytes,
+    AlignedN, DequantDtype, NaxDequant, QmmNNax, QmmTKernel, QmvKernel, SMALL_M_TILE_COLS,
+    ScaleDtype, SmallMTile, W4A8_GROUPED_TILE, W4A8_SMALL_M_ROWS, W4A8_TILE_ROWS, W4a8Act,
+    W4a8Gemm, W4a8Rows, W4a8Tile, get_qmv_batch_limit, narrow_matvec, pick_qmm_t_batch_kernel,
+    pick_qmm_t_kernel, pick_qmv_kernel, pick_qmv_kernel_wide, qmm_t_dispatch_shape,
+    qmm_t_kernel_with_compute, qmm_w4a8_kernel, qmv_dispatch_shape, qmv_kernel, small_m_kernel,
+    w4a8_act_quant_kernel, w4a8_quant_kernel, w4a8_scratch_bytes,
 };
 use crate::sampling::CastDtype;
 use crate::specialized_pipeline_cache::ConstantValue;
@@ -553,7 +554,7 @@ fn affine_qmv_command(
         | QmvKernel::Fast
         | QmvKernel::FastFold
         | QmvKernel::Generic
-        | QmvKernel::Tiny => super::kernel_constants::PackedQmvConstants {
+        | QmvKernel::Tiny { .. } => super::kernel_constants::PackedQmvConstants {
             k: super::ids::KDimI32(k as i32),
             n: super::ids::NDimI32(n as i32),
             codes,
@@ -1449,10 +1450,12 @@ fn route_small_m(
     // activation). Unmeasured below the wide class.
     let w4a8 =
         (cmds.iter()).find_map(|c| (c.dispatch()).filter(|c| c.kernel == KernelId::PackedQmmW4a8));
-    let small_w4a8 = (w4a8.zip(W4a8Gemm::for_small_m(n, k, bucket_m)))
-        .filter(|_| class == crate::tape::lowered::GenClass::M5Wide);
-    if let Some((&gemm, kernel)) = small_w4a8 {
-        let small_m = kernel.kernel(dequant_dtype_for(p), scale_dtype_for(p), group_size);
+    let small_w4a8 = (w4a8
+        .zip(W4a8Gemm::for_small_m(n, k, bucket_m))
+        .zip(group_size.nax()))
+    .filter(|_| class == crate::tape::lowered::GenClass::M5Wide);
+    if let Some(((&gemm, kernel), nax_group)) = small_w4a8 {
+        let small_m = kernel.kernel(dequant_dtype_for(p), scale_dtype_for(p), nax_group);
         let small_m = LoweredCommand {
             kernel: small_m.kernel,
             library: small_m.library,
@@ -1481,13 +1484,12 @@ fn route_small_m(
     // rows in the 8-row bucket, µs twin / pre-pass + W4A8 16-row: gate/up 158 / 151, MLP down
     // 170 / 148, o_proj 61 / 53, gdn qkv 97 / 90, gdn z 63 / 53, q+gate 116 / 114, k and v
     // 24 / 17, lm_head 1641 / 1384). The pre-pass is shared by the matmuls of one activation.
-    let short = (W4a8Gemm::for_small_m(n, k, bucket_m)).filter(|_| {
+    let short = (W4a8Gemm::for_small_m(n, k, bucket_m).zip(group.nax())).filter(|_| {
         class == crate::tape::lowered::GenClass::M5Wide
             && bucket_m <= W4A8_SMALL_M_ROWS
-            && group.nax().is_some()
             && k.is_multiple_of(64)
     });
-    if let Some(kernel) = short {
+    if let Some((kernel, nax_group)) = short {
         let (dtype, rows) = (dequant_dtype_for(p), W4A8_SMALL_M_ROWS);
         *splitk_scratch_bytes = (*splitk_scratch_bytes).max(w4a8_scratch_bytes(rows, k));
         let scaling = Some(crate::interpreter::metal::lowered::MScaling {
@@ -1534,7 +1536,7 @@ fn route_small_m(
             }
         }
         let gemm = LoweredCommand::new(
-            kernel.kernel(dtype, scale_dtype_for(p), group_size),
+            kernel.kernel(dtype, scale_dtype_for(p), nax_group),
             super::kernel_constants::PackedQmmTConstants {
                 k: super::ids::KDimI32(k as i32),
                 n: super::ids::NDimI32(n as i32),
@@ -1565,7 +1567,13 @@ fn route_small_m(
         return Ok(cmds);
     }
     let small_m = LoweredCommand::new(
-        small_m_kernel(dequant_dtype_for(p), scale_dtype_for(p), group_size, tile),
+        small_m_kernel(
+            dequant_dtype_for(p),
+            scale_dtype_for(p),
+            group_size,
+            Int4Bits::B4,
+            tile,
+        ),
         super::kernel_constants::PackedQmmTConstants {
             k: super::ids::KDimI32(k as i32),
             n: super::ids::NDimI32(n as i32),
@@ -2091,10 +2099,7 @@ fn quantizing_norm(norm: &GatedCommand, quant: &GatedCommand) -> Option<GatedCom
 /// The quantizing twin of an RMSNorm kernel: the same norm writing its rows quantized for a W4A8
 /// reader too.
 fn quantizing_symbol(plain: &str) -> Option<&'static str> {
-    use super::kernels as k;
-    let twin = (k::rmsnorm_of(plain).map(|(a, s)| k::rmsnorm_w4a8q(a, s)))
-        .or_else(|| k::fused_add_rmsnorm_of(plain).map(|(a, s)| k::fused_add_rmsnorm_w4a8q(a, s)));
-    twin.map(|t| t.function)
+    super::kernels::quantizing_twin(plain).map(|t| t.function)
 }
 
 /// A loop span the walk has entered but not yet left.
@@ -2507,17 +2512,7 @@ fn pair_w4a8_gemms(
     if class != crate::tape::lowered::GenClass::M5Wide {
         return;
     }
-    let pair_symbol = |f: &str| -> Option<&'static str> {
-        use super::kernels as k;
-        let pair = (k::affine_qmm_w4a8_splitk_of(f))
-            .and_then(|(d, s, g, tn, ks)| k::affine_qmm_w4a8_splitk_pair(d, s, g, tn, ks))
-            .or_else(|| {
-                (k::affine_qmm_w4a8_splitk_tm_of(f)).and_then(|(d, s, g, tm, tn, ks)| {
-                    k::affine_qmm_w4a8_splitk_pair_tm(d, s, g, tm, tn, ks)
-                })
-            });
-        pair.map(|p| p.function)
-    };
+    let pair_symbol = |f: &str| super::kernels::pair_twin(f).map(|p| p.function);
     let n_of = |c: &LoweredCommand| (c.constants.iter()).find(|v| v.index == 1).map(|v| v.bits);
     let pairs = |a: &GatedCommand, b: &GatedCommand| -> Option<GatedCommand> {
         let (x, y) = (a.dispatch()?, b.dispatch()?);
@@ -3599,7 +3594,7 @@ fn lower_one(
             let n_v = *n;
             let k_v = *k;
             let (group, width_bits) = (*group, *width_bits);
-            let (bits_v, gs) = (width_bits.get(), group);
+            let bits_v = width_bits.get();
             let vl = *vector_limit;
             // The weight this row's matmul binds — its vote is every reader's (`codes_for`).
             let ix = w.of(WeightKind::Linear, 0)?;
@@ -3713,19 +3708,24 @@ fn lower_one(
                 // the codes — 4-bit offset-8 codes as stored (W4A8), or 8-bit codes as written,
                 // recentred to int8 as each chunk stages (W8A8, split over K).
                 let codes = codes_for(p, profile, gen_class, as_stored, ix, bits_v, k_v, group);
-                let int8_lane = matches!(kernel, QmmTKernel::Nax(_))
-                    && group.nax().is_some()
-                    && k_v.is_multiple_of(64)
-                    && bucket_m.is_multiple_of(W4A8_TILE_ROWS);
+                // The lane at the matrix unit's group the NAX GEMM was picked at.
+                let int8_lane = match kernel {
+                    QmmTKernel::Nax(_, nax_group)
+                        if k_v.is_multiple_of(64) && bucket_m.is_multiple_of(W4A8_TILE_ROWS) =>
+                    {
+                        Some(nax_group)
+                    }
+                    _ => None,
+                };
                 let int8_gemm = match bits_v {
                     // Offset8 already implies b4 (`for_bits`), but state it: the W4A8 GEMM
                     // multiplies int4 codes on the int8 lane — a 3-bit or 2-bit bitstream
                     // would misalign there.
-                    4 if int8_lane && codes.signed() => W4a8Tile::for_n(n_v).map(|tile| {
+                    4 if codes.signed() => int8_lane.zip(W4a8Tile::for_n(n_v)).map(|(g, tile)| {
                         // A grid too sparse for the wide class's cores splits K instead.
                         let kernel = W4a8Gemm::for_shape(tile, n_v, k_v, bucket_m, gen_class);
                         (
-                            kernel.kernel(dtype, scale_dtype, gs),
+                            kernel.kernel(dtype, scale_dtype, g),
                             kernel.cols(),
                             kernel.simdgroups(),
                         )
@@ -3737,21 +3737,22 @@ fn lower_one(
                     // 939 / 845, 2048 rows 3691 / 3563 / 3284; o 2880 x 4096, 512 rows 908 / 960 /
                     // 853, 2048 rows 3718 / 3622 / 3340; GLM-4.7-Flash q_b 5120 x 768 (12 K steps,
                     // the loader's) 2048 rows 1121 / 1161 / 1085.
-                    8 if kernel == QmmTKernel::Nax(NaxDequant::Loader)
-                        && int8_lane
+                    8 if matches!(kernel, QmmTKernel::Nax(NaxDequant::Loader, _))
                         && codes == super::kernel_constants::CodesLayout::AsWritten
                         && n_v.is_multiple_of(crate::quantized::W4A8_SPLIT_K_COLS) =>
                     {
-                        Some((
-                            crate::quantized::qmm_w8a8_splitk_kernel(
-                                dtype,
-                                scale_dtype,
-                                gs,
-                                crate::quantized::W8A8_SPLIT,
-                            ),
-                            crate::quantized::W4A8_SPLIT_K_COLS,
-                            crate::quantized::W8A8_SPLIT.ways(),
-                        ))
+                        int8_lane.map(|g| {
+                            (
+                                crate::quantized::qmm_w8a8_splitk_kernel(
+                                    dtype,
+                                    scale_dtype,
+                                    g,
+                                    crate::quantized::W8A8_SPLIT,
+                                ),
+                                crate::quantized::W4A8_SPLIT_K_COLS,
+                                crate::quantized::W8A8_SPLIT.ways(),
+                            )
+                        })
                     }
                     _ => None,
                 };
@@ -3826,7 +3827,7 @@ fn lower_one(
                     return dispatched(vec![quant, gemm]);
                 }
                 match kernel {
-                    QmmTKernel::Nax(_) => {
+                    QmmTKernel::Nax(..) => {
                         let (tg, tpg) = qmm_t_dispatch_shape(kernel, bucket_m, n_v, /*B=*/ 1);
                         LoweredCommand::new(
                             qmm,
@@ -4613,8 +4614,7 @@ fn lower_one(
             };
             let groups_x = packs_per_row.div_ceil(THREADS_PER_GROUP);
             LoweredCommand::new(
-                super::kernels::affine_embed(dtype, scale_dtype, group, width_bits)
-                    .expect("`affine_embed` is instantiated at these axes"),
+                super::kernels::affine_embed(dtype, scale_dtype, group, width_bits),
                 super::kernel_constants::PackedEmbedConstants {
                     hidden_size: super::ids::HiddenSize(hidden_size),
                     // A row gather reads each row's codes whole: as the device stores them,
@@ -4728,8 +4728,7 @@ fn lower_one(
             let gated = match fast {
                 true => super::kernels::affine_qmv_gated_fast(d, s, g.group_size, g.bits),
                 false => super::kernels::affine_qmv_gated(d, s, g.group_size, g.bits),
-            }
-            .expect("the gated qmv is instantiated at the affine formats a model stores");
+            };
             let layer = super::ids::LayerId(g.layer.get() + layer_offset);
             let mut bindings = affine_qmm_bindings(
                 g.input.get(),
@@ -5381,7 +5380,7 @@ fn lower_one(
                     } else if use_steel_wide {
                         crate::steel_paged::SteelWideTile::rope_once_kernel(act)
                     } else {
-                        crate::steel_paged::rope_once_steel_kernel(act, head_dim).expect(
+                        crate::steel_paged::rope_once_steel_kernel(act, class.head_dim()).expect(
                             "rope_once_steel_kernel is Some when use_steel is true \
                              (steel head_dim instantiated)",
                         )
@@ -6295,8 +6294,7 @@ fn lower_one(
                 super::kernels::vision_layernorm(
                     CastDtype::from(p.act_dtype()),
                     CastDtype::from(norm_gain_dtype(p, WeightKind::RmsNorm)),
-                )
-                .expect("`vision_layernorm` is instantiated at these axes"),
+                ),
                 baked(vec![
                     ConstantValue::uint(0, eff_m),
                     ConstantValue::uint(1, width.get()),
@@ -6342,8 +6340,7 @@ fn lower_one(
                 super::kernels::vision_layernorm(
                     CastDtype::from(p.act_dtype()),
                     CastDtype::from(norm_gain_dtype(p, WeightKind::LayerNorm)),
-                )
-                .expect("`vision_layernorm` is instantiated at these axes"),
+                ),
                 baked(vec![
                     ConstantValue::uint(0, eff_m),
                     ConstantValue::uint(1, width.get()),
@@ -7117,13 +7114,13 @@ fn qmm_t_symbol(
     let f16_compute = profile
         .is_some_and(|p| crate::targets::bf16_simdgroup_is_slow_path(p.generation))
         && dtype == DequantDtype::Bf16
-        && !matches!(kernel, QmmTKernel::Nax(_))
+        && !matches!(kernel, QmmTKernel::Nax(..))
         && bits == PackedBits::B4;
     let compute = match f16_compute {
         true => DequantDtype::F16,
         false => dtype,
     };
-    let aligned = n.is_multiple_of(kernel.tile());
+    let aligned = AlignedN::of(n, kernel.tile());
     qmm_t_kernel_with_compute(
         kernel,
         dtype,
@@ -8009,17 +8006,32 @@ fn gather_qmv_kernel(
     use super::kernels as k;
     // MLX-native mixed/dynamic quant (OptiQ) ships 8-bit experts on the sensitive edge layers:
     // each width its own instantiation.
-    let (m, d, s, gs, b) = (format, dtype, scale_dtype, group_size, bits);
+    let (d, s, gs, b) = (dtype, scale_dtype, group_size, bits);
     let fast = crate::tape::quantized::qmv_fast_covers(n_out, k_in);
-    match (kernel, fast) {
-        (GatherQmv::Plain, true) => k::gather_qmv_fast(m, d, s, gs, b),
-        (GatherQmv::Plain, false) => k::gather_qmv(m, d, s, gs, b),
-        (GatherQmv::GateUpAct, true) => k::gather_qmv_gated_fast(m, d, s, gs, b),
-        (GatherQmv::GateUpAct, false) => k::gather_qmv_gated(m, d, s, gs, b),
-        (GatherQmv::DownCombine, true) => k::gather_qmv_combine_fast(m, d, s, gs, b),
-        (GatherQmv::DownCombine, false) => k::gather_qmv_combine(m, d, s, gs, b),
+    match (format, kernel, fast) {
+        (CodesFormat::Affine, GatherQmv::Plain, true) => k::affine_gather_qmv_fast(d, s, gs, b),
+        (CodesFormat::Affine, GatherQmv::Plain, false) => k::affine_gather_qmv(d, s, gs, b),
+        (CodesFormat::Affine, GatherQmv::GateUpAct, true) => {
+            k::affine_gather_qmv_gated_fast(d, s, gs, b)
+        }
+        (CodesFormat::Affine, GatherQmv::GateUpAct, false) => {
+            k::affine_gather_qmv_gated(d, s, gs, b)
+        }
+        (CodesFormat::Affine, GatherQmv::DownCombine, true) => {
+            k::affine_gather_qmv_combine_fast(d, s, gs, b)
+        }
+        (CodesFormat::Affine, GatherQmv::DownCombine, false) => {
+            k::affine_gather_qmv_combine(d, s, gs, b)
+        }
+        (CodesFormat::Mxfp4, GatherQmv::Plain, true) => k::mxfp4_gather_qmv_fast(d, s),
+        (CodesFormat::Mxfp4, GatherQmv::Plain, false) => k::mxfp4_gather_qmv(d, s),
+        (CodesFormat::Mxfp4, GatherQmv::GateUpAct, true) => k::mxfp4_gather_qmv_gated_fast(d, s),
+        (CodesFormat::Mxfp4, GatherQmv::GateUpAct, false) => k::mxfp4_gather_qmv_gated(d, s),
+        (CodesFormat::Mxfp4, GatherQmv::DownCombine, true) => {
+            k::mxfp4_gather_qmv_combine_fast(d, s)
+        }
+        (CodesFormat::Mxfp4, GatherQmv::DownCombine, false) => k::mxfp4_gather_qmv_combine(d, s),
     }
-    .expect("the gather matvec is instantiated at every expert format, group and width")
 }
 
 /// The MoE grouped expert GEMM (`gather_qmm_t`, quantized_qmm.metallib) over experts stored
@@ -8036,24 +8048,26 @@ fn gather_qmm_t_kernel(
     compute_dtype: DequantDtype,
     scale_dtype: ScaleDtype,
     (format, group_size, bits): (CodesFormat, PackedGroupSize, PackedBits),
-    aligned_n: bool,
+    aligned_n: AlignedN,
 ) -> Kernel {
     use super::kernels as k;
-    let (m, d, s) = (format, dtype, format.kernel_scale(scale_dtype));
-    let (gs, b) = (group_size, bits);
-    match (dtype, compute_dtype) {
-        (DequantDtype::Bf16, DequantDtype::F16) if b == PackedBits::B4 => {
-            k::gather_qmm_t_compute(m, d, DequantDtype::F16, s, gs, b, aligned_n, 0)
-        }
-        _ => k::gather_qmm_t(m, d, s, gs, b, aligned_n, 0),
+    let (d, s, gs, al) = (dtype, scale_dtype, group_size, aligned_n);
+    let mixed = matches!(
+        (dtype, compute_dtype),
+        (DequantDtype::Bf16, DequantDtype::F16)
+    );
+    match (format, mixed, bits.int4()) {
+        (CodesFormat::Affine, true, Some(b4)) => k::affine_gather_qmm_t_compute(s, gs, b4, al),
+        (CodesFormat::Affine, _, _) => k::affine_gather_qmm_t(d, s, gs, bits, al),
+        (CodesFormat::Mxfp4, true, _) => k::mxfp4_gather_qmm_t_compute(al),
+        (CodesFormat::Mxfp4, false, _) => k::mxfp4_gather_qmm_t(d, al),
     }
-    .expect("the grouped expert GEMM is instantiated at every expert format, group and width")
 }
 
-/// The grouped expert GEMM on NAX for experts stored `format` under `dequant`, when one is
-/// instantiated at their group ([`super::kernel_constants::NaxLoader::takes`]) — the aligned-N
-/// variant only: NAX is
-/// dispatched only when N % 64 == 0.
+/// The grouped expert GEMM on NAX for experts stored `format` under `dequant`, where one is
+/// instantiated: affine codes at a matrix-unit group ([`PackedGroupSize::nax`]) under either
+/// schedule, MXFP4's under the producer one — the aligned-N variant only: NAX is dispatched only
+/// when N % 64 == 0.
 fn gather_qmm_t_nax_kernel(
     dequant: NaxDequant,
     dtype: DequantDtype,
@@ -8061,15 +8075,17 @@ fn gather_qmm_t_nax_kernel(
     (format, group_size, bits): (CodesFormat, PackedGroupSize, PackedBits),
 ) -> Option<Kernel> {
     use super::kernels as k;
-    let (m, d, s) = (format, dtype, format.kernel_scale(scale_dtype));
-    let (gs, b) = (group_size, bits);
-    format.nax().takes(gs.get()).then(|| {
-        match dequant {
-            NaxDequant::Loader => k::gather_qmm_t_nax(m, d, s, gs, b, true, 0),
-            NaxDequant::Producer => k::gather_qmm_t_nax_producer(m, d, s, gs, b, true, 0),
+    let (d, s, whole) = (dtype, scale_dtype, AlignedN::Whole);
+    match (format, dequant) {
+        (CodesFormat::Affine, NaxDequant::Loader) => {
+            (group_size.nax()).map(|g| k::affine_gather_qmm_t_nax(d, s, g, bits, whole))
         }
-        .expect("the grouped NAX expert GEMM is instantiated at every group its loader takes")
-    })
+        (CodesFormat::Affine, NaxDequant::Producer) => {
+            (group_size.nax()).map(|g| k::affine_gather_qmm_t_nax_producer(d, s, g, bits, whole))
+        }
+        (CodesFormat::Mxfp4, NaxDequant::Producer) => Some(k::mxfp4_gather_qmm_t_nax_producer(d)),
+        (CodesFormat::Mxfp4, NaxDequant::Loader) => None,
+    }
 }
 
 /// Build a `LoweredCommand` for one of the new MoE kernels with the
@@ -8108,30 +8124,53 @@ struct MoeBake {
 /// codes are stored offset-8 and the shapes fit its tiles. Every expert's run starts on a 64-row
 /// boundary, so each 32-row tile is one expert's. A function of the block and the bake only, so
 /// every step of the block agrees.
-fn moe_w4a8(b: &MoeBlock, at: MoeBake, s: &MoeScratch) -> bool {
+fn moe_w4a8(b: &MoeBlock, at: MoeBake, s: &MoeScratch) -> Option<MoeW4a8> {
     let (hidden, inter) = (b.hidden.0, b.inter.0);
     // The codes as the format's W4A8 GEMM reads them (`CodesFormat::w4a8`).
     let codes = b.quant.codes;
     let reads = match codes.format().w4a8() {
         super::kernel_constants::W4a8Weights::Int4Offset8 => {
-            b.quant.widths.uniform().is_some_and(|w| {
+            let offset8 = b.quant.widths.uniform().is_some_and(|w| {
                 at.codes.for_codes(codes.format(), w.get())
                     == super::kernel_constants::CodesLayout::Offset8
-            }) && codes.group().nax().is_some()
+            });
+            (codes.group().nax())
+                .filter(|_| offset8)
+                .map(MoeW4a8::Int4Offset8)
         }
         // While the bucket's shortest prompt averages under one tile of the bf16 GEMM an expert,
         // which then streams weights it barely multiplies (`W4a8Weights::StagedE2m1`).
-        super::kernel_constants::W4a8Weights::StagedE2m1 => {
-            b.quant.widths.uniform().is_some()
-                && at.fewest_rows.get() * b.top_k.0 < crate::quantized::NAX_QMM_TILE * b.experts.0
-        }
+        super::kernel_constants::W4a8Weights::StagedE2m1 => (b.quant.widths.uniform().is_some()
+            && at.fewest_rows.get() * b.top_k.0 < crate::quantized::NAX_QMM_TILE * b.experts.0)
+            .then_some(MoeW4a8::StagedE2m1),
     };
-    s.grouping == MoeGrouping::Grouped
+    let fits = s.grouping == MoeGrouping::Grouped
         && at.is_nax
-        && reads
         && hidden.is_multiple_of(64.max(W4A8_GROUPED_TILE.cols()))
         && inter.is_multiple_of(64.max(W4A8_GROUPED_TILE.cols()))
-        && s.l.mpad_max.is_multiple_of(W4A8_TILE_ROWS)
+        && s.l.mpad_max.is_multiple_of(W4A8_TILE_ROWS);
+    reads.filter(|_| fits)
+}
+
+impl SortBlock {
+    /// The block a router over `experts` experts sorts at: `bn * tn` (tn = 4) covers them, 32 up
+    /// to 128 experts, 64 past.
+    fn for_experts(experts: u32) -> Self {
+        match experts > 128 {
+            true => Self::Bn64,
+            false => Self::Bn32,
+        }
+    }
+}
+
+/// The W4A8 expert GEMM a grouped MoE bake runs ([`moe_w4a8`]), at what its kernel is
+/// instantiated for.
+#[derive(Clone, Copy)]
+enum MoeW4a8 {
+    /// Affine int4 codes read offset-8, at a matrix-unit group.
+    Int4Offset8(NaxGroupSize),
+    /// MXFP4's E2M1 codes, staged as int8 split over K.
+    StagedE2m1,
 }
 
 /// How a MoE block's bake lays its expert-GEMM rows out.
@@ -8414,7 +8453,7 @@ fn lower_moe_step(
             // would run. The down projection then emits no quant of its own: the same
             // `moe_w4a8` every step of the block runs decides both, so the pair cannot
             // disagree.
-            if moe_w4a8(b, at, &s) {
+            if moe_w4a8(b, at, &s).is_some() {
                 let tag = match act {
                     GatedAct::Silu => W4a8Act::Silu,
                     GatedAct::Gelu => W4a8Act::Gelu,
@@ -8727,11 +8766,10 @@ fn lower_moe_step(
         }
         // A full per-row sort; bn*tn = 128 covers E ≤ 128, E = 256 takes bn = 64.
         S::Argsort => {
-            let bn = if e > 128 { 64 } else { 32 };
+            let bn = SortBlock::for_experts(e);
             let bindings = vec![s.at(0, R::RouterLogits), s.at(1, R::SortedExperts)];
-            let shape = grid((1, bucket_m, 1), (bn, 1, 1), ms(A::Y));
-            let sort = super::kernels::arg_block_sort(CastDtype::from(p.act_dtype()), bn)
-                .expect("the router argsort is instantiated at both widths");
+            let shape = grid((1, bucket_m, 1), (bn.get(), 1, 1), ms(A::Y));
+            let sort = super::kernels::arg_block_sort(CastDtype::from(p.act_dtype()), bn);
             vec![cmd(
                 sort,
                 ArgsortConstants { experts: b.experts }.into(),
@@ -8797,7 +8835,7 @@ fn lower_moe_step(
         }
         // One command, one threadgroup per token, as wide as the argsort's.
         S::Route(program) => {
-            let bn = if e > 128 { 64 } else { 32 };
+            let bn = SortBlock::for_experts(e);
             let mut bindings = vec![
                 s.at(0, R::RouterLogits),
                 s.at(1, R::TopKIndices),
@@ -8815,15 +8853,14 @@ fn lower_moe_step(
             {
                 bindings.push(source(router()?, WeightTensor::MoeRouterBias, layer(&l), 4));
             }
-            let shape = grid((1, bucket_m, 1), (bn, 1, 1), ms(A::Y));
+            let shape = grid((1, bucket_m, 1), (bn.get(), 1, 1), ms(A::Y));
             let constants = MoeRouteConstants {
                 experts: b.experts,
                 top_k: b.top_k,
                 program,
             }
             .into();
-            let route = super::kernels::moe_route(p.act_dtype(), bn)
-                .expect("the routing kernel is instantiated at both widths");
+            let route = super::kernels::moe_route(p.act_dtype(), bn);
             vec![cmd(route, constants, shape, bindings)]
         }
         // Sorted or grouped: histogram + padded-offset scan, sentinel fill, scatter each
@@ -8850,7 +8887,7 @@ fn lower_moe_step(
             // W4A8: the bucket's token rows are quantized once, into the `down_out` region
             // (unused until the unsort), and scattered as int8 rows + scales into `x_pad` — not
             // once per expert copy.
-            let w4a8 = moe_w4a8(b, at, &s);
+            let w4a8 = moe_w4a8(b, at, &s).is_some();
             let quant = w4a8.then(|| {
                 cmd(
                     w4a8_quant_kernel(W4a8Rows::Dense, dtype),
@@ -8938,8 +8975,8 @@ fn lower_moe_step(
                 .into_iter()
                 .chain(codes.constant())
                 .collect();
-            let w4a8_tile = moe_w4a8(b, at, &s).then_some(W4A8_GROUPED_TILE);
-            if let Some(tile) = w4a8_tile {
+            if let Some(w4a8) = moe_w4a8(b, at, &s) {
+                let tile = W4A8_GROUPED_TILE;
                 // y[Mpad, n_out] = gather_qmm_w4a8(x_pad as int8 rows + scales, W, indices_pad):
                 // gate and up read the token rows the sort scattered as int8; down reads the
                 // rows the act quantized into `x_pad` as it fused into this pre-pass
@@ -8960,21 +8997,16 @@ fn lower_moe_step(
                 bindings.extend([x_pad, s.at(4, out), scratch_at(5, s.l.grp_indices_pad)]);
                 // The format's GEMM (`CodesFormat::w4a8`): affine's offset-8 int4 tiles, or
                 // MXFP4's E2M1 codes decoded split over K.
-                let format = b.quant.codes.format();
-                let (kernel, cols, threads) = match format.w4a8() {
-                    super::kernel_constants::W4a8Weights::Int4Offset8 => (
-                        qmm_w4a8_kernel(W4a8Rows::Grouped, dtype, scale_dtype, gs, tile),
+                let (kernel, cols, threads) = match w4a8 {
+                    MoeW4a8::Int4Offset8(group) => (
+                        qmm_w4a8_kernel(W4a8Rows::Grouped, dtype, scale_dtype, group, tile),
                         tile.cols(),
                         32 * tile.simdgroups(),
                     ),
-                    super::kernel_constants::W4a8Weights::StagedE2m1 => {
+                    MoeW4a8::StagedE2m1 => {
                         let split = crate::quantized::MXFP4_GROUPED_SPLIT;
                         (
-                            crate::quantized::mxfp4_gather_qmm_w4a8_splitk_kernel(
-                                dtype,
-                                b.quant.codes,
-                                split,
-                            ),
+                            crate::quantized::mxfp4_gather_qmm_w4a8_splitk_kernel(dtype, split),
                             crate::quantized::MXFP4_SPLITK_COLS,
                             32 * split.ways(),
                         )
@@ -9009,7 +9041,7 @@ fn lower_moe_step(
                 let (kernel, tile, threads) = if let Some(kernel) = nax {
                     (kernel, 64, dequant.threads())
                 } else {
-                    let aligned = n_out.is_multiple_of(32);
+                    let aligned = AlignedN::of(n_out, 32);
                     // M1 fast-path: mirror of the qmm_t flip — on Apple7 the
                     // bf16 simdgroup MMA is software emulation (~1.7× slower
                     // than f16), so a bf16 model's grouped expert GEMM runs
@@ -9168,7 +9200,7 @@ fn lower_moe_step(
             gated_act_command(act, None)?
         }
         // `act(up)` over the up rows, in place; a bake that sorted runs every padded row.
-        S::Act(UngatedAct::Relu2) if moe_w4a8(b, at, &s) => {
+        S::Act(UngatedAct::Relu2) if moe_w4a8(b, at, &s).is_some() => {
             // The grouped W4A8 twin of `gated_act_command`'s fusion: `relu(up)²` quantized
             // straight to the int8 scratch, the up rows at the fused command's gate slot.
             vec![fused_act_quant_command(W4a8Act::Relu2, R::ExpertUp, None)?]
@@ -11293,6 +11325,7 @@ mod tests {
                     dequant_dtype_for(&p),
                     scale_dtype_for(&p),
                     crate::tape::ids::PackedGroupSize::of(64),
+                    Int4Bits::B4,
                     tile
                 )
                 .function
@@ -11487,7 +11520,7 @@ mod tests {
             assert_eq!(
                 small.function,
                 kernel
-                    .kernel(dtype, scale, crate::tape::ids::PackedGroupSize::of(64))
+                    .kernel(dtype, scale, crate::tape::ids::NaxGroupSize::G64)
                     .function,
                 "{case}"
             );
@@ -11600,7 +11633,7 @@ mod tests {
             assert_eq!(
                 small.function,
                 kernel
-                    .kernel(dtype, scale, crate::tape::ids::PackedGroupSize::of(64))
+                    .kernel(dtype, scale, crate::tape::ids::NaxGroupSize::G64)
                     .function,
                 "{case}"
             );
@@ -12091,7 +12124,7 @@ mod tests {
                 W4a8Rows::Dense,
                 dequant_dtype_for(&p),
                 scale_dtype_for(&p),
-                crate::tape::ids::PackedGroupSize::of(64),
+                crate::tape::ids::NaxGroupSize::G64,
                 W4a8Tile::Cols128
             )
             .function
@@ -12205,7 +12238,7 @@ mod tests {
             assert_eq!(
                 qmm.function,
                 kernel
-                    .kernel(dtype, scale, crate::tape::ids::PackedGroupSize::of(64))
+                    .kernel(dtype, scale, crate::tape::ids::NaxGroupSize::G64)
                     .function,
                 "{case}"
             );

@@ -391,4 +391,4 @@ INSTANTIATE_ARG_SORT(bfloat16, bfloat, 64, 4)
 // MLX `block_sort` of a router's logits.
 SCRATCHY_DECLARE(arg_block_sort, kernel(ArgPartitionTopK), work(Computes), seq_scope(AllRows),
                  symbol(c_arg_block_sort_{act}_uint32_bn{bn}_tn4),
-                 act: CastDtype[float16 = F16, bfloat16 = Bf16, float32 = F32], bn: u32)
+                 act: CastTypeName, bn: SortBlock)

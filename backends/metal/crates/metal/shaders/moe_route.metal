@@ -66,5 +66,5 @@ INST_MOE_ROUTE(bfloat16, bfloat, 64)
 
 // A router's top-k.
 SCRATCHY_DECLARE(moe_route, kernel(MoeRoute), work(Computes), seq_scope(AllRows),
-                 symbol(moe_route_{act}_bn{bn}), act: MetalDtype[float16 = F16, bfloat16 = Bf16],
-                 bn: u32)
+                 symbol(moe_route_{act}_bn{bn}), act: MetalTypeName,
+                 bn: SortBlock)

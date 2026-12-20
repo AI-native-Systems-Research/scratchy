@@ -226,7 +226,7 @@ SCRATCHY_DECLARE(moe_group_offsets, kernel(MoeGroupOffsets), work(Computes), seq
 // Scatter rows to their experts.
 SCRATCHY_DECLARE(moe_group_scatter, kernel(MoeGroupScatter), work(Moves), seq_scope(AllRows),
                  symbol(moe_group_scatter_{act}),
-                 act: CastDtype[float16 = F16, bfloat16 = Bf16, float32 = F32])
+                 act: CastTypeName)
 
 // Scatter int8 rows to their experts.
 SCRATCHY_DECLARE(moe_group_scatter_q8, kernel(MoeGroupScatterQ8), work(Computes),

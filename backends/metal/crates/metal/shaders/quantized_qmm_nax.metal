@@ -990,44 +990,6 @@ INST_GATHER_QMM_T_NAX_ALL(bf16, bfloat, bf16, bfloat,  64, 2)
 INST_GATHER_QMM_T_NAX_ALL(bf16, bfloat, bf16, bfloat, 128, 2)
 
 // ─────────────────────────────────────────────────────────────────
-// Buffer-dims variant: K/N/M as `const constant int&` buffer args
-// (5/6/7) exactly like MLX — no baked dims, so one kernel serves every
-// shape. It exists to A/B baked dims against runtime dims on MPP
-// cooperative-tensor code.
-// ─────────────────────────────────────────────────────────────────
-template <typename T_act, typename T_scale, int group_size, int bits, bool aligned_N>
-[[kernel]] void affine_qmm_t_nax_dims_kernel(
-    const device uint32_t*  w        [[buffer(0)]],
-    const device T_scale*   scales   [[buffer(1)]],
-    const device T_scale*   biases   [[buffer(2)]],
-    const device T_act*     x        [[buffer(3)]],
-    device T_act*           y        [[buffer(4)]],
-    const constant int&     K        [[buffer(5)]],
-    const constant int&     N        [[buffer(6)]],
-    const constant int&     M        [[buffer(7)]],
-    uint  simd_gid [[simdgroup_index_in_threadgroup]],
-    uint  simd_lid [[thread_index_in_simdgroup]],
-    uint3 tgid     [[threadgroup_position_in_grid]])
-{
-    constexpr int BN = 64;
-    constexpr int BK = 64;
-    constexpr int BK_padded = BK + 16 / int(sizeof(T_act));
-    threadgroup T_act Ws[BN * BK_padded];
-    dispatch_bool(bits == 4 && AFFINE_CODES_OFFSET8, [&](auto kOffset8) {
-    qmm_t_nax_impl<T_act, T_scale, group_size, bits, aligned_N, false, kOffset8.value>(
-        w, scales, biases, x, y, Ws,
-        K, N, M, K, N,
-        simd_gid, simd_lid, tgid);
-    });
-}
-
-#define INST_QMM_T_NAX_DIMS(act_tag, act_type, scale_tag, scale_type, gs, bits, aln_tag, aln_val) \
-  SCRATCHY_KERNEL(affine_qmm_t_nax_dims_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_alN_##aln_tag##_batch_0, affine_qmm_t_nax_dims_kernel<act_type, scale_type, gs, bits, aln_val>)
-
-INST_QMM_T_NAX_DIMS(bf16, bfloat, bf16, bfloat, 64, 8, true, true)
-INST_QMM_T_NAX_DIMS(bf16, bfloat, bf16, bfloat, 64, 4, true, true)
-
-// ─────────────────────────────────────────────────────────────────
 // PLAIN bf16 NAX GEMM: y[M,N] = x[M,K] @ w[N,K]^T  (no quantization), the
 // dense-linear GEMM's body (`gemm_nax_bf16_dense`). Identical
 // to qmm_t_nax_impl except the int4 QuantizedBlockLoader (dequant W ->
@@ -2052,8 +2014,10 @@ template <typename T, int TN, int KS>
 #define INST_MXFP4_GATHER_QMM_W4A8_SPLITK(act_tag, act_type, tn, ks)                           \
   SCRATCHY_KERNEL(mxfp4_gather_qmm_w4a8_splitk_##act_tag##_s_e8m0_gs_32_tn_##tn##_ks_##ks,      \
                   mxfp4_gather_qmm_w4a8_splitk<act_type, tn, ks>)
+INST_MXFP4_GATHER_QMM_W4A8_SPLITK(bf16, bfloat, 32, 2)
 INST_MXFP4_GATHER_QMM_W4A8_SPLITK(bf16, bfloat, 32, 4)
 INST_MXFP4_GATHER_QMM_W4A8_SPLITK(bf16, bfloat, 32, 8)
+INST_MXFP4_GATHER_QMM_W4A8_SPLITK(f16, half, 32, 2)
 INST_MXFP4_GATHER_QMM_W4A8_SPLITK(f16, half, 32, 4)
 INST_MXFP4_GATHER_QMM_W4A8_SPLITK(f16, half, 32, 8)
 
@@ -2108,98 +2072,100 @@ INST_QMM_W4A8_GS(bf16, bfloat, bf16, bfloat)
 
 // ── What each family of this library's kernels is (`build_declare.rs`) ──
 
-SCRATCHY_DECLARE(affine_qmm_t_nax, kernel(PackedQmmTNax), work(Computes), seq_scope(AllRows),
-                 symbol(affine_qmm_t_nax_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_{batch}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32), aligned: bool, batch: u32)
+// The ways a W4A8 / W8A8 GEMM splits K (`KS`).
+SCRATCHY_AXIS(W4a8SplitK, 2 = Ways2, 4 = Ways4, 8 = Ways8)
 
+// The 64-row tiles of W2/3/4/8 x the activation dtype: W dequantized by the loader schedule.
+SCRATCHY_DECLARE(affine_qmm_t_nax, kernel(PackedQmmTNax), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmm_t_nax_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_0),
+                 act: DequantDtype, scale: ScaleDtype, group: NaxGroupSize, bits: PackedBits,
+                 aligned: AlignedN)
+
+// The same, W dequantized by the producer schedule.
 SCRATCHY_DECLARE(affine_qmm_t_nax_producer, kernel(PackedQmmTNax), work(Computes),
                  seq_scope(AllRows),
-                 symbol(affine_qmm_t_nax_producer_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_{batch}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32), aligned: bool, batch: u32)
+                 symbol(affine_qmm_t_nax_producer_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_0),
+                 act: DequantDtype, scale: ScaleDtype, group: NaxGroupSize, bits: PackedBits,
+                 aligned: AlignedN)
 
-SCRATCHY_DECLARE(affine_qmm_t_nax_dims, kernel(PackedQmmTNax), work(Computes), seq_scope(AllRows),
-                 symbol(affine_qmm_t_nax_dims_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_{batch}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32), aligned: bool, batch: u32)
-
-// `<mode>_gather_qmm_t_nax`: every packed-code family's gathered qmm on NAX.
-SCRATCHY_DECLARE(gather_qmm_t_nax, kernel(PackedGatherQmmTNax), work(Computes), seq_scope(AllRows),
-                 symbol({mode}_gather_qmm_t_nax_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_{batch}),
-                 mode: CodesFormat, act: DequantDtype, scale: KernelScale,
-                 group: PackedGroupSize(u32), bits: PackedBits(u32), aligned: bool, batch: u32)
-
-// `<mode>_gather_qmm_t_nax_producer`: every packed-code family's gathered qmm on NAX.
-SCRATCHY_DECLARE(gather_qmm_t_nax_producer, kernel(PackedGatherQmmTNax), work(Computes),
+// The affine grouped expert GEMM on NAX, the loader schedule.
+SCRATCHY_DECLARE(affine_gather_qmm_t_nax, kernel(PackedGatherQmmTNax), work(Computes),
                  seq_scope(AllRows),
-                 symbol({mode}_gather_qmm_t_nax_producer_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_{batch}),
-                 mode: CodesFormat, act: DequantDtype, scale: KernelScale,
-                 group: PackedGroupSize(u32), bits: PackedBits(u32), aligned: bool, batch: u32)
+                 symbol(affine_gather_qmm_t_nax_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_0),
+                 act: DequantDtype, scale: ScaleDtype, group: NaxGroupSize, bits: PackedBits,
+                 aligned: AlignedN)
+
+// The affine grouped expert GEMM on NAX, the producer schedule.
+SCRATCHY_DECLARE(affine_gather_qmm_t_nax_producer, kernel(PackedGatherQmmTNax), work(Computes),
+                 seq_scope(AllRows),
+                 symbol(affine_gather_qmm_t_nax_producer_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_0),
+                 act: DequantDtype, scale: ScaleDtype, group: NaxGroupSize, bits: PackedBits,
+                 aligned: AlignedN)
+
+// The MXFP4 grouped expert GEMM on NAX: the producer schedule, whole N tiles.
+SCRATCHY_DECLARE(mxfp4_gather_qmm_t_nax_producer, kernel(PackedGatherQmmTNax), work(Computes),
+                 seq_scope(AllRows),
+                 symbol(mxfp4_gather_qmm_t_nax_producer_{act}_s_e8m0_gs_32_b_4_alN_true_batch_0),
+                 act: DequantDtype)
 
 // Affine qmm, untransposed weights, NAX.
 SCRATCHY_DECLARE(affine_qmm_n_nax, kernel(PackedQmmTNax), work(Computes), seq_scope(AllRows),
-                 symbol(affine_qmm_n_nax_{act}_s_{scale}_gs_{group}_b_{bits}_batch_{batch}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32), batch: u32)
+                 symbol(affine_qmm_n_nax_{act}_s_{scale}_gs_{group}_b_{bits}_batch_0),
+                 act: DequantDtype, scale: ScaleDtype, group: NaxGroupSize, bits: QmmNBits)
 
-// Affine qmm for a few rows.
+// Affine qmm for a few rows: 16 columns, 4 simdgroups (`quantized::SMALL_M_SIMDGROUPS`).
 SCRATCHY_DECLARE(affine_qmm_small_m, kernel(PackedQmmSmallM), work(Computes), seq_scope(AllRows),
-                 symbol(affine_qmm_small_m_{act}_s_{scale}_gs_{group}_b_{bits}_tm_{tm}_tn_{tn}_nsg_{nsg}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32), tm: u32, tn: u32, nsg: u32)
+                 symbol(affine_qmm_small_m_{act}_s_{scale}_gs_{group}_b_{bits}_tm_{tile}_tn_16_nsg_4),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize, bits: Int4Bits,
+                 tile: SmallMTile[8 = Rows8, 16 = Rows16])
 
 // W4A8 qmm.
 SCRATCHY_DECLARE(affine_qmm_w4a8, kernel(PackedQmmW4a8), work(Computes), seq_scope(AllRows),
-                 symbol(affine_qmm_w4a8_{act}_s_{scale}_gs_{group}_tn_{tn}_nsg_{nsg}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32), tn: u32,
-                 nsg: u32)
+                 symbol(affine_qmm_w4a8_{act}_s_{scale}_gs_{group}_{tile}), act: DequantDtype,
+                 scale: ScaleDtype, group: NaxGroupSize,
+                 tile: W4a8Tile[tn_128_nsg_4 = Cols128, tn_64_nsg_2 = Cols64])
 
 // Gathered W4A8 qmm.
 SCRATCHY_DECLARE(affine_gather_qmm_w4a8, kernel(PackedGatherQmmW4a8), work(Computes),
-                 seq_scope(AllRows),
-                 symbol(affine_gather_qmm_w4a8_{act}_s_{scale}_gs_{group}_tn_{tn}_nsg_{nsg}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32), tn: u32,
-                 nsg: u32)
+                 seq_scope(AllRows), symbol(affine_gather_qmm_w4a8_{act}_s_{scale}_gs_{group}_{tile}),
+                 act: DequantDtype, scale: ScaleDtype, group: NaxGroupSize,
+                 tile: W4a8Tile[tn_128_nsg_4 = Cols128, tn_64_nsg_2 = Cols64])
 
-// W4A8 qmm split over K, at a row tile.
+// W4A8 qmm split over K, the small-M step's 16-row tile.
 SCRATCHY_DECLARE(affine_qmm_w4a8_splitk_tm, kernel(PackedQmmW4a8), work(Computes),
                  seq_scope(AllRows),
-                 symbol(affine_qmm_w4a8_splitk_{act}_s_{scale}_gs_{group}_tm_{tm}_tn_{tn}_ks_{ks}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32), tm: u32,
-                 tn: u32, ks: u32)
+                 symbol(affine_qmm_w4a8_splitk_{act}_s_{scale}_gs_{group}_tm_16_tn_32_ks_{split}),
+                 act: DequantDtype, scale: ScaleDtype, group: NaxGroupSize, split: W4a8SplitK,
+                 twin(pair, affine_qmm_w4a8_splitk_pair_tm))
 
 // W4A8 qmm split over K.
 SCRATCHY_DECLARE(affine_qmm_w4a8_splitk, kernel(PackedQmmW4a8), work(Computes), seq_scope(AllRows),
-                 symbol(affine_qmm_w4a8_splitk_{act}_s_{scale}_gs_{group}_tn_{tn}_ks_{ks}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32), tn: u32,
-                 ks: u32)
+                 symbol(affine_qmm_w4a8_splitk_{act}_s_{scale}_gs_{group}_tn_32_ks_{split}),
+                 act: DequantDtype, scale: ScaleDtype, group: NaxGroupSize, split: W4a8SplitK,
+                 twin(pair, affine_qmm_w4a8_splitk_pair))
 
 // W8A8 qmm split over K.
 SCRATCHY_DECLARE(affine_qmm_w8a8_splitk, kernel(PackedQmmW8a8), work(Computes), seq_scope(AllRows),
-                 symbol(affine_qmm_w8a8_splitk_{act}_s_{scale}_gs_{group}_tn_{tn}_ks_{ks}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32), tn: u32,
-                 ks: u32)
+                 symbol(affine_qmm_w8a8_splitk_{act}_s_{scale}_gs_{group}_tn_32_ks_{split}),
+                 act: DequantDtype, scale: ScaleDtype, group: NaxGroupSize, split: W4a8SplitK)
 
-// A pair of W4A8 qmms split over K, at a row tile.
+// A pair of W4A8 qmms split over K, the small-M step's 16-row tile.
 SCRATCHY_DECLARE(affine_qmm_w4a8_splitk_pair_tm, kernel(PackedQmmW4a8), work(Computes),
                  seq_scope(AllRows),
-                 symbol(affine_qmm_w4a8_splitk_pair_{act}_s_{scale}_gs_{group}_tm_{tm}_tn_{tn}_ks_{ks}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32), tm: u32,
-                 tn: u32, ks: u32)
+                 symbol(affine_qmm_w4a8_splitk_pair_{act}_s_{scale}_gs_{group}_tm_16_tn_32_ks_{split}),
+                 act: DequantDtype, scale: ScaleDtype, group: NaxGroupSize, split: W4a8SplitK)
 
 // A pair of W4A8 qmms split over K.
 SCRATCHY_DECLARE(affine_qmm_w4a8_splitk_pair, kernel(PackedQmmW4a8), work(Computes),
                  seq_scope(AllRows),
-                 symbol(affine_qmm_w4a8_splitk_pair_{act}_s_{scale}_gs_{group}_tn_{tn}_ks_{ks}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32), tn: u32,
-                 ks: u32)
+                 symbol(affine_qmm_w4a8_splitk_pair_{act}_s_{scale}_gs_{group}_tn_32_ks_{split}),
+                 act: DequantDtype, scale: ScaleDtype, group: NaxGroupSize, split: W4a8SplitK)
 
 // MXFP4 gathered W4A8 qmm split over K.
 SCRATCHY_DECLARE(mxfp4_gather_qmm_w4a8_splitk, kernel(PackedGatherQmmW4a8), work(Computes),
                  seq_scope(AllRows),
-                 symbol(mxfp4_gather_qmm_w4a8_splitk_{act}_s_e8m0_gs_{group}_tn_{tn}_ks_{ks}),
-                 act: DequantDtype, group: PackedGroupSize(u32), tn: u32, ks: u32)
+                 symbol(mxfp4_gather_qmm_w4a8_splitk_{act}_s_e8m0_gs_32_tn_32_ks_{split}),
+                 act: DequantDtype, split: W4a8SplitK)
 
 // Quantize activations for a W4A8 qmm.
 SCRATCHY_DECLARE(affine_w4a8_quant, kernel(PackedW4a8Quant), work(Computes), seq_scope(AllRows),

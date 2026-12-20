@@ -145,7 +145,7 @@ fn run_qvm_bf16(
         DequantDtype::Bf16,
         ScaleDtype::F16,
         scratchy_target_metal::tape::ids::PackedGroupSize::of(group_size),
-        scratchy_target_metal::tape::ids::PackedBits::B4,
+        scratchy_target_metal::tape::ids::Int4Bits::B4,
     )
     .function;
     let pipeline = baked_pipeline(&device, "quantized_qvm", kernel_name, constants)

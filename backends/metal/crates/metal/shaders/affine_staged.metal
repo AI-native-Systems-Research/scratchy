@@ -399,26 +399,25 @@ INST_STAGED_ROWS(f16, half, bf16, bfloat, 64)
 
 // ── What each family of this library's kernels is (`build_declare.rs`) ──
 
+// The rows a staged decode threadgroup takes (`m_<rows>`).
+SCRATCHY_AXIS(StagedRows: u32, 8 = M8, 16 = M16)
+
 // The staged 4-bit decode matvec.
 SCRATCHY_DECLARE(affine_staged_decode,
-                 symbol(affine_staged_decode_{act}_s_{scale}_gs_{group}_b_{bits}_m_{rows}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32), rows: u32)
+                 symbol(affine_staged_decode_{act}_s_{scale}_gs_64_b_4_m_{rows}),
+                 act: DequantDtype, scale: ScaleDtype, rows: StagedRows)
 
 // Over plane-regrouped codes.
 SCRATCHY_DECLARE(affine_staged_decode_planes,
-                 symbol(affine_staged_decode_planes_{act}_s_{scale}_gs_{group}_b_{bits}_m_{rows}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32), rows: u32)
+                 symbol(affine_staged_decode_planes_{act}_s_{scale}_gs_64_b_4_m_{rows}),
+                 act: DequantDtype, scale: ScaleDtype, rows: StagedRows)
 
 // The staged gate/up pair.
 SCRATCHY_DECLARE(affine_staged_gate_up,
-                 symbol(affine_staged_gate_up_{act}_s_{scale}_gs_{group}_b_{bits}_m_{rows}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32), rows: u32)
+                 symbol(affine_staged_gate_up_{act}_s_{scale}_gs_64_b_4_m_{rows}),
+                 act: DequantDtype, scale: ScaleDtype, rows: StagedRows)
 
 // Over plane-regrouped codes.
 SCRATCHY_DECLARE(affine_staged_gate_up_planes,
-                 symbol(affine_staged_gate_up_planes_{act}_s_{scale}_gs_{group}_b_{bits}_m_{rows}),
-                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
-                 bits: PackedBits(u32), rows: u32)
+                 symbol(affine_staged_gate_up_planes_{act}_s_{scale}_gs_64_b_4_m_{rows}),
+                 act: DequantDtype, scale: ScaleDtype, rows: StagedRows)

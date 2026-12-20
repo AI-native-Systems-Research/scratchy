@@ -134,6 +134,7 @@ fn small_m_steps_in_a_w4a8_bucket_at_qwen38_27b_shapes() {
                     act,
                     scale,
                     scratchy_target_metal::tape::ids::PackedGroupSize::of(GROUP),
+                    scratchy_target_metal::tape::ids::Int4Bits::B4,
                     twin,
                 )
                 .function,
@@ -157,7 +158,7 @@ fn small_m_steps_in_a_w4a8_bucket_at_qwen38_27b_shapes() {
                         .kernel(
                             act,
                             scale,
-                            scratchy_target_metal::tape::ids::PackedGroupSize::of(GROUP),
+                            scratchy_target_metal::tape::ids::NaxGroupSize::of(GROUP),
                         )
                         .function,
                     cols: g.cols(),

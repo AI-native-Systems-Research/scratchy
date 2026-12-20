@@ -187,7 +187,8 @@ INST_RMSNORM_W4A8Q(f16,  half,   bf16, bfloat)
 
 // RMSNorm.
 SCRATCHY_DECLARE(rmsnorm, kernel(RmsNorm), work(Computes), seq_scope(AllRows),
-                 symbol(rmsnorm_{act}_s_{scale}_specialized), act: MetalDtype, scale: ScaleDtype)
+                 symbol(rmsnorm_{act}_s_{scale}_specialized), act: MetalDtype, scale: ScaleDtype,
+                 twin(quantizing, rmsnorm_w4a8q))
 
 // Unit-gain RMSNorm.
 SCRATCHY_DECLARE(rmsnorm_unit, kernel(RmsNormUnit), work(Computes), seq_scope(AllRows),

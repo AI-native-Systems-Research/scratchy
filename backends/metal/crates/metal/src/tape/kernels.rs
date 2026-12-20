@@ -3,11 +3,10 @@
 //! `KernelId`, and per declared family a function from its axes to the instantiated symbol. A
 //! shader states what its instantiations are once, beside them; nothing here restates it.
 
-use super::codes::{CodesFormat, KernelScale};
-use super::ids::{PackedBits, PackedGroupSize};
 use super::lowered::{KernelWork, MetalDtype, SeqScope};
-use super::quantized::DequantDtype;
+use super::quantized::{AlignedN, DequantDtype, SmallMTile, W4a8SplitK, W4a8Tile};
 use crate::sampling::CastDtype;
+use crate::steel_paged::SteelPagedHead;
 use scratchy_tensors::ScaleDtype;
 
 /// A kernel a tape names: its [`KernelId`], its library and its symbol there.
