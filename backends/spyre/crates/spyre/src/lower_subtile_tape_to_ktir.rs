@@ -2437,7 +2437,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             .into_iter()
             .filter(|(tid, rows)| {
                 let t = &ir.tensors[*tid as usize];
-                rows.staged_frame() != Some([t.rows.len(), t.cols.len()])
+                rows.staged_frame() != [t.rows.len(), t.cols.len()]
             })
             .collect(),
     })

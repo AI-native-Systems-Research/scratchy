@@ -1852,12 +1852,8 @@ fn boot_traversal<T: scratchy_target_spyre::bundle_code::collective::Tp>(
                 ),
             ),
             (DiskOrder::Logical, Some(b)) => {
-                let ((sr, sc), (r, c)) = (b.stated_shape(), b.staged_shape());
-                (
-                    (sr as usize, sc.get() as usize),
-                    r as usize,
-                    c.get() as usize,
-                )
+                let ([sr, sc], [r, c]) = (b.stated_frame(), b.staged_frame());
+                ((sr as usize, sc as usize), r as usize, c as usize)
             }
             (DiskOrder::GemmTransposed, None) => (
                 (cols, rows),
@@ -1912,31 +1908,16 @@ fn boot_traversal<T: scratchy_target_spyre::bundle_code::collective::Tp>(
             ),
             None => (SourceShard::Whole, (rows as u32, cols as u32)),
         };
-        // ⭐ A BANK'S ONE-RANK SHAPE IS ITS STATED ROWS' — its tensor's elements, in their order,
-        // framed as the bank states them (a per-channel scale column read an expert a row), so its
-        // share is stepped as its kernel binds it.
+        // ⭐ A BANK'S ONE-RANK SHAPE IS ITS STATED FRAME ([`BankRows::stated_frame`]) — its
+        // tensor's elements, in their order, framed as the bank reads them (a per-channel scale
+        // column read an expert a row): a bank is minted only over a tensor that is those rows
+        // (`RoutedBlocks::banks`), so its share is stepped as its kernel binds it.
+        //
+        // [`BankRows::stated_frame`]: scratchy_target_spyre::wiring::BankRows::stated_frame
         let whole = match bank {
             Some(b) => {
-                let (r, c) = b.stated_shape();
-                let stated = (
-                    u32::try_from(r).unwrap_or_else(|_| {
-                        refuse(stem, format!("bank {place} states {r} rows, past a u32"))
-                    }),
-                    c.get(),
-                );
-                if u64::from(stated.0) * u64::from(stated.1)
-                    != u64::from(whole.0) * u64::from(whole.1)
-                {
-                    refuse(
-                        stem,
-                        format!(
-                            "bank {place} states `[{}, {}]` rows over a `[{}, {}]` tensor — not the \
-                             tensor's elements",
-                            stated.0, stated.1, whole.0, whole.1
-                        ),
-                    );
-                }
-                stated
+                let [r, c] = b.stated_frame();
+                (r, c)
             }
             None => whole,
         };

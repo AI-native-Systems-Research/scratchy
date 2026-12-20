@@ -562,8 +562,9 @@ impl RoutedBlocks {
     /// The tensors every routed block allocates as rows of kernel blocks
     /// ([`Self::allocate_banks`]) — the same operands, read the same way — each with its rows as
     /// the checkpoint states them and as the block's kernel binds them
-    /// ([`scratchy_triton_splice::RoutedBlockGeometry::bank_rows`]). A bank whose tensor is not
-    /// its stated rows is refused at the bake, naming both.
+    /// ([`scratchy_triton_splice::RoutedBlockGeometry::bank_rows`]). THE ONE MINT of a bank: each
+    /// is minted only over a tensor that is its stated rows, and a tensor that is not is refused
+    /// here, naming both — so every reader of a bank's stated frame reads its tensor's elements.
     pub fn banks<F: RopeForm>(
         &self,
         ir: &SubtileIR<F>,

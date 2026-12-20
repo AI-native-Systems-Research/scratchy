@@ -3308,7 +3308,7 @@ impl RoutedBlockGeometry {
         BankRows::new(experts, stated, staged).map(Some).ok_or_else(|| {
             format!(
                 "the block at {self:?}: `{}` binds {staged:?} rows an expert, narrower than its \
-                 stated {stated:?}",
+                 stated {stated:?} or past a u32 of rows over its {experts} experts",
                 op.name()
             )
         })
@@ -3351,14 +3351,19 @@ pub struct BankRows {
 
 impl BankRows {
     /// The bank of `experts` experts' `stated` rows staged as `staged` — `None` where a staged
-    /// extent is narrower than its stated one: the staged rows HOLD the stated ones, so every copy
-    /// of a stated row lands inside its staged one.
+    /// extent is narrower than its stated one (the staged rows HOLD the stated ones, so every copy
+    /// of a stated row lands inside its staged one), or where the whole staged bank's rows pass a
+    /// `u32`: every frame of the bank ([`Self::stated_frame`], [`Self::staged_frame`]) is a `u32`
+    /// frame by construction.
     pub const fn new(
         experts: std::num::NonZeroU32,
         stated: [std::num::NonZeroU32; 2],
         staged: [std::num::NonZeroU32; 2],
     ) -> Option<BankRows> {
         if staged[0].get() < stated[0].get() || staged[1].get() < stated[1].get() {
+            return None;
+        }
+        if experts.get().checked_mul(staged[0].get()).is_none() {
             return None;
         }
         Some(BankRows {
@@ -3419,11 +3424,24 @@ impl BankRows {
         self.stacked(self.staged)
     }
 
+    /// The whole bank's `[rows, cols]` frame over one expert's `[rows, cols]`: `experts` blocks of
+    /// them, stacked — a `u32` frame, as [`Self::new`] mints only those (the stated rows are no
+    /// more than the staged ones).
+    fn frame(&self, [rows, cols]: [std::num::NonZeroU32; 2]) -> [u32; 2] {
+        [self.experts.get() * rows.get(), cols.get()]
+    }
+
+    /// The whole bank's [`BankRows::stated_shape`] as a frame's `[rows, cols]` — its tensor's
+    /// elements, in their order, framed as the bank reads them: a routed block's bank is minted
+    /// only over a tensor that is these rows ([`RoutedBlockGeometry::bank_rows`]'s reader).
+    pub fn stated_frame(&self) -> [u32; 2] {
+        self.frame(self.stated)
+    }
+
     /// The whole bank's [`BankRows::staged_shape`] as a frame's `[rows, cols]` — the frame its
-    /// staging writes it in; `None` past a `u32` of rows.
-    pub fn staged_frame(&self) -> Option<[u32; 2]> {
-        let (rows, cols) = self.staged_shape();
-        u32::try_from(rows).ok().map(|rows| [rows, cols.get()])
+    /// staging writes it in.
+    pub fn staged_frame(&self) -> [u32; 2] {
+        self.frame(self.staged)
     }
 
     /// The bank's staged elements: its [`BankRows::staged_shape`]'s rows times its columns.

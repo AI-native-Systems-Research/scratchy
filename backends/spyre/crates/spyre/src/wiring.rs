@@ -3103,6 +3103,17 @@ mod bank_pad_tests {
         assert_eq!(BankRows::new(nz(1), [nz(2), nz(2)], [nz(1), nz(2)]), None);
         assert_eq!(BankRows::new(nz(1), [nz(2), nz(2)], [nz(2), nz(1)]), None);
     }
+
+    /// A bank's frames are `u32` frames: one whose staged rows pass a `u32` over its experts is no
+    /// bank, and one at the bound frames its stated and staged rows whole.
+    #[test]
+    fn a_bank_past_a_u32_of_rows_is_no_bank() {
+        let half = nz(1 << 16);
+        assert_eq!(BankRows::new(half, [nz(1), nz(4)], [half, nz(4)]), None);
+        let rows = BankRows::new(half, [nz(1), nz(4)], [nz((1 << 16) - 1), nz(8)]).unwrap();
+        assert_eq!(rows.stated_frame(), [1 << 16, 4]);
+        assert_eq!(rows.staged_frame(), [(1 << 16) * ((1 << 16) - 1), 8]);
+    }
 }
 
 #[cfg(test)]
