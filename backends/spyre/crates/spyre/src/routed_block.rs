@@ -559,11 +559,9 @@ impl RoutedBlocks {
             let g = block.geometry;
             let tensors = Self::operands(ir, driver, &block.nodes).map_err(SuperDscError)?;
             for op in scratchy_triton_splice::ROUTED_BLOCK_OPERANDS {
-                let scales = tensors
-                    .scales(op)
-                    .map(|r| (r, RoutedParameter::Scale(op)));
-                for (region, p) in std::iter::once((tensors.get(op), RoutedParameter::Operand(op)))
-                    .chain(scales)
+                let scales = tensors.scales(op).map(|r| (r, RoutedParameter::Scale(op)));
+                for (region, p) in
+                    std::iter::once((tensors.get(op), RoutedParameter::Operand(op))).chain(scales)
                 {
                     // A stated operand's parameter, never a compiler buffer's — which states no
                     // operand type — so its format is stated.
