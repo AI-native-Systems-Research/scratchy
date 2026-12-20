@@ -556,6 +556,9 @@ impl Geom {
     fn row(self) -> usize {
         self.latent + self.rope
     }
+    fn half(self) -> usize {
+        self.row() / 2
+    }
     /// The softmax scale the reference attends at.
     fn scale(self) -> f32 {
         1.0 / (self.q_head() as f32).sqrt()
@@ -568,6 +571,7 @@ impl Geom {
             mf::HeadDim::new(self.nope as u32),
             mf::RotDim::new(self.rope as u32),
             mf::HeadDim::new(self.nope as u32),
+            mf::AttnScale::new(self.scale()),
         )
         .expect("the geometry's latent attention")
     }
@@ -582,12 +586,13 @@ fn constants(c: MlaConstants, max_blocks: usize) -> Vec<ConstantValue> {
     slots.into_iter().map(|c| c.resolve(variant)).collect()
 }
 
-/// A paged pool of one layer's latent rows: each row whole, its latent then its rope key, in the K
-/// store, one buffer of every block (`[block][token][row]`), addressed through a chunk table of
-/// `blocks_per_chunk` blocks.
+/// A paged pool of one layer's latent rows: its K and V halves, each one buffer of every block
+/// (`[block][token][half]`), addressed through a chunk table of `blocks_per_chunk` blocks.
 struct Pool {
     k: Buffer,
+    v: Buffer,
     k_table: Buffer,
+    v_table: Buffer,
     blocks: usize,
     block_size: usize,
     blocks_per_chunk: usize,
@@ -602,47 +607,50 @@ impl Pool {
         bpc: usize,
         fill_v: f32,
     ) -> Self {
-        let k = bf16_buf(device, &vec![fill_v; blocks * block_size * g.row()]);
-        let k_table = chunk_table(device, &k, blocks, block_size * g.row(), bpc);
+        let elems = blocks * block_size * g.half();
+        let marker = vec![fill_v; elems];
+        let (k, v) = (bf16_buf(device, &marker), bf16_buf(device, &marker));
+        let block_bytes = (block_size * g.half() * 2) as u64;
+        let table = |store: &Buffer| {
+            let chunks: Vec<u64> = (0..blocks.div_ceil(bpc))
+                .map(|ch| store.gpuAddress() + ch as u64 * bpc as u64 * block_bytes)
+                .collect();
+            common::shared_slice(device, &chunks)
+        };
+        let (k_table, v_table) = (table(&k), table(&v));
         Self {
             k,
+            v,
             k_table,
+            v_table,
             blocks,
             block_size,
             blocks_per_chunk: bpc,
         }
     }
 
-    /// Lane `e` of the row at physical slot `slot`: its index in the K store.
-    fn at(&self, g: Geom, slot: usize, e: usize) -> usize {
-        slot * g.row() + e
+    /// Lane `e` of the row at physical slot `slot`, its store and index there.
+    fn at(&self, g: Geom, slot: usize, e: usize) -> (bool, usize) {
+        let base = (slot / self.block_size) * self.block_size * g.half()
+            + (slot % self.block_size) * g.half();
+        match e < g.half() {
+            true => (false, base + e),
+            false => (true, base + e - g.half()),
+        }
     }
 
-    fn read(&self, g: Geom) -> Vec<f32> {
-        BF16.decode(&self.k, self.blocks * self.block_size * g.row())
+    fn read(&self, g: Geom) -> (Vec<f32>, Vec<f32>) {
+        let n = self.blocks * self.block_size * g.half();
+        (BF16.decode(&self.k, n), BF16.decode(&self.v, n))
     }
 
-    fn cache(&self) -> MlaCacheConstants {
+    fn cache(&self, g: Geom) -> MlaCacheConstants {
         MlaCacheConstants {
             block_size: ids::BlockSize(self.block_size as u32),
             blocks_per_chunk: ids::BlocksPerChunk(self.blocks_per_chunk as u32),
+            half_row: ids::HalfRow(g.half() as u32),
         }
     }
-}
-
-/// The chunk table of `store`: chunk `ch`'s address, `bpc` blocks of `block_elems` bf16 elements
-/// in.
-fn chunk_table(
-    device: &Device,
-    store: &Buffer,
-    blocks: usize,
-    block_elems: usize,
-    bpc: usize,
-) -> Buffer {
-    let chunks: Vec<u64> = (0..blocks.div_ceil(bpc))
-        .map(|ch| store.gpuAddress() + (ch * bpc * block_elems * 2) as u64)
-        .collect();
-    common::shared_slice(device, &chunks)
 }
 
 /// The rotary table the kernels read: per position, the `rope / 2` cosines then the sines of
@@ -795,7 +803,7 @@ fn mla_append_writes_each_tokens_latent_row() {
         let constants = constants(
             MlaConstants {
                 mla: g.mla(),
-                cache: Some(pool.cache()),
+                cache: Some(pool.cache(g)),
                 attend: None,
                 row: Some(row),
             },
@@ -815,7 +823,9 @@ fn mla_append_writes_each_tokens_latent_row() {
                 &bf16_buf(&device, &table),
                 &common::shared_slice(&device, &slots),
                 &pool.k_table,
+                &pool.v_table,
                 &pool.k,
+                &pool.v,
             ],
             size(rows, 1, 1),
             size(threads, 1, 1),
@@ -834,8 +844,8 @@ fn mla_append_writes_each_tokens_latent_row() {
             &BF16.decode(&out, rows * g.rope),
             &want_out,
         );
-        let n = blocks * block_size;
-        let mut want_k = vec![marker; n * g.row()];
+        let n = blocks * block_size * g.half();
+        let (mut want_k, mut want_v) = (vec![marker; n], vec![marker; n]);
         for t in 0..rows {
             if slots[t] == 0xFFFF_FFFF {
                 continue;
@@ -845,10 +855,16 @@ fn mla_append_writes_each_tokens_latent_row() {
                     true => latent[t * g.latent + e],
                     false => BF16.round(rotated[t][e - g.latent]),
                 };
-                want_k[pool.at(g, slots[t] as usize, e)] = val;
+                let (in_v, at) = pool.at(g, slots[t] as usize, e);
+                match in_v {
+                    true => want_v[at] = val,
+                    false => want_k[at] = val,
+                }
             }
         }
-        assert_close("mla_append K store", &pool.read(g), &want_k);
+        let (k, v) = pool.read(g);
+        assert_close("mla_append K half", &k, &want_k);
+        assert_close("mla_append V half", &v, &want_v);
     }
 }
 
@@ -926,11 +942,10 @@ fn mla_attend_matches_reference() {
             let constants = constants(
                 MlaConstants {
                     mla: g.mla(),
-                    cache: Some(case.pool.cache()),
+                    cache: Some(case.pool.cache(g)),
                     attend: Some(MlaAttend {
                         kernel: MlaAttendKernel::Rows(tiling),
                         reach,
-                        scale: ids::AttnScale(g.scale()),
                     }),
                     row: None,
                 },
@@ -952,10 +967,12 @@ fn mla_attend_matches_reference() {
                     &case.seq_used,
                     &case.block_table,
                     &case.k_table,
+                    &case.v_table,
                     &case.cu,
                     &partials,
                     &lse,
                     &case.k,
+                    &case.v,
                 ],
                 size(rows, g.heads / heads_per_tg, parts),
                 size(32 * simdgroups, 1, 1),
@@ -1006,7 +1023,9 @@ fn assert_lse(what: &str, got: &Buffer, want: &[f32]) {
 struct AttendCase {
     pool: Pool,
     k: Buffer,
+    v: Buffer,
     k_table: Buffer,
+    v_table: Buffer,
     seq_used: Buffer,
     cu: Buffer,
     block_table: Buffer,
@@ -1042,17 +1061,29 @@ impl AttendCase {
         let cached: Vec<Vec<f32>> = (0..seqs)
             .map(|s| fill(seq_used[s] as usize * g.row(), 41 + s as u32))
             .collect();
-        let mut k = pool.read(g);
+        let (mut k, mut v) = pool.read(g);
         for s in 0..seqs {
             for pos in 0..seq_used[s] as usize {
                 let slot = tables[s][pos / block_size] as usize * block_size + pos % block_size;
                 for e in 0..g.row() {
-                    k[pool.at(g, slot, e)] = cached[s][pos * g.row() + e];
+                    let (in_v, at) = pool.at(g, slot, e);
+                    let val = cached[s][pos * g.row() + e];
+                    match in_v {
+                        true => v[at] = val,
+                        false => k[at] = val,
+                    }
                 }
             }
         }
-        let pool_k = bf16_buf(device, &k);
-        let k_table = chunk_table(device, &pool_k, blocks, block_size * g.row(), bpc);
+        let (pool_k, pool_v) = (bf16_buf(device, &k), bf16_buf(device, &v));
+        let block_bytes = (block_size * g.half() * 2) as u64;
+        let table = |store: &Buffer| {
+            let chunks: Vec<u64> = (0..blocks.div_ceil(bpc))
+                .map(|ch| store.gpuAddress() + ch as u64 * bpc as u64 * block_bytes)
+                .collect();
+            common::shared_slice(device, &chunks)
+        };
+        let (k_table, v_table) = (table(&pool_k), table(&pool_v));
         let rows = *cu.last().unwrap() as usize;
         let q_latent = fill(rows * g.heads * g.latent, 43);
         let q = fill(rows * g.heads * g.q_head(), 47);
@@ -1095,7 +1126,9 @@ impl AttendCase {
         Self {
             pool,
             k: pool_k,
+            v: pool_v,
             k_table,
+            v_table,
             seq_used: common::shared_slice(device, seq_used),
             cu: common::shared_slice(device, cu),
             block_table: common::shared_slice(device, &block_table),
@@ -1150,9 +1183,10 @@ fn mla_attend_tiles_matches_reference() {
         let pool = MlaCacheConstants {
             block_size: ids::BlockSize(block_size as u32),
             blocks_per_chunk: ids::BlocksPerChunk(blocks_per_chunk as u32),
+            half_row: ids::HalfRow(g.half() as u32),
         };
         let Some(tile) = MlaAttendTiles::new(unit, &mla, &pool) else {
-            // The matrix unit's warp slices: the small 64-lane latent is none.
+            // The matrix unit's 32-lane slices: the small row's 40-lane halves are none.
             assert!(unit == MlaTileUnit::Matrix && g.latent == small.latent);
             continue;
         };
@@ -1201,7 +1235,6 @@ fn mla_attend_tiles_matches_reference() {
                 attend: Some(MlaAttend {
                     kernel: MlaAttendKernel::Tiles(tile),
                     reach,
-                    scale: ids::AttnScale(g.scale()),
                 }),
                 row: None,
             },
@@ -1227,10 +1260,12 @@ fn mla_attend_tiles_matches_reference() {
                 &case.seq_used,
                 &case.block_table,
                 &case.k_table,
+                &case.v_table,
                 &case.cu,
                 &unused,
                 &lse,
                 &case.k,
+                &case.v,
             ],
             size(
                 (most * g.heads).div_ceil(tile.queries().get() as usize),

@@ -1000,7 +1000,6 @@ fn run_rope_on_read_nax_case(case: NaxRopeCase) {
         ConstantValue::uint(8, rot_dim as u32),
         ConstantValue::uint(9, pairs.off as u32), // ATTN_PAIR_OFF
         ConstantValue::uint(15, pairs.step as u32), // ATTN_PAIR_STEP
-        ConstantValue::uint(17, pairs.at as u32), // ATTN_ROT_AT
         ConstantValue::uint(10, 1),
         ConstantValue::uint(99, 0),
     ];
@@ -1150,23 +1149,6 @@ fn rope_on_read_nax_adjacent_hd128() {
         kv_len: 70,
         block_size: 16,
     });
-}
-
-/// A trailing rot window roped once into the NAX scratch, the halves and adjacent lanes.
-#[test]
-fn rope_on_read_nax_trailing_window_hd128() {
-    for pairs in [halves(32).at(64), ADJACENT.at(64)] {
-        run_rope_on_read_nax_case(NaxRopeCase {
-            name: "trailing-window-hd128",
-            head_dim: 128,
-            rot_dim: 64,
-            pairs,
-            num_q_heads: 8,
-            num_kv_heads: 8,
-            kv_len: 70,
-            block_size: 16,
-        });
-    }
 }
 
 /// Qwen3.6's full attention: head_dim 256 over two warps a Q-row block, 64 rotary dims, pairs 32
@@ -2118,50 +2100,32 @@ struct RopeCase {
 }
 
 /// A rope's lane pairing as the kernels take it (`rope_pairs.h`): pair `i`, `i` below half the
-/// rotary width, is lanes `at + i · step` and `at + i · step + off`, `at` the lane its rot window
-/// starts at.
+/// rotary width, is lanes `i · step` and `i · step + off`.
 #[derive(Clone, Copy)]
 struct Pairs {
     step: usize,
     off: usize,
-    at: usize,
-}
-
-impl Pairs {
-    /// This pairing over a rot window starting at lane `at`.
-    const fn at(self, at: usize) -> Self {
-        Self { at, ..self }
-    }
 }
 
 /// The halves (NeoX): lane `i` with lane `i + off`.
 const fn halves(off: usize) -> Pairs {
-    Pairs {
-        step: 1,
-        off,
-        at: 0,
-    }
+    Pairs { step: 1, off }
 }
 
 /// Adjacent lanes `(2i, 2i + 1)` (interleaved).
-const ADJACENT: Pairs = Pairs {
-    step: 2,
-    off: 1,
-    at: 0,
-};
+const ADJACENT: Pairs = Pairs { step: 2, off: 1 };
 
 /// CPU rope on one K vector at `pos`, matching `rope_append` and the
 /// kernels' rope on read EXACTLY: pair `i` (rotary index `i` in `[0, half)`)
-/// rotates lanes `at + i·step` and `at + i·step + off`; every other lane passes through
-/// (proportional rope, a partial rot window, the lanes before a window's start).
+/// rotates lanes `i·step` and `i·step + off`; every other lane passes through
+/// (proportional rope, a partial rot window).
 fn cpu_rope_k(k: &mut [f32], rot_dim: usize, pairs: Pairs, pos: usize, cos_sin: &[f32]) {
     let half = rot_dim / 2;
     let base = pos * rot_dim;
     for i in 0..half {
         let c = cos_sin[base + i];
         let s = cos_sin[base + half + i];
-        let a = pairs.at + i * pairs.step;
-        let b = a + pairs.off;
+        let (a, b) = (i * pairs.step, i * pairs.step + pairs.off);
         let (x0, x1) = (k[a], k[b]);
         k[a] = x0 * c - x1 * s;
         k[b] = x1 * c + x0 * s;
@@ -2221,7 +2185,6 @@ fn run_rope_on_read_case(case: RopeCase) {
         ConstantValue::uint(8, rot_dim as u32),    // ATTN_ROT_DIM
         ConstantValue::uint(9, pairs.off as u32),  // ATTN_PAIR_OFF
         ConstantValue::uint(15, pairs.step as u32), // ATTN_PAIR_STEP
-        ConstantValue::uint(17, pairs.at as u32),  // ATTN_ROT_AT
         ConstantValue::uint(10, 1),                // ATTN_ROPE_ON_READ
     ];
     let key = PipelineKey::new(
@@ -2332,7 +2295,6 @@ fn run_rope_on_read_case(case: RopeCase) {
             ConstantValue::uint(8, rot_dim as u32),
             ConstantValue::uint(9, pairs.off as u32), // ATTN_PAIR_OFF
             ConstantValue::uint(15, pairs.step as u32), // ATTN_PAIR_STEP
-            ConstantValue::uint(17, pairs.at as u32), // ATTN_ROT_AT
             ConstantValue::uint(10, 1),
         ];
         let pf_key = PipelineKey::new(
@@ -2458,27 +2420,6 @@ fn rope_on_read_decode_adjacent() {
     }
 }
 
-/// A rot window of the head's trailing lanes (a latent row's rotated key): the decode re-ropes the
-/// lanes from its start, the halves a slice's whole side (hd 128: 4 lanes a slice), adjacent lanes
-/// in one slice, or straddling two (hd 96: 3 a slice), and passes the leading lanes through.
-#[test]
-fn rope_on_read_decode_trailing_window() {
-    for (head_dim, rot_dim, pairs) in [
-        (128, 64, halves(32).at(64)),
-        (128, 64, ADJACENT.at(64)),
-        (96, 32, ADJACENT.at(64)),
-    ] {
-        run_rope_on_read_case(RopeCase {
-            name: "trailing-window",
-            head_dim,
-            rot_dim,
-            pairs,
-            num_heads: 4,
-            kv_len: 33,
-        });
-    }
-}
-
 /// gqa_shared (global-prefill) rope-on-read: K is staged through smem and
 /// rotated IN smem (not the register/shuffle path). Needs real GQA
 /// (2 <= gqa <= 32). Proves the in-smem rotation == fresh CPU rope.
@@ -2553,7 +2494,6 @@ fn run_rope_on_read_gqa_shared_case(case: GqaRopeCase) {
         ConstantValue::uint(8, rot_dim as u32),
         ConstantValue::uint(9, pairs.off as u32), // ATTN_PAIR_OFF
         ConstantValue::uint(15, pairs.step as u32), // ATTN_PAIR_STEP
-        ConstantValue::uint(17, pairs.at as u32), // ATTN_ROT_AT
         ConstantValue::uint(10, 1),
     ];
     let key = PipelineKey::new(
@@ -2674,22 +2614,6 @@ fn rope_on_read_gqa_shared_adjacent_hd256() {
     });
 }
 
-/// A trailing rot window rotated in smem, the halves and adjacent lanes.
-#[test]
-fn rope_on_read_gqa_shared_trailing_window_hd256() {
-    for pairs in [halves(32).at(192), ADJACENT.at(192)] {
-        run_rope_on_read_gqa_shared_case(GqaRopeCase {
-            name: "trailing-window-hd256",
-            head_dim: 256,
-            rot_dim: 64,
-            pairs,
-            num_q_heads: 8,
-            num_kv_heads: 4,
-            kv_len: 40,
-        });
-    }
-}
-
 /// gqa_shared ROPE-ONCE-TO-SCRATCH rope-on-read: K is roped ONCE into a dense
 /// logical-block-indexed scratch by `rope_once_gqa_shared_*` (pass 1), then the
 /// gqa_shared attention reads PRE-ROPED K from the scratch at buffer 7 with
@@ -2773,7 +2697,6 @@ fn run_rope_once_gqa_shared_case(case: GqaScratchRopeCase) {
         ConstantValue::uint(8, rot_dim as u32),
         ConstantValue::uint(9, pairs.off as u32), // ATTN_PAIR_OFF
         ConstantValue::uint(15, pairs.step as u32), // ATTN_PAIR_STEP
-        ConstantValue::uint(17, pairs.at as u32), // ATTN_ROT_AT
         ConstantValue::uint(10, 1),
         ConstantValue::uint(11, 1), // ATTN_K_SCRATCH
     ];
@@ -2934,23 +2857,6 @@ fn rope_once_gqa_shared_adjacent_hd256() {
     });
 }
 
-/// A trailing rot window roped once into the scratch, the halves and adjacent lanes.
-#[test]
-fn rope_once_gqa_shared_trailing_window_hd256() {
-    for pairs in [halves(32).at(192), ADJACENT.at(192)] {
-        run_rope_once_gqa_shared_case(GqaScratchRopeCase {
-            name: "trailing-window-hd256-bs16",
-            head_dim: 256,
-            rot_dim: 64,
-            pairs,
-            num_q_heads: 8,
-            num_kv_heads: 1,
-            block_size: 16,
-            kv_len: 40,
-        });
-    }
-}
-
 /// steel (FA-2 tiled prefill) rope-on-read: K is staged into smem in a
 /// transposed tile (K(r,d)=Ks[r+d*LDK]) before the MMA, and a BK-wide
 /// tile can span >1 paged block (bk=32, block_size=16) — so the test
@@ -3032,7 +2938,6 @@ fn run_rope_on_read_steel_case(case: SteelRopeCase) {
         ConstantValue::uint(8, rot_dim as u32),
         ConstantValue::uint(9, pairs.off as u32), // ATTN_PAIR_OFF
         ConstantValue::uint(15, pairs.step as u32), // ATTN_PAIR_STEP
-        ConstantValue::uint(17, pairs.at as u32), // ATTN_ROT_AT
         ConstantValue::uint(10, 1),
         ConstantValue::uint(99, 0), // DEBUG_MODE
     ];
@@ -3184,22 +3089,6 @@ fn rope_on_read_steel_adjacent_hd128_bk32() {
     });
 }
 
-/// A trailing rot window roped once into the steel scratch, the halves and adjacent lanes.
-#[test]
-fn rope_on_read_steel_trailing_window_hd128_bk32() {
-    for pairs in [halves(32).at(64), ADJACENT.at(64)] {
-        run_rope_on_read_steel_case(SteelRopeCase {
-            name: "trailing-window-hd128-bk32",
-            head_dim: 128,
-            bk: 32,
-            rot_dim: 64,
-            pairs,
-            num_heads: 8,
-            kv_len: 40,
-        });
-    }
-}
-
 #[test]
 fn rope_on_read_steel_full_neox_hd256_bk16() {
     // gemma4 sliding-prefill geometry (hd256 full NeoX), bk=16.
@@ -3317,7 +3206,6 @@ fn run_rope_on_read_steel_gqa_case(case: SteelGqaRopeCase) {
         ConstantValue::uint(8, rot_dim as u32),
         ConstantValue::uint(9, pairs.off as u32), // ATTN_PAIR_OFF
         ConstantValue::uint(15, pairs.step as u32), // ATTN_PAIR_STEP
-        ConstantValue::uint(17, pairs.at as u32), // ATTN_ROT_AT
         ConstantValue::uint(10, 1),
         ConstantValue::uint(99, 0), // DEBUG_MODE
     ];
@@ -3485,23 +3373,15 @@ fn rope_on_read_steel_gqa4_hd128_bk32() {
 // adjacent lanes (the writer and the reader pairing alike).
 #[test]
 fn rope_append_store_unrotated_then_read_roundtrip() {
-    rope_append_roundtrip(128, halves(64));
+    rope_append_roundtrip(halves(64));
 }
 
 #[test]
 fn rope_append_store_unrotated_then_read_roundtrip_adjacent() {
-    rope_append_roundtrip(128, ADJACENT);
+    rope_append_roundtrip(ADJACENT);
 }
 
-/// A rot window of the head's trailing 64 lanes (a latent row's rotated key), the halves and
-/// adjacent lanes: the writer and the reader count the pairs from its start alike.
-#[test]
-fn rope_append_store_unrotated_then_read_roundtrip_trailing_window() {
-    rope_append_roundtrip(64, halves(32).at(64));
-    rope_append_roundtrip(64, ADJACENT.at(64));
-}
-
-fn rope_append_roundtrip(rot_dim: usize, pairs: Pairs) {
+fn rope_append_roundtrip(pairs: Pairs) {
     let Some(di) = detect_device() else {
         eprintln!("skipping: no Metal device");
         return;
@@ -3510,6 +3390,7 @@ fn rope_append_roundtrip(rot_dim: usize, pairs: Pairs) {
     let cache = SpecializedPipelineCache::new(device.clone(), &[]).expect("shaders");
 
     let head_dim = 128usize;
+    let rot_dim = 128usize;
     let num_heads = 4usize; // num_q == num_kv (group 1) for rope_append + decode
     let block_size = 16usize;
     let kv_len = 33usize; // 3 blocks, non-aligned tail
@@ -3559,7 +3440,6 @@ fn rope_append_roundtrip(rot_dim: usize, pairs: Pairs) {
             ConstantValue::uint(5, bpc),
             ConstantValue::uint(6, pairs.off as u32),
             ConstantValue::uint(11, pairs.step as u32),
-            ConstantValue::uint(12, pairs.at as u32), // ROPE_ROT_AT
         ];
         if let Some(v) = ror {
             consts.push(ConstantValue::uint(9, v)); // ROPE_ROPE_ON_READ
@@ -3665,7 +3545,6 @@ fn rope_append_roundtrip(rot_dim: usize, pairs: Pairs) {
             ConstantValue::uint(5, bpc),
             ConstantValue::uint(6, pairs.off as u32),
             ConstantValue::uint(11, pairs.step as u32),
-            ConstantValue::uint(12, pairs.at as u32), // ROPE_ROT_AT
             ConstantValue::uint(9, 1),
         ];
         let key = PipelineKey::new("rope", "rope_append_f16_specialized", consts);
@@ -3723,7 +3602,6 @@ fn rope_append_roundtrip(rot_dim: usize, pairs: Pairs) {
         ConstantValue::uint(8, rot_dim as u32),
         ConstantValue::uint(9, pairs.off as u32),
         ConstantValue::uint(15, pairs.step as u32),
-        ConstantValue::uint(17, pairs.at as u32), // ATTN_ROT_AT
         ConstantValue::uint(10, 1),
     ];
     let key = PipelineKey::new(
@@ -4050,173 +3928,4 @@ fn steel_nax_paged_ignores_rows_past_kv_len() {
         eprintln!("steel nax paged hd{head_dim}, NaN past kv_len: max_err {max_err}");
         assert!(max_err < 2e-2, "hd{head_dim} max_err {max_err}");
     }
-}
-
-// ── The normed writer (`rope_append_normed`) against a host norm + rope ──
-
-/// `rope_append_normed_f16_s_f16` leaves, for every token, the query normed (gains + offset) then
-/// roped over its rot window, every lane outside the window the normed value; the cache's K normed
-/// then roped, its V unit-normed. A lane the kernel leaves raw (a missed pass-through) differs from
-/// its normed value by the row's rms and its gain, so the comparison is not vacuous.
-#[test]
-fn rope_append_normed_matches_host_norm_then_rope() {
-    rope_append_normed_case(128, halves(64));
-    rope_append_normed_case(64, halves(32));
-    rope_append_normed_case(128, ADJACENT);
-}
-
-/// The same with a rot window trailing its head: the lanes before the window pass through.
-#[test]
-fn rope_append_normed_matches_host_norm_then_rope_trailing_window() {
-    rope_append_normed_case(64, halves(32).at(64));
-    rope_append_normed_case(64, ADJACENT.at(64));
-    rope_append_normed_case(32, halves(16).at(48));
-}
-
-fn rope_append_normed_case(rot_dim: usize, pairs: Pairs) {
-    let Some(di) = detect_device() else {
-        eprintln!("skipping: no Metal device");
-        return;
-    };
-    let device = di.device.clone();
-    let cache = SpecializedPipelineCache::new(device.clone(), &[]).expect("shaders");
-
-    let head_dim = 128usize;
-    let num_q = 4usize;
-    let num_kv = 2usize;
-    let block_size = 16usize;
-    let bpc = 128u32;
-    let eps = 1e-6f32;
-    let gain_offset = 1.0f32;
-    let positions: Vec<u32> = vec![0, 5, 2, 9, 13];
-    let m = positions.len();
-    let num_blocks = m.div_ceil(block_size);
-
-    let round =
-        |v: Vec<f32>| -> Vec<f32> { v.iter().map(|&x| f16::from_f32(x).to_f32()).collect() };
-    let q_in = round(pseudo(501, m * num_q * head_dim, 1.0));
-    let k_in = round(pseudo(503, m * num_kv * head_dim, 1.0));
-    let v_in = round(pseudo(505, m * num_kv * head_dim, 1.0));
-    let q_gains = round(pseudo(507, head_dim, 0.5));
-    let k_gains = round(pseudo(509, head_dim, 0.5));
-    let cos_sin = round(build_cos_sin(16, rot_dim));
-
-    let q_buf = buf_f16(&device, &q_in);
-    let k_buf = buf_f16(&device, &k_in);
-    let v_buf = buf_f16(&device, &v_in);
-    let cos_sin_buf = buf_f16(&device, &cos_sin);
-    let pos_buf = buf_u32(&device, &positions);
-    let slot_buf = buf_u32(&device, &(0..m as u32).collect::<Vec<_>>());
-    let q_gains_buf = buf_f16(&device, &q_gains);
-    let k_gains_buf = buf_f16(&device, &k_gains);
-    let cache_elems = num_blocks * num_kv * block_size * head_dim;
-    let kv_k = buf_zero(&device, cache_elems * 2);
-    let kv_v = buf_zero(&device, cache_elems * 2);
-    let kv_k_tab = buf_u64(&device, &[kv_k.gpuAddress()]);
-    let kv_v_tab = buf_u64(&device, &[kv_v.gpuAddress()]);
-
-    let consts = vec![
-        ConstantValue::uint(0, head_dim as u32),
-        ConstantValue::uint(1, num_q as u32),
-        ConstantValue::uint(2, num_kv as u32),
-        ConstantValue::uint(3, rot_dim as u32),
-        ConstantValue::uint(4, block_size as u32),
-        ConstantValue::uint(5, bpc),
-        ConstantValue::uint(6, pairs.off as u32),
-        ConstantValue::float(7, eps),
-        ConstantValue::float(8, gain_offset),
-        ConstantValue::uint(11, pairs.step as u32),
-        ConstantValue::uint(12, pairs.at as u32),
-    ];
-    let key = PipelineKey::new("rope", "rope_append_normed_f16_s_f16_specialized", consts);
-    let pipeline = baked_build(&cache, &key).expect("rope_append_normed pipeline");
-    common::dispatch_threadgroups(
-        &device,
-        &pipeline,
-        &[
-            &q_buf,
-            &k_buf,
-            &v_buf,
-            &cos_sin_buf,
-            &pos_buf,
-            &slot_buf,
-            &kv_k_tab,
-            &kv_v_tab,
-            &q_gains_buf,
-            &k_gains_buf,
-            &kv_k,
-            &kv_v,
-        ],
-        MTLSize {
-            width: m,
-            height: num_q,
-            depth: 1,
-        },
-        MTLSize {
-            width: head_dim,
-            height: 1,
-            depth: 1,
-        },
-    );
-    let q_out = read_f16(&q_buf, m * num_q * head_dim);
-    let k_cache = read_f16(&kv_k, cache_elems);
-    let v_cache = read_f16(&kv_v, cache_elems);
-
-    // One head's row normed: x / sqrt(mean(x²) + eps) · (gain + offset), rounded to f16.
-    let norm = |row: &[f32], gains: Option<&[f32]>| -> Vec<f32> {
-        let rms = (row.iter().map(|x| x * x).sum::<f32>() / head_dim as f32 + eps).sqrt();
-        row.iter()
-            .enumerate()
-            .map(|(d, &x)| {
-                let w = gains.map_or(1.0, |g| g[d] + gain_offset);
-                f16::from_f32(x / rms * w).to_f32()
-            })
-            .collect()
-    };
-    let cache_idx = |tok: usize, kvh: usize, d: usize| -> usize {
-        ((tok / block_size * num_kv + kvh) * block_size + tok % block_size) * head_dim + d
-    };
-    let what = format!(
-        "rot {rot_dim}, at {}, step {}, off {}",
-        pairs.at, pairs.step, pairs.off
-    );
-    let mut max_q = 0f32;
-    for t in 0..m {
-        let pos = positions[t] as usize;
-        for h in 0..num_q {
-            let row = &q_in[(t * num_q + h) * head_dim..][..head_dim];
-            let mut want = norm(row, Some(&q_gains));
-            cpu_rope_k(&mut want, rot_dim, pairs, pos, &cos_sin);
-            for d in 0..head_dim {
-                max_q = max_q.max((q_out[(t * num_q + h) * head_dim + d] - want[d]).abs());
-            }
-        }
-    }
-    let (mut max_k, mut max_v) = (0f32, 0f32);
-    for t in 0..m {
-        let pos = positions[t] as usize;
-        for kvh in 0..num_kv {
-            let at = (t * num_kv + kvh) * head_dim;
-            let mut want_k = norm(&k_in[at..][..head_dim], Some(&k_gains));
-            cpu_rope_k(&mut want_k, rot_dim, pairs, pos, &cos_sin);
-            let want_v = norm(&v_in[at..][..head_dim], None);
-            for d in 0..head_dim {
-                max_k = max_k.max((k_cache[cache_idx(t, kvh, d)] - want_k[d]).abs());
-                max_v = max_v.max((v_cache[cache_idx(t, kvh, d)] - want_v[d]).abs());
-            }
-        }
-    }
-    eprintln!("rope_append_normed ({what}): max q {max_q}, k {max_k}, v {max_v}");
-    assert!(
-        max_q < 5e-3,
-        "{what}: roped query off the host's (max {max_q})"
-    );
-    assert!(
-        max_k < 5e-3,
-        "{what}: cached K off the host's (max {max_k})"
-    );
-    assert!(
-        max_v < 5e-3,
-        "{what}: cached V off the host's (max {max_v})"
-    );
 }

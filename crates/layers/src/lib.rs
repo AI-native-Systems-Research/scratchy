@@ -23,6 +23,6 @@ pub mod weights;
 // re-exports) is sufficient.
 pub use scratchy_tensors::{device_allocator, dtype, tensor};
 
-pub use kv_cache::{BlockElems, KvCachePool};
+pub use kv_cache::KvCachePool;
 pub use layers::{LayerNorm, RmsNorm};
 pub use weights::{GpuWeights, TensorRefs};

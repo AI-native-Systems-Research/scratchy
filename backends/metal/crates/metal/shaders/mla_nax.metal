@@ -8,11 +8,12 @@
 // A threadgroup takes BLOCKS blocks of BLOCK_ROWS of a sequence's queries (its
 // rows' heads, consecutive), each a block of LATENT / WARP_LANES warps.
 // A step, warp `wn` of a block scores page group `wn` (KEYS cached rows) over
-// the whole query: one op of the latent query against the rows' latent lanes,
-// one of the rope query against their rope lanes, both from the K store's rows.
+// the whole query: one op over the lanes both the latent query and the K store
+// hold, one over the latent lanes the V store holds, one over the rope lanes.
 // The block's scores meet in threadgroup memory, and each warp accumulates its
-// WARP_LANES output lanes, the rows' latent lanes, as ops of SLICE lanes, P converted to
-// their left input in registers. Every op reads its operands from device memory itself.
+// WARP_LANES output lanes as ops of SLICE lanes — a slice never straddles the K
+// and V stores (HALF is whole slices) — P converted to their left input in
+// registers. Every op reads its operands from device memory itself.
 //
 // Bindings, dispatch and PREFIX as `mla_attend_tiles`'.
 // Constants: `mla.h`'s; the tile's shape is `MlaAttendTiles::new`'s, its numbers slots 16 to 22.
@@ -46,8 +47,9 @@ void mla_attend_tiles_nax(
     device const uint*     seq_used_k   [[buffer(3)]],
     device const uint*     block_table  [[buffer(4)]],
     device const uint64_t* k_cache      [[buffer(5)]],
-    device const uint*     cu_seqlens_q [[buffer(6)]],
-    device       float*    lse          [[buffer(8)]],
+    device const uint64_t* v_cache      [[buffer(6)]],
+    device const uint*     cu_seqlens_q [[buffer(7)]],
+    device       float*    lse          [[buffer(9)]],
     uint  simd_lane_id  [[thread_index_in_simdgroup]],
     uint  simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid           [[threadgroup_position_in_grid]])
@@ -65,11 +67,12 @@ void mla_attend_tiles_nax(
     constexpr int NSL = DW / SL;
     constexpr int KQ = int(MLA_NAX_KEYS);
     constexpr short TK = KQ / kU;
-    // The query's parts against the row's: the latent query and its latent lanes, the rope
-    // query and its rope lanes.
-    constexpr int D_K = int(MLA_LATENT);
+    // The query's parts against the row's stores: lanes [0, HALF) of the latent query and the K
+    // store; [HALF, LATENT) of the latent query and [0, LATENT - HALF) of the V store; the rope
+    // query and the V store's last ROPE lanes.
+    constexpr int D_K = int(MLA_HALF);
+    constexpr int D_V = int(MLA_LATENT) - int(MLA_HALF);
     constexpr int D_R = int(MLA_ROPE);
-    constexpr int ROW = int(MLA_ROW);
 
     const uint seq = tid.z;
     const uint seq_start = cu_seqlens_q[seq];
@@ -119,15 +122,18 @@ void mla_attend_tiles_nax(
     device const uint* blocks = block_table + seq * MLA_MAX_BLOCKS;
     const AccumType scale2 = AccumType(MLA_SCALE) * AccumType(M_LOG2E_F);
 
-    auto rows_at = [&](int key) -> device T* {
-        return mla_rows_at<T>(k_cache, blocks, num_pages, key);
+    auto rows_at = [&](device const uint64_t* store, int key) -> device T* {
+        return mla_rows_at<T>(store, blocks, num_pages, key);
     };
 
     constexpr auto qk_k_desc = matmul2d_descriptor(
         BR, KQ, D_K, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto qk_v_desc = matmul2d_descriptor(
+        BR, KQ, D_V, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     constexpr auto qk_r_desc = matmul2d_descriptor(
         BR, KQ, D_R, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<qk_k_desc, execution_simdgroup> qk_k_op;
+    matmul2d<qk_v_desc, execution_simdgroup> qk_v_op;
     matmul2d<qk_r_desc, execution_simdgroup> qk_r_op;
     constexpr auto pv_desc = matmul2d_descriptor(
         BR, SL, KQ, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
@@ -140,19 +146,21 @@ void mla_attend_tiles_nax(
     tensor<device T, Ext, tensor_inline> qr_rows(
         (device T*)(q + load_item * MLA_Q_HEAD), Ext(int(MLA_Q_HEAD), rows));
     auto q_k = ql_rows.template slice<D_K, dynamic_extent>(0, 0);
+    auto q_v = ql_rows.template slice<D_V, dynamic_extent>(D_K, 0);
     auto q_r = qr_rows.template slice<D_R, dynamic_extent>(int(MLA_NOPE), 0);
-    // KQ cached rows from `base`, each ROW lanes: its latent lanes, then its rope lanes.
-    auto keys = [&](device T* base) {
-        return tensor<device T, Ext, tensor_inline>(base, Ext(ROW, KQ));
+    auto store_keys = [&](device T* base) {
+        return tensor<device T, Ext, tensor_inline>(base, Ext(int(MLA_HALF), KQ));
     };
     auto v_slice = [&](device T* base, int live) {
-        tensor<device T, Ext, tensor_inline> v(base, Ext(ROW, live));
+        tensor<device T, Ext, tensor_inline> v(base, Ext(int(MLA_HALF), live));
         return v.template slice<SL, dynamic_extent>(0, 0);
     };
     using sqk_t = decltype(q_k);
-    using skk_t = decltype(keys(nullptr).template slice<D_K, KQ>(0, 0));
+    using skk_t = decltype(store_keys(nullptr).template slice<D_K, KQ>(0, 0));
+    using sqv_t = decltype(q_v);
+    using skv_t = decltype(store_keys(nullptr).template slice<D_V, KQ>(0, 0));
     using sqr_t = decltype(q_r);
-    using skr_t = decltype(keys(nullptr).template slice<D_R, KQ>(D_K, 0));
+    using skr_t = decltype(store_keys(nullptr).template slice<D_R, KQ>(0, 0));
     using sv_t = decltype(v_slice(nullptr, 1));
     using pin_t = typename decltype(pv_op)::template cooperative_tensor_left_input_t<
         AccumType, T, AccumType>;
@@ -168,26 +176,33 @@ void mla_attend_tiles_nax(
     threadgroup AccumType sx[kBufs * WM * WN * kPart];
 
     for (int kb0 = 0; kb0 < kb_lim; kb0 += WN) {
-        // This warp's page group's scores over the whole query, its two parts' ops summed.
+        // This warp's page group's scores over the whole query, its three parts' ops summed.
         const int g = kb0 + wn;
         AccumType Sg[kSPerLane];
         STEEL_PRAGMA_UNROLL
         for (short i = 0; i < kSPerLane; i++) Sg[i] = 0;
         if (g < kb_lim) {
-            device T* kg = rows_at(g * KQ);
+            device T* kg = rows_at(k_cache, g * KQ);
+            device T* vg = rows_at(v_cache, g * KQ);
             auto ck = qk_k_op.template get_destination_cooperative_tensor<sqk_t, skk_t, AccumType>();
+            auto cv = qk_v_op.template get_destination_cooperative_tensor<sqv_t, skv_t, AccumType>();
             auto cr = qk_r_op.template get_destination_cooperative_tensor<sqr_t, skr_t, AccumType>();
             STEEL_PRAGMA_UNROLL
             for (uint16_t i = 0; i < ck.get_capacity(); ++i) {
                 ck[i] = 0;
+                cv[i] = 0;
                 cr[i] = 0;
             }
-            auto k_k = keys(kg).template slice<D_K, KQ>(0, 0);
-            auto k_r = keys(kg).template slice<D_R, KQ>(D_K, 0);
+            auto kt = store_keys(kg);
+            auto vt = store_keys(vg);
+            auto k_k = kt.template slice<D_K, KQ>(0, 0);
+            auto k_v = vt.template slice<D_V, KQ>(0, 0);
+            auto k_r = vt.template slice<D_R, KQ>(D_V, 0);
             qk_k_op.run(q_k, k_k, ck);
+            qk_v_op.run(q_v, k_v, cv);
             qk_r_op.run(q_r, k_r, cr);
             STEEL_PRAGMA_UNROLL
-            for (short i = 0; i < kSPerLane; i++) Sg[i] = ck[i] + cr[i];
+            for (short i = 0; i < kSPerLane; i++) Sg[i] = ck[i] + cv[i] + cr[i];
         }
         threadgroup AccumType* part = sx + (kb0 / WN % kBufs) * (WM * WN * kPart);
         STEEL_PRAGMA_UNROLL
@@ -244,16 +259,19 @@ void mla_attend_tiles_nax(
             STEEL_PRAGMA_UNROLL
             for (short s = 0; s < NSL; s++) O[s].template row_bin_op<MulOp>(factor);
 
-            // O += P V, this warp's lanes SL at a time from the rows' latent lanes.
+            // O += P V, this warp's lanes SL at a time from the store that holds them.
             const int live = min(int(kv_len) - key0, KQ);
             auto p = qk_k_op.template get_destination_cooperative_tensor<sqk_t, skk_t, AccumType>();
             STEEL_PRAGMA_UNROLL
             for (short i = 0; i < kSPerLane; i++) p[i] = S.elems()[i];
             auto P = pv_op.template get_left_input_cooperative_tensor<AccumType, T, AccumType>(p);
-            device T* kg = rows_at(key0);
+            device T* kg = rows_at(k_cache, key0);
+            device T* vg = rows_at(v_cache, key0);
             STEEL_PRAGMA_UNROLL
             for (short s = 0; s < NSL; s++) {
-                auto sV = v_slice(kg + int(wn) * DW + s * SL, live);
+                const int lane = int(wn) * DW + s * SL;
+                device T* base = lane < int(MLA_HALF) ? kg + lane : vg + (lane - int(MLA_HALF));
+                auto sV = v_slice(base, live);
                 auto oc = pv_op.template get_destination_cooperative_tensor<pin_t, sv_t, AccumType>();
                 STEEL_PRAGMA_UNROLL
                 for (uint16_t i = 0; i < oc.get_capacity(); ++i) oc[i] = O[s].elems()[i];

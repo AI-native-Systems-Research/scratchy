@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Paged KV cache pool — persistent device memory.
 //!
-//! Layout per layer and store: `[num_blocks, block_size, num_kv_heads, lanes]`, the store's own
-//! lanes a head ([`BlockElems`]), stored as a series of fixed-size chunk buffers. Backend-neutral: storage,
+//! Layout per layer: `[num_blocks, block_size, num_kv_heads, head_dim]`,
+//! stored as a series of fixed-size chunk buffers. Backend-neutral: storage,
 //! sizing and chunk bookkeeping live here; the actual buffer allocation is a
 //! caller-supplied closure (a target wraps its device's buffer allocation), so this type
 //! names no backend.
@@ -10,13 +10,20 @@
 use anyhow::Result;
 use scratchy_tensors::{DType, PoolMemory};
 
-/// Elements one paged block of one physical tensor takes in each store: `block_size × num_kv_heads
-/// × lanes`, the K store's lanes then the V store's (per-head keys and values: both the head dim;
-/// a latent attention's: its whole row, latent then rotated shared key, in K and none in V).
+/// Elements one paged block of one physical tensor takes in each of its K and V stores:
+/// `block_size × num_kv_heads × head_dim`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BlockElems {
-    pub k: usize,
-    pub v: usize,
+pub struct BlockElems(usize);
+
+impl BlockElems {
+    /// `elems` elements a block, in each store.
+    pub const fn new(elems: usize) -> Self {
+        Self(elems)
+    }
+    /// The elements.
+    pub const fn get(self) -> usize {
+        self.0
+    }
 }
 
 /// Paged KV cache pool for all transformer layers.
@@ -36,6 +43,9 @@ pub struct KvCachePool<M: PoolMemory> {
     /// scratch bound), the host block-table row stride, and the rope-once
     /// `roped_k_scratch` size — all three MUST read this so they agree.
     pub max_blocks_per_seq: usize,
+    /// A paged block's elements in each store, every tensor's unless `per_layer_block_elems`
+    /// states its own.
+    block: BlockElems,
     pub num_layers: usize,
     /// Number of distinct PHYSICAL chunk tensors. Equals `num_layers` for every
     /// uniform model (one tensor per layer). For vLLM's group-shared hybrid
@@ -55,10 +65,12 @@ pub struct KvCachePool<M: PoolMemory> {
     /// `None` = uniform single group (every layer → group 0); `Some((n, map))`
     /// for gemma4 SWA (full + N sliding groups). Set from `HybridKvLayout`.
     kv_group_layout: Option<(usize, Vec<u32>)>,
-    /// Each physical tensor's block: the uniform one ([`Self::new_chunked`]'s `block`), or, when
-    /// the model's attention geometry differs per layer class, the class's (Gemma4: sliding
-    /// layers 8×16×256 = 32768 elems/block, global layers 1×16×512 = 8192).
-    tensor_blocks: Vec<BlockElems>,
+    /// Per-layer `num_kv_heads * block_size * head_dim` overriding the
+    /// uniform `block` when the model's
+    /// attention geometry differs per layer class (Gemma4: sliding
+    /// layers 8×16×256 = 32768 elems/block, global layers 1×16×512 =
+    /// 8192). `None` = uniform (every existing arch).
+    per_layer_block_elems: Option<Vec<usize>>,
     /// The dtype stored in cache.
     cache_dtype: DType,
 
@@ -104,11 +116,12 @@ impl<M: PoolMemory> KvCachePool<M> {
             // Vision body never reaches paged attention (uses VarlenAttention),
             // so no block-table is ever indexed against this; 0 is inert.
             max_blocks_per_seq: 0,
+            block: BlockElems::new(0),
             num_layers: 0,
             num_tensors: 0,
             layer_to_tensor: Vec::new(),
             kv_group_layout: None,
-            tensor_blocks: Vec::new(),
+            per_layer_block_elems: None,
             cache_dtype: DType::BF16,
             k_chunks: Vec::new(),
             v_chunks: Vec::new(),
@@ -151,9 +164,9 @@ impl<M: PoolMemory> KvCachePool<M> {
         // Per-TENSOR block-elem override for hybrid-geometry models
         // (Gemma4). `None` = uniform (the common case). When `Some`, len must
         // equal the physical tensor count (`num_layers`, or `group_size` when
-        // `layer_to_tensor` is `Some`) and each entry is that tensor's block (page-unified →
-        // uniform per tensor).
-        per_layer_block_elems: Option<Vec<BlockElems>>,
+        // `layer_to_tensor` is `Some`) and each entry is that tensor's
+        // `kv_heads * block_size * head_dim` (page-unified → uniform per tensor).
+        per_layer_block_elems: Option<Vec<usize>>,
         // vLLM group-shared layout: maps each logical layer → physical tensor.
         // `None` = one tensor per layer (identity; every uniform model). `Some`
         // collapses the `num_layers` chunk vecs to `max(map)+1` shared tensors.
@@ -174,6 +187,8 @@ impl<M: PoolMemory> KvCachePool<M> {
         }
         let num_chunks = num_blocks.div_ceil(blocks_per_chunk);
         let elem = dtype.size_bytes();
+        // A chunk holds `blocks_in_chunk` paged blocks of `block` elements.
+        let per_block_elems = block.get();
         // Physical tensors: one per layer (uniform), or `group_size` shared
         // tensors (hybrid). `layer_to_tensor` resolves layer → tensor.
         let layer_to_tensor: Vec<usize> =
@@ -191,8 +206,11 @@ impl<M: PoolMemory> KvCachePool<M> {
                 "per_layer_block_elems len must equal the physical tensor count"
             );
         }
-        let tensor_blocks: Vec<BlockElems> =
-            per_layer_block_elems.unwrap_or_else(|| vec![block; num_tensors]);
+        let tensor_block_elems = |tensor: usize| {
+            per_layer_block_elems
+                .as_ref()
+                .map_or(per_block_elems, |v| v[tensor])
+        };
 
         let mut k_chunks: Vec<Vec<M>> = Vec::with_capacity(num_tensors);
         let mut v_chunks: Vec<Vec<M>> = Vec::with_capacity(num_tensors);
@@ -209,15 +227,16 @@ impl<M: PoolMemory> KvCachePool<M> {
         // one chunk.
         // At least one chunk (if the pool is non-empty), at most all.
         let initial_chunks = initial_chunks.clamp(num_chunks.min(1), num_chunks);
-        for b in &tensor_blocks {
+        for tensor in 0..num_tensors {
             let mut kc = Vec::with_capacity(num_chunks);
             let mut vc = Vec::with_capacity(num_chunks);
             for chunk in 0..initial_chunks {
                 // Chunk may be partial so chunk bytes sum to exactly
                 // num_blocks (no over-allocation).
                 let blocks_here = blocks_per_chunk.min(num_blocks - chunk * blocks_per_chunk);
-                kc.push(alloc_chunk(blocks_here * b.k * elem)?);
-                vc.push(alloc_chunk(blocks_here * b.v * elem)?);
+                let bytes = blocks_here * tensor_block_elems(tensor) * elem;
+                kc.push(alloc_chunk(bytes)?);
+                vc.push(alloc_chunk(bytes)?);
             }
             k_chunks.push(kc);
             v_chunks.push(vc);
@@ -226,10 +245,11 @@ impl<M: PoolMemory> KvCachePool<M> {
             v_chunk_tables.push(alloc_table(num_chunks * 8)?);
         }
 
-        let block_elems: usize = tensor_blocks.iter().map(|b| b.k + b.v).sum();
         let initial_mb =
-            (initial_chunks * blocks_per_chunk * block_elems * elem) as f64 / (1024.0 * 1024.0);
-        let ceiling_mb = (num_blocks * block_elems * elem) as f64 / (1024.0 * 1024.0);
+            (2 * num_tensors * initial_chunks * blocks_per_chunk * per_block_elems * elem) as f64
+                / (1024.0 * 1024.0);
+        let ceiling_mb =
+            (2 * num_tensors * num_blocks * per_block_elems * elem) as f64 / (1024.0 * 1024.0);
         tracing::info!(
             "KvCachePool(chunked, reactive): {num_layers} layers / {num_tensors} physical \
              tensors, {initial_chunks}/{num_chunks} chunks resident at init ({initial_mb:.0} MB) — \
@@ -241,11 +261,12 @@ impl<M: PoolMemory> KvCachePool<M> {
             num_blocks,
             block_size,
             max_blocks_per_seq,
+            block,
             num_layers,
             num_tensors,
             layer_to_tensor,
             kv_group_layout: None,
-            tensor_blocks,
+            per_layer_block_elems,
             cache_dtype: dtype,
             k_chunks,
             v_chunks,
@@ -419,6 +440,7 @@ impl<M: PoolMemory> KvCachePool<M> {
         let target_block = block_id.min(self.num_blocks.saturating_sub(1));
         let num_chunks = self.num_chunks_total();
         let elem = self.cache_dtype.size_bytes();
+        let per_block_elems = self.block.get();
         let mut grew = 0usize;
         // All layers grow in lockstep, so chunk count == k_chunks[0].len().
         while self.allocated_blocks() <= target_block {
@@ -433,11 +455,15 @@ impl<M: PoolMemory> KvCachePool<M> {
             // it: a failure partway leaves the pool as it was (no tensor holds the
             // chunk, no table entry changed), so the next grow retries it whole.
             let mut fresh = Vec::with_capacity(self.num_tensors);
-            for b in &self.tensor_blocks {
-                fresh.push((
-                    alloc_chunk(blocks_here * b.k * elem)?,
-                    alloc_chunk(blocks_here * b.v * elem)?,
-                ));
+            for tensor in 0..self.num_tensors {
+                // Per-tensor block size for hybrid-geometry models
+                // (Gemma4, page-unified → uniform); uniform fallback otherwise.
+                let lbe = self
+                    .per_layer_block_elems
+                    .as_ref()
+                    .map_or(per_block_elems, |v| v[tensor]);
+                let bytes = blocks_here * lbe * elem;
+                fresh.push((alloc_chunk(bytes)?, alloc_chunk(bytes)?));
             }
             for (tensor, (kc, vc)) in fresh.into_iter().enumerate() {
                 let ka = gpu_addr(&kc);
@@ -508,10 +534,7 @@ mod group_shared_tests {
                 num_layers,
                 64,
                 16,
-                BlockElems {
-                    k: 16 * 8 * 256,
-                    v: 16 * 8 * 256,
-                },
+                BlockElems::new(8 * 16 * 256),
                 // max_blocks_per_seq: 64 blocks / 16 block_size = 4.
                 4,
                 None,

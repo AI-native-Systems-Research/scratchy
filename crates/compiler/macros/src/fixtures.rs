@@ -79,24 +79,3 @@ pub fn inferred_fuf_of_ast(
     fuf.annotate_storage_formats(&program, model);
     (program, fuf, inferred)
 }
-
-/// The fused graph the bake lowers `model` to under its arch's decoder carrier (`dsl/<arch>.py`):
-/// the carrier's program, its trace, the model's own prefixes and regroupings. `None` for an arch
-/// with no carrier of its own, or a vision tower's.
-pub fn baked_fuf(arch: &str, model: &ModelParams) -> Option<Fuf> {
-    let dsl = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../models/arch/dsl")
-        .join(format!("{arch}.py"));
-    let carrier = crate::parse_python::parse_python_file(&std::fs::read_to_string(dsl).ok()?)
-        .expect("carrier parses");
-    if carrier.vision {
-        return None;
-    }
-    let mut program = crate::classify::carrier_program(&carrier).expect("carrier classifies");
-    let inferred = crate::typed_shapes::traced(&carrier.arch_name).expect("carrier traces");
-    program.decoder_safetensors_prefix = model.arch.decoder_prefix.clone();
-    program.weight_leaf_renames = model.arch.weight_leaf_renames.clone();
-    crate::shape::erase_identity_regroupings(&mut program, &inferred, &model.bounds);
-    let cfg = crate::cfg::build_cfg(&program, model).expect("cfg");
-    Some(crate::fuf::unroll(&cfg, &inferred).expect("unroll"))
-}

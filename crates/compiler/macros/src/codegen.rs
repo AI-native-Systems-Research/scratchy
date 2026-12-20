@@ -3704,24 +3704,13 @@ fn model_facts_tokens(f: scratchy_ir::model_facts::ModelFacts) -> TokenStream {
     };
     let n = |v: u32| unsigned_tokens(u64::from(v));
     let class = |g: scratchy_ir::model_facts::HeadGeometry| {
-        let (kv, hd, rot_start, rot_width, page) = (
+        let (kv, hd, rot, page) = (
             n(g.kv_heads().get()),
             n(g.head_dim().get()),
-            n(g.rot().start().get()),
-            n(g.rot().width().get()),
+            n(g.rot_dim().get()),
             n(g.page().get()),
         );
-        let values = match g.values() {
-            scratchy_ir::model_facts::Values::Own(d) => {
-                let d = n(d.get());
-                quote! { #m::OwnValues<#d> }
-            }
-            scratchy_ir::model_facts::Values::KeyLeading(d) => {
-                let d = n(d.get());
-                quote! { #m::KeyLeading<#d> }
-            }
-        };
-        quote! { #m::Class<#kv, #hd, #values, #m::Rotates<#rot_start, #rot_width>, #page> }
+        quote! { #m::Class<#kv, #hd, #rot, #page> }
     };
     let attention = opt(f.attention().map(|a: Attention| {
         let (q, base, global) = (
@@ -3766,6 +3755,7 @@ fn model_facts_tokens(f: scratchy_ir::model_facts::ModelFacts) -> TokenStream {
                 u32_(mla.rope().get()),
                 u32_(mla.value().get()),
             );
+            let scale = f32_(mla.scale().get());
             quote! {
                 .with_latent(match #m::Mla::new(
                     #m::QueryHeads::new(#h),
@@ -3773,6 +3763,7 @@ fn model_facts_tokens(f: scratchy_ir::model_facts::ModelFacts) -> TokenStream {
                     #m::HeadDim::new(#n),
                     #m::RotDim::new(#r),
                     #m::HeadDim::new(#v),
+                    #m::AttnScale::new(#scale),
                 ) {
                     ::core::result::Result::Ok(mla) => mla,
                     ::core::result::Result::Err(_) => panic!("Mla: the fill minted it lawful"),
@@ -3996,10 +3987,12 @@ pub fn fuf_reads_target_hidden(fuf: &Fuf) -> bool {
 pub(crate) fn fill_canonical_params(
     model: &ModelParams,
     tp_world_size: u8,
-    // The forward the facts are of: its attention classes ([`attention_operands`]), where its
-    // keys rotate and how its rope ops pair lanes ([`fuf_rope`]), the latent rows it caches its
-    // KV as ([`mla_of`]) and the layers that cache any ([`KvCacheLayers::of`]).
-    fuf: &Fuf,
+    // Where the forward's keys rotate and how its rope ops pair lanes ([`fuf_rope`]); `None` for
+    // a forward without rotary.
+    rope: Option<(scratchy_ir::model_facts::KvRope, LanePairs)>,
+    // The latent rows the forward caches its KV as ([`mla_of`]); `None` for per-head K and V.
+    latent: Option<scratchy_ir::model_facts::Mla>,
+    kv_layers: &KvCacheLayers,
     // For a body that reads its target's hidden rows (a head), how its width stands to its
     // target's ([`target_width`]): the facts state its target then.
     target: Option<scratchy_ir::model_facts::TargetWidth>,
@@ -4008,22 +4001,9 @@ pub(crate) fn fill_canonical_params(
 ) -> scratchy_ir::model_facts::ModelFacts {
     let tp = tp_world_size as u32;
     let tp_us = tp_world_size as usize;
-    let rope = fuf_rope(fuf);
-    let latent = mla_of(fuf, model);
-    let kv_layers = &KvCacheLayers::of(fuf);
-    // The attention classes as the forward's attention ops state them. A forward with no such op
-    // (a latent attention's, a vision tower's, one with no attention) reads its head from the
-    // config.
-    let operands = attention_operands(fuf, model);
-    let (base, global) = (operands.base(), operands.global());
-    let head_dim = base.map_or(*model.bounds.get("head_dim").unwrap_or(&0) as u32, |c| {
-        c.head_dim
-    });
+    let head_dim = *model.bounds.get("head_dim").unwrap_or(&0) as u32;
     let num_q_heads = (*model.bounds.get("num_attention_heads").unwrap_or(&0) as u32) / tp;
-    let num_kv_heads = base.map_or(
-        *model.bounds.get("num_key_value_heads").unwrap_or(&0) as u32,
-        |c| c.kv_heads,
-    ) / tp;
+    let num_kv_heads = (*model.bounds.get("num_key_value_heads").unwrap_or(&0) as u32) / tp;
     // For text bodies this comes straight off `intermediate_size`. For
     // vision-only bodies (like Qwen2.5-VL) the bound is absent, but
     // `vision_intermediate_size_padded` carries the SwiGLU intermediate
@@ -4079,25 +4059,14 @@ pub(crate) fn fill_canonical_params(
     let vision_patch_grid_side = *model.bounds.get("vision_patch_grid_side").unwrap_or(&0) as u32;
     let vision_pool_kernel = *model.bounds.get("vision_pool_kernel").unwrap_or(&0) as u32;
 
-    // The softmax scale: `attention_multiplier` (Granite) → `query_pre_attn_scalar` (Gemma2) →
-    // 1/sqrt of a query head's key width — a latent attention's un-rotated then rotated part, else
-    // its head dim — with YaRN's `mscale_all_dim` correction squared in where the config states
-    // one. 0.0 with no attention path.
-    let qk_width = latent.map_or(head_dim, |mla| mla.q_head());
+    // attention_multiplier (Granite override) → query_pre_attn_scalar
+    // (Gemma2) → 1/sqrt(head_dim). Default 0.0 if no attention path.
     let attn_scale: f32 = if let Some(s) = model.scalars.get("attention_multiplier") {
         *s as f32
     } else if let Some(q) = model.scalars.get("query_pre_attn_scalar") {
         (*q as f32).powf(-0.5)
-    } else if qk_width > 0 {
-        let mscale = match &model.rope_scaling {
-            Some(crate::config::RopeScaling::Yarn {
-                factor,
-                mscale_all_dim: Some(mscale_all_dim),
-                ..
-            }) if *factor > 1.0 => 0.1 * mscale_all_dim * factor.ln() + 1.0,
-            _ => 1.0_f64,
-        };
-        1.0_f32 / (qk_width as f32).sqrt() * (mscale * mscale) as f32
+    } else if head_dim > 0 {
+        1.0_f32 / (head_dim as f32).sqrt()
     } else {
         0.0
     };
@@ -4194,12 +4163,23 @@ pub(crate) fn fill_canonical_params(
         .filter(|&f| (f - 1.0).abs() > 1e-9)
         .map(|f| (f * head_dim as f64).round() as u32)
         .unwrap_or(head_dim);
-    // The global class's geometry, for hybrid sliding/global arches whose classes differ in dims
-    // (Gemma4: sliding 256×8kv full-rope vs global 512×1kv proportional-rope-128): its full
-    // attention ops' operands; a forward with one class has the same.
-    // `global_partial_rotary_factor` sets its rot window below.
-    let global_head_dim: u32 = global.map_or(head_dim, |c| c.head_dim);
-    let num_global_kv_heads: u32 = global.map_or(num_kv_heads, |c| c.kv_heads / tp);
+    // Per-layer-class geometry for hybrid sliding/global arches whose
+    // classes differ in dims (Gemma4: sliding 256×8kv full-rope vs
+    // global 512×1kv proportional-rope-128). Config keys
+    // `global_head_dim` / `num_global_key_value_heads` /
+    // `global_partial_rotary_factor` feed the GLOBAL_* consts read by
+    // the full-attention lowering arms; absent keys fall back to
+    // the base values (uniform models unchanged).
+    let global_head_dim: u32 = model
+        .bounds
+        .get("global_head_dim")
+        .map(|&v| v as u32)
+        .unwrap_or(head_dim);
+    let num_global_kv_heads: u32 = model
+        .bounds
+        .get("num_global_key_value_heads")
+        .map(|&v| (v as u32) / tp)
+        .unwrap_or(num_kv_heads);
     let global_rot_dim: u32 = model
         .scalars
         .get("global_partial_rotary_factor")
@@ -4220,12 +4200,6 @@ pub(crate) fn fill_canonical_params(
         } else {
             global_head_dim
         });
-    // A forward with no sliding-window op attends one class, so its base class is its global one,
-    // rotated as that one is.
-    let rot_dim_val = match operands.sliding {
-        Some(_) => rot_dim_val,
-        None => global_rot_dim,
-    };
     // GUARD: the rope cos/sin table is
     // rotary_dim wide; a kernel-side rot const that disagrees reads
     // past the table into zeros and silently zeroes Q/K for every
@@ -4307,17 +4281,10 @@ pub(crate) fn fill_canonical_params(
             ConvDim, ConvKernel, Gdn, GdnHeadDim, GdnHeads,
         };
         let positive = |v: u32| (v > 0).then_some(v);
-        // A decoder's attention: a forward's when it attends a cache (a latent attention's, or
-        // an attention op's, [`attention_operands`]). A vision tower's (its tower is `vision`) or
-        // an every-layer-recurrent forward's attends none.
-        let attention = (latent.is_some() || base.is_some()).then(|| {
-            // A class's value lanes, its ops' (`operands`), else a head's.
-            let class = |of: Option<ClassOperands>,
-                         kv_heads: u32,
-                         head_dim: u32,
-                         rot_dim: u32,
-                         page: u32| {
-                let value_dim = of.map_or(head_dim, |c| c.value_dim);
+        // A decoder's attention. A vision-only body's text consts above carry its tower's numbers
+        // (`is_vision_only`); it has no decoder attention, and its tower is `vision`.
+        let attention = (!is_vision_only && head_dim > 0).then(|| {
+            let class = |kv_heads: u32, head_dim: u32, rot_dim: u32, page: u32| {
                 mf::HeadGeometry::new(
                     mf::QueryHeads::new(num_q_heads),
                     mf::KvHeads::new(kv_heads),
@@ -4325,22 +4292,17 @@ pub(crate) fn fill_canonical_params(
                     mf::RotDim::new(rot_dim),
                     mf::BlockSize::new(page),
                 )
-                .with_values(mf::Values::Own(mf::ValueDim::new(value_dim)))
             };
-            // A latent attention's classes state the rows its cache holds: one kv head of its whole
-            // row, latent then rotated key, its values that row's latent lanes
-            // ([`mf::Mla::values`]) and its rotated lanes the key's ([`mf::Mla::rot`]).
+            // A latent attention's classes state the rows its cache holds: one kv head of half a
+            // latent row in each of K and V, its rope part rotated ([`mf::Mla::half_row`]).
             let (base_class, global_class) = match latent {
                 Some(mla) => {
-                    let row = class(None, 1, mla.row(), mla.rope().get(), base_block_size)
-                        .with_values(mla.values())
-                        .with_rot(mla.rot());
+                    let row = class(1, mla.half_row(), mla.rope().get(), base_block_size);
                     (row, row)
                 }
                 None => (
-                    class(base, num_kv_heads, head_dim, rot_dim_val, base_block_size),
+                    class(num_kv_heads, head_dim, rot_dim_val, base_block_size),
                     class(
-                        global,
                         num_global_kv_heads,
                         global_head_dim,
                         global_rot_dim,
@@ -4446,6 +4408,29 @@ pub(crate) fn fill_canonical_params(
             capture_slots: positive(draft_capture_slots).map(mf::CaptureSlots::new),
             target,
         })
+    }
+}
+
+/// A multi-head latent attention's softmax scale: `1/sqrt(qk_nope_head_dim + qk_rope_head_dim)`,
+/// with YaRN's `mscale_all_dim` correction squared in when its factor scales.
+pub(crate) fn mla_attn_scale(model: &ModelParams) -> f32 {
+    let bound = |k: &str| *model.bounds.get(k).unwrap_or(&0) as usize;
+    let qk_head_dim = bound("qk_nope_head_dim") + bound("qk_rope_head_dim");
+    let base = 1.0_f32 / (qk_head_dim as f32).sqrt();
+    match &model.rope_scaling {
+        Some(crate::config::RopeScaling::Yarn {
+            factor,
+            mscale_all_dim: Some(mscale_all_dim),
+            ..
+        }) => {
+            let mm = if *factor <= 1.0 {
+                1.0_f64
+            } else {
+                0.1 * mscale_all_dim * factor.ln() + 1.0
+            };
+            base * (mm * mm) as f32
+        }
+        _ => base,
     }
 }
 
@@ -4601,34 +4586,31 @@ pub fn emit_kv_layer_geometry_arm_body(
             }
         }
     }
-    // A layer whose cache a multi-head latent attention writes holds one latent row per token in
-    // its single kv head, the whole row in the K store and nothing in the V store ([`mla_of`]'s
-    // geometry, the model's KV fact).
+    // A layer whose cache a multi-head latent attention writes holds one latent row per token, as
+    // the pool's K and V halves of its single kv head ([`mla_of`]'s geometry, the model's KV
+    // fact).
     let latent = mla_of(fuf, model).map(|mla| {
         let layers: std::collections::BTreeSet<usize> = (fuf.nodes.iter())
             .filter(|n| n.op == OpKind::MlaAppend)
             .flat_map(kv_cache_layers_of)
             .collect();
-        (
-            (mla.row() as usize, mla.values().store_lanes() as usize),
-            layers,
-        )
+        (mla.half_row() as usize, layers)
     });
     if !has_sliding && latent.is_none() {
         return None;
     }
-    // Each class's KV heads and key and value lanes, as its attention ops state them.
-    let operands = attention_operands(fuf, model);
-    let row = |of: Option<ClassOperands>| {
-        of.map(|c| {
-            (
-                c.kv_heads as usize,
-                c.head_dim as usize,
-                c.value_dim as usize,
-            )
-        })
-    };
-    let (base, global) = (row(operands.base()), row(operands.global()));
+    let head_dim = model.text.head_dim.get() as usize;
+    let num_kv = *model.bounds.get("num_key_value_heads").unwrap_or(&0) as usize;
+    let g_hd = model
+        .bounds
+        .get("global_head_dim")
+        .map(|&v| v as usize)
+        .unwrap_or(head_dim);
+    let g_kv = model
+        .bounds
+        .get("num_global_key_value_heads")
+        .map(|&v| v as usize)
+        .unwrap_or(num_kv);
     let window = || {
         (model.bounds.get("sliding_window").copied()).unwrap_or_else(|| {
             panic!(
@@ -4639,26 +4621,10 @@ pub fn emit_kv_layer_geometry_arm_body(
     };
     let layers = sliding.iter().enumerate().map(|(l, &is_sliding)| {
         let row = (latent.as_ref()).filter(|(_, layers)| layers.contains(&l));
-        // A per-head class states its value lanes only where they differ from its key lanes
-        // (`LayerKvGeometry::head_size_v`'s `None`).
-        let per_head = |class: Option<(usize, usize, usize)>| {
-            let (kv_heads, k, v) = class.unwrap_or_else(|| {
-                panic!(
-                    "{}: a layer of a class its forward runs no attention op of",
-                    model.source_stem
-                )
-            });
-            let v = (v != k).then_some(v);
-            let v = match v {
-                Some(v) => quote! { ::core::option::Option::Some(#v) },
-                None => quote! { ::core::option::Option::None },
-            };
-            (kv_heads, k, v)
-        };
-        let (kv_heads, head_size, head_size_v) = match (row, is_sliding) {
-            (Some(&((k, v), _)), _) => (1usize, k, quote! { ::core::option::Option::Some(#v) }),
-            (None, true) => per_head(base),
-            (None, false) => per_head(global),
+        let (kv_heads, head_size) = match (row, is_sliding) {
+            (Some(&(half, _)), _) => (1usize, half),
+            (None, true) => (num_kv, head_dim),
+            (None, false) => (g_kv, g_hd),
         };
         let sliding_window = match is_sliding {
             true => {
@@ -4672,7 +4638,7 @@ pub fn emit_kv_layer_geometry_arm_body(
                 is_sliding: #is_sliding,
                 num_kv_heads: #kv_heads,
                 head_size: #head_size,
-                head_size_v: #head_size_v,
+                head_size_v: ::core::option::Option::None,
                 sliding_window: #sliding_window,
             }
         }
@@ -4693,156 +4659,9 @@ fn kv_cache_layers_of(node: &crate::fuf::FufNode) -> impl Iterator<Item = usize>
     })
 }
 
-/// One attention class's widths, whole-model (no tensor-parallel share), as its attention ops'
-/// operands state them: q `[T, Hd · H]`, k `[T, Hd · Kv]` and v `[T, Vd · Kv]` (the typed
-/// signatures' law, `typed_shapes::ops::attention`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ClassOperands {
-    /// A head's key lanes, `Hd`.
-    pub head_dim: u32,
-    /// The kv heads, `Kv`.
-    pub kv_heads: u32,
-    /// A head's value lanes, `Vd`.
-    pub value_dim: u32,
-}
-
-/// A forward's attention classes ([`ClassOperands`]): its sliding-window ops' and its full ops'.
-/// The one derivation of a class's widths: the facts' classes ([`fill_canonical_params`]), the
-/// per-layer KV geometry ([`emit_kv_layer_geometry_arm_body`]) and the pool's KV row read it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct AttentionOperands {
-    pub sliding: Option<ClassOperands>,
-    pub full: Option<ClassOperands>,
-}
-
-impl AttentionOperands {
-    /// The base class: the sliding one where the forward has one, else its full one.
-    pub fn base(self) -> Option<ClassOperands> {
-        self.sliding.or(self.full)
-    }
-    /// The global class: the full one where the forward has one, else its sliding one.
-    pub fn global(self) -> Option<ClassOperands> {
-        self.full.or(self.sliding)
-    }
-}
-
-/// How an attending op's operands state its class ([`attention_operands`]).
-enum Attends {
-    /// Its own q, k and v.
-    OwnKv,
-    /// One packed q|k|v row, `[T, Hd · H + Hd · Kv · 2]`.
-    PackedQkv,
-    /// A query over a cache another forward wrote: the cache's kv heads are no operand's, so the
-    /// config states them.
-    QueryOnly,
-}
-
-/// How `op` attends, and whether in the sliding class; `None` for an op that attends no paged
-/// class (a vision tower's varlen attention, a latent attention's own ops).
-fn attends(op: OpKind) -> Option<(Attends, bool)> {
-    Some(match op {
-        OpKind::Attention | OpKind::SinkAttention => (Attends::OwnKv, false),
-        OpKind::SlidingAttention | OpKind::SinkSlidingAttention => (Attends::OwnKv, true),
-        OpKind::DraftAttention => (Attends::PackedQkv, false),
-        OpKind::SharedAttention => (Attends::QueryOnly, false),
-        OpKind::SharedSlidingAttention => (Attends::QueryOnly, true),
-        _ => return None,
-    })
-}
-
-/// The forward's attention classes, each read off its attention ops' operands: q's leading factor
-/// is the head's key lanes (`canonical_mul` puts a head width first), k over it the kv heads, v
-/// over those the value lanes. Every op of one class states the same widths.
-pub(crate) fn attention_operands(fuf: &Fuf, model: &ModelParams) -> AttentionOperands {
-    let eval = |d: &crate::shape::Dim| {
-        u32::try_from(
-            crate::shape::eval_closed_dim(d, &model.bounds).unwrap_or_else(|| {
-                panic!(
-                    "{}: an attention operand's width `{d:?}` names a bound its config lacks",
-                    model.source_stem
-                )
-            }),
-        )
-        .expect("an attention width fits u32")
-    };
-    // The width (the last dim) of a node's operand `i`.
-    let width = |n: &crate::fuf::FufNode, i: usize| match &n.inputs[i] {
-        FufInput::Tile { id, slot } => (fuf.get(*id).outputs[*slot as usize].last().cloned())
-            .unwrap_or_else(|| panic!("{}: an attention operand has no width", model.source_stem)),
-        other => panic!(
-            "{}: an attention's operand {i} is {other:?}, not a tile",
-            model.source_stem
-        ),
-    };
-    let leading = |d: &crate::shape::Dim| match d {
-        crate::shape::Dim::Mul(factors) => factors[0].clone(),
-        other => other.clone(),
-    };
-    let mut classes = AttentionOperands::default();
-    for node in &fuf.nodes {
-        let Some((form, sliding)) = attends(node.op) else {
-            continue;
-        };
-        let operands = match form {
-            Attends::OwnKv => {
-                let head_dim = eval(&leading(&width(node, 0)));
-                let kv_heads = eval(&width(node, 1)) / head_dim;
-                let value_dim = eval(&width(node, 2)) / kv_heads;
-                ClassOperands {
-                    head_dim,
-                    kv_heads,
-                    value_dim,
-                }
-            }
-            Attends::PackedQkv => {
-                let crate::shape::Dim::Add(terms) = width(node, 0) else {
-                    panic!("{}: a packed q|k|v row is a sum", model.source_stem)
-                };
-                let head_dim = eval(&leading(&terms[0]));
-                ClassOperands {
-                    head_dim,
-                    kv_heads: eval(&terms[1]) / (2 * head_dim),
-                    value_dim: head_dim,
-                }
-            }
-            Attends::QueryOnly => {
-                let head_dim = eval(&leading(&width(node, 0)));
-                let heads = |key: &str| model.bounds.get(key).map(|&v| v as u32);
-                let kv_heads = match sliding {
-                    true => heads("num_key_value_heads"),
-                    false => heads("num_global_key_value_heads").or(heads("num_key_value_heads")),
-                }
-                .unwrap_or_else(|| {
-                    panic!(
-                        "{}: a query over another forward's cache, and its config states no kv heads",
-                        model.source_stem
-                    )
-                });
-                ClassOperands {
-                    head_dim,
-                    kv_heads,
-                    value_dim: head_dim,
-                }
-            }
-        };
-        let class = match sliding {
-            true => &mut classes.sliding,
-            false => &mut classes.full,
-        };
-        match class {
-            None => *class = Some(operands),
-            Some(seen) => assert_eq!(
-                *seen, operands,
-                "{}: two attention ops of one class state different widths",
-                model.source_stem
-            ),
-        }
-    }
-    classes
-}
-
 /// The multi-head latent attention a forward caches its KV as, when it does (an
-/// [`OpKind::MlaAppend`] writes its cache): its geometry, from the config's bounds. The one mint of the model's latent KV fact — its `FACTS` attention carries it
+/// [`OpKind::MlaAppend`] writes its cache): its geometry from the config's bounds and its
+/// softmax scale. The one mint of the model's latent KV fact — its `FACTS` attention carries it
 /// ([`fill_canonical_params`]), and its per-layer KV geometry and KV rows are read off it.
 pub(crate) fn mla_of(fuf: &Fuf, model: &ModelParams) -> Option<scratchy_ir::model_facts::Mla> {
     use scratchy_ir::model_facts as mf;
@@ -4866,6 +4685,7 @@ pub(crate) fn mla_of(fuf: &Fuf, model: &ModelParams) -> Option<scratchy_ir::mode
         mf::HeadDim::new(bound("qk_nope_head_dim")),
         mf::RotDim::new(bound("qk_rope_head_dim")),
         mf::HeadDim::new(bound("v_head_dim")),
+        mf::AttnScale::new(mla_attn_scale(model)),
     );
     Some(mla.unwrap_or_else(|law| panic!("{}: its latent attention: {law}", model.source_stem)))
 }
@@ -4982,7 +4802,9 @@ pub fn emit_model(
     let model_facts = fill_canonical_params(
         model,
         tp_world_size,
-        fuf,
+        fuf_rope(fuf),
+        mla_of(fuf, model),
+        &KvCacheLayers::of(fuf),
         fuf_reads_target_hidden(fuf).then(|| target_width(program, inferred)),
         emitter.kv_store(),
     );
@@ -4996,15 +4818,13 @@ pub fn emit_model(
         inferred,
         tp_world_size,
         dump_dir,
+        canonical_params_impl: &canonical_params_impl,
         struct_with: &emit_struct,
         dims_of: &model_dims,
     });
     let (weights, weights_packed_rows) = weights;
-    // Every target's canonical states its `FACTS`: the dispatch reads them for every variant.
     let tokens = quote! {
         #weights
-
-        #canonical_params_impl
 
         #items
     };
@@ -5175,15 +4995,14 @@ mod tests {
     }
 
     /// A uniform decoder's KV layers: all of them.
-    /// The shard test model's forward: a llama decoder at its numbers.
-    fn shard_test_fuf(m: &ModelParams) -> Fuf {
-        crate::fixtures::fuf_of_ast("llama", m, &crate::fixtures::dsl_of("llama")).1
+    fn every_layer(m: &ModelParams) -> KvCacheLayers {
+        let layers = m.text.layers.get() as u32;
+        KvCacheLayers((0..layers).collect())
     }
 
     /// ⭐ THE SCALE LAW, over EVERY checked-in config: the fill's `Attention::scale()`
-    /// states main's `attention_scale_for` value BIT FOR BIT, and a latent attention's
-    /// states main's `mla_attn_scale`. The oracles below are frozen copies of those deleted
-    /// fns (the first verified identical to 64fd901475's), and the
+    /// states main's `attention_scale_for` value BIT FOR BIT. The oracle below is a
+    /// frozen copy of that deleted fn (verified identical to 64fd901475's), and the
     /// value under test is the REAL fill — `fill_canonical_params` →
     /// `attention().scale()` — over every `configs/<arch>/<stem>.json` the tree checks
     /// in, walked from the tree (never a hand list, never a named model). The loop
@@ -5209,29 +5028,6 @@ mod tests {
                         as f32;
                     1.0 / head_dim_f.sqrt()
                 }
-            }
-        }
-        // FROZEN: main's `codegen::mla_attn_scale`, the scale a latent attention's `Mla`
-        // carried: `1/sqrt(qk_nope_head_dim + qk_rope_head_dim)`, YaRN's `mscale_all_dim`
-        // correction squared in when its factor scales.
-        fn frozen_mla_attn_scale(model: &ModelParams) -> f32 {
-            let bound = |k: &str| *model.bounds.get(k).unwrap_or(&0) as usize;
-            let qk_head_dim = bound("qk_nope_head_dim") + bound("qk_rope_head_dim");
-            let base = 1.0_f32 / (qk_head_dim as f32).sqrt();
-            match &model.rope_scaling {
-                Some(crate::config::RopeScaling::Yarn {
-                    factor,
-                    mscale_all_dim: Some(mscale_all_dim),
-                    ..
-                }) => {
-                    let mm = if *factor <= 1.0 {
-                        1.0_f64
-                    } else {
-                        0.1 * mscale_all_dim * factor.ln() + 1.0
-                    };
-                    base * (mm * mm) as f32
-                }
-                _ => base,
             }
         }
         // Every checked-in stem config: walk the arch configs dir, keeping model
@@ -5272,27 +5068,24 @@ mod tests {
             ) else {
                 continue;
             };
-            let arch = (path.parent().and_then(|d| d.file_name()))
-                .expect("a config sits in its arch's directory")
-                .to_string_lossy();
-            // A vision tower's config (no decoder carrier of its own) states no decoder scale.
-            let Some(fuf) = crate::fixtures::baked_fuf(&arch, &model) else {
-                continue;
-            };
-            let facts = fill_canonical_params(&model, 1, &fuf, None, crate::target::KvStore::Dense);
+            let facts = fill_canonical_params(
+                &model,
+                1,
+                None,
+                None,
+                &every_layer(&model),
+                None,
+                crate::target::KvStore::Dense,
+            );
             // A body with no decoder attention (a vision tower, a drafter head) states
             // no scale — the law is over the configs that do.
             let Some(attention) = facts.attention() else {
                 continue;
             };
             stated += 1;
-            let frozen = match attention.latent() {
-                Some(_) => frozen_mla_attn_scale(&model),
-                None => frozen_attention_scale_for(&model),
-            };
             assert_eq!(
                 attention.scale().get().to_bits(),
-                frozen.to_bits(),
+                frozen_attention_scale_for(&model).to_bits(),
                 "{}: the fill states a scale the frozen formula does not",
                 model.source_stem
             );
@@ -5363,7 +5156,9 @@ mod tests {
         let facts = fill_canonical_params(
             &m,
             1,
-            &shard_test_fuf(&m),
+            None,
+            None,
+            &every_layer(&m),
             None,
             crate::target::KvStore::Dense,
         );
@@ -5385,7 +5180,9 @@ mod tests {
         let facts = fill_canonical_params(
             &m,
             1,
-            &shard_test_fuf(&m),
+            None,
+            None,
+            &every_layer(&m),
             None,
             crate::target::KvStore::Dense,
         );
@@ -5423,7 +5220,9 @@ mod tests {
         let facts = fill_canonical_params(
             &m,
             2,
-            &shard_test_fuf(&m),
+            None,
+            None,
+            &every_layer(&m),
             None,
             crate::target::KvStore::Dense,
         );
@@ -5479,7 +5278,9 @@ mod tests {
         let facts = fill_canonical_params(
             &m,
             8,
-            &shard_test_fuf(&m),
+            None,
+            None,
+            &every_layer(&m),
             None,
             crate::target::KvStore::Dense,
         );
@@ -5921,8 +5722,8 @@ mod tests {
             let path = configs.join(format!("{stem}.json"));
             let model = crate::config::load_file_declared(&path)
                 .unwrap_or_else(|e| panic!("{stem} loads: {e:?}"));
-            let (_, fuf) = crate::fixtures::fuf_of("granite", &model);
-            fill_canonical_params(&model, 1, &fuf, None, store).kv_codec()
+            fill_canonical_params(&model, 1, None, None, &every_layer(&model), None, store)
+                .kv_codec()
         };
         let fp8 = crate::target::KvStore::Fp8E4m3(scratchy_ir::Fp8Heads::new(
             std::num::NonZeroU32::new(128).expect("a stick holds elements"),
@@ -6108,8 +5909,15 @@ mod fingerprint_tests {
                 };
                 let bounds = bounds_for_wp(&model, wp, 1);
                 // #1093: the bridge takes the config params and the typed facts together.
-                let facts =
-                    fill_canonical_params(&model, 1, &fuf, None, crate::target::KvStore::Dense);
+                let facts = fill_canonical_params(
+                    &model,
+                    1,
+                    None,
+                    None,
+                    &KvCacheLayers::of(&fuf),
+                    None,
+                    crate::target::KvStore::Dense,
+                );
                 let bridge = crate::to_wavefront::BridgeModel {
                     params: &model,
                     facts: &facts,

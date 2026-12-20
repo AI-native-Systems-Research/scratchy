@@ -24,24 +24,24 @@ const SCALE_BYTES: usize = 4;
 /// The width of the fp16 scratch prefill attention stages int8 K/V into.
 const SCRATCH_ELEM_BYTES: usize = 2;
 
-/// Bytes one token's K and V cost in a KV pool of `num_layers` layers of `row` stored as `codec`:
-/// dense, every layer's `dense_elem_bytes`-wide row; int8, every layer's codes and scales plus
-/// the one-layer fp16 scratch — what [`build_int8_provision`] allocates per token. A pool with
-/// no row (a forward that caches no attention) costs nothing.
+/// Bytes one token's K and V cost in a KV pool of `num_layers` layers of `row` stored as
+/// `codec`: dense, every layer's `dense_elem_bytes`-wide row; int8, every
+/// layer's codes and scales plus the one-layer fp16 scratch — what
+/// [`build_int8_provision`] allocates per token.
 pub fn kv_bytes_per_token(
     codec: crate::MetalKvCodec,
     num_layers: usize,
-    row: Option<scratchy_forward_compiler::KvRow>,
+    row: scratchy_forward_compiler::KvRow,
     dense_elem_bytes: usize,
 ) -> usize {
-    let Some(row) = row else {
-        return 0;
-    };
+    let scratchy_forward_compiler::KvRow {
+        kv_heads: num_kv_heads,
+        head_size: head_dim,
+    } = row;
     match codec {
-        crate::MetalKvCodec::Dense => num_layers * row.elems() * dense_elem_bytes,
+        crate::MetalKvCodec::Dense => num_layers * 2 * num_kv_heads * head_dim * dense_elem_bytes,
         crate::MetalKvCodec::Int8 => {
-            num_layers * (row.elems() + 2 * row.kv_heads() * SCALE_BYTES)
-                + scratch_bytes_per_token(row)
+            num_layers * 2 * num_kv_heads * (head_dim + SCALE_BYTES) + scratch_bytes_per_token(row)
         }
     }
 }
@@ -82,10 +82,10 @@ impl Int8BlockBytes {
     }
 }
 
-/// Bytes one token costs in an int8 pool's one-layer fp16 scratch, K and V: what a model staging
-/// through another pool's scratch does not pay.
+/// Bytes one token of `row` costs in an int8 pool's one-layer fp16 scratch, K and V: what a model
+/// staging through another pool's scratch does not pay.
 pub fn scratch_bytes_per_token(row: scratchy_forward_compiler::KvRow) -> usize {
-    row.elems() * SCRATCH_ELEM_BYTES
+    2 * row.kv_heads * row.head_size * SCRATCH_ELEM_BYTES
 }
 
 /// What one block of a layer of `class` takes in each store.

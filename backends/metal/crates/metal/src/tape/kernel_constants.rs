@@ -21,15 +21,14 @@ use crate::tape::constants::{ConstSlot, ConstantValue};
 use crate::tape::ids::{
     AttnDebugMode, AttnScale, AttnWindow, BlockSize, BlocksPerChunk, BucketM, DecodeHeads,
     ElementCount, HeadDim, HiddenSize, IntermediateSize, KDim, KDimI32, KPartitionSizeI32, MDimI32,
-    NDim, NDimI32, NumExperts, NumKvHeads, NumQHeads, QSize, RmsNormEps, RopePairOff, RowStride,
-    SplitK, StagedHeadDim, TopK,
+    NDim, NDimI32, NumExperts, NumKvHeads, NumQHeads, QSize, RmsNormEps, RopePairOff, RotDim,
+    RowStride, SplitK, StagedHeadDim, TopK,
 };
 use crate::tape::lowered::ActivationWidth;
 use crate::tape::quantized::NaxDequant;
-use scratchy_ir::model_facts::RotWindow;
 
-/// Append the spans rope-on-read function constants (slots 8 and 17 = the
-/// rot window, slots 9 and 15 = the lane pairing, slot 10 = 0/1 master switch) when
+/// Append the spans rope-on-read function constants (slot 8 = rotary
+/// dim, slots 9 and 15 = the lane pairing, slot 10 = 0/1 master switch) when
 /// present. Shared by the attention + rope_append constant builders. When
 /// the fields are `None` (every non-spans dispatch) nothing is pushed, so
 /// the emitted `Vec<ConstantValue>` — and thus the pipeline cache key —
@@ -38,12 +37,12 @@ use scratchy_ir::model_facts::RotWindow;
 /// in-shader rotation entirely.
 fn push_rope_on_read_consts(
     v: &mut Vec<ConstantValue>,
-    rot: Option<RotWindow>,
+    rot_dim: Option<RotDim>,
     pairing: Option<RopeLanes>,
     rope_on_read: Option<u32>,
 ) {
-    if let Some(rot) = rot {
-        push_rot(v, rot, ConstSlot(8), ConstSlot(17));
+    if let Some(rd) = rot_dim {
+        v.push(ConstantValue::uint(ConstSlot(8), rd.get()));
     }
     if let Some(pairing) = pairing {
         pairing.push(v, ConstSlot(9), ConstSlot(15));
@@ -211,8 +210,7 @@ pub struct RopeAppendNormedConstants {
     pub head_dim: StagedHeadDim,
     pub num_q_heads: NumQHeads,
     pub num_kv_heads: NumKvHeads,
-    /// The rot window (slots 3 and 12).
-    pub rot: RotWindow,
+    pub rot_dim: RotDim,
     pub block_size: BlockSize,
     pub blocks_per_chunk: BlocksPerChunk,
     /// How the rope pairs its lanes (slots 6 and 11).
@@ -244,12 +242,10 @@ impl From<RopeAppendNormedConstants> for Vec<ConstantValue> {
             ConstantValue::uint(ConstSlot(0), c.head_dim.get()),
             ConstantValue::uint(ConstSlot(1), c.num_q_heads.get()),
             ConstantValue::uint(ConstSlot(2), c.num_kv_heads.get()),
-        ];
-        push_rot(&mut v, c.rot, ConstSlot(3), ConstSlot(12));
-        v.extend([
+            ConstantValue::uint(ConstSlot(3), c.rot_dim.get()),
             ConstantValue::uint(ConstSlot(4), c.block_size.get()),
             ConstantValue::uint(ConstSlot(5), c.blocks_per_chunk.get()),
-        ]);
+        ];
         c.pairing.push(&mut v, ConstSlot(6), ConstSlot(11));
         v.extend([
             ConstantValue::float(ConstSlot(7), c.rms_norm_eps.get()),
@@ -265,20 +261,8 @@ impl From<RopeAppendNormedConstants> for Vec<ConstantValue> {
 
 // ── RopeAppend ─────────────────────────────────────────────────────
 
-/// A rope's rot window (`rope_pairs.h`'s `at` and rotary width; its pairs, [`RopeLanes`], are
-/// counted from its start): its width at slot `width` and, for a start other than the kernels'
-/// default 0, its start at slot `start`. A writer reads them as `rope.metal`'s `ROPE_ROT_DIM` and
-/// `ROPE_ROT_AT` (slots 3 and 12), a rope on read as `ATTN_ROT_DIM` and `ATTN_ROT_AT` (slots 8
-/// and 17).
-fn push_rot(v: &mut Vec<ConstantValue>, rot: RotWindow, width: ConstSlot, start: ConstSlot) {
-    v.push(ConstantValue::uint(width, rot.width().get()));
-    if rot.start().get() != 0 {
-        v.push(ConstantValue::uint(start, rot.start().get()));
-    }
-}
-
 /// A rope's lane pairing (`rope_pairs.h`): pair `i`, `i` below half the rotary width, rotates
-/// lanes `i · step` and `i · step + off` of its rot window ([`push_rot`]). A writer sets it in `rope.metal`'s `ROPE_PAIR_OFF` and
+/// lanes `i · step` and `i · step + off`. A writer sets it in `rope.metal`'s `ROPE_PAIR_OFF` and
 /// `ROPE_PAIR_STEP` (slots 6 and 11), a rope on read in `ATTN_PAIR_OFF` and `ATTN_PAIR_STEP`
 /// (slots 9 and 15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,8 +289,7 @@ pub struct RopeAppendConstants {
     pub head_dim: HeadDim,
     pub num_q_heads: NumQHeads,
     pub num_kv_heads: NumKvHeads,
-    /// The rot window (slots 3 and 12).
-    pub rot: RotWindow,
+    pub rot_dim: RotDim,
     pub block_size: BlockSize,
     pub blocks_per_chunk: BlocksPerChunk,
     /// The rotation's lane pairing (slots 6 and 11).
@@ -325,12 +308,10 @@ impl From<RopeAppendConstants> for Vec<ConstantValue> {
             ConstantValue::uint(ConstSlot(0), c.head_dim.get()),
             ConstantValue::uint(ConstSlot(1), c.num_q_heads.get()),
             ConstantValue::uint(ConstSlot(2), c.num_kv_heads.get()),
-        ];
-        push_rot(&mut v, c.rot, ConstSlot(3), ConstSlot(12));
-        v.extend([
+            ConstantValue::uint(ConstSlot(3), c.rot_dim.get()),
             ConstantValue::uint(ConstSlot(4), c.block_size.get()),
             ConstantValue::uint(ConstSlot(5), c.blocks_per_chunk.get()),
-        ]);
+        ];
         c.pairing.push(&mut v, ConstSlot(6), ConstSlot(11));
         if let Some(ror) = c.rope_on_read {
             v.push(ConstantValue::uint(ConstSlot(9), ror));
@@ -439,11 +420,11 @@ pub enum PairLanes {
     Sliced,
 }
 
-/// A spans model's rope on read (slots 8/9/10/15/17, and 12): the class's rot window, its lane
+/// A spans model's rope on read (slots 8/9/10/15, and 12): the class's rotated dims, its lane
 /// pairing and how a decode lane holds the pairs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RopeOnRead {
-    pub rot: RotWindow,
+    pub rot_dim: RotDim,
     pub pairing: RopeLanes,
     pub lanes: PairLanes,
 }
@@ -476,7 +457,7 @@ impl DecodeCache {
             ConstantValue::int(ConstSlot(7), self.window.get()),
         ]);
         if let Some(r) = self.rope_on_read {
-            push_rope_on_read_consts(v, Some(r.rot), Some(r.pairing), Some(1));
+            push_rope_on_read_consts(v, Some(r.rot_dim), Some(r.pairing), Some(1));
             if r.lanes == PairLanes::Coresident {
                 v.push(ConstantValue::uint(ConstSlot(12), 1));
             }
@@ -604,10 +585,10 @@ pub struct AttentionPrefillPagedConstants {
     /// `Some(0)` for the steel kernel (production), `None` for the
     /// sdpa_vector kernel (declares no slot 99).
     pub debug_mode: Option<AttnDebugMode>,
-    /// Spans rope-on-read (slots 8/9/10/15/17) — shared by the sdpa-paged,
+    /// Spans rope-on-read (slots 8/9/10/15) — shared by the sdpa-paged,
     /// gqa_shared, steel and NAX kernels (steel reads them as ATTN_PAGED_*, NAX as NAXP_*).
     /// `None` on non-spans dispatch → byte-identical emitted Vec.
-    pub rot: Option<RotWindow>,
+    pub rot_dim: Option<RotDim>,
     pub pairing: Option<RopeLanes>,
     pub rope_on_read: Option<u32>,
     /// Spans rope-once-to-scratch (slot 11, `ATTN_K_SCRATCH`) — gqa_shared
@@ -659,7 +640,7 @@ impl From<AttentionPrefillPagedConstants> for Vec<ConstantValue> {
             ConstantValue::uint(ConstSlot(6), c.blocks_per_chunk.get()),
             ConstantValue::int(ConstSlot(7), c.window.get()),
         ];
-        push_rope_on_read_consts(&mut v, c.rot, c.pairing, c.rope_on_read);
+        push_rope_on_read_consts(&mut v, c.rot_dim, c.pairing, c.rope_on_read);
         if let Some(ks) = c.k_scratch {
             v.push(ConstantValue::uint(ConstSlot(11), ks));
         }
@@ -1481,14 +1462,15 @@ impl From<HeadMatmulConstants> for Vec<ConstantValue> {
     }
 }
 
-/// The paged cache an MLA kernel reads or writes: its block's rows and the chunks it is held in
-/// (`mla.metal` slots 4 to 6; slot 5, the block table's stride, is the tape's KV cap rung; slot 23,
-/// the block index bits of a block-table entry, is [`crate::UNROTATED_BLOCK_BIT`]'s complement). A
-/// row, its latent then its rope key, is the K store's whole; the V store holds none of it.
+/// The paged cache an MLA kernel reads or writes: its block's rows, the chunks it is held in, and
+/// the lanes of a row its K store holds (`mla.metal` slots 4 to 6 and 14; slot 5, the block
+/// table's stride, is the tape's KV cap rung; slot 23, the block index bits of a block-table
+/// entry, is [`crate::UNROTATED_BLOCK_BIT`]'s complement).
 #[derive(Clone, Copy)]
 pub struct MlaCacheConstants {
     pub block_size: BlockSize,
     pub blocks_per_chunk: BlocksPerChunk,
+    pub half_row: crate::tape::ids::HalfRow,
 }
 
 /// How an MLA attention spreads over threadgroups: the query heads one serves, and its
@@ -1607,9 +1589,9 @@ pub struct MlaAttendTiles {
 
 impl MlaAttendTiles {
     /// The tile on `unit` of `mla`'s attention over `cache`'s pages. `None` where the unit's
-    /// kernel does not take the shape: a latent (a cached row's first lanes, its values) not of
-    /// whole warp slices, the rope part (the row's last lanes) not of whole fragments, a page its
-    /// page groups do not tile, more warps than a threadgroup holds.
+    /// kernel does not take the shape: a latent not of whole warp slices, a row's halves or the
+    /// rope part not of whole ops (fragments; the matrix unit's P @ V slices), a page its page
+    /// groups do not tile, more warps than a threadgroup holds.
     pub fn new(
         unit: MlaTileUnit,
         mla: &crate::tape::step::Mla,
@@ -1624,6 +1606,7 @@ impl MlaAttendTiles {
         let warps = unit.blocks() * latent / warp_lanes.max(1);
         let shaped = warp_lanes.is_multiple_of(op)
             && latent.is_multiple_of(warp_lanes)
+            && cache.half_row.get().is_multiple_of(op)
             && mla.rope().get().is_multiple_of(fragment)
             && keys.is_multiple_of(fragment)
             && block_size.is_multiple_of(keys)
@@ -1704,8 +1687,6 @@ pub enum MlaReach {
 pub struct MlaAttend {
     pub kernel: MlaAttendKernel,
     pub reach: MlaReach,
-    /// The model's softmax scale (its attention's, `Attention::scale`).
-    pub scale: crate::tape::ids::AttnScale,
 }
 
 /// `KernelId::MlaRopeQ` / `MlaAppend` / `MlaAttend` (`mla.metal`): the geometry (slots 0 to 3),
@@ -1772,18 +1753,14 @@ impl From<MlaConstants> for Vec<ConstantValue> {
                 ConstSlot(6),
                 cache.blocks_per_chunk.get(),
             ));
+            v.push(ConstantValue::uint(ConstSlot(14), cache.half_row.get()));
             v.push(ConstantValue::uint(
                 ConstSlot(23),
                 !crate::UNROTATED_BLOCK_BIT,
             ));
         }
-        if let Some(MlaAttend {
-            kernel,
-            reach,
-            scale,
-        }) = c.attend
-        {
-            v.push(ConstantValue::float(ConstSlot(7), scale.get()));
+        if let Some(MlaAttend { kernel, reach }) = c.attend {
+            v.push(ConstantValue::float(ConstSlot(7), m.scale().get()));
             if reach == MlaReach::Prefix {
                 v.push(ConstantValue::uint(ConstSlot(24), 1));
             }

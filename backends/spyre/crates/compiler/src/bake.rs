@@ -1168,12 +1168,11 @@ fn emit_superdsc_wiring(
             let (pages, slots) = (u32l(p.pages.get()), u32l(p.page_slots));
             let view = u32l(p.view.get());
             let walk = u32l(p.walk.get());
-            let (q_heads, kv_heads, head_dim, rot_start, rot_dim, page) = (
+            let (q_heads, kv_heads, head_dim, rot_dim, page) = (
                 u32l(p.heads.q_heads().get()),
                 u32l(p.heads.kv_heads().get()),
                 u32l(p.heads.head_dim().get()),
-                u32l(p.heads.rot().start().get()),
-                u32l(p.heads.rot().width().get()),
+                u32l(p.heads.rot_dim().get()),
                 u32l(p.heads.page().get()),
             );
             let class = proc_macro2::Literal::usize_unsuffixed(p.class.index());
@@ -1268,11 +1267,7 @@ fn emit_superdsc_wiring(
                         ::scratchy_target_spyre::wiring::HeadDim::new(#head_dim),
                         ::scratchy_target_spyre::wiring::RotDim::new(#rot_dim),
                         ::scratchy_target_spyre::wiring::BlockSize::new(#page),
-                    )
-                    .with_rot(::scratchy_target_spyre::wiring::RotWindow::new(
-                        ::scratchy_target_spyre::wiring::RotStart::new(#rot_start),
-                        ::scratchy_target_spyre::wiring::RotDim::new(#rot_dim),
-                    )),
+                    ),
                     walk: ::scratchy_target_spyre::paged_step::WalkBlocks::new(
                         match ::core::num::NonZeroU32::new(#walk) {
                             ::core::option::Option::Some(w) => w,
