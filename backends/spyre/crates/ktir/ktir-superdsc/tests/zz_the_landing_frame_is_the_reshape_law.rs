@@ -16,6 +16,8 @@
 //! * rank ≥ 3 states its blocks: `Blocks`, and the landing registers them —
 //!   except at one stick wide, where a stick-major block IS its rows, so a block
 //!   spanning several whole-row entries is those entries back to back: `Flat`;
+//!   and except for blocks of one row, which are their rows: the rank-2 frame of
+//!   those rows;
 //! * rank 2 states none: the landing is the frame's own bytes when there is one
 //!   entry or one stick (`Flat`), and one whole-stick permute away otherwise
 //!   (`Restickify`).
@@ -72,6 +74,14 @@ fn expect(to: &[i64], sticks: u32, entries: u32) -> Expected {
         // Rank ≥ 3: the frame's own `[..., blocks, rows, w]`; each entry's
         // plane must tile into whole blocks and the stated total must agree.
         let rows = to[to.len() - 2] as u64;
+        if rows == 1 {
+            // One-row blocks are their rows: the `[T, w]` frame of exactly the gathered bytes.
+            let to_total: u64 = to.iter().map(|&d| d as u64).product();
+            if to_total != total {
+                return Expected::CrossesEntry;
+            }
+            return expect(&[(total / w) as i64, w as i64], sticks, entries);
+        }
         let block = rows * w;
         if rows == 0 || block == 0 {
             return Expected::CrossesEntry;
@@ -255,6 +265,45 @@ fn one_stick_wide_a_block_may_span_whole_row_entries() {
     // the whole-entry frames are unchanged: one block an entry
     assert!(matches!(
         LandingFrame::of(&[8, 128, 64], plane(128), nz(8)),
+        Ok(LandingFrame::Blocks { .. })
+    ));
+}
+
+/// ⭐ ONE-ROW BLOCKS ARE THEIR ROWS — an expert bank's gathered per-channel scales, one row an
+/// entry, framed `[slots, 1, n]` for the spray over each slot's rows: the row-major `[slots, n]`
+/// table, restickified as the rank-2 frame is, never registered as blocks. Its near-misses: one
+/// stick wide (the flat landing), one entry (the flat landing), a frame that does not re-frame the
+/// gathered bytes, and rows above one (the blocks it states).
+#[test]
+fn one_row_blocks_are_their_rows_rank_two_frame() {
+    match LandingFrame::of(&[8, 1, 128], plane(2), nz(8)) {
+        Ok(LandingFrame::Restickify {
+            entries,
+            t_rows,
+            rows,
+            w,
+        }) => {
+            assert_eq!(
+                (entries.get(), t_rows.get(), rows.get(), w.elems()),
+                (8, 8, 1, 128)
+            );
+        }
+        other => panic!("expected the restickify of the rows, got {other:?}"),
+    }
+    assert!(matches!(
+        LandingFrame::of(&[8, 1, 64], plane(1), nz(8)),
+        Ok(LandingFrame::Flat { .. })
+    ));
+    assert!(matches!(
+        LandingFrame::of(&[1, 1, 128], plane(2), nz(1)),
+        Ok(LandingFrame::Flat { .. })
+    ));
+    assert!(matches!(
+        LandingFrame::of(&[4, 1, 128], plane(2), nz(8)),
+        Err(FrameError::CrossesEntry { .. })
+    ));
+    assert!(matches!(
+        LandingFrame::of(&[8, 2, 128], plane(4), nz(8)),
         Ok(LandingFrame::Blocks { .. })
     ));
 }

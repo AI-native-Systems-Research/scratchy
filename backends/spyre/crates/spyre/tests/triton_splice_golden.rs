@@ -4334,7 +4334,11 @@ mod routed_block_lockstep {
             .unwrap_or_else(|e| panic!("{e}"));
         let params = RoutedParameters::of(g).unwrap_or_else(|e| panic!("{e}"));
         let tid = |op: RoutedOperand| -> u64 {
-            u64::from(params.bound(&node, op).unwrap_or_else(|e| panic!("{e}")))
+            u64::from(
+                params
+                    .bound(&node, RoutedParameter::Operand(op))
+                    .unwrap_or_else(|e| panic!("{e}")),
+            )
         };
         let f16 = |v: &[f32]| -> Vec<u8> {
             v.iter()

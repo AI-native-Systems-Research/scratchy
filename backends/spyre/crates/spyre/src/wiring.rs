@@ -1268,11 +1268,12 @@ pub struct Wiring {
     /// (the consuming op's orientation, the same evidence the retile reads), stated here
     /// once for the worker's staging, which cannot re-derive it from `tensor_shapes` alone.
     pub row_pads: &'static [RowPad],
-    /// ⭐ THE BANKS STAGED WIDER THAN THEIR CHECKPOINT — `(source id, rows)` for every expert bank
-    /// whose kernel binds more rows than its checkpoint states
-    /// ([`crate::lower_subtile_tape_to_ktir::BundleWiring::bank_pads`]): each expert's stated
-    /// `[rows, cols]` disk rows sit at the head of its staged ones, the rest zero. Empty for every
-    /// model whose banks bind as stated.
+    /// ⭐ THE BANKS STAGED IN A FRAME OTHER THAN THEIR TENSOR'S — `(source id, rows)` for every
+    /// expert bank whose kernel binds more rows than its checkpoint states, or reads its tensor in
+    /// another frame ([`crate::lower_subtile_tape_to_ktir::BundleWiring::bank_pads`]): each
+    /// expert's stated `[rows, cols]` disk rows sit at the head of its staged ones, the rest zero,
+    /// the bank staged at [`BankRows::staged_shape`]. Empty for every model whose banks bind as
+    /// their tensors state them.
     pub bank_pads: &'static [(u32, BankRows)],
     /// ⭐ THE LOAD-TIME CONSTANTS — `(tid, kind)` for every resident buffer the
     /// graph's own producer minted below the `SourceBinding` layer, staged ONCE

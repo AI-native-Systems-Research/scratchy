@@ -3368,15 +3368,17 @@ impl BankRows {
         })
     }
 
-    /// The bank of one value per row of these rows — each expert's `[rows, 1]`, stated and staged
-    /// at these rows' own counts, so it holds its stated rows as these do: a bank's per-channel
-    /// scales, one an output channel (`[E·n, 1]` stacked, as the tape binds them).
+    /// ⭐ THE BANK OF ONE VALUE PER ROW OF THESE ROWS — a bank's per-channel scales, one an output
+    /// channel: each expert's ONE row of them, `[1, rows]` stated and staged at these rows' own
+    /// counts, so it holds its stated values as these hold their rows. Staged `[experts, staged
+    /// rows]`, the frame the kernel reads them in (an expert's scales a row); row-major, the same
+    /// elements in the same order as the `[E·n, 1]` column the tape binds.
     pub const fn channels(&self) -> BankRows {
         let one = std::num::NonZeroU32::MIN;
         BankRows {
             experts: self.experts,
-            stated: [self.stated[0], one],
-            staged: [self.staged[0], one],
+            stated: [one, self.stated[0]],
+            staged: [one, self.stated[0]],
         }
     }
 
@@ -3415,6 +3417,13 @@ impl BankRows {
     /// The whole bank's `(rows, cols)` as the kernel binds it.
     pub fn staged_shape(&self) -> (u64, std::num::NonZeroU32) {
         self.stacked(self.staged)
+    }
+
+    /// The whole bank's [`BankRows::staged_shape`] as a frame's `[rows, cols]` — the frame its
+    /// staging writes it in; `None` past a `u32` of rows.
+    pub fn staged_frame(&self) -> Option<[u32; 2]> {
+        let (rows, cols) = self.staged_shape();
+        u32::try_from(rows).ok().map(|rows| [rows, cols.get()])
     }
 
     /// The bank's staged elements: its [`BankRows::staged_shape`]'s rows times its columns.
@@ -3521,6 +3530,34 @@ fn routed_operand_spec(
     }))
 }
 
+/// ⭐ THE FORMAT THE BLOCK'S KERNEL STATES FOR ITS PARAMETER `p` — read off the parameter's stated
+/// type ([`routed_operand_spec`], the statement its kernel compiles from): a pointer at its
+/// element, a group-scaled bank's codes at their float and its scales at theirs. The format a
+/// stated operand's buffer is sized at, as every spliced kernel's operands are
+/// ([`operand_dfs`]). A buffer the kernel's compiler appends states no operand type.
+pub fn routed_parameter_df(g: RoutedBlockGeometry, p: RoutedParameter) -> Result<Df, String> {
+    use triton_frontend::ttir::Type;
+    let inter = g.bound_inter()?;
+    let (op, scale) = match p {
+        RoutedParameter::Operand(op) => (op, false),
+        RoutedParameter::Scale(op) => (op, true),
+        RoutedParameter::Compiler(b) => {
+            return Err(format!(
+                "the block at {g:?}: the compiler's buffer {b:?} is no stated operand"
+            ));
+        }
+    };
+    match (routed_operand_spec(g, inter, op)?, scale) {
+        (ArgSpec::Ptr(t) | ArgSpec::Scalar(t), false) => df_of_stated_type(op.name(), &t),
+        (ArgSpec::Scaled(s), false) => df_of_stated_type(op.name(), &Type::Float(s.codes)),
+        (ArgSpec::Scaled(s), true) => df_of_stated_type(op.name(), &Type::Float(s.value)),
+        (spec, _) => Err(format!(
+            "the block at {g:?}: `{}` is stated {spec:?}, which lays out no {p:?}",
+            op.name()
+        )),
+    }
+}
+
 /// [`routed_block_kernel`] with its intermediate bound at `inter`.
 fn routed_block_kernel_at(g: RoutedBlockGeometry, inter: u32) -> Result<PagedKernel, String> {
     let row = TritonKernelRow::Spliced {
@@ -3557,15 +3594,18 @@ fn routed_block_kernel_at(g: RoutedBlockGeometry, inter: u32) -> Result<PagedKer
     paged_kernel(row, pointers, constexprs)
 }
 
-/// ⭐ THE BLOCK'S BANKS ALLOCATED AS ROWS OF KERNEL BLOCKS — each operand the kernel `node` gathers
-/// whole rows of ([`ROUTED_BLOCK_ROW_GATHERED`]), at the tensor `tid_of` names for it, at the
-/// format the kernel's own parameter states, each row one expert's `[k, n]` kernel block
-/// ([`RoutedBlockGeometry::bank_block`]) — the layout both forms read: a row gathered whole, a
-/// row read as a contraction's kernel.
+/// ⭐ THE BLOCK'S BANKS ALLOCATED ROW-OUTERMOST — each parameter the kernel `node` gathers whole
+/// rows of, at the tensor `tid_of` names for it, at the format the kernel's own parameter states:
+/// - a bank's codes ([`ROUTED_BLOCK_ROW_GATHERED`]) as rows of kernel blocks, each row one
+///   expert's `[k, n]` kernel block ([`RoutedBlockGeometry::bank_block`]) — a row gathered whole,
+///   a row read as a contraction's kernel;
+/// - a bank's scales ([`RoutedParameter::Scale`]) as rows of their elements, each row one
+///   expert's scales ([`BankRows::channels`]) — a row gathered whole, a row read as the row
+///   vector its contraction's output is scaled by.
 pub fn allocate_routed_block_banks(
     node: &KtirNode,
     g: RoutedBlockGeometry,
-    tid_of: impl Fn(RoutedOperand) -> Result<u32, String>,
+    tid_of: impl Fn(RoutedParameter) -> Result<u32, String>,
     layout: &ktir_superdsc::placement::BundleLayout,
 ) -> Result<(), String> {
     allocate_routed_block_banks_at(node, g, g.bound_inter()?, tid_of, layout)
@@ -3576,24 +3616,31 @@ fn allocate_routed_block_banks_at(
     node: &KtirNode,
     g: RoutedBlockGeometry,
     inter: u32,
-    tid_of: impl Fn(RoutedOperand) -> Result<u32, String>,
+    tid_of: impl Fn(RoutedParameter) -> Result<u32, String>,
     layout: &ktir_superdsc::placement::BundleLayout,
 ) -> Result<(), String> {
+    use triton_ktir_superdsc::layout::ParamRows;
     let params = RoutedParameters::compiled(&routed_block_kernel_at(g, inter)?)?;
-    for op in ROUTED_BLOCK_ROW_GATHERED {
-        let at = params.operand(op)?;
-        let Some((k, n)) = g.block_at(op, inter) else {
-            return Err(format!(
-                "{}: `{}` is not a stated bank of the block at {g:?}",
-                node.func.name,
-                op.name()
-            ));
+    for (at, p) in params.iter().enumerate() {
+        let rows = match p {
+            RoutedParameter::Operand(op) if ROUTED_BLOCK_ROW_GATHERED.contains(&op) => {
+                let Some((k, n)) = g.block_at(op, inter) else {
+                    return Err(format!(
+                        "{}: `{}` is not a stated bank of the block at {g:?}",
+                        node.func.name,
+                        op.name()
+                    ));
+                };
+                ParamRows::KernelBlocks { k, n }
+            }
+            RoutedParameter::Scale(_) => ParamRows::Elements,
+            RoutedParameter::Operand(_) | RoutedParameter::Compiler(_) => continue,
         };
         triton_ktir_superdsc::layout::allocate_param_row_outermost(
             node,
             at,
-            tid_of(op)?,
-            triton_ktir_superdsc::layout::ParamRows::KernelBlocks { k, n },
+            tid_of(p)?,
+            rows,
             layout,
         )?;
     }
@@ -3628,7 +3675,7 @@ pub fn lower_routed_block_alone(
     let regions = lk::regions(at_trip0).map_err(|e| format!("regions: {e:?}"))?;
     let layout = triton_ktir_superdsc::layout::for_regions(&node, &regions)
         .map_err(|e| format!("layout: {e}"))?;
-    allocate_routed_block_banks_at(&node, g, inter, |op| params.bound(&node, op), &layout)?;
+    allocate_routed_block_banks_at(&node, g, inter, |p| params.bound(&node, p), &layout)?;
     let mut sym = 0i64;
     let ops = ktir_superdsc::emit::whole_function::lower_planned(
         &node,
@@ -3707,21 +3754,26 @@ impl RoutedParameters {
         self.0.iter().copied()
     }
 
-    /// The position of the stated operand `op`.
-    pub fn operand(&self, op: RoutedOperand) -> Result<usize, String> {
+    /// The position of the parameter `p`.
+    pub fn position(&self, p: RoutedParameter) -> Result<usize, String> {
         self.0
             .iter()
-            .position(|&p| p == RoutedParameter::Operand(op))
-            .ok_or_else(|| format!("the block's kernel states no parameter `{}`", op.name()))
+            .position(|&q| q == p)
+            .ok_or_else(|| format!("the block's kernel states no parameter {p:?}"))
     }
 
-    /// The tensor `node` — the block's kernel, compiled — binds at the stated operand `op`.
-    pub fn bound(&self, node: &KtirNode, op: RoutedOperand) -> Result<u32, String> {
-        let at = self.operand(op)?;
+    /// The position of the stated operand `op`.
+    pub fn operand(&self, op: RoutedOperand) -> Result<usize, String> {
+        self.position(RoutedParameter::Operand(op))
+    }
+
+    /// The tensor `node` — the block's kernel, compiled — binds at the parameter `p`.
+    pub fn bound(&self, node: &KtirNode, p: RoutedParameter) -> Result<u32, String> {
+        let at = self.position(p)?;
         node.bindings
             .get(at)
             .map(|b| b.get())
-            .ok_or_else(|| format!("{}: no binding for `{}`", node.func.name, op.name()))
+            .ok_or_else(|| format!("{}: no binding for {p:?}", node.func.name))
     }
 }
 
@@ -3784,6 +3836,29 @@ impl<'a> RoutedBlockTensors<'a> {
             | RoutedOperand::Out => None,
         }
     }
+
+    /// ⭐ THE GRAPH TENSOR AT THE KERNEL PARAMETER `p` — a stated operand's, or the scales of the
+    /// group-scaled bank the kernel reads at `p`. The one reading of a parameter into the graph's
+    /// tensors, every binder of the block takes it. `Err` naming the bank where the kernel reads it
+    /// group-scaled and the bank states no scales, and for a compiler buffer, which no graph tensor
+    /// is.
+    pub fn parameter(
+        &self,
+        p: RoutedParameter,
+    ) -> Result<&'a scratchy_subtile::subtile_ir::TensorRegion, String> {
+        match p {
+            RoutedParameter::Operand(op) => Ok(self.get(op)),
+            RoutedParameter::Scale(op) => self.scales(op).ok_or_else(|| {
+                format!(
+                    "the kernel reads `{}` group-scaled; its bank states no scales",
+                    op.name()
+                )
+            }),
+            RoutedParameter::Compiler(b) => Err(format!(
+                "the compiler buffer {b:?} is minted by the block's caller, never a graph tensor"
+            )),
+        }
+    }
 }
 
 /// ⭐ THE BLOCK SPLICED — the one program `moe.py` is, bound to the graph's tensors. The only
@@ -3802,13 +3877,11 @@ pub fn lower_routed_block<T: ktir_superdsc::collective::Tp>(
     let bindings = RoutedParameters::compiled(&k)?
         .iter()
         .map(|p| match p {
-            RoutedParameter::Operand(op) => Ok(buffer(o.tensors.get(op))),
-            RoutedParameter::Scale(op) => o.tensors.scales(op).map(buffer).ok_or_else(|| {
-                format!(
-                    "{name}: the kernel reads `{}` group-scaled; its bank states no scales",
-                    op.name()
-                )
-            }),
+            RoutedParameter::Operand(_) | RoutedParameter::Scale(_) => o
+                .tensors
+                .parameter(p)
+                .map(buffer)
+                .map_err(|e| format!("{name}: {e}")),
             RoutedParameter::Compiler(_) => minted
                 .next()
                 .ok_or_else(|| format!("{name}: a compiler buffer the caller minted none for")),
@@ -7230,7 +7303,7 @@ mod production_ktir_dump {
             // The block's banks at the kernel's own parameters, allocated as the bake does.
             let g = moe_geometry(tokens);
             let params = RoutedParameters::of(g)?;
-            allocate_routed_block_banks(node, g, |op| params.bound(node, op), &layout)?;
+            allocate_routed_block_banks(node, g, |p| params.bound(node, p), &layout)?;
         }
         let windowed = |ops: Result<
             Vec<ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>>,

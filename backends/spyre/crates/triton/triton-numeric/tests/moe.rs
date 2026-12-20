@@ -478,6 +478,251 @@ fn persistent_sixteen_tokens() {
     );
 }
 
+// ── group-scaled banks: the splice's own spec, codes with a scale per output channel ─────────
+
+/// Round to e4m3 through the emulator's own codec.
+fn e4m3(v: f64) -> f64 {
+    ktir_core::codec::e4m3_to_f32(ktir_core::codec::f32_to_e4m3(v as f32)) as f64
+}
+
+/// Each `width`-element row of `v` as the checkpoint's dynamic per-channel e4m3 stores it: the
+/// row's f16 scale (its amax over e4m3's 448) and its codes, the row over that scale in e4m3.
+fn quantized_rows(v: &[f64], width: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut codes = Vec::with_capacity(v.len());
+    let mut scales = Vec::with_capacity(v.len() / width);
+    for row in v.chunks_exact(width) {
+        let amax = row.iter().fold(0.0f64, |a, x| a.max(x.abs()));
+        let s = f16((amax / 448.0).max(f64::MIN_POSITIVE));
+        codes.extend(row.iter().map(|x| e4m3((x / s).clamp(-448.0, 448.0))));
+        scales.push(s);
+    }
+    (codes, scales)
+}
+
+/// Each expert's `rows` rows of `width` from row `first` of its `2·rows` in `v` — the rows the tape's
+/// gate or up source holds of a `gate_up_proj`-ordered array.
+fn bank_rows(v: &[f64], e: usize, rows: usize, width: usize, first: usize) -> Vec<f64> {
+    (0..e)
+        .flat_map(|ex| {
+            let at = (ex * 2 * rows + first) * width;
+            v[at..at + rows * width].iter().copied()
+        })
+        .collect()
+}
+
+/// THE BLOCK WITH EVERY BANK AT ITS PER-CHANNEL SCHEME — `ExpertWeight::mint` over the scheme
+/// whose codes are e4m3 and whose scale block is `[1, K]` — compiled at the splice's OWN spec
+/// ([`scratchy_triton_splice::routed_block_kernel`]) and executed on the emulator: each bank bound
+/// as its e4m3 codes and its f16 scale per output channel, against the f64 model over the weights
+/// those codes and scales state (codes · scale), so the comparison is the kernel's arithmetic and
+/// never the quantization's. The arguments are bound in the module's own parameter order
+/// ([`triton_ktir::ir::Module::parameters`]).
+fn check_scaled_banks(g: Geometry, seed: u64) {
+    use ktir_emulator::interpreter::Arg;
+    use ktir_emulator::latency::HardwareConfig;
+    use scratchy_subtile::lower::ExpertWeight;
+    use scratchy_subtile::lower::facts::{
+        ActQuant, ActScale, Axis, Block, CodesElem, Extent, Number, ScaleElem, Scheme,
+    };
+    use triton_frontend::ttir::KernelArg;
+    use triton_ktir::ir::Parameter;
+    const E4M3: Number = Number::Float {
+        signed: true,
+        exp: 4,
+        man: 3,
+    };
+    const PER_ROW: [Extent; 2] = [Extent::Count(1), Extent::Whole(Axis::K)];
+    const PER_CHANNEL: Scheme = Scheme {
+        codes: CodesElem::Stated {
+            elem: E4M3,
+            word: E4M3,
+        },
+        scale: Some(Block {
+            elem: ScaleElem::Checkpoint,
+            block: PER_ROW,
+        }),
+        offset: None,
+        act: Some(ActQuant {
+            elem: E4M3,
+            block: PER_ROW,
+            scale: ActScale::Computed,
+        }),
+    };
+    let bank = || ExpertWeight::mint(PER_CHANNEL, g.h as u32, g.i as u32).expect("the block tiles");
+    let rg = scratchy_triton_splice::RoutedBlockGeometry {
+        tokens: g.tokens as u32,
+        hidden: g.h as u32,
+        inter: g.i as u32,
+        experts: g.e as u32,
+        top_k: g.k as u32,
+        route_scale: ROUTE_SCALE as f32,
+        group: scratchy_triton_splice::ExpertGroup::ONE,
+        banks: scratchy_triton_splice::RoutedBanks {
+            gate: bank(),
+            up: bank(),
+            down: bank(),
+        },
+    };
+    let inter = rg.bound_inter().unwrap_or_else(|e| panic!("{e}")) as usize;
+    let k = scratchy_triton_splice::routed_block_kernel(rg).unwrap_or_else(|e| panic!("{e}"));
+    let mut tt = codegen::compile(k.src, &k.spec, Target::spyre())
+        .unwrap_or_else(|e| panic!("codegen refused the kernel: {e}"));
+    opt::make_ttir(&mut tt).unwrap_or_else(|e| panic!("make_ttir refused: {e}"));
+    let mut m =
+        triton_ktir::from_ttir::convert(&tt).unwrap_or_else(|e| panic!("from_ttir refused: {e}"));
+    triton_ktir::make_ktir(&mut m, &[1]).unwrap_or_else(|e| panic!("make_ktir refused: {e}"));
+    triton_ktir::passes::to_ktir::run(&mut m, &[1])
+        .unwrap_or_else(|e| panic!("to_ktir refused: {e}"));
+    let f = triton_ktir::passes::to_ktir_emit::lower(&m, Arena::global())
+        .unwrap_or_else(|e| panic!("to_ktir_emit refused: {e}"));
+
+    let mut c = Checkpoint::draw(g, seed);
+    let (Geometry { h, i, e, .. }, t) = (g, g.tokens);
+    let (gu_codes, gu_scales) = quantized_rows(&c.gate_up_proj, h);
+    let (d_codes, d_scales) = quantized_rows(&c.down_proj, i);
+    let dequantized = |codes: &[f64], scales: &[f64], width: usize| -> Vec<f64> {
+        codes
+            .chunks_exact(width)
+            .zip(scales)
+            .flat_map(|(row, s)| row.iter().map(move |q| q * s))
+            .collect()
+    };
+    c.gate_up_proj = dequantized(&gu_codes, &gu_scales, h);
+    c.down_proj = dequantized(&d_codes, &d_scales, i);
+
+    let f16b = |v: &[f64]| {
+        ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16)
+    };
+    let e4m3b = |v: &[f64]| -> Vec<u8> {
+        v.iter()
+            .map(|&a| ktir_core::codec::f32_to_e4m3(a as f32))
+            .collect()
+    };
+    // Each expert's gate or up rows widened to the bound intermediate by zero codes (scale 1),
+    // and the down's columns by zero codes.
+    let gate_up = |first: usize| {
+        let codes = padded(&bank_rows(&gu_codes, e, i, h, first), e, [i, h], [inter, h]);
+        let scales = padded(
+            &bank_rows(&gu_scales, e, i, 1, first),
+            e,
+            [i, 1],
+            [inter, 1],
+        );
+        let scales = scales
+            .iter()
+            .enumerate()
+            .map(|(r, &s)| if r % inter < i { s } else { 1.0 })
+            .collect::<Vec<_>>();
+        (codes, scales)
+    };
+    let down_codes = padded(&d_codes, e, [h, i], [h, inter]);
+    let operand = |name: &str| -> (Vec<u8>, Vec<usize>, DType) {
+        match name {
+            "x" => (f16b(&c.x), vec![t, h], DType::F16),
+            "router_logits" => (f16b(&c.logits), vec![t, e], DType::F16),
+            "gate" => (e4m3b(&gate_up(0).0), vec![e, inter * h], DType::Fp8E4m3),
+            "up" => (e4m3b(&gate_up(i).0), vec![e, inter * h], DType::Fp8E4m3),
+            "down" => (e4m3b(&down_codes), vec![e, h * inter], DType::Fp8E4m3),
+            "per_expert_scale" => (f16b(&c.per_expert_scale), vec![1, e], DType::F16),
+            "out" => (f16b(&vec![0.0; t * h]), vec![t, h], DType::F16),
+            other => panic!("moe.py states no operand `{other}`"),
+        }
+    };
+    let scales = |name: &str| -> (Vec<u8>, Vec<usize>, DType) {
+        match name {
+            "gate" => (f16b(&gate_up(0).1), vec![e, inter], DType::F16),
+            "up" => (f16b(&gate_up(i).1), vec![e, inter], DType::F16),
+            "down" => (f16b(&d_scales), vec![e, h], DType::F16),
+            other => panic!("moe.py states no group-scaled `{other}`"),
+        }
+    };
+    let name = |ix: triton_frontend::ttir::ParamIx| {
+        *PTRS
+            .get(ix.0 as usize)
+            .unwrap_or_else(|| panic!("moe.py's parameter {} is no pointer", ix.0))
+    };
+    let mut out_at = None;
+    let bound: Vec<(Vec<u8>, Vec<usize>, DType)> = m
+        .parameters()
+        .enumerate()
+        .map(|(at, p)| match p {
+            Parameter::Kernel(KernelArg::Param(ix)) => {
+                if name(ix) == "out" {
+                    out_at = Some(at);
+                }
+                operand(name(ix))
+            }
+            Parameter::Kernel(KernelArg::Scale { of, .. }) => scales(name(of)),
+            Parameter::Compiler(b) => triton_numeric::bound_compiler_buffer(&b),
+        })
+        .collect();
+    let params: Vec<ktir_core::ir::Ssa> = f.arguments.iter().map(|(s, _)| *s).collect();
+    assert_eq!(
+        bound.len(),
+        params.len(),
+        "every parameter is bound, each exactly once"
+    );
+    let args: Vec<(ktir_core::ir::Ssa, Arg)> = params
+        .iter()
+        .zip(bound)
+        .map(|(&ssa, (data, shape, dtype))| (ssa, Arg::TensorBytes { data, shape, dtype }))
+        .collect();
+    let (raw, _latency) = ktir_emulator::interpreter::execute_function_with_latency(
+        &f,
+        &args,
+        HardwareConfig::default(),
+    )
+    .unwrap_or_else(|e| panic!("the emulator refused the kernel: {e}"));
+    let got: Vec<f64> = raw
+        .get(&params[out_at.expect("moe.py binds `out`")])
+        .expect("`out` is written")
+        .data
+        .iter()
+        .map(|&v| v as f64)
+        .collect();
+    let err = worst(&got, &reference(&c, 0));
+    let control = worst(&got, &reference(&c, 1));
+    println!(
+        "{} scaled T={t} H={h} I={i} (bound {inter}) E={e} K={}: worst {err:.3e}, control {control:.3e}",
+        k.spec.kernel, g.k
+    );
+    assert!(
+        err < TOLERANCE,
+        "differs from the reference by {err:.3e} of the output scale"
+    );
+    assert!(
+        control > 10.0 * TOLERANCE,
+        "the control is only {control:.3e} away"
+    );
+}
+
+/// The gathered form (one token) with every bank group-scaled.
+#[test]
+fn gathered_one_token_scaled_banks() {
+    check_scaled_banks(SMALL, 21);
+}
+
+/// The persistent form (eight tokens) with every bank group-scaled.
+#[test]
+fn persistent_eight_tokens_scaled_banks() {
+    check_scaled_banks(Geometry { tokens: 8, ..SMALL }, 22);
+}
+
+/// Every axis several sticks, the gathered form, every bank group-scaled.
+#[test]
+fn gathered_multi_stick_scaled_banks() {
+    check_scaled_banks(
+        Geometry {
+            tokens: 1,
+            h: 192,
+            i: 128,
+            e: 16,
+            k: 8,
+        },
+        23,
+    );
+}
+
 #[test]
 fn persistent_multi_stick() {
     check(

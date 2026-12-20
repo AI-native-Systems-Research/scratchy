@@ -294,10 +294,11 @@ pub enum RowOrder {
 /// ⭐ ONE ROW OF A BANK OF KERNEL BLOCKS — a `[k, n]` kernel block at the bank's own format,
 /// stick-blocked on `n` at that format's stick ([`StickLayout::kernel_df`]: its `n / stick` stick
 /// columns of `k` sticks one after another). A 16-bit row IS the f16 block a contraction reads,
-/// where it lies; a float8 row is that block only once widened — a gather's `fp8todl16` reads its
-/// `[k, 128]` stick-column pairs and lands each as the f16 block's two `[k, 64]` stick columns, so
-/// the widened row is the f16 `[k, n]` block. Minted by [`Self::of`] alone, the one statement of
-/// the row's law.
+/// where it lies; a float8 row is that block only once widened — `fp8todl16` reads its `[k, 128]`
+/// stick columns and lands each as the f16 block's two `[k, 64]` stick columns, and since the
+/// widen deals each stick's octiles between the two, every float8 stick is staged in the order
+/// that undoes it ([`crate::element_arrangement::FP8TODL16_STAGING`]), so the widened row is the
+/// f16 `[k, n]` block in order. Minted by [`Self::of`] alone, the one statement of the row's law.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KernelRow {
     block: StickLayout,

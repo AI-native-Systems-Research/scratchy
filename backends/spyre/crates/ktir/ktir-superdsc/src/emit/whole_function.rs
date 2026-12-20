@@ -10531,7 +10531,8 @@ impl PageFormat for crate::superdsc_opspec::Fp8 {
 
     /// Each row's `n / 128` stick columns of `k` float8 sticks are `[k, 128]` blocks, landed one
     /// after another stick-major at f16 — each block the f16 block's next two `[k, 64]` stick
-    /// columns, so the landing is the f16 `[k, n]` blocks.
+    /// columns, in order because the row's sticks are staged in the order that undoes the widen
+    /// ([`crate::placement::KernelRow`]), so the landing is the f16 `[k, n]` blocks.
     fn kernel_frame(b: i64, k: i64, n: i64) -> Vec<i64> {
         let stick = i64::from(<Self as crate::superdsc_opspec::DataFormat>::ELEMS_PER_STICK);
         vec![b, n / stick, k, stick]
@@ -10540,7 +10541,7 @@ impl PageFormat for crate::superdsc_opspec::Fp8 {
     /// The run of `b` float8 `[k, n]` blocks from block `first` IS the bank's float8 `[k, B · n]`
     /// kernel, stick-blocked on its out axis, at columns `first · n..` (whole sticks: `n` is), so
     /// one `fp8todl16` over that window widens it into the f16 `[k, b · n]` kernel — the `b` f16
-    /// `[k, n]` blocks one after another.
+    /// `[k, n]` blocks one after another, each in order ([`crate::placement::KernelRow`]'s staging).
     fn kernel_run<T: crate::collective::Tp>(
         cx: RunCx<'_, T>,
         run: Region,

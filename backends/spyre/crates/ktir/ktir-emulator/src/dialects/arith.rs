@@ -600,8 +600,9 @@ fn extf(
     ctx: &mut CoreContext,
     env: &ExecutionEnv,
 ) -> Result<Option<Value>, String> {
-    // Widen float (e.g. f16 -> f32). Storage is already f32; relabel tiles —
-    // EXCEPT the f16→f32 pair on the CARD, which IS `dl16tofp32`: that opcode
+    // Widen float (e.g. f16 -> f32, f8E4M3FN -> f16). Every narrower format's values are exact
+    // in the wider one, so a tile keeps its values and takes the RESULT's format — the one the op
+    // states, which LX holds it at — EXCEPT the f16→f32 pair on the CARD, which IS `dl16tofp32`: that opcode
     // writes value-exact but LANE-PERMUTED output (the target-ABI fact
     // `ktir_superdsc::element_arrangement` states as const tables; the 1:1
     // naming of the pair is `convert_kind_of`'s, whole_function.rs). The staged
@@ -624,13 +625,14 @@ fn extf(
     let to = op.result_type.and_then(|t| t.elem());
     match v {
         Value::Tile(t) => {
+            let dtype = to.ok_or("arith.extf: a tile widened to an untyped result")?;
             let data = t.as_f32().to_vec();
             let data = if env.convert_model.widen_staggers(Some(t.dtype), to) {
                 ktir_superdsc::element_arrangement::dl16tofp32_stagger(&data)
             } else {
                 data
             };
-            Ok(Some(Value::Tile(Tile::compute(data, DType::F32, t.shape))))
+            Ok(Some(Value::Tile(Tile::compute(data, dtype, t.shape))))
         }
         Value::Scalar(s) => {
             let x = s

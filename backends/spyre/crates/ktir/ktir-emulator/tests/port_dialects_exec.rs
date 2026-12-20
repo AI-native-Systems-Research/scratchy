@@ -344,12 +344,32 @@ fn minnumf_nan() {
     assert_eq!(t.as_f32()[1], 3.0);
 }
 
+/// `%r = arith.extf %a : … to <dt>` over `a`.
+fn extf_to(dt: DType, a: Value) -> Value {
+    let mut ir_ops = Ops::new();
+    let o = ir_ops.op(Some("%r"), OpKind::ArithExtf, &["%a"]);
+    let o = ir_ops.ty(o, ktir_emulator::irtype::IrType::Scalar(dt));
+    run_built(&mut ir_ops, &o, &[("%a", a)])
+}
+
 #[test]
 fn extf_promotes_to_f32() {
-    let r = run_op(OpKind::ArithExtf, &["%a"], &[("%a", f16_tile(&[1.0, 2.0]))]);
+    let r = extf_to(DType::F32, f16_tile(&[1.0, 2.0]));
     let t = as_tile(&r);
     assert_eq!(t.dtype, DType::F32);
     assert_eq!(t.as_f32().to_vec(), vec![1.0, 2.0]);
+}
+
+/// A widen takes the format its result states, not f32: an e4m3 tile widened to f16 is an f16
+/// tile, its values exact, held in LX at two bytes an element.
+#[test]
+fn extf_from_e4m3_to_f16_is_an_f16_tile() {
+    let codes = tile_with(&[1.5, -0.0625, 448.0], DType::Fp8E4m3, &[3]);
+    let r = extf_to(DType::F16, codes);
+    let t = as_tile(&r);
+    assert_eq!(t.dtype, DType::F16);
+    assert_eq!(t.as_f32().to_vec(), vec![1.5, -0.0625, 448.0]);
+    assert_eq!(t.size_bytes(), 3 * 2);
 }
 
 #[test]

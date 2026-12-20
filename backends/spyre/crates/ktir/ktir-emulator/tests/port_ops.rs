@@ -76,8 +76,22 @@ use std::rc::Rc;
 
 /// Dispatch a single op's handler directly, seeding operands first.
 fn run_op(kind: OpKind, operands: &[&'static str], seed: &[(&'static str, Value)]) -> Value {
+    run_op_typed(kind, None, operands, seed)
+}
+
+/// [`run_op`] with the op's result type stated (`%r = kind … : <ty>`).
+fn run_op_typed(
+    kind: OpKind,
+    ty: Option<ktir_emulator::irtype::IrType<'static>>,
+    operands: &[&'static str],
+    seed: &[(&'static str, Value)],
+) -> Value {
     let mut ir_ops = Ops::new();
     let o = ir_ops.op(Some("%r"), kind, operands);
+    let o = match ty {
+        Some(ty) => ir_ops.ty(o, ty),
+        None => o,
+    };
     let dispatch = Dispatch::new();
     let grid = GridExecutor::new((1, 1, 1));
     let env = ExecutionEnv::new(&dispatch, &grid);
@@ -345,9 +359,10 @@ fn test_mulf_2d_tiles() {
 
 #[test]
 fn test_extf_promotes_f32() {
-    // extf widens f16 -> f32 (tile path)
-    let r = run_op(
+    // extf widens f16 -> f32 (tile path), the result typed f32 as every `arith.extf` states it
+    let r = run_op_typed(
         OpKind::ArithExtf,
+        Some(ktir_emulator::irtype::IrType::Scalar(DType::F32)),
         &["%a"],
         &[("%a", f16_tile(&[1.0, 2.0, 3.0]))],
     );

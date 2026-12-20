@@ -2606,7 +2606,10 @@ pub fn elementwise_df<T: crate::collective::Tp>(
             || (x.c_start == 0 && mb_rows_by_column(x, mode, &out, df))
             || (x.c_start == 0
                 && matches!(mode, Some(BcastAxis::Y(_)))
-                && y_body(bcast, &out, df) == YBody::ByColumn)
+                && matches!(
+                    y_body(&ins, bcast, &out, df, layout),
+                    YBody::ByColumn | YBody::BySourceRow
+                ))
     };
     if (bcast.iter().any(Option::is_some) || out.c_len.get() == 1)
         && (out.c_start != 0
@@ -3828,7 +3831,10 @@ fn elementwise_y_by_column<T: crate::collective::Tp>(
     layout: Option<&BundleLayout>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
     let rows = rows_e.get();
-    match y_body(req.bcast, req.out, req.df) {
+    match y_body(req.ins, req.bcast, req.out, req.df, layout) {
+        YBody::BySourceRow => {
+            return elementwise_by_source_row(req, (y, rows_e), sym_id_base, layout);
+        }
         YBody::Outer => return elementwise_by_outer_spray(req, (y, rows_e), sym_id_base, layout),
         YBody::Inner => return elementwise_by_inner_spray(req, (y, rows_e), sym_id_base, layout),
         YBody::ByColumn => {}
@@ -3911,6 +3917,136 @@ fn elementwise_y_by_column<T: crate::collective::Tp>(
             &ew,
             &out_h,
             at(out, j),
+            sym_id_base,
+            layout,
+        )?);
+    }
+    Ok(ops)
+}
+
+/// ⭐⭐⭐ A SPRAY OF A SOURCE ALLOCATED AS ROWS OF ITS ELEMENTS, ONE ROW-VECTOR OP PER SOURCE ROW
+/// ([`sprays_source_rows`]) — a bank's per-channel scales, one expert a row, each scaling the run of
+/// rows its expert's contraction wrote. Source row `b` is the contiguous run of its view's
+/// `v_cols` elements at element `(r_start + b) · v_cols` of the buffer, which read as the one-row
+/// buffer it is ([`In::mb_at`]) is the row vector a flat op broadcasts — the rmsnorm gain's form.
+/// It scales the op's rows `b · y..(b + 1) · y`, a row band of every dense operand and of the
+/// output ([`band_corner`], the band addressed at its parent's row pitch):
+///
+/// `out[b·y + j, c] = dense[b·y + j, c] ∘ src[r_start + b, c]`, one op per `b`, every column.
+fn elementwise_by_source_row<T: crate::collective::Tp>(
+    req: BcastReq<'_>,
+    (y, rows_e): (u32, Extent),
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    let rows = rows_e.get();
+    let BcastReq {
+        name,
+        what,
+        op_func,
+        ins,
+        out,
+        bcast,
+        df,
+    } = req;
+    let stick = df.elems_per_stick();
+    let cols = out.c_len.get();
+    if !rows.is_multiple_of(y) || !cols.is_multiple_of(stick) || out.c_start != 0 {
+        return err(format!(
+            "{what} {name}: a spray of {y} over the `[{rows}, {cols}]` output t{} — the spray of a \
+             source's rows needs whole sprays of rows and whole {stick}-element sticks from column 0",
+            out.tid
+        ));
+    }
+    let mb = rows / y;
+    for (i, x) in ins.iter().enumerate() {
+        let (want_rows, whole_row) = match bcast[i] {
+            None => (rows, true),
+            // A source row is its view's whole row: the run of elements the allocation lays.
+            Some(BcastAxis::Y(_)) => (mb, cols == x.v_cols.get()),
+            Some(other) => {
+                return err(format!(
+                    "{what} {name}: input {i} t{} is a {other:?} operand beside the spray of a \
+                     source's rows — the row-vector ops state dense and `Y` operands only",
+                    x.tid
+                ));
+            }
+        };
+        if x.r_len.get() != want_rows || x.c_len.get() != cols || x.c_start != 0 || !whole_row {
+            return err(format!(
+                "{what} {name}: input {i} t{} takes `[{}, {}]` at column {} of its `[{}, {}]` view, \
+                 and its mode wants `[{want_rows}, {cols}]` from column 0, a source row whole",
+                x.tid,
+                x.r_len.get(),
+                x.c_len.get(),
+                x.c_start,
+                x.v_rows.get(),
+                x.v_cols.get()
+            ));
+        }
+    }
+    // A source is declared as the one row its elements are, every operand else at its view.
+    let handles: Vec<_> = ins
+        .iter()
+        .zip(bcast)
+        .map(|(x, b)| match b {
+            Some(BcastAxis::Y(_)) => rb(&x.name(), 1, x.v_rows.get() * x.v_cols.get()),
+            _ => rb(&x.name(), x.v_rows.get(), x.v_cols.get()),
+        })
+        .collect();
+    let out_h = rb(&out.name(), out.v_rows.get(), out.v_cols.get());
+    let tile_op = pointwise_tile_op_df(
+        Extent::lit(y),
+        Extent::lit(cols),
+        Extent::lit(1),
+        ins.len() as u32 + 1,
+        df,
+    );
+    // Rows `b · y..(b + 1) · y` of a dense operand or the output: its band, or its view whole.
+    let band = |x: &Region, b: u32| Region {
+        r_start: x.r_start + b * y,
+        r_len: Extent::lit(y),
+        ..*x
+    };
+    let mut ops = Vec::with_capacity(mb as usize);
+    for b in 0..mb {
+        let ew: Vec<_> = handles
+            .iter()
+            .zip(ins)
+            .zip(bcast)
+            .map(|((h, x), m)| {
+                Ok(match m {
+                    Some(BcastAxis::Y(_)) => {
+                        let row = (x.r_start + b) * x.v_cols.get();
+                        In::mb_at(
+                            h,
+                            crate::addr::col_of(1, x.v_rows.get() * x.v_cols.get(), row, df),
+                        )
+                        .ew()
+                    }
+                    _ if is_whole_view(&band(x, b), y) => In::full(h).ew(),
+                    _ => In::row_window(h, band_corner(name, y, &band(x, b), df)?).ew(),
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let o = band(out, b);
+        let out_off: crate::addr::OutCorner = if is_whole_view(&o, y) {
+            crate::addr::DevOff::ZERO.into()
+        } else {
+            crate::addr::OutCorner::Row(band_corner(name, y, &o, df)?)
+        };
+        ops.push(assemble_pointwise_broadcast_off_from_tile(
+            &match mb {
+                1 => format!("{op_func}_o{}", out.tid),
+                _ => format!("{op_func}r{b}_o{}", out.tid),
+            },
+            &tile_op,
+            op_func,
+            y,
+            cols,
+            &ew,
+            &out_h,
+            out_off,
             sym_id_base,
             layout,
         )?);
@@ -4063,6 +4199,9 @@ fn elementwise_by_inner_spray<T: crate::collective::Tp>(
 /// The body a row-split spray runs on ([`elementwise_y_by_column`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum YBody {
+    /// [`elementwise_by_source_row`]: one row-vector op per source row, the source's rows
+    /// allocated as rows of their elements.
+    BySourceRow,
     /// [`elementwise_by_outer_spray`]: each source read whole.
     Outer,
     /// [`elementwise_by_inner_spray`]: whole one-stick buffers.
@@ -4075,8 +4214,16 @@ enum YBody {
 /// ⭐ WHICH BODY A ROW SPLIT OF `bcast` OVER `out` RUNS ON — the one statement the spray's router
 /// and the corner guard ([`elementwise_df`]) both read: the guard admits a row-split source's row
 /// corner exactly where the body it routes to places it.
-fn y_body(bcast: &[Option<BcastAxis>], out: &Region, df: Df) -> YBody {
-    if sprays_outermost(bcast) {
+fn y_body(
+    ins: &[Region],
+    bcast: &[Option<BcastAxis>],
+    out: &Region,
+    df: Df,
+    layout: Option<&BundleLayout>,
+) -> YBody {
+    if sprays_source_rows(ins, bcast, layout) {
+        YBody::BySourceRow
+    } else if sprays_outermost(bcast) {
         YBody::Outer
     } else if out.c_len.get() <= df.elems_per_stick()
         && bcast.iter().any(
@@ -4087,6 +4234,27 @@ fn y_body(bcast: &[Option<BcastAxis>], out: &Region, df: Df) -> YBody {
     } else {
         YBody::ByColumn
     }
+}
+
+/// ⭐ A SPRAY OF A SOURCE ALLOCATED AS ROWS OF ITS ELEMENTS
+/// ([`crate::placement::RowOrder::Elements`]), each source row repeated over one contiguous run of
+/// the op's rows — an inner spray, or one row over all of them. Such a source's row is one
+/// contiguous run of its elements, so it IS the row vector a flat op broadcasts down the run; and a
+/// stick column of it is no stick-major plane, so no column-wise body addresses it.
+fn sprays_source_rows(
+    ins: &[Region],
+    bcast: &[Option<BcastAxis>],
+    layout: Option<&BundleLayout>,
+) -> bool {
+    ins.iter().zip(bcast).any(|(x, b)| match b {
+        Some(BcastAxis::Y(sp)) => {
+            sp.of == SprayOf::Tile
+                && (sp.order == crate::emit::SprayOrder::Inner || x.r_len.get() == 1)
+                && layout.and_then(|l| l.row_order(x.tid))
+                    == Some(crate::placement::RowOrder::Elements)
+        }
+        _ => false,
+    })
 }
 
 /// Whether an op's broadcast operands spray a source down the OUTERMOST of its rows
@@ -9493,6 +9661,141 @@ mod elementwise_tests {
                 "spray {j} column {c}: the source's column, read whole"
             );
         }
+    }
+
+    /// A layout holding `t{tid}` as `rows` rows of `cols` fp16 elements, allocated row-outermost
+    /// ([`BundleLayout::allocate_row_outermost`]) — a bank's per-channel scales, one expert a row —
+    /// beside the op's dense operand `t5` and output `t7`, the `dense` intermediates they are.
+    fn rows_of_elements(tid: u32, rows: u32, cols: u32, dense: [u32; 2]) -> BundleLayout {
+        let mut l = BundleLayout::default();
+        for t in [5, 7] {
+            l.synth(crate::place::SynthId::Act(t), &dense);
+        }
+        l.ids
+            .borrow_mut()
+            .insert(crate::place::act_name(tid), crate::place::PlaceId::Act(tid));
+        l.placements.insert(
+            tid,
+            crate::placement::TensorPlacement {
+                tid,
+                role: crate::placement::SegRole::Weight,
+                segment: crate::placement::SegRole::Weight.segment(),
+                bank: 0,
+                offset: crate::placement::FlitOffset::mint(0),
+                size: u64::from(rows) * u64::from(cols) * 2,
+            },
+        );
+        l.allocate_row_outermost::<crate::superdsc_opspec::Fp16>(tid)
+            .expect("whole fp16 sticks");
+        l
+    }
+
+    /// ⭐ A SPRAY OF A SOURCE ALLOCATED AS ROWS OF ITS ELEMENTS IS ONE ROW-VECTOR OP PER SOURCE ROW
+    /// — four experts' `[64, 128]` contraction outputs scaled by their `[4, 128]` per-channel scale
+    /// rows, the source inner-sprayed 64 times. Op `b` reads source row `b` as the contiguous run
+    /// at element `b · 128` and scales the row band `b · 64..(b + 1) · 64` of the dense operand and
+    /// the output, every column at once: four ops, where the column-wise body takes one per stick
+    /// column. The offsets are the whole claim, so they are what is pinned.
+    #[test]
+    fn a_spray_of_rows_of_elements_is_one_row_vector_op_per_source_row() {
+        let r = node(
+            reg(5, 256, 128, false),
+            reg(6, 4, 128, false),
+            reg(7, 256, 128, true),
+        );
+        let l = rows_of_elements(6, 4, 128, [256, 128]);
+        let mut sym = 0i64;
+        let ops = elementwise::<crate::collective::TpWorld<1>>(
+            "mul_s3",
+            Elementwise::Mul,
+            &r,
+            &[None, Some(BcastAxis::Y(Spray::inner(64)))],
+            &mut sym,
+            Some(&l),
+        )
+        .unwrap_or_else(|e| panic!("the spray of the source's rows lowers: {}", e.message));
+        assert_eq!(ops.len(), 4, "one descriptor per source row");
+        for (b, op) in ops.iter().enumerate() {
+            let b = b as u32;
+            assert_eq!(op.op_name, format!("multiplyr{b}_o7"));
+            assert_eq!(
+                bound_at(op, "t6"),
+                b * 128,
+                "row {b}: the source's own row, whole"
+            );
+            assert_eq!(bound_at(op, "t5"), b * 64 * 64, "row {b}: the dense band");
+            assert_eq!(bound_at(op, "t7"), b * 64 * 64, "row {b}: the output band");
+        }
+        // ⭐ AND ONE SOURCE ROW OVER EVERY ROW — the `[1, 128]` source sprayed down all 256 rows is
+        // the one op, every operand read whole.
+        let r = node(
+            reg(5, 256, 128, false),
+            reg(6, 1, 128, false),
+            reg(7, 256, 128, true),
+        );
+        let l = rows_of_elements(6, 1, 128, [256, 128]);
+        let ops = elementwise::<crate::collective::TpWorld<1>>(
+            "mul_s3",
+            Elementwise::Mul,
+            &r,
+            &[None, Some(BcastAxis::Y(Spray::outer(256)))],
+            &mut sym,
+            Some(&l),
+        )
+        .unwrap_or_else(|e| panic!("one source row over every row lowers: {}", e.message));
+        assert_eq!(ops.len(), 1, "one source row, one op");
+        assert_eq!(ops[0].op_name, "multiply_o7");
+        assert_eq!(
+            (
+                bound_at(&ops[0], "t5"),
+                bound_at(&ops[0], "t6"),
+                bound_at(&ops[0], "t7")
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    /// ⛔ THE NEIGHBOURS IT MUST NOT STEAL FROM, AND ITS NEAR-MISS — the same multiply over a
+    /// source no allocation states as rows of its elements is a stick-major tensor, and stays the
+    /// column-wise body (one op per stick column); and a source view that is not its buffer's whole
+    /// row is no run of the allocation's elements, refused by name.
+    #[test]
+    fn a_spray_of_a_source_not_held_as_rows_of_elements_keeps_its_body() {
+        let r = node(
+            reg(5, 256, 128, false),
+            reg(6, 4, 128, false),
+            reg(7, 256, 128, true),
+        );
+        let mut sym = 0i64;
+        let ops = elementwise::<crate::collective::TpWorld<1>>(
+            "mul_s3",
+            Elementwise::Mul,
+            &r,
+            &[None, Some(BcastAxis::Y(Spray::inner(64)))],
+            &mut sym,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("the column-wise spray lowers: {}", e.message));
+        assert_eq!(ops.len(), 2, "one descriptor per stick column of `out`");
+        assert!(ops.iter().all(|op| !op.op_name.starts_with("multiplyr")));
+        let narrow = Region {
+            v_cols: crate::extent::Extent::lit(256),
+            c_cover: (0, 256),
+            ..reg(6, 4, 128, false)
+        };
+        let r = node(reg(5, 256, 128, false), narrow, reg(7, 256, 128, true));
+        let l = rows_of_elements(6, 4, 256, [256, 128]);
+        let Err(e) = elementwise::<crate::collective::TpWorld<1>>(
+            "mul_s3",
+            Elementwise::Mul,
+            &r,
+            &[None, Some(BcastAxis::Y(Spray::inner(64)))],
+            &mut sym,
+            Some(&l),
+        ) else {
+            panic!("half of each source row is no row of the allocation");
+        };
+        assert!(e.message.contains("t6"), "names the source: {}", e.message);
     }
 
     /// ⭐ A PER-ROW `Col` OPERAND BESIDE A MULTI-STICK OUTER SPRAY — one value per OUTPUT row,

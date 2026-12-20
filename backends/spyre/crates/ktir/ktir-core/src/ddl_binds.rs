@@ -573,6 +573,11 @@ pub trait DeviceGen {
     /// table, not a derivation — the staging over it lives in
     /// `ktir-superdsc`'s `element_arrangement`.
     const DL16TOFP32_PERMUTATION: [u8; 64];
+    /// This generation's `fp8todl16` octile law: the widen lands each 128-lane float8 stick as
+    /// two 64-lane f16 sticks, and output octile `o` of the sixteen 8-lane octiles those two hold
+    /// holds input octile `FP8TODL16_OCTILES[o]`. A const table, not a derivation — the staging
+    /// that undoes it lives in `ktir-superdsc`'s `element_arrangement`.
+    const FP8TODL16_OCTILES: [u8; 16];
 
     /// The top of each core's LX that dxp keeps for program and debug data:
     /// dxp tracks `LX_CAPACITY_BYTES - LX_PROGRAM_RESERVE_BYTES` per core.
@@ -1289,6 +1294,15 @@ impl DeviceGen for Gen1 {
     /// generation is one impl with its own measured permutation.
     const DL16TOFP32_PERMUTATION: [u8; 64] = dl16tofp32_permutation();
 
+    /// GEN1'S `fp8todl16` OCTILE LAW — measured on the card (2026-12-11, nickm4,
+    /// `convert_lanes_probe`'s `fp8_widen` leg: one `[1,128]` float8 stick of 128 distinct normal
+    /// codes widened to f16): output octile `o` holds input octile `rol(o)`, the 1-bit LEFT
+    /// rotation of the 4-bit octile index, so the even input octiles fill the first f16 stick and
+    /// the odd ones the second. `qfp8ch`'s narrowing deals them back, which is why a float8 round
+    /// trip through the KV cache reads back in order. The same leg's first run measured the
+    /// widen reading exponent-zero codes as normals (`0x01` → 1.125·2⁻⁷, not the subnormal 2⁻⁹).
+    const FP8TODL16_OCTILES: [u8; 16] = fp8todl16_octiles();
+
     // The rest are deeptools' `SenSystemDef` for gen1, which it builds as
     // `IsaCoreGen::RCUDD1A_ISA`, its `DEFAULT_ISA` (sys-arch-spec/isa/isa.hpp:31).
 
@@ -1391,6 +1405,20 @@ const fn dl16tofp32_permutation() -> [u8; 64] {
             r += 1;
         }
         g += 1;
+    }
+    table
+}
+
+/// The const constructor behind Gen1's
+/// [`FP8TODL16_OCTILES`](DeviceGen::FP8TODL16_OCTILES) — the left rotation of the 4-bit octile
+/// index, evaluated at compile time, so the table IS the formula, stated once.
+const fn fp8todl16_octiles() -> [u8; 16] {
+    let mut table = [0u8; 16];
+    let mut o = 0;
+    while o < 16 {
+        // rol(o) = ((o << 1) | (o >> 3)) & 0xF — a 1-bit left rotation of the 4-bit octile index.
+        table[o] = (((o << 1) | (o >> 3)) & 0xF) as u8;
+        o += 1;
     }
     table
 }

@@ -658,8 +658,8 @@ pub(crate) fn stage_bound_weights(
         // and nothing else.
         let bytes = share_from_store(gpu_tensor_bytes(&bw.tensor), alloc.as_deref_mut());
         let dt = bw.tensor.dtype();
-        // ⭐ A BANK STAGED WIDER THAN ITS CHECKPOINT ([`Wiring::bank_pads`]) is staged at the rows its
-        // kernel binds — the cut of the bank's box stepped as its kernel binds it, the one law the
+        // ⭐ A BANK STAGED IN A FRAME OTHER THAN ITS TENSOR'S ([`Wiring::bank_pads`]) is staged at
+        // the rows its kernel binds — the cut of the bank's box stepped as its kernel binds it, the one law the
         // card's boot walk reads too — and every step below reads it at those rows.
         //
         // [`Wiring::bank_pads`]: scratchy_target_spyre::wiring::Wiring::bank_pads

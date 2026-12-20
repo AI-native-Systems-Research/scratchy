@@ -1854,10 +1854,13 @@ pub struct BundleWiring {
     /// device's own ChainStage writes) and once per block in the block
     /// path; `Unchained` is every graph the mint did not touch.
     pub chain: crate::wiring::ChainFact,
-    /// ⭐ THE BANKS STAGED WIDER THAN THEIR CHECKPOINT — `(tid, rows)` for every routed block's bank
-    /// whose kernel binds rows its checkpoint does not state
-    /// ([`crate::routed_block::RoutedBlocks::banks`], the placement's reading): the worker stages
-    /// each expert's stated rows inside its staged ones, the rest zero.
+    /// ⭐ THE BANKS STAGED IN A FRAME OTHER THAN THEIR TENSOR'S — `(tid, rows)` for every routed
+    /// block's bank whose staged frame ([`scratchy_triton_splice::BankRows::staged_frame`]) is not
+    /// its tensor's `[rows, cols]` ([`crate::routed_block::RoutedBlocks::banks`], the placement's
+    /// reading): a bank whose kernel binds rows its checkpoint does not state, or one whose kernel
+    /// reads its tensor's elements in another frame (a per-channel scale column read an expert a
+    /// row). The worker stages each expert's stated rows inside its staged ones, the rest zero,
+    /// at the staged frame the placement frames it in.
     pub bank_pads: Vec<(u32, scratchy_triton_splice::BankRows)>,
 }
 
@@ -2432,7 +2435,10 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             .banks(ir)
             .map_err(SuperDscError)?
             .into_iter()
-            .filter(|(_, rows)| rows.stated() != rows.staged())
+            .filter(|(tid, rows)| {
+                let t = &ir.tensors[*tid as usize];
+                rows.staged_frame() != Some([t.rows.len(), t.cols.len()])
+            })
             .collect(),
     })
 }
@@ -2988,7 +2994,10 @@ fn kernel_retile(
 /// ⭐ A BANK OF KERNEL ROWS' RE-TILE — rows of `row` ([`ktir_superdsc::placement::KernelRow`]: each
 /// a `[k, n]` kernel block stick-blocked on `n` at the bank's format) are the `[k, n]` kernel's
 /// `["in", "out"]` tile at that format over all of them, its checkpoint's `[n, k]` weights in disk
-/// order.
+/// order. A float8 row is read only through `fp8todl16`, so each of its sticks is staged in the
+/// order that undoes the widen ([`ktir_superdsc::element_arrangement::FP8TODL16_STAGING`]): the
+/// tile's lanes are staged over the staging's axes
+/// ([`DeviceTileLayout::disk_order_widen_staged`]).
 fn bank_retile(
     row: ktir_superdsc::placement::KernelRow,
     in_k: u32,
@@ -3006,7 +3015,17 @@ fn bank_retile(
     }
     match row.held() {
         ktir_superdsc::placement::RowFormat::Fp16 => at::<Fp16>(in_k, out_n),
-        ktir_superdsc::placement::RowFormat::Fp8 => at::<Fp8>(in_k, out_n),
+        ktir_superdsc::placement::RowFormat::Fp8 => {
+            let tile =
+                DeviceTileLayout::<Fp8>::new(&["in", "out"], "out", &[in_k as u64, out_n as u64])?;
+            let (device_size, stride_map) = tile.disk_order_widen_staged();
+            Ok(RetileDescriptor {
+                device_size,
+                stride_map,
+                stick_size: Fp8::ELEMS_PER_STICK,
+                word_length: Fp8::WORD_LENGTH,
+            })
+        }
     }
 }
 

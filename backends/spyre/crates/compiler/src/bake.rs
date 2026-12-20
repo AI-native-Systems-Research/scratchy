@@ -1542,7 +1542,8 @@ struct BootFacts {
     /// Per source: `Some(is_gemm)` for a weight the binding stages
     /// ([`crate::weights::weight_sources`]).
     weights: Vec<Option<bool>>,
-    /// The banks staged wider than their checkpoint, as the wiring's `bank_pads` states them.
+    /// The banks staged in a frame other than their tensor's, as the wiring's `bank_pads` states
+    /// them.
     banks: Vec<(u32, scratchy_target_spyre::wiring::BankRows)>,
 }
 
@@ -1834,9 +1835,9 @@ fn boot_traversal<T: scratchy_target_spyre::bundle_code::collective::Tp>(
         // The share in its bytes' own order, and the padded share the device rows walk: a gemm
         // weight's `[n, k]` widened to the device width on `n` (`DeviceWidth::for_pointwise`,
         // the emitter's own law) and to its fp8 stick on `k` when the wiring pads it; any other
-        // weight's `[rows, cols]` as it is, a bank staged wider than its checkpoint at the
-        // `[rows, cols]` its kernel binds (its share stepped to the same, `BootInputs::walk`). The
-        // pad is zero, which the contraction makes inert.
+        // weight's `[rows, cols]` as it is, a bank (`Wiring::bank_pads`) as its stated
+        // `[rows, cols]` at the `[rows, cols]` its kernel binds (its share stepped to the same,
+        // `BootInputs::walk`). The pad is zero, which the contraction makes inert.
         let bank = facts
             .banks
             .iter()
@@ -1846,13 +1847,17 @@ fn boot_traversal<T: scratchy_target_spyre::bundle_code::collective::Tp>(
             (DiskOrder::GemmTransposed, Some(_)) => refuse(
                 stem,
                 format!(
-                    "weight {place} is a bank staged wider than its checkpoint and a gemm weight, \
-                     whose transposed bytes no bank staging reads"
+                    "weight {place} is a staged bank and a gemm weight, whose transposed bytes no \
+                     bank staging reads"
                 ),
             ),
             (DiskOrder::Logical, Some(b)) => {
-                let (r, c) = b.staged_shape();
-                ((rows, cols), r as usize, c.get() as usize)
+                let ((sr, sc), (r, c)) = (b.stated_shape(), b.staged_shape());
+                (
+                    (sr as usize, sc.get() as usize),
+                    r as usize,
+                    c.get() as usize,
+                )
             }
             (DiskOrder::GemmTransposed, None) => (
                 (cols, rows),
@@ -1906,6 +1911,34 @@ fn boot_traversal<T: scratchy_target_spyre::bundle_code::collective::Tp>(
                 }),
             ),
             None => (SourceShard::Whole, (rows as u32, cols as u32)),
+        };
+        // ⭐ A BANK'S ONE-RANK SHAPE IS ITS STATED ROWS' — its tensor's elements, in their order,
+        // framed as the bank states them (a per-channel scale column read an expert a row), so its
+        // share is stepped as its kernel binds it.
+        let whole = match bank {
+            Some(b) => {
+                let (r, c) = b.stated_shape();
+                let stated = (
+                    u32::try_from(r).unwrap_or_else(|_| {
+                        refuse(stem, format!("bank {place} states {r} rows, past a u32"))
+                    }),
+                    c.get(),
+                );
+                if u64::from(stated.0) * u64::from(stated.1)
+                    != u64::from(whole.0) * u64::from(whole.1)
+                {
+                    refuse(
+                        stem,
+                        format!(
+                            "bank {place} states `[{}, {}]` rows over a `[{}, {}]` tensor — not the \
+                             tensor's elements",
+                            stated.0, stated.1, whole.0, whole.1
+                        ),
+                    );
+                }
+                stated
+            }
+            None => whole,
         };
         let (shape, shard) = scratchy_target_spyre::wiring::share_law::<T>(shard, id, whole, disk)
             .unwrap_or_else(|e| refuse(stem, format!("weight {place}: {e}")));

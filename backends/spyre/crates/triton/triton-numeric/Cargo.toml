@@ -57,6 +57,8 @@ serde_json = "1"
 # constexpr.
 scratchy-triton-splice = { path = "../splice" }
 ktir-superdsc = { path = "../../ktir/ktir-superdsc" }
+# The tape's weight types (`lower::ExpertWeight`), which a routed block's banks are stated in.
+scratchy-subtile = { path = "../../../../../crates/compiler/subtile" }
 
 [features]
 default = []

@@ -15,7 +15,10 @@
 //!   (`ktir_core::ddl_binds::ElementArrangement::Dl16ToFp32`), re-measured as the control;
 //! * `widen_int` — `dl16tofp32` then `fp32toint32`: whether the int convert keeps the widen's lanes;
 //! * `int` — `fp32toint32` over the fp32 pattern staged standard: whether the int convert, alone,
-//!   keeps lanes.
+//!   keeps lanes;
+//! * `fp8_widen` — `fp8todl16` over one float8 stick whose 128 lanes each hold a code no other lane
+//!   holds: whether the widen keeps lanes, or moves each 8-lane octile `o` of its two f16 sticks to
+//!   the input's octile `rol1(o)` (the even octiles into the first stick, the odd into the second).
 //!
 //! Each prints the permutation it measured, block by block, and whether it is the identity or the
 //! widen's stagger. The leg exits non-zero when any output is not a permutation of its input.
@@ -51,11 +54,16 @@ struct Tensor {
 
 /// The bundle's layout: every tensor `[ROWS, COLS]` at its format's bytes, one after another.
 fn layout(tensors: &[Tensor]) -> BundleLayout {
+    layout_of(tensors, ROWS * COLS)
+}
+
+/// [`layout`] at `elems` elements a tensor.
+fn layout_of(tensors: &[Tensor], elems: u32) -> BundleLayout {
     let seg = SegRole::Activation.segment();
     let mut l = BundleLayout::default();
     let mut off = 0u64;
     for t in tensors {
-        let size = u64::from(ROWS * COLS) * u64::from(t.df.word_length());
+        let size = u64::from(elems) * u64::from(t.df.word_length());
         l.ids
             .borrow_mut()
             .insert(act_name(t.tid), PlaceId::Act(t.tid));
@@ -84,17 +92,85 @@ fn convert(
     sym: &mut i64,
     l: &BundleLayout,
 ) -> Result<EmittedOp<W1>> {
+    convert_at(op_func, src, dst, [ROWS, COLS], sym, l)
+}
+
+/// [`convert`] at `[rows, cols]`.
+fn convert_at(
+    op_func: &str,
+    src: &Tensor,
+    dst: &Tensor,
+    [rows, cols]: [u32; 2],
+    sym: &mut i64,
+    l: &BundleLayout,
+) -> Result<EmittedOp<W1>> {
     ktir_superdsc::emit::assemble_convert::<W1>(
         &format!("{op_func}_t{}", dst.tid),
         op_func,
-        Extent::lit(ROWS),
-        Extent::lit(COLS),
-        &ktir_superdsc::emit::rb_df(&act_name(src.tid), ROWS, COLS, src.df),
-        &ktir_superdsc::emit::rb_df(&act_name(dst.tid), ROWS, COLS, dst.df),
+        Extent::lit(rows),
+        Extent::lit(cols),
+        &ktir_superdsc::emit::rb_df(&act_name(src.tid), rows, cols, src.df),
+        &ktir_superdsc::emit::rb_df(&act_name(dst.tid), rows, cols, dst.df),
         sym,
         Some(l),
     )
     .map_err(|e| anyhow!("{op_func}: {e}"))
+}
+
+/// The float8 widen's pattern: one stick, lane `i` holding a code no other lane holds — every
+/// positive NORMAL e4m3 code below the NaN `0x7f`, then the least negative normals — each exact in
+/// f16. Normal codes only: the card's widen reads an exponent-zero code as a normal (`0x01` lands
+/// `1.125 · 2^-7`, not e4m3's `2^-9`), so a subnormal code names no lane by its e4m3 value.
+const FP8_LANES: u32 = 128;
+
+fn fp8_code(lane: u32) -> u8 {
+    match lane {
+        0..119 => 0x08 + lane as u8,
+        _ => 0x88 + (lane - 119) as u8,
+    }
+}
+
+/// The lane each f16 position of the widen's output holds: the SEN169 bytes decoded, each value
+/// the e4m3 code of exactly one lane.
+fn fp8_lanes_held(bytes: &[u8]) -> Result<Vec<u32>> {
+    let n = FP8_LANES as usize;
+    let mut ieee = vec![0u8; 2 * n];
+    scratchy_target_spyre::sen_convert::sen_to_ieee_bytes(&bytes[..2 * n], &mut ieee);
+    let value = |code: u8| ktir_core::codec::e4m3_to_f32(code).to_bits();
+    let held = ieee
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| {
+            let v = half::f16::from_le_bytes(*b).to_f32().to_bits();
+            (0..FP8_LANES)
+                .find(|&lane| value(fp8_code(lane)) == v)
+                .ok_or_else(|| anyhow!("{v:#x} is no lane's code: {ieee:?}"))
+        })
+        .collect::<Result<Vec<u32>>>()?;
+    let mut seen = held.clone();
+    seen.sort_unstable();
+    if seen != (0..FP8_LANES).collect::<Vec<_>>() {
+        bail!("the widen's output is not a permutation of the pattern: {held:?}");
+    }
+    Ok(held)
+}
+
+/// The input lane the octile law puts at output position `p`: octile `o` of the two f16 sticks
+/// holds the input's octile `rol1(o)` on the 4-bit octile index.
+fn octile(p: u32) -> u32 {
+    let o = p / 8;
+    8 * (((o << 1) | (o >> 3)) & 0xF) + p % 8
+}
+
+fn fp8_verdict(held: &[u32]) -> &'static str {
+    println!("fp8_widen: buffer → logical lane {held:?}");
+    let at = |law: fn(u32) -> u32| held.iter().enumerate().all(|(p, &l)| law(p as u32) == l);
+    match (at(|p| p), at(octile)) {
+        (true, _) => "standard",
+        (false, true) => "the octile rol1",
+        (false, false) => "ANOTHER permutation",
+    }
 }
 
 fn bake(dir: &Path, ops: &[EmittedOp<W1>], l: &BundleLayout) -> Result<()> {
@@ -288,6 +364,40 @@ fn main() -> Result<()> {
     )?;
     let i = verdict("int", &int);
 
-    println!("convert_lanes_probe: widen {w}; widen_int {wi}; int {i}");
+    // ── fp8_widen ──
+    let (src, dst) = (
+        Tensor {
+            tid: 0,
+            df: Df::Fp8,
+            role: SegRole::Activation,
+        },
+        Tensor {
+            tid: 1,
+            df: Df::Fp16,
+            role: SegRole::Logits,
+        },
+    );
+    let l = layout_of(&[src, dst], FP8_LANES);
+    let mut sym = 0i64;
+    let ops = vec![convert_at(
+        "fp8todl16",
+        &src,
+        &dst,
+        [1, FP8_LANES],
+        &mut sym,
+        &l,
+    )?];
+    let codes: Vec<u8> = (0..FP8_LANES).map(fp8_code).collect();
+    let fp8 = fp8_lanes_held(&run_bundle(
+        &root.join("fp8_widen"),
+        &ops,
+        &l,
+        &src,
+        &codes,
+        &dst,
+    )?)?;
+    let f = fp8_verdict(&fp8);
+
+    println!("convert_lanes_probe: widen {w}; widen_int {wi}; int {i}; fp8_widen {f}");
     Ok(())
 }

@@ -660,13 +660,24 @@ impl<DF: DataFormat> DeviceTileLayout<DF> {
     /// `{d1,d0,d1}`. Other shapes (activations, never host-re-tiled) get a flat
     /// `[total/STICK, STICK]` that still round-trips byte-for-byte.
     pub fn device_size(&self) -> Vec<u64> {
+        let (mut extents, _, _) = self.disk_order_outer();
+        extents.push(DF::ELEMS_PER_STICK as u64);
+        extents
+    }
+
+    /// The device axes OUTSIDE the stick against the on-disk buffer — their extents and host
+    /// strides, outermost first — and the host stride between a stick's consecutive lanes: the one
+    /// statement of the tile's form, which [`device_size`](Self::device_size) and
+    /// [`stride_map_disk_order`](Self::stride_map_disk_order) end with the stick's lanes in order.
+    fn disk_order_outer(&self) -> (Vec<u64>, Vec<u64>, u64) {
         let stk = DF::ELEMS_PER_STICK as u64;
         if self.layout.len() == 2 && self.stick_idx == 1 {
+            // `host_size` is the LOGICAL `[in, out]`; on disk that buffer is `[out, in]`.
             let (a, b) = (self.host_size[0], self.host_size[1]);
-            vec![b / stk, a, stk]
+            (vec![b / stk, a], vec![stk * a, 1], a)
         } else {
             let total: u64 = self.host_size.iter().product();
-            vec![total / stk, stk]
+            (vec![total / stk], vec![stk], 1)
         }
     }
 
@@ -704,20 +715,31 @@ impl<DF: DataFormat> DeviceTileLayout<DF> {
     /// `memcpy` a row at a time. That holds for the transposed map and NOT for this one, where the
     /// innermost stride is `in`. So this trades a whole pass for a slower gather.
     pub fn stride_map_disk_order(&self) -> Vec<u64> {
-        let stk = DF::ELEMS_PER_STICK as u64;
-        if self.layout.len() == 2 && self.stick_idx == 1 {
-            // `host_size` is the LOGICAL `[in, out]`; on disk that buffer is `[out, in]`.
-            let in_elems = self.host_size[0];
-            vec![stk * in_elems, 1, in_elems]
-        } else {
-            vec![stk, 1]
-        }
+        let (_, mut strides, lane) = self.disk_order_outer();
+        strides.push(lane);
+        strides
     }
 
     /// The on-device byte size = `prod(device_size)·WORD_LENGTH` — used to size-check
     /// the staged weight against the host buffer.
     pub fn device_bytes(&self) -> u64 {
         self.device_size().iter().product::<u64>() * DF::WORD_LENGTH as u64
+    }
+}
+
+impl DeviceTileLayout<Fp8> {
+    /// The float8 re-tile with each stick staged in the order `fp8todl16` reads back in order
+    /// ([`FP8TODL16_STAGING`](crate::element_arrangement::FP8TODL16_STAGING)): the device extents
+    /// and on-disk host strides of [`device_size`](Self::device_size) and
+    /// [`stride_map_disk_order`](Self::stride_map_disk_order), the stick's lanes in order replaced
+    /// by the staging's axes. A float8 buffer read only through the widen is staged so.
+    pub fn disk_order_widen_staged(&self) -> (Vec<u64>, Vec<u64>) {
+        let (mut extents, mut strides, lane) = self.disk_order_outer();
+        for a in crate::element_arrangement::FP8TODL16_STAGING {
+            extents.push(u64::from(a.extent));
+            strides.push(u64::from(a.lanes) * lane);
+        }
+        (extents, strides)
     }
 }
 
@@ -4190,8 +4212,9 @@ impl PagePlane {
 /// a narrower page lands the same frame at its own format ([`Self::in_format`]).
 #[derive(Clone, Copy, Debug)]
 pub enum LandingFrame<DF: DataFormat = Fp16> {
-    /// Rank ≥ 3 `[..., blocks, rows, w]` — each entry is `blocks` stick-major `[rows, w]`
-    /// blocks, landed one after another (`batch_blocks`: the only frame that registers them).
+    /// Rank ≥ 3 `[..., blocks, rows, w]`, `rows` above one — each entry is `blocks` stick-major
+    /// `[rows, w]` blocks, landed one after another (`batch_blocks`: the only frame that registers
+    /// them). A frame of one-row blocks is its rows' rank-2 frame.
     Blocks {
         /// The gather's TOTAL entry count — stored here (minted once, at [`LandingFrame::of`])
         /// so every reader reads it off the frame and no other count can be passed in.
@@ -4300,6 +4323,20 @@ impl LandingFrame<Fp16> {
             // blocks — the stated blocks must agree with the entries it re-frames.
             let rows = to[to.len() - 2];
             let rows = u64::try_from(rows).map_err(|_| FrameError::NotStatable { dim: rows })?;
+            // ⭐ A FRAME OF ONE-ROW BLOCKS IS ITS ROWS' RANK-2 FRAME. A stick-major `[1, w]` block
+            // is its one row, so blocks of one row one after another are the row-major table of
+            // those rows: no block structure the landing could register, the `[T, w]` frame's
+            // bytes. It re-frames exactly the gathered bytes, or it crosses an entry.
+            if rows == 1 {
+                if total != entries.get() as u64 * slab {
+                    return Err(FrameError::CrossesEntry {
+                        entries: entries.get(),
+                        slab,
+                        frame: to.to_vec(),
+                    });
+                }
+                return Self::of(&[(total / width) as i64, width as i64], plane, entries);
+            }
             let block = rows.checked_mul(width).filter(|b| *b > 0);
             let Some(block) = block else {
                 return Err(FrameError::CrossesEntry {

@@ -505,7 +505,7 @@ impl RoutedBlocks {
         })
     }
 
-    /// ⭐ EVERY FOLDED BLOCK'S BANKS ALLOCATED AS ROWS OF KERNEL BLOCKS, through the splice's one allocation
+    /// ⭐ EVERY FOLDED BLOCK'S BANKS ALLOCATED ROW-OUTERMOST, through the splice's one allocation
     /// ([`scratchy_triton_splice::allocate_routed_block_banks`]) against the block's own kernel.
     pub fn allocate_banks<F: RopeForm>(
         &self,
@@ -521,11 +521,42 @@ impl RoutedBlocks {
             scratchy_triton_splice::allocate_routed_block_banks(
                 &node,
                 g,
-                |op| Ok(tensors.get(op).tensor.index() as u32),
+                |p| {
+                    tensors
+                        .parameter(p)
+                        .map(|t| t.tensor.index() as u32)
+                        .map_err(|e| format!("the routed block at {g:?}: {e}"))
+                },
                 layout,
             )?;
         }
         Ok(())
+    }
+
+    /// ⭐ EVERY BLOCK'S STATED OPERANDS AT THE FORMAT ITS KERNEL STATES THEM
+    /// ([`scratchy_triton_splice::routed_parameter_df`]) — each operand, and each bank's scales
+    /// where its weight type states them: the census every spliced kernel's operands are sized by,
+    /// so a bank is reserved at the bytes its allocation reads its elements at.
+    pub fn operand_dfs<F: RopeForm>(
+        &self,
+        ir: &SubtileIR<F>,
+    ) -> Result<Vec<(u32, ktir_superdsc::superdsc_opspec::Df)>, String> {
+        use scratchy_triton_splice::RoutedParameter;
+        let mut dfs = Vec::new();
+        for (&driver, block) in &self.by_driver {
+            let g = block.geometry;
+            let tensors = Self::operands(ir, driver, &block.nodes)?;
+            for op in scratchy_triton_splice::ROUTED_BLOCK_OPERANDS {
+                let scale = tensors.scales(op).map(|_| RoutedParameter::Scale(op));
+                for p in std::iter::once(RoutedParameter::Operand(op)).chain(scale) {
+                    let tid = tensors.parameter(p)?.tensor.index() as u32;
+                    let df = scratchy_triton_splice::routed_parameter_df(g, p)
+                        .map_err(|e| format!("the routed block at {g:?}: {e}"))?;
+                    dfs.push((tid, df));
+                }
+            }
+        }
+        Ok(dfs)
     }
 
     /// The tensors every routed block allocates as rows of kernel blocks
@@ -548,14 +579,16 @@ impl RoutedBlocks {
                         op.name()
                     )
                 })?;
-                // The bank's codes, and its per-channel scales where its weight type states them.
-                let staged = std::iter::once((tensors.get(op), rows, "bank"))
-                    .chain(tensors.scales(op).map(|s| (s, rows.channels(), "scales")));
-                for (region, rows, what) in staged {
+                // The bank's codes as their stated rows, and its per-channel scales where its weight
+                // type states them: one value per stated row, the `[E·n, 1]` column the tape binds.
+                let (r, c) = rows.stated_shape();
+                let codes = (tensors.get(op), rows, (r, u64::from(c.get())), "bank");
+                let scales = tensors
+                    .scales(op)
+                    .map(|s| (s, rows.channels(), (r, 1), "scales"));
+                for (region, rows, stated, what) in std::iter::once(codes).chain(scales) {
                     let tid = region.tensor.index() as u32;
                     let t = &ir.tensors[tid as usize];
-                    let (r, c) = rows.stated_shape();
-                    let stated = (r, u64::from(c.get()));
                     if (t.rows.len() as u64, t.cols.len() as u64) != stated {
                         return Err(format!(
                             "the routed block at {g:?}: `{}`'s {what} (t{tid}) is [{}, {}], but \

@@ -46,6 +46,75 @@ pub use ktir_core::ddl_binds::ElementArrangement;
 pub const DL16TOFP32_PERMUTATION: [u8; 64] =
     <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::DL16TOFP32_PERMUTATION;
 
+/// The device's `fp8todl16` octile law: output octile `o` of a widened stick pair holds input
+/// octile `FP8TODL16_OCTILES[o]` (Gen1's own table, with its measurement citation, in the
+/// device-facts table's home).
+pub const FP8TODL16_OCTILES: [u8; 16] =
+    <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::FP8TODL16_OCTILES;
+
+/// One axis of a float8 stick's staged order: `extent` device positions, each `lanes` logical
+/// lanes past the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StickAxis {
+    pub extent: u32,
+    pub lanes: u32,
+}
+
+/// ⭐ THE STAGING THAT UNDOES THE WIDEN — the order a float8 stick is staged in so `fp8todl16`
+/// lands it as its two f16 sticks in logical order: over these axes, outermost first, the device
+/// position at coordinates `c` holds logical lane `Σ c·lanes`. Every float8 row a contraction
+/// reads only through the widen is staged in it (a bank of kernel rows), so the widened row is the
+/// f16 block in order. Derived once from [`FP8TODL16_OCTILES`]; a generation whose table is no
+/// stride-expressible deal of octiles fails the build here, by name.
+pub const FP8TODL16_STAGING: [StickAxis; 3] = fp8todl16_staging(&FP8TODL16_OCTILES);
+
+/// The sixteen octiles of a 128-lane float8 stick — its two f16 sticks' eight apiece.
+const OCTILES: usize = 16;
+/// The lanes of one octile.
+const OCTILE_LANES: u32 =
+    <crate::superdsc_opspec::Fp8 as crate::superdsc_opspec::DataFormat>::ELEMS_PER_STICK
+        / OCTILES as u32;
+
+/// The staging over a widen's octile table: staged octile `s` must hold the logical octile the
+/// widen lands at the position `s` goes to, `inv[s]`. Staged octile `s = 2m + h` (the octile pair
+/// `m`, the half `h`) is stride-expressible when `inv[s] = m·inv[2] + h·inv[1]` for every `s`.
+const fn fp8todl16_staging(widen: &[u8; OCTILES]) -> [StickAxis; 3] {
+    let mut inv = [OCTILES as u8; OCTILES];
+    let mut o = 0;
+    while o < OCTILES {
+        let s = widen[o] as usize;
+        assert!(
+            s < OCTILES && inv[s] == OCTILES as u8,
+            "the fp8todl16 octile table is no permutation of 16 octiles"
+        );
+        inv[s] = o as u8;
+        o += 1;
+    }
+    let (pair, half) = (inv[2] as u32, inv[1] as u32);
+    let mut s = 0;
+    while s < OCTILES {
+        assert!(
+            inv[s] as u32 == (s as u32 / 2) * pair + (s as u32 % 2) * half,
+            "the fp8todl16 octile table deals no octile pair by one stride: its staging is no retile"
+        );
+        s += 1;
+    }
+    [
+        StickAxis {
+            extent: OCTILES as u32 / 2,
+            lanes: pair * OCTILE_LANES,
+        },
+        StickAxis {
+            extent: 2,
+            lanes: half * OCTILE_LANES,
+        },
+        StickAxis {
+            extent: OCTILE_LANES,
+            lanes: 1,
+        },
+    ]
+}
+
 // ⭐ THE ARRANGEMENT FACT'S HOME — [`ktir_core::ddl_binds::DEVICE_OPS`]: each row states the
 // arrangement its op's output carries when both operands are addressed standard, and
 // [`ktir_core::ddl_binds::output_arrangement`] is the ONE lookup. The shared propagation takes
@@ -110,6 +179,42 @@ mod tests {
             seen[pos as usize] = true;
         }
         assert!(seen.iter().all(|&s| s), "every position is written");
+    }
+
+    /// ⛔ THE WIDEN'S TABLE IS PINNED AGAINST THE MEASURED MAP (`convert_lanes_probe`'s
+    /// `fp8_widen` leg, nickm4, 2026-12-11): a float8 stick staged in lane order widened into f16
+    /// lanes `[0..8, 16..24, …, 112..120, 8..16, 24..32, …, 120..128]` — the even octiles, then
+    /// the odd. And the staging undoes it: a stick staged over [`FP8TODL16_STAGING`] widens into
+    /// every f16 position holding its own logical lane.
+    #[test]
+    fn the_widen_is_pinned_to_the_measured_map_and_the_staging_undoes_it() {
+        let measured: Vec<u8> = (0..8)
+            .map(|m| 2 * m)
+            .chain((0..8).map(|m| 2 * m + 1))
+            .collect();
+        assert_eq!(
+            FP8TODL16_OCTILES.to_vec(),
+            measured,
+            "the measured widen: even octiles, then odd"
+        );
+        // The logical lane each staged position holds, over the staging's axes.
+        let mut staged = Vec::new();
+        let [a, b, c] = FP8TODL16_STAGING;
+        for i in 0..a.extent {
+            for j in 0..b.extent {
+                for k in 0..c.extent {
+                    staged.push(i * a.lanes + j * b.lanes + k * c.lanes);
+                }
+            }
+        }
+        assert_eq!(staged.len(), 128, "the staging covers one float8 stick");
+        for q in 0..128usize {
+            let from = 8 * FP8TODL16_OCTILES[q / 8] as usize + q % 8;
+            assert_eq!(
+                staged[from], q as u32,
+                "widened position {q} reads staged {from}"
+            );
+        }
     }
 
     /// The staging is the table applied block-wise: a word at logical lane `i` of a block lands
