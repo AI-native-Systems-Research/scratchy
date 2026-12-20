@@ -23,7 +23,7 @@ use crate::addr::{DevOff, Win};
 use crate::place::{HeldId, PlaceId, SynthId};
 use crate::sdsc_abstract::{KindTag, StickKind, StickLayout, Stk};
 use crate::superdsc_error::SuperDscError;
-use crate::superdsc_opspec::{DataFormat, Df};
+use crate::superdsc_opspec::{DataFormat, Df, Fp16};
 
 /// HBM SEGMENT each tensor ROLE owns in the packed bundle (≤7; seg7 is the
 /// flex-reserved program segment, never a data operand). Indexes [`crate::wire::SEGMENT_OFFSETS`].
@@ -293,55 +293,26 @@ pub enum RowOrder {
 
 /// ⭐ ONE ROW OF A BANK OF KERNEL BLOCKS — a `[k, n]` kernel block at the bank's own format,
 /// stick-blocked on `n` at that format's stick ([`StickLayout::kernel_df`]: its `n / stick` stick
-/// columns of `k` sticks one after another). A 16-bit row IS the f16 block a contraction reads,
-/// where it lies; a float8 row is that block only once widened — `fp8todl16` reads its `[k, 128]`
-/// stick columns and lands each as the f16 block's two `[k, 64]` stick columns, and since the
-/// widen deals each stick's octiles between the two, every float8 stick is staged in the order
-/// that undoes it ([`crate::element_arrangement::FP8TODL16_STAGING`]), so the widened row is the
-/// f16 `[k, n]` block in order. Minted by [`Self::of`] alone, the one statement of the row's law.
+/// columns of `k` sticks one after another). A row held at the f16 compute word IS the block a
+/// contraction reads, where it lies; a row held narrower is that block only once widened —
+/// `fp8todl16` reads its `[k, 128]` stick columns and lands each as the f16 block's two `[k, 64]`
+/// stick columns, and since the widen deals each stick's octiles between the two, every float8
+/// stick is staged in the order that undoes it
+/// ([`crate::element_arrangement::FP8TODL16_STAGING`]), so the widened row is the f16 `[k, n]`
+/// block in order. Minted by [`Self::of`] alone, the one statement of the row's law: the element's
+/// own [`DataFormat`](crate::superdsc_opspec::DataFormat) — picked by the ONE element→format table
+/// ([`crate::at_data_format!`]) — never a format a door names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KernelRow {
     block: StickLayout,
-    held: RowFormat,
-}
-
-/// The formats a bank of kernel rows is held at ([`KernelRowFormat`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowFormat {
-    /// The block's own 16-bit elements.
-    Fp16,
-    /// The block's elements as float8, one byte each.
-    Fp8,
-}
-
-impl RowFormat {
-    /// The device format the bank's bytes are.
-    pub const fn df(self) -> Df {
-        match self {
-            RowFormat::Fp16 => Df::Fp16,
-            RowFormat::Fp8 => Df::Fp8,
-        }
-    }
-}
-
-/// A format a bank of kernel rows is held at — each by name.
-pub trait KernelRowFormat: DataFormat {
-    /// This format as a row's.
-    const FORMAT: RowFormat;
-}
-
-impl KernelRowFormat for crate::superdsc_opspec::Fp16 {
-    const FORMAT: RowFormat = RowFormat::Fp16;
-}
-
-impl KernelRowFormat for crate::superdsc_opspec::Fp8 {
-    const FORMAT: RowFormat = RowFormat::Fp8;
+    held: Df,
 }
 
 impl KernelRow {
-    /// The row of a `[k, n]` kernel block held at `DF`: `n` whole `DF` sticks, the block's stick
-    /// columns.
-    pub fn of<DF: KernelRowFormat>(
+    /// The row of a `[k, n]` kernel block held at `DF` — the element's own format, so the row's
+    /// law says it in types: `n` whole `DF` sticks (the block's stick columns), and a word no
+    /// wider than the f16 compute word the contraction runs at.
+    pub fn of<DF: DataFormat>(
         k: std::num::NonZeroU32,
         n: std::num::NonZeroU32,
     ) -> Result<Self, SuperDscError> {
@@ -352,9 +323,16 @@ impl KernelRow {
                 DF::ELEMS_PER_STICK,
             )));
         }
+        if DF::WORD_LENGTH > <Fp16 as DataFormat>::WORD_LENGTH {
+            return Err(SuperDscError(format!(
+                "a `[{k}, {n}]` kernel block held at {}: a kernel block is contracted at the f16 \
+                 word — a row held wider is no kernel block",
+                DF::DF.dataformat(),
+            )));
+        }
         Ok(KernelRow {
             block: StickLayout::kernel_df(k.get() as usize, n.get() as usize, DF::DF),
-            held: DF::FORMAT,
+            held: DF::DF,
         })
     }
 
@@ -363,8 +341,9 @@ impl KernelRow {
         self.block
     }
 
-    /// The format the bank holds the row at.
-    pub fn held(self) -> RowFormat {
+    /// The device format the bank holds the row at — the element's own
+    /// ([`DataFormat::DF`](crate::superdsc_opspec::DataFormat)), by mint.
+    pub fn held(self) -> Df {
         self.held
     }
 
@@ -376,13 +355,10 @@ impl KernelRow {
         })
     }
 
-    /// The block where the bank's bytes ARE it — a 16-bit row, read where it lies; `None` for a
-    /// row held narrower, whose bytes are the block only once widened.
+    /// The block where the bank's bytes ARE it — a row held at the f16 compute word, read where it
+    /// lies; `None` for a row held narrower, whose bytes are the block only once widened.
     pub fn in_place(self) -> Option<StickLayout> {
-        match self.held {
-            RowFormat::Fp16 => Some(self.block),
-            RowFormat::Fp8 => None,
-        }
+        (self.held.word_length() == <Fp16 as DataFormat>::WORD_LENGTH).then_some(self.block)
     }
 }
 
@@ -2198,7 +2174,7 @@ impl BundleLayout {
     /// tile), one block a row. A contraction reads a 16-bit row where it lies, as its kernel, and a
     /// gather of rows lands the blocks a batched contraction reads. The buffer's elements must be
     /// whole blocks.
-    pub fn allocate_kernel_rows<DF: KernelRowFormat>(
+    pub fn allocate_kernel_rows<DF: DataFormat>(
         &self,
         tid: u32,
         k: std::num::NonZeroU32,
@@ -2248,10 +2224,7 @@ impl BundleLayout {
             let RowOrder::KernelBlock(row) = order else {
                 continue;
             };
-            let (held, block) = (
-                self.row_outermost_layout(tid, row.held().df())?,
-                row.block(),
-            );
+            let (held, block) = (self.row_outermost_layout(tid, row.held())?, row.block());
             let rows = u32::try_from((held.rows * held.cols) / (block.rows * block.cols)).map_err(
                 |_| SuperDscError(format!("t{tid}: more `{row:?}` rows than a u32 counts")),
             )?;

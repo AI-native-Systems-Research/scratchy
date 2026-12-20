@@ -1215,8 +1215,9 @@ pub fn load_scatters<T: crate::collective::Tp>(
     {
         let RunExtent { e0, s0, total } = run_extent(name, &mut pieces)?;
         let (src, dst, index) = (region(src_tid)?, region(dst_tid)?, region(index.tid())?);
-        // ⭐ THE RUN MOVES BYTES AT THE TYPE ITS VIEWS STATE ([`Region::elem`]): a scatter copies,
-        // so its source and destination are one type, and the run is lowered at it.
+        // ⭐ THE RUN MOVES BYTES AT THE FORMAT ITS VIEWS' ELEMENT MAPS TO (the ONE element→format
+        // table): a scatter copies, so its source and destination are one element, and the run is
+        // lowered at that element's own data format.
         let run = RunAt {
             src,
             dst,
@@ -1227,20 +1228,21 @@ pub fn load_scatters<T: crate::collective::Tp>(
             total,
             value,
         };
-        ops.extend(match (src.elem, dst.elem) {
-            (ktir_core::dtypes::DType::Fp8E4m3, ktir_core::dtypes::DType::Fp8E4m3) => {
-                run.at::<crate::superdsc_opspec::Fp8, T>(name, k, layout, sym_id_base)?
-            }
-            (ktir_core::dtypes::DType::F16, ktir_core::dtypes::DType::F16) => {
-                run.at::<Fp16, T>(name, k, layout, sym_id_base)?
-            }
-            (s, d) => {
-                return err(format!(
-                    "{name}: rows of t{src_tid} ({s:?}) are scattered into t{dst_tid} ({d:?}) — a \
-                     scatter copies rows of one type"
-                ));
-            }
-        });
+        if src.elem != dst.elem {
+            return err(format!(
+                "{name}: rows of t{src_tid} ({:?}) are scattered into t{dst_tid} ({:?}) — a \
+                 scatter copies rows of one type",
+                src.elem, dst.elem
+            ));
+        }
+        ops.extend(crate::at_data_format!(
+            src.elem,
+            DF => run.at::<DF, T>(name, k, layout, sym_id_base)?,
+            other => return err(format!(
+                "{name}: rows of t{src_tid} are scattered at {other:?} — a scatter moves rows at \
+                 the element's own data format, and the element table states no row for it"
+            ))
+        ));
     }
     Ok(ops)
 }
@@ -6397,12 +6399,15 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
         .copied()
         .filter(|x| !x.is_out && scale_idx_of(layout, x.tid).is_none())
         .collect();
-    // ⭐ THE CONTRACTION IS LOWERED AT ITS WEIGHT'S TYPE ([`Region::elem`]): an f16 weight is
-    // `[A, W]`, an f8E4M3FN weight `[A, W, w_scale]` — its codes and their per-column scale.
+    // ⭐ THE CONTRACTION IS LOWERED AT ITS WEIGHT'S FORM: a weight that carries a scale operand —
+    // its codes and their per-column scale, the 3-operand form — is the quantized row's; a 16-bit
+    // weight is `[A, W]`. The DOOR reads only the form; the row the form routes to states the
+    // elements it accepts (the W8A8 chain below), so an element that row declares no facts for is
+    // refused by that row, by name — never by the door.
     use ktir_core::dtypes::DType;
     let (a, w, ws) = match ins[..] {
         [a, w] if w.elem == DType::F16 => (a, w, None),
-        [a, w, ws] if w.elem == DType::Fp8E4m3 => (a, w, Some(ws)),
+        [a, w, ws] => (a, w, Some(ws)),
         _ => {
             return err(format!(
                 "MatmulTile {name}: operands {:?} — an f16 weight contracts as `[A, W]`, an \
@@ -6459,14 +6464,15 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
     // from any other square projection, and a shape-keyed swap would re-point every square
     // projection at the permuted copy.
     //
-    // ⛔ AND THE WIDTH AND PRECISION ARE THE HANDOFF'S OWN. The fact was minted from the bundle's
+    // ⛔ AND THE WIDTH AND FORM ARE THE HANDOFF'S OWN. The fact was minted from the bundle's
     // attention-output row count and the fp8 W8A8 o matmul the dataflow walk found; `m` here and
-    // `w.elem` here are that same pair stated by the program. A swap at any other width or
-    // precision reads slab-major bytes against an unpermuted weight (or the reverse) — half a
-    // restructure, fluent and wrong — so a disagreement is refused here rather than baked.
+    // the weight's carrying its scale operand (the W8A8 form) here are that same pair stated by
+    // the program. A swap at any other width or form reads slab-major bytes against an unpermuted
+    // weight (or the reverse) — half a restructure, fluent and wrong — so a disagreement is
+    // refused here rather than baked.
     let w_name = match proof.headmajor {
         Some(h) if h.oproj_wtid == w.tid => {
-            if m != 1 || w.elem != DType::Fp8E4m3 {
+            if m != 1 || ws.is_none() {
                 return err(format!(
                     "MatmulTile {name}: the bundle states the head-major o_proj handoff for weight \
                      t{}, but this program states m={m} over a {:?} weight — the handoff is minted \
@@ -6486,6 +6492,18 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
     //    operands (`set_df(Df::Fp8)`) carry SEN143_FP8 residency (½ f16) + drive the `matmulfp8` opFunc —
     //    no name suffix.
     if let Some(ws) = ws {
+        // ⭐ THE W8A8 ROW'S ONE FACT DECLARATION: its weight's element — the e4m3 codes the
+        // `matmulfp8` primitive contracts and the quantize chain widens them back from, the codes
+        // their per-column scale scales. The door routed the 3-operand form here on form alone; a
+        // weight carrying a scale operand at any other element is a producer form this row
+        // declares no facts for, and is refused by name.
+        if w.elem != DType::Fp8E4m3 {
+            return err(format!(
+                "MatmulTile {name}: weight t{} carries a scale operand at {:?} — the W8A8 row \
+                 contracts e4m3 codes and their per-column scale, `[A, W(f8E4M3FN), w_scale]`",
+                w.tid, w.elem
+            ));
+        }
         // ⭐ THE EXTENTS, AS THE PRODUCER DECLARED THEM: the node's rows and columns and its
         // activation's columns.
         let (m_e, n_e, k_e) = (out.r_len, out.c_len, a.c_len);

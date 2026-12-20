@@ -1344,9 +1344,10 @@ fn kernel_block_pair(
     (to == [b, bn, bk]).then_some(transpose.result).flatten()
 }
 
-/// ⭐ HOW A GATHER READS A BANK OF KERNEL ROWS AT THE BANK'S FORMAT — the row's format
-/// ([`crate::placement::RowFormat`]) as the [`PageFormat`] its gather is, read once: the value the
-/// landed blocks are held as, and the landing that fills them.
+/// ⭐ HOW A GATHER READS A BANK OF KERNEL ROWS AT THE BANK'S FORMAT — the row's own
+/// [`Df`](crate::superdsc_opspec::Df) (the element's, by the ONE element→format table) as the
+/// [`PageFormat`] its gather is, read once: the value the landed blocks are held as, and the
+/// landing that fills them.
 struct RowRead<T: crate::collective::Tp> {
     /// The value the gathered rows are read as ([`PageFormat::held`]).
     held: fn(&IRFunction<'static>, Ssa) -> Result<Ssa, Error>,
@@ -1360,11 +1361,18 @@ struct RowRead<T: crate::collective::Tp> {
 }
 
 impl<T: crate::collective::Tp> RowRead<T> {
-    /// The read of a row held at `held`, each format by name.
-    fn of(held: crate::placement::RowFormat) -> Self {
+    /// The read of a row held at `held` — its own format's [`PageFormat`], each format by name:
+    /// the identity at the f16 compute word, the `fp8todl16` widen narrower. A row is minted only
+    /// at a format the table maps an element to, so a format with no row here is a refusal, not a
+    /// fallback.
+    fn of(name: &str, held: crate::superdsc_opspec::Df) -> Result<Self, Error> {
         match held {
-            crate::placement::RowFormat::Fp16 => Self::at::<crate::superdsc_opspec::Fp16>(),
-            crate::placement::RowFormat::Fp8 => Self::at::<crate::superdsc_opspec::Fp8>(),
+            crate::superdsc_opspec::Df::Fp16 => Ok(Self::at::<crate::superdsc_opspec::Fp16>()),
+            crate::superdsc_opspec::Df::Fp8 => Ok(Self::at::<crate::superdsc_opspec::Fp8>()),
+            other => super::lower_ktir_to_superdsc::err(format!(
+                "{name}: a bank of kernel rows held at {other:?} — a kernel row is held at the \
+                 f16 compute word or at a format the element table maps, and lands at its own format"
+            )),
         }
     }
 
@@ -6019,7 +6027,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 && let Some(crate::placement::RowOrder::KernelBlock(row)) = l.row_order(r.tid)
             {
                 let block = row.block();
-                let read = RowRead::<T>::of(row.held());
+                let read = RowRead::<T>::of(f.name, row.held())?;
                 let read_as = (read.held)(f, res)?;
                 let block_elems = (block.rows * block.cols) as i64;
                 let numel: i64 = from.iter().product();
@@ -6864,7 +6872,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                             ));
                         };
                         let block = row.block();
-                        let read = RowRead::<T>::of(row.held());
+                        let read = RowRead::<T>::of(f.name, row.held())?;
                         let (bk, bn) = (block.rows as i64, block.cols as i64);
                         let b = i64::from(entries.get());
                         let read_as = (read.held)(f, res)?;
@@ -8559,14 +8567,21 @@ fn lower_function_folded<T: crate::collective::Tp>(
         //      resolves to a BOUND PARAMETER, the ws the launch stages;
         //   3. the mulf's result is what a `ktdp.store` writes, so the contraction's output region
         //      is the store's own.
-        // ⛔ fp8 ONLY. An fp16 dot whose result feeds a multiply is a REAL two-op chain (the
-        // attention score's scale, the rms mean's `· INV_D`) and lowering it as separate ops is the
-        // walk's own law; absorbing those would fold a pointwise op into a contraction that has no
-        // scale fact to carry it.
+        // ⛔ A CODE WEIGHT ONLY — one whose element maps (through the ONE element→format table)
+        // to a format narrower than the f16 compute word, so its bytes are not the block a
+        // contraction reads until a scale puts them back in value. An fp16 dot whose result feeds
+        // a multiply is a REAL two-op chain (the attention score's scale, the rms mean's `·
+        // INV_D`) and lowering it as separate ops is the walk's own law; absorbing those would
+        // fold a pointwise op into a contraction that has no scale fact to carry it.
         if stored.is_none()
             && matches!(program, Lowering::Node(Program::Matmul))
             && per_op.len() >= 2
-            && per_op[1].elem == ktir_core::dtypes::DType::Fp8E4m3
+            && crate::at_data_format!(
+                per_op[1].elem,
+                W => <W as crate::superdsc_opspec::DataFormat>::WORD_LENGTH
+                    < <crate::superdsc_opspec::Fp16 as crate::superdsc_opspec::DataFormat>::WORD_LENGTH,
+                _ => false
+            )
         {
             let Some(dot) = op.result else {
                 return err(format!(

@@ -511,6 +511,34 @@ const _: () = {
     }
 };
 
+/// ⭐ THE ONE ELEMENT→[`DataFormat`] TABLE — the elements whose device bytes a program moves as
+/// rows, each mapped to the `DataFormat` impl those bytes ARE. One row per element a kernel row
+/// declares: the 16-bit value element and the 8-bit code element. An element with no row is
+/// refused by the table, once, by name. A new code element (fp4, int8) ADDS ITS ROW HERE and
+/// nothing else — every door that needs the format an element's rows are lowered at dispatches
+/// through this table, and none of them names the element.
+///
+/// `$body` runs in a scope where `$df` IS the element's `DataFormat` type, so both
+/// `<$df as DataFormat>::WORD_LENGTH` (the row's own facts) and `at::<$df, _>` (its typed doors)
+/// read the table's row directly. The `$other` arm is the table's refusal: it binds the element
+/// and states what was being lowered when a row was missing.
+#[macro_export]
+macro_rules! at_data_format {
+    ($elem:expr, $df:ident => $body:expr, $other:pat => $refuse:expr) => {
+        match $elem {
+            ::ktir_core::dtypes::DType::F16 => {
+                type $df = $crate::superdsc_opspec::Fp16;
+                $body
+            }
+            ::ktir_core::dtypes::DType::Fp8E4m3 => {
+                type $df = $crate::superdsc_opspec::Fp8;
+                $body
+            }
+            $other => $refuse,
+        }
+    };
+}
+
 /// A stick-axis extent whose ONLY constructor succeeds iff `elems` is a whole
 /// multiple of `DF::ELEMS_PER_STICK` (witness (a)). Matmul N (output stick) and
 /// K (reduction stick) extents are wrapped in this, so a non-multiple-of-64 N/K

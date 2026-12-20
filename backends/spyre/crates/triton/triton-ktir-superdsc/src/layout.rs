@@ -137,9 +137,9 @@ pub enum ParamRows {
 }
 
 /// ⭐ A KERNEL PARAMETER'S BUFFER ALLOCATED ROW-OUTERMOST — `tid`, the buffer bound at parameter
-/// `param` of `node`, at the format the data→type door reads off the parameter's own view element
-/// type: each format a row-outermost buffer is allocated at by name, anything else refused by name.
-/// The one statement every row-gathered buffer's allocation takes (a paged cache, any bank a kernel
+/// `param` of `node`, at the format the ONE element→format table ([`ktir_superdsc::at_data_format!`])
+/// maps the parameter's own view element to: an element with no row there is refused by name. The
+/// one statement every row-gathered buffer's allocation takes (a paged cache, any bank a kernel
 /// gathers whole rows of), its rows' order `rows`.
 pub fn allocate_param_row_outermost(
     node: &KtirNode,
@@ -148,7 +148,7 @@ pub fn allocate_param_row_outermost(
     rows: ParamRows,
     layout: &BundleLayout,
 ) -> Result<(), String> {
-    fn at<DF: ktir_superdsc::placement::KernelRowFormat>(
+    fn at<DF: ktir_superdsc::superdsc_opspec::DataFormat>(
         layout: &BundleLayout,
         tid: u32,
         rows: ParamRows,
@@ -159,24 +159,25 @@ pub fn allocate_param_row_outermost(
         }
     }
     let ptr = node.func.arguments.get(param).map(|(p, _)| *p);
-    let allocated = match ptr
-        .and_then(|p| ktir_superdsc::emit::lower_ktir_to_superdsc::param_elem(&node.func, p))
-    {
-        Some(ktir_core::dtypes::DType::F16) => {
-            at::<ktir_superdsc::superdsc_opspec::Fp16>(layout, tid, rows)
-        }
-        Some(ktir_core::dtypes::DType::Fp8E4m3) => {
-            at::<ktir_superdsc::superdsc_opspec::Fp8>(layout, tid, rows)
-        }
-        other => {
-            return Err(format!(
-                "{}: parameter {param} states element type {other:?} — a row-outermost buffer is \
-                 allocated at f16 or f8E4M3FN",
-                node.func.name
-            ));
-        }
+    let Some(elem) =
+        ptr.and_then(|p| ktir_superdsc::emit::lower_ktir_to_superdsc::param_elem(&node.func, p))
+    else {
+        return Err(format!(
+            "{}: parameter {param} states no element type — a row-outermost buffer is allocated \
+             at its element's own data format",
+            node.func.name
+        ));
     };
-    allocated.map_err(|e| format!("{}: {}", node.func.name, e.0))
+    ktir_superdsc::at_data_format!(
+        elem,
+        DF => at::<DF>(layout, tid, rows),
+        other => Err(ktir_superdsc::superdsc_error::SuperDscError(format!(
+            "{}: parameter {param} states element type {other:?} — a row-outermost buffer is \
+             allocated at its element's own data format, and the element table states no row for it",
+            node.func.name
+        )))
+    )
+    .map_err(|e| format!("{}: {}", node.func.name, e.0))
 }
 
 pub fn for_node(node: &KtirNode) -> Result<BundleLayout, Error> {
@@ -603,14 +604,16 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
         }
     }
 
-    // ── THE fp8 W8A8 CLAMP CONSTS ─────────────────────────────────────────────────────────────────
+    // ── THE CODE-WEIGHT CLAMP CONSTS ─────────────────────────────────────────────────────────────
     // `matmul_fp8_descriptors`'s activation-quantize chain names three reserved consts by name —
     // `rb(&act_name(FP8_{POS,NEG,INV}448_TID))`, the E4M3 clamp bounds ±448 and 1/448 for the
     // per-token amax→a_scale — and a layout that does not place them is not a wrong address, it is
     // `resolve_seg_base`'s panic on `t4294967281`-and-friends (MEASURED: the first fp8 bake died
     // exactly there). Scratchy's own producer places them under the same rule this arm copies
-    // (`lower_subtile_tape_to_superdsc.rs:809`): iff the tape has an fp8 (arity-3) MatmulTile —
-    // here, iff a region's element type ([`Region::elem`]) is `Fp8E4m3`.
+    // (`lower_subtile_tape_to_superdsc.rs:809`): iff the tape has a code-weight (arity-3)
+    // MatmulTile — here, iff a region's element ([`Region::elem`]) is a code element: one the ONE
+    // element→format table maps to a format narrower than the f16 compute word, whose bytes a
+    // scale puts back in value. A wider-word element is a value, and no quantize clamps it.
     //
     // Each is `[1, stick]` fp16 (64 elems × 2 B = 128 B, one granule), worker-bound in the
     // ACTIVATION segment exactly like the scalarmul scales — the same placement role scratchy's
@@ -618,9 +621,14 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
     // records them beside `scalarmul_scales` so the launcher binds them rather than leaving them
     // at whatever the segment held (scratchy's own comment on the unbound state: "clamp consts
     // never bound ⇒ garbage quant").
-    if r.iter()
-        .any(|reg| reg.elem == ktir_core::dtypes::DType::Fp8E4m3)
-    {
+    if r.iter().any(|reg| {
+        ktir_superdsc::at_data_format!(
+            reg.elem,
+            W => <W as ktir_superdsc::superdsc_opspec::DataFormat>::WORD_LENGTH
+                < <ktir_superdsc::superdsc_opspec::Fp16 as ktir_superdsc::superdsc_opspec::DataFormat>::WORD_LENGTH,
+            _ => false
+        )
+    }) {
         for tid in [
             ktir_superdsc::reserved_tids::FP8_POS448_TID,
             ktir_superdsc::reserved_tids::FP8_NEG448_TID,

@@ -3014,8 +3014,12 @@ fn bank_retile(
         })
     }
     match row.held() {
-        ktir_superdsc::placement::RowFormat::Fp16 => at::<Fp16>(in_k, out_n),
-        ktir_superdsc::placement::RowFormat::Fp8 => {
+        // ⭐ THE fp8 KERNEL ROW'S OWN FACT DECLARATION — the chip's octile law, and this arm IS it,
+        // stated once: a float8 row is read only through `fp8todl16`, so each of its sticks is
+        // staged in the order that undoes the widen
+        // ([`ktir_superdsc::element_arrangement::FP8TODL16_STAGING`]). The row is minted only at
+        // a format the element table maps an element to, so no other row widens.
+        Df::Fp8 => {
             let tile =
                 DeviceTileLayout::<Fp8>::new(&["in", "out"], "out", &[in_k as u64, out_n as u64])?;
             let (device_size, stride_map) = tile.disk_order_widen_staged();
@@ -3026,6 +3030,13 @@ fn bank_retile(
                 word_length: Fp8::WORD_LENGTH,
             })
         }
+        // A row held at the compute word is the block where it lies — the re-tile is its disk
+        // order, nothing staged.
+        Df::Fp16 => at::<Fp16>(in_k, out_n),
+        other => Err(SuperDscError(format!(
+            "a bank of `[{in_k}, {out_n}]` kernel blocks held at {other:?} — a kernel row is \
+             held at the f16 compute word or at a format the element table maps, and re-tiles there"
+        ))),
     }
 }
 
