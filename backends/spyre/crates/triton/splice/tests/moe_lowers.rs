@@ -86,14 +86,14 @@ fn the_gathered_entry_point_lowers_to_superdsc() {
     assert!(!ops.is_empty(), "moe_gathered emitted no ops");
 }
 
-/// Every bank at `fp8-per-channel-dynamic`'s own facts (e4m3 codes, one scale a `[1, K]` block,
-/// the activation quantized per row at forward time — a fact the routed bank's door does not
-/// read): the small geometry.
-fn small_fp8(tokens: u32) -> RoutedBlockGeometry {
+/// `fp8-per-channel-dynamic`'s own facts (e4m3 codes, one scale a `[1, K]` block, the activation
+/// quantized per row at forward time — a fact the routed bank's door does not read).
+mod per_channel {
     use scratchy_subtile::lower::ExpertWeight;
     use scratchy_subtile::lower::facts::{
         ActQuant, ActScale, Axis, Block, CodesElem, Extent, Number, ScaleElem, Scheme,
     };
+    use scratchy_triton_splice::RoutedBanks;
     const E4M3: Number = Number::Float {
         signed: true,
         exp: 4,
@@ -116,13 +116,22 @@ fn small_fp8(tokens: u32) -> RoutedBlockGeometry {
             scale: ActScale::Computed,
         }),
     };
-    let bank = || ExpertWeight::mint(PER_CHANNEL, 128, 64).expect("the small geometry tiles");
-    RoutedBlockGeometry {
-        banks: RoutedBanks {
+
+    /// Every bank at the scheme, at a block's `[hidden, inter]` extents.
+    pub fn banks(hidden: u32, inter: u32) -> RoutedBanks {
+        let bank = || ExpertWeight::mint(PER_CHANNEL, hidden, inter).expect("the block tiles");
+        RoutedBanks {
             gate: bank(),
             up: bank(),
             down: bank(),
-        },
+        }
+    }
+}
+
+/// Every bank at `fp8-per-channel-dynamic`'s own facts: the small geometry.
+fn small_fp8(tokens: u32) -> RoutedBlockGeometry {
+    RoutedBlockGeometry {
+        banks: per_channel::banks(128, 64),
         ..small(tokens)
     }
 }
@@ -164,6 +173,35 @@ fn both_entry_points_lower_with_scaled_banks() {
             .unwrap_or_else(|e| panic!("moe.py at {tokens} rows, scaled banks: {e}"));
         assert!(!ops.is_empty());
     }
+}
+
+/// The persistent form with scaled banks at gemma-4-26b's geometry, at every experts-a-trip the
+/// reference's fit admits ([`ExpertGroup::new`]) — the groups the bake prices
+/// ([`RoutedBlockGeometry::grouped`]): a trip reads `GROUP` experts' codes and their scales as one
+/// window of each bank.
+#[test]
+fn the_persistent_form_lowers_scaled_banks_at_every_group() {
+    let at = RoutedBlockGeometry {
+        banks: per_channel::banks(2816, 704),
+        ..gemma_4_26b(64)
+    };
+    let cores = ktir_superdsc::device_gen::BUILD_CORES;
+    let failed: Vec<String> = std::iter::once(ExpertGroup::ONE)
+        .chain((2..=cores).filter_map(|w| ExpertGroup::new(w, at.experts, cores)))
+        .filter_map(|group| {
+            let g = RoutedBlockGeometry { group, ..at };
+            match lowered(g) {
+                Ok(ops) if !ops.is_empty() => None,
+                Ok(_) => Some(format!("{} a trip: no ops", group.get())),
+                Err(e) => Some(format!("{} a trip: {e}", group.get())),
+            }
+        })
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "scaled-bank routed block:\n{}",
+        failed.join("\n")
+    );
 }
 
 #[test]

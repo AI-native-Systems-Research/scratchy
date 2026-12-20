@@ -459,6 +459,7 @@ pub fn col_window_of(rows: u32, full: u32, c: u32, df: Df) -> Result<ColWindow, 
 pub struct RowWindow {
     corner: DevOff,
     parent_rows: u32,
+    parent_cols: u32,
     width: u32,
 }
 
@@ -473,6 +474,12 @@ impl RowWindow {
     /// pitch.
     pub fn parent_rows(self) -> u32 {
         self.parent_rows
+    }
+
+    /// The parent's own width in elements — the allocation a window narrower than it is a column
+    /// window of.
+    pub fn parent_cols(self) -> u32 {
+        self.parent_cols
     }
 
     /// The window's own width in elements.
@@ -503,6 +510,7 @@ pub fn row_window_of(
     Ok(RowWindow {
         corner: rc_of(parent_rows, full, r, c, df),
         parent_rows,
+        parent_cols: full,
         width,
     })
 }

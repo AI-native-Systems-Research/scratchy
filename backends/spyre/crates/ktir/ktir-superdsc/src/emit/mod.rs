@@ -29,8 +29,9 @@ use crate::sdsc_abstract::{FlatTag, KindTag, RowBlockedTag, StickKind, StickLayo
 use crate::superdsc_error::SuperDscError;
 use crate::superdsc_opspec::{
     Allocation, AnyTensorArg, ArgView, Component, DataFormat, DeviceTileLayout, Df, ExUnit, Fp8,
-    Fp16, Fp32, IndirectRole, ItDim, MbAxis, OpFunc, OpInfo, OpSpec, Role, Scale, SdscFoldSet,
-    StickExtent, TensorArg, USABLE_LX_BYTES, WorkPlan, assert_df_stick_multiple,
+    Fp16, Fp32, IndirectRole, ItDim, MbAxis, OpFunc, OpInfo, OpSpec, OutAxis, Role, Scale,
+    SdscFoldSet, StickExtent, TensorArg, USABLE_LX_BYTES, WalkAxis, WorkPlan,
+    assert_df_stick_multiple,
 };
 use crate::wire::{
     AllocName, AllocNode, ComputeAttrs, ComputeOp, ConcreteStart, ConstantInfo, Dim, Dsc,
@@ -5288,15 +5289,24 @@ pub fn assemble_convert_band<T: crate::collective::Tp>(
     // branch `tp-allreduce` `76d187281c`), the back gap `parent − rows` is the stride. A one-stick
     // band has no second column plane for the gap to move: the same law, the same addresses.
     let plan = op.iter.clone();
+    // ⭐ A BAND NARROWER THAN ITS PARENT IS A COLUMN WINDOW OF IT: its stick axis is a window of the
+    // parent's width ([`crate::superdsc_opspec::DeviceAxis::Window`]). A stick-major plane's
+    // addresses read the row pitch alone, so no address moves; the declaration is the allocation the
+    // operand's frame is (a time tile's trips must fit it, counted from the window's corner).
     for (arg, w) in op.args_mut().iter_mut().zip([in_w, o_w]) {
         if let Some(w) = w {
+            let refused = |e: crate::superdsc_error::SuperDscError| {
+                crate::superdsc_error::SuperDscError(format!(
+                    "assemble_convert_band {op_name}: {e}"
+                ))
+            };
             arg.set_offset_elems(w.dev().into_raw_elems());
             arg.set_pitch::<MbAxis>(&plan, w.parent_rows())
-                .map_err(|e| {
-                    crate::superdsc_error::SuperDscError(format!(
-                        "assemble_convert_band {op_name}: {e}"
-                    ))
-                })?;
+                .map_err(refused)?;
+            if w.width() < w.parent_cols() {
+                arg.set_device_extent(<OutAxis as WalkAxis>::NAME, w.parent_cols())
+                    .map_err(refused)?;
+            }
         }
     }
     let folds = SdscFoldSet::new(op.iter.cores_used());

@@ -2596,12 +2596,17 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     // ⭐ EXCEPT ONE ROW OF A ONE-STICK SOURCE READ AS A ROW VECTOR ([`mb_row_at`]): that row is one
     // stick at a known element of the stick-major source, which `In::mb_at` places exactly; AND A
     // ROW OF A WIDER ONE BESIDE A WIDER OUTPUT ([`mb_rows_by_column`]), whose column-wise spray
-    // places the row at each column.
+    // places the row at each column; AND A ROW-SPLIT SOURCE'S ROW WINDOW where its spray runs
+    // column-wise ([`y_body`]), which addresses every operand at its own row window (a trip's
+    // experts' rows of a per-channel scale, each sprayed over the trip's tokens).
     let corner_free_or_placed = |(i, x): (usize, &Region)| {
         let mode = bcast.get(i).copied().flatten();
         (x.c_start == 0 && x.r_start == 0)
             || mb_row_at(x, mode, df).is_some()
             || (x.c_start == 0 && mb_rows_by_column(x, mode, &out, df))
+            || (x.c_start == 0
+                && matches!(mode, Some(BcastAxis::Y(_)))
+                && y_body(bcast, &out, df) == YBody::ByColumn)
     };
     if (bcast.iter().any(Option::is_some) || out.c_len.get() == 1)
         && (out.c_start != 0
@@ -3823,15 +3828,10 @@ fn elementwise_y_by_column<T: crate::collective::Tp>(
     layout: Option<&BundleLayout>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
     let rows = rows_e.get();
-    if sprays_outermost(req.bcast) {
-        return elementwise_by_outer_spray(req, (y, rows_e), sym_id_base, layout);
-    }
-    if req.out.c_len.get() <= req.df.elems_per_stick()
-        && req.bcast.iter().any(
-            |b| matches!(b, Some(BcastAxis::Y(sp)) if sp.order == crate::emit::SprayOrder::Inner),
-        )
-    {
-        return elementwise_by_inner_spray(req, (y, rows_e), sym_id_base, layout);
+    match y_body(req.bcast, req.out, req.df) {
+        YBody::Outer => return elementwise_by_outer_spray(req, (y, rows_e), sym_id_base, layout),
+        YBody::Inner => return elementwise_by_inner_spray(req, (y, rows_e), sym_id_base, layout),
+        YBody::ByColumn => {}
     }
     let BcastReq {
         name,
@@ -4058,6 +4058,35 @@ fn elementwise_by_inner_spray<T: crate::collective::Tp>(
             )?)
         })
         .collect()
+}
+
+/// The body a row-split spray runs on ([`elementwise_y_by_column`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum YBody {
+    /// [`elementwise_by_outer_spray`]: each source read whole.
+    Outer,
+    /// [`elementwise_by_inner_spray`]: whole one-stick buffers.
+    Inner,
+    /// The column-wise spray, one stick column at a time: every operand addressed at its own row
+    /// window (`j · v_rows · stick + r_start · stick`).
+    ByColumn,
+}
+
+/// ⭐ WHICH BODY A ROW SPLIT OF `bcast` OVER `out` RUNS ON — the one statement the spray's router
+/// and the corner guard ([`elementwise_df`]) both read: the guard admits a row-split source's row
+/// corner exactly where the body it routes to places it.
+fn y_body(bcast: &[Option<BcastAxis>], out: &Region, df: Df) -> YBody {
+    if sprays_outermost(bcast) {
+        YBody::Outer
+    } else if out.c_len.get() <= df.elems_per_stick()
+        && bcast.iter().any(
+            |b| matches!(b, Some(BcastAxis::Y(sp)) if sp.order == crate::emit::SprayOrder::Inner),
+        )
+    {
+        YBody::Inner
+    } else {
+        YBody::ByColumn
+    }
 }
 
 /// Whether an op's broadcast operands spray a source down the OUTERMOST of its rows
