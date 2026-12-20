@@ -385,3 +385,10 @@ INSTANTIATE_ARG_SORT(float32, float, 64, 4)
 // variants above cap at 128 experts.
 INSTANTIATE_ARG_SORT(float16, half, 64, 4)
 INSTANTIATE_ARG_SORT(bfloat16, bfloat, 64, 4)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// MLX `block_sort` of a router's logits.
+SCRATCHY_DECLARE(arg_block_sort, kernel(ArgPartitionTopK), work(Computes), seq_scope(AllRows),
+                 symbol(c_arg_block_sort_{act}_uint32_bn{bn}_tn4),
+                 act: CastDtype[float16 = F16, bfloat16 = Bf16, float32 = F32], bn: u32)

@@ -461,3 +461,15 @@ INST_QVM_ALL(bf16, bfloat, bf16, bfloat, 128)
 INST_QVM_ALL(f16,  half,   bf16, bfloat, 32)
 INST_QVM_ALL(f16,  half,   bf16, bfloat, 64)
 INST_QVM_ALL(f16,  half,   bf16, bfloat, 128)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Affine qvm.
+SCRATCHY_DECLARE(affine_qvm, symbol(affine_qvm_{act}_s_{scale}_gs_{group}_b_{bits}_batch_{batch}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), batch: u32)
+
+// Affine qvm split over K.
+SCRATCHY_DECLARE(affine_qvm_split_k, symbol(affine_qvm_split_k_{act}_s_{scale}_gs_{group}_b_{bits}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32))

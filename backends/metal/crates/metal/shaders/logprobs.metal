@@ -175,3 +175,8 @@ template <typename T>
 
 SCRATCHY_KERNEL(logprobs_topk_f16, logprobs_topk<half>)
 SCRATCHY_KERNEL(logprobs_topk_bf16, logprobs_topk<bfloat>)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Top-k log-probabilities.
+SCRATCHY_DECLARE(logprobs_topk, symbol(logprobs_topk_{act}), act: MetalDtype)

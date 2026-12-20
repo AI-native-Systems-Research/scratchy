@@ -583,8 +583,8 @@ fn gdn_rms_norm_gated_simd_is_bit_identical_to_the_threadgroup_form() {
     let shifted = |n: usize, by: usize| fill(n + by)[by..].to_vec();
     for dt in [Dtype::F32, Dtype::F16, Dtype::Bf16] {
         let (threadgroup_sym, simd_sym) = (
-            dt.symbol("gdn_rms_norm_gated"),
-            dt.symbol("gdn_rms_norm_gated_simd"),
+            scratchy_target_metal::tape::kernels::gdn_rms_norm_gated(dt.into()),
+            scratchy_target_metal::tape::kernels::gdn_rms_norm_gated_simd(dt.into()),
         );
         for &(d, groups, rpts) in cases {
             let mamba = groups > 1;
@@ -619,30 +619,32 @@ fn gdn_rms_norm_gated_simd_is_bit_identical_to_the_threadgroup_form() {
                 common::shared_bytes(&device, &dt.bytes(&z)),
                 buf_f32(&device, &weight),
             );
-            let run =
-                |function: &'static str, constants: Vec<ConstantValue>, grid: usize, tg: usize| {
-                    let key = PipelineKey::new("gdn_rms_norm_gated", function, constants);
-                    let pipeline = baked_build(&cache, &key).expect("norm pipeline");
-                    // f32-sized whatever the dtype: 16-bit outputs just use half of it.
-                    let out = buf_zero_f32(&device, rows * d as usize);
-                    let bufs = [&out, &x_buf, &z_buf, &w_buf];
-                    common::dispatch_threadgroups(
-                        &device,
-                        &pipeline,
-                        &bufs,
-                        MTLSize {
-                            width: grid,
-                            height: 1,
-                            depth: 1,
-                        },
-                        MTLSize {
-                            width: tg,
-                            height: 1,
-                            depth: 1,
-                        },
-                    )
-                    .then(|| dt.bits(&out, rows * d as usize))
-                };
+            let run = |kernel: scratchy_target_metal::tape::kernels::Kernel,
+                       constants: Vec<ConstantValue>,
+                       grid: usize,
+                       tg: usize| {
+                let key = PipelineKey::of(kernel.symbol(), constants);
+                let pipeline = baked_build(&cache, &key).expect("norm pipeline");
+                // f32-sized whatever the dtype: 16-bit outputs just use half of it.
+                let out = buf_zero_f32(&device, rows * d as usize);
+                let bufs = [&out, &x_buf, &z_buf, &w_buf];
+                common::dispatch_threadgroups(
+                    &device,
+                    &pipeline,
+                    &bufs,
+                    MTLSize {
+                        width: grid,
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: tg,
+                        height: 1,
+                        depth: 1,
+                    },
+                )
+                .then(|| dt.bits(&out, rows * d as usize))
+            };
             // The threadgroup form at the covering threadgroup is the oracle.
             let consts = if mamba { mamba_consts() } else { base.clone() };
             let Some(want) = run(
@@ -689,9 +691,11 @@ fn gdn_rms_norm_gated_simd_is_bit_identical_to_the_threadgroup_form() {
 /// threadgroup) — the key both bake tests below share, so the refusal is the width
 /// and nothing else.
 fn gdn_rms_norm_gated_simd_key(d: u32) -> PipelineKey {
-    PipelineKey::new(
-        "gdn_rms_norm_gated",
-        "gdn_rms_norm_gated_simd_f32",
+    PipelineKey::of(
+        scratchy_target_metal::tape::kernels::gdn_rms_norm_gated_simd(
+            scratchy_target_metal::sampling::CastDtype::F32,
+        )
+        .symbol(),
         vec![
             ConstantValue::uint(0, d),
             ConstantValue::uint(1, 512),

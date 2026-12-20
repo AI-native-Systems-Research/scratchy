@@ -775,8 +775,10 @@ fn nax_paged_sinks_f16() {
             kv_len: 48,
             window: 0,
         },
-        "attention_steel_nax_paged",
-        nax.symbol("f16"),
+        nax.kernel(scratchy_target_metal::tape::lowered::MetalDtype::F16)
+            .library,
+        nax.kernel(scratchy_target_metal::tape::lowered::MetalDtype::F16)
+            .function,
         nax.threads() as usize,
         nax.bq() as usize,
         &nax.constants(),

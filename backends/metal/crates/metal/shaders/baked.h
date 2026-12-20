@@ -41,6 +41,16 @@
 #define SCRATCHY_STR_(x) #x
 #define SCRATCHY_STR(x) SCRATCHY_STR_(x)
 
+// What a family of instantiations is (`build_declare.rs` reads it as text): nothing to the compiler.
+#define SCRATCHY_DECLARE(...)
+
+#ifdef SCRATCHY_LIST_KERNELS
+// The listing `build_declare.rs` runs the preprocessor for: each instantiation as a marker, every
+// kernel's compile-only code in.
+#undef SCRATCHY_COMPILES
+#define SCRATCHY_COMPILES(sym) 1
+#define SCRATCHY_KERNEL(sym, ...) @@KERNEL sym @@
+#else
 // The explicit instantiation `fn` under host name `<SCRATCHY_NS>::sym` (the name a plain kernel
 // has there), emitted only in the compile the bake made for `sym`: there `SCRATCHY_KERNEL_<sym>`
 // expands to `~, 1` and the probe's second element is `1`; anywhere else the probe is the bare
@@ -49,3 +59,4 @@
   SCRATCHY_CAT(SCRATCHY_IF_, SCRATCHY_COMPILES(sym))(                               \
       template [[host_name(SCRATCHY_STR(SCRATCHY_NS) "::" #sym)]] [[kernel]]        \
       decltype(__VA_ARGS__) __VA_ARGS__;)
+#endif

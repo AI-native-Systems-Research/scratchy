@@ -1,4 +1,3 @@
-1	backends/metal/crates/metal/shaders/activation.metal	INV_SQRT2
 1	backends/metal/crates/metal/shaders/affine_codes.h	AFFINE_PLANE_ROW_BYTES
 1	backends/metal/crates/metal/shaders/affine_register.metal	kCG
 1	backends/metal/crates/metal/shaders/affine_register.metal	kMetaBytes

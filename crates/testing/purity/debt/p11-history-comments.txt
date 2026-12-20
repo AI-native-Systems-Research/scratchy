@@ -4,8 +4,6 @@
 1	backends/metal/crates/metal/src/interpreter/metal/pool.rs	MetalWorkerPool
 1	backends/metal/crates/metal/src/interpreter/metal/pool.rs	MetalWorkerPool::forward_with_tail
 1	backends/metal/crates/metal/src/stream.rs	MetalStreamError
-1	backends/metal/crates/metal/tests/quantized_qmm_n_test.rs	run_qmm_n_bf16
-1	backends/metal/crates/metal/tests/quantized_qvm_test.rs	run_qvm_bf16
 1	backends/metal/crates/models/tests/gemma4_router_affine_fingerprint.rs	router_packed_rows_follow_the_config_not_a_default
 1	backends/spyre-hw/crates/builder/Cargo.toml	(manifest)
 1	backends/spyre-hw/crates/builder/build.rs	main

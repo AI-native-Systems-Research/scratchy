@@ -13,8 +13,9 @@ use scratchy_target_metal::mtl4_dispatch::{Mtl4DispatchBatch, shared_slice};
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
+use scratchy_target_metal::tape::codes::{CodesFormat, KernelScale};
 use scratchy_target_metal::tape::kernel_constants::CodesLayout;
-use scratchy_target_metal::tape::quantized::NaxDequant;
+use scratchy_target_metal::tape::quantized::{DequantDtype::Bf16, NaxDequant};
 
 const GROUP: usize = 64;
 
@@ -78,13 +79,35 @@ fn every_live_row_is_written_past_32k_padded_rows() {
     );
     let ix = shared_slice(&device, &indices);
     for dequant in NaxDequant::ALL {
-        let symbol: &'static str = Box::leak(
-            format!(
-                "affine_gather_{}_bf16_s_bf16_gs_{GROUP}_b_4_alN_true_batch_0",
-                dequant.symbol_stem()
-            )
-            .into_boxed_str(),
+        let (format, ks, gs) = (
+            CodesFormat::Affine,
+            KernelScale::Bf16,
+            scratchy_target_metal::tape::ids::PackedGroupSize::of(GROUP as u32),
         );
+        let kernel = match dequant {
+            NaxDequant::Loader => scratchy_target_metal::tape::kernels::gather_qmm_t_nax(
+                format,
+                Bf16,
+                ks,
+                gs,
+                scratchy_target_metal::tape::ids::PackedBits::B4,
+                true,
+                0,
+            ),
+            NaxDequant::Producer => {
+                scratchy_target_metal::tape::kernels::gather_qmm_t_nax_producer(
+                    format,
+                    Bf16,
+                    ks,
+                    gs,
+                    scratchy_target_metal::tape::ids::PackedBits::B4,
+                    true,
+                    0,
+                )
+            }
+        }
+        .expect("a grouped NAX qmm at the group");
+        let symbol = kernel.function;
         let mut constants = vec![
             ConstantValue::int(0, k as i32),
             ConstantValue::int(1, n as i32),
@@ -92,7 +115,7 @@ fn every_live_row_is_written_past_32k_padded_rows() {
             ConstantValue::int(4, experts as i32),
         ];
         constants.extend(CodesLayout::AsWritten.constants());
-        let key = PipelineKey::new("quantized_qmm_nax", symbol, constants);
+        let key = PipelineKey::of(kernel.symbol(), constants);
         let pso = baked_build(&cache, &key).expect(symbol);
         // NaN everywhere first: a live row the kernel leaves unwritten stays NaN.
         let y = shared_slice(&device, &vec![0x7fc0u16; m * n]);

@@ -299,3 +299,9 @@ void mla_attend_tiles_nax(
 
 SCRATCHY_KERNEL(mla_attend_tiles_nax_f16, mla_attend_tiles_nax<half>)
 SCRATCHY_KERNEL(mla_attend_tiles_nax_bf16, mla_attend_tiles_nax<bfloat>)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// MLA: tiled attention on NAX.
+SCRATCHY_DECLARE(mla_attend_tiles_nax, kernel(MlaAttend), work(Computes), seq_scope(AllRows),
+                 symbol(mla_attend_tiles_nax_{act}), act: MetalDtype)

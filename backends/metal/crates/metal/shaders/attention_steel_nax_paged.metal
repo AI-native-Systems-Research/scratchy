@@ -38,3 +38,26 @@ INST_NAX_PAGED(bf16, bfloat)
   SCRATCHY_KERNEL(attention_nax_paged_verify_split_##dt_tag, attention_nax_paged_wide<dt_type, NAXP_TILE_BQ, NAXP_TILE_BK, NAXP_HEAD_DIM, NAXP_TILE_WM, NAXP_TILE_WN, NAXP_BLOCK_SIZE, float, true, NAXP_SPLITS>)
 INST_VERIFY(f16, half)
 INST_VERIFY(bf16, bfloat)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Prefill attention on NAX.
+SCRATCHY_DECLARE(attention_nax_paged, kernel(AttentionPrefillSdpaPaged), work(Computes),
+                 seq_scope(AllRows), symbol(attention_nax_paged_{act}), act: MetalDtype)
+
+// A verify step's attention, split by its packed rows.
+SCRATCHY_DECLARE(attention_nax_paged_verify_split, kernel(AttentionVerifySplit), work(Computes),
+                 seq_scope(AllRows), symbol(attention_nax_paged_verify_split_{act}),
+                 act: MetalDtype)
+
+// Prefill attention on NAX, wide heads.
+SCRATCHY_DECLARE(attention_nax_paged_wide, kernel(AttentionPrefillSdpaPaged), work(Computes),
+                 seq_scope(AllRows), symbol(attention_nax_paged_wide_{act}), act: MetalDtype)
+
+// Pack a verify step's queries.
+SCRATCHY_DECLARE(attention_verify_pack_q, kernel(AttentionVerifyPack), work(Moves),
+                 seq_scope(AllRows), symbol(attention_verify_pack_q_{act}), act: MetalDtype)
+
+// Rope the cached keys once, NAX.
+SCRATCHY_DECLARE(rope_once_nax, kernel(RopeOnceNax), work(Computes), seq_scope(RowZero),
+                 symbol(rope_once_nax_{act}), act: MetalDtype)

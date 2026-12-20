@@ -396,3 +396,29 @@ INST_STAGED_ROWS(bf16, bfloat, bf16, bfloat, 64)
 INST_STAGED_ROWS(f16, half, f16, half, 64)
 INST_STAGED_ROWS(bf16, bfloat, f16, half, 64)
 INST_STAGED_ROWS(f16, half, bf16, bfloat, 64)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// The staged 4-bit decode matvec.
+SCRATCHY_DECLARE(affine_staged_decode,
+                 symbol(affine_staged_decode_{act}_s_{scale}_gs_{group}_b_{bits}_m_{rows}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), rows: u32)
+
+// Over plane-regrouped codes.
+SCRATCHY_DECLARE(affine_staged_decode_planes,
+                 symbol(affine_staged_decode_planes_{act}_s_{scale}_gs_{group}_b_{bits}_m_{rows}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), rows: u32)
+
+// The staged gate/up pair.
+SCRATCHY_DECLARE(affine_staged_gate_up,
+                 symbol(affine_staged_gate_up_{act}_s_{scale}_gs_{group}_b_{bits}_m_{rows}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), rows: u32)
+
+// Over plane-regrouped codes.
+SCRATCHY_DECLARE(affine_staged_gate_up_planes,
+                 symbol(affine_staged_gate_up_planes_{act}_s_{scale}_gs_{group}_b_{bits}_m_{rows}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), rows: u32)

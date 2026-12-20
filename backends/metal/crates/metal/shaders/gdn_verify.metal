@@ -517,3 +517,13 @@ template <typename T>
 INST_GDN_VERIFY(f16,  half)
 INST_GDN_VERIFY(bf16, bfloat)
 INST_GDN_VERIFY(f32,  float)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Gated DeltaNet: `gdn_verify`.
+SCRATCHY_DECLARE(gdn_verify, kernel(GatedDeltaNet), work(Computes), seq_scope(AllRows),
+                 symbol(gdn_verify_{act}), act: CastDtype)
+
+// Gated DeltaNet: `gdn_verify_qk_state`.
+SCRATCHY_DECLARE(gdn_verify_qk_state, kernel(GatedDeltaNet), work(Computes), seq_scope(AllRows),
+                 symbol(gdn_verify_qk_state_{act}), act: CastDtype)

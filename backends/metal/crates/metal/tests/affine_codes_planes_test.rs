@@ -20,7 +20,7 @@ use scratchy_target_metal::specialized_pipeline_cache::{
 };
 use scratchy_target_metal::tape::kernel_constants::{AFFINE_PLANE_ROW_BYTES, CodesLayout};
 use scratchy_target_metal::tape::quantized::{
-    W4a8Rows, W4a8SplitK, w4a8_quant_static_name, w4a8_scratch_bytes,
+    W4a8Rows, W4a8SplitK, w4a8_quant_kernel, w4a8_scratch_bytes,
 };
 
 const GROUP: u32 = 64;
@@ -323,10 +323,11 @@ fn every_planes_reader_matches_its_rows_twin_bit_for_bit() {
                         let mut qc = vec![int(0, k), int(2, rows)];
                         qc.extend(CodesLayout::Offset8.constant());
                         vec![(
-                            w4a8_quant_static_name(
+                            w4a8_quant_kernel(
                                 W4a8Rows::Dense,
                                 scratchy_target_metal::tape::quantized::DequantDtype::Bf16,
-                            ),
+                            )
+                            .function,
                             qc,
                             vec![(&x, 0), (&scratch, 1)],
                             size((k / 64).div_ceil(16), m, 1),

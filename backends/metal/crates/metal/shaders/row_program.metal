@@ -140,3 +140,9 @@ INST_ROW_PROGRAM(f16, half, f16, half)
 INST_ROW_PROGRAM(bf16, bfloat, f16, half)
 INST_ROW_PROGRAM(bf16, bfloat, bf16, bfloat)
 INST_ROW_PROGRAM(f16, half, bf16, bfloat)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// A group of row-wise steps over one width.
+SCRATCHY_DECLARE(row_program, kernel(RowProgram), work(Computes), seq_scope(AllRows),
+                 symbol(row_program_{act}_s_{scale}), act: MetalDtype, scale: ScaleDtype)

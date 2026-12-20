@@ -215,3 +215,9 @@ template <typename T>
 INST_GDN_CONV1D_VARLEN(f16,  half)
 INST_GDN_CONV1D_VARLEN(bf16, bfloat)
 INST_GDN_CONV1D_VARLEN(f32,  float)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Gated DeltaNet: `gdn_conv1d_varlen`.
+SCRATCHY_DECLARE(gdn_conv1d_varlen, kernel(GatedDeltaNet), work(Computes), seq_scope(AllRows),
+                 symbol(gdn_conv1d_varlen_{act}), act: CastDtype)

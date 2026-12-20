@@ -18,9 +18,8 @@ use scratchy_target_metal::mtl4_dispatch::Mtl4DispatchBatch;
 use scratchy_target_metal::quantized::{
     DequantDtype, MXFP4_SPLITK_COLS, SMALL_M_TILE_COLS, ScaleDtype, SmallMTile, W4A8_GROUPED_TILE,
     W4A8_SPLIT_K_COLS, W4A8_TILE_ROWS, W4a8Act, W4a8Gemm, W4a8Rows, W4a8SplitK, W4a8Tile,
-    mxfp4_gather_qmm_w4a8_splitk_static_name, qmm_w4a8_static_name, qmm_w8a8_splitk_static_name,
-    small_m_kernel_static_name, w4a8_act_quant_static_name, w4a8_quant_static_name,
-    w4a8_scratch_bytes,
+    mxfp4_gather_qmm_w4a8_splitk_kernel, qmm_w4a8_kernel, qmm_w8a8_splitk_kernel, small_m_kernel,
+    w4a8_act_quant_kernel, w4a8_quant_kernel, w4a8_scratch_bytes,
 };
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
@@ -164,7 +163,7 @@ fn w4a8_prepass(
         cache,
         &PipelineKey::new(
             "quantized_qmm_nax",
-            w4a8_quant_static_name(W4a8Rows::Dense, g.act.act()),
+            w4a8_quant_kernel(W4a8Rows::Dense, g.act.act()).function,
             quant_consts,
         ),
     )
@@ -280,7 +279,13 @@ fn run(device: &Device, cache: &SpecializedPipelineCache, g: &Gemm) -> Vec<f32> 
     let mut batch = Mtl4DispatchBatch::begin(device).expect("mtl4");
     let name = match g.kernel {
         Kernel::SmallM(tile) => {
-            let name = small_m_kernel_static_name(g.act.act(), g.scale.scale(), gs as u32, tile);
+            let name = small_m_kernel(
+                g.act.act(),
+                g.scale.scale(),
+                scratchy_target_metal::tape::ids::PackedGroupSize::of(gs as u32),
+                tile,
+            )
+            .function;
             batch.encode(
                 &pipeline(name),
                 &[
@@ -306,7 +311,13 @@ fn run(device: &Device, cache: &SpecializedPipelineCache, g: &Gemm) -> Vec<f32> 
         }
         Kernel::W4a8(kernel) => {
             let scratch = w4a8_prepass(device, cache, g, &x_buf, kernel.rows(), &mut batch);
-            let name = kernel.static_name(g.act.act(), g.scale.scale(), gs as u32);
+            let name = kernel
+                .kernel(
+                    g.act.act(),
+                    g.scale.scale(),
+                    scratchy_target_metal::tape::ids::PackedGroupSize::of(gs as u32),
+                )
+                .function;
             batch.encode(
                 &pipeline(name),
                 &[
@@ -329,7 +340,13 @@ fn run(device: &Device, cache: &SpecializedPipelineCache, g: &Gemm) -> Vec<f32> 
         }
         Kernel::W8a8(split) => {
             let scratch = w4a8_prepass(device, cache, g, &x_buf, W4A8_TILE_ROWS, &mut batch);
-            let name = qmm_w8a8_splitk_static_name(g.act.act(), g.scale.scale(), gs as u32, split);
+            let name = qmm_w8a8_splitk_kernel(
+                g.act.act(),
+                g.scale.scale(),
+                scratchy_target_metal::tape::ids::PackedGroupSize::of(gs as u32),
+                split,
+            )
+            .function;
             batch.encode(
                 &pipeline(name),
                 &[
@@ -814,7 +831,7 @@ fn w4a8_act_quant_matches_the_separated_pair() {
                 let pair = shared(device, &vec![0xffu8; scratch_bytes]);
                 let quant = PipelineKey::new(
                     "quantized_qmm_nax",
-                    w4a8_quant_static_name(W4a8Rows::Grouped, dtype.act()),
+                    w4a8_quant_kernel(W4a8Rows::Grouped, dtype.act()).function,
                     quant_consts.clone(),
                 );
                 let quant = baked_build(cache, &quant).expect("quant pipeline");
@@ -846,7 +863,7 @@ fn w4a8_act_quant_matches_the_separated_pair() {
                 }
                 let fused = PipelineKey::new(
                     "quantized_qmm_nax",
-                    w4a8_act_quant_static_name(act, dtype.act()),
+                    w4a8_act_quant_kernel(act, dtype.act()).function,
                     fused_consts,
                 );
                 let fused = baked_build(cache, &fused).expect("fused act+quant pipeline");
@@ -970,27 +987,34 @@ fn run_grouped_at(
     let tile = W4A8_GROUPED_TILE;
     let (name, cols, threads) = match split {
         None => (
-            qmm_w4a8_static_name(W4a8Rows::Grouped, act.act(), scale.scale(), gs as u32, tile),
+            qmm_w4a8_kernel(
+                W4a8Rows::Grouped,
+                act.act(),
+                scale.scale(),
+                scratchy_target_metal::tape::ids::PackedGroupSize::of(gs as u32),
+                tile,
+            )
+            .function,
             tile.cols(),
             32 * tile.simdgroups(),
         ),
         Some(split) => (
-            mxfp4_gather_qmm_w4a8_splitk_static_name(
+            mxfp4_gather_qmm_w4a8_splitk_kernel(
                 act.act(),
-                scale.scale(),
                 (format.row().only())
                     .and_then(|scheme| format.instantiate(&scheme))
                     .filter(|codes| codes.group().get() as usize == gs)
                     .expect("the family's one scheme, at this group"),
                 split,
-            ),
+            )
+            .function,
             MXFP4_SPLITK_COLS,
             32 * split.ways(),
         ),
     };
     let mut batch = Mtl4DispatchBatch::begin(device).expect("mtl4");
     batch.encode(
-        &pipeline(w4a8_quant_static_name(W4a8Rows::Grouped, act.act())),
+        &pipeline(w4a8_quant_kernel(W4a8Rows::Grouped, act.act()).function),
         &[(&x_buf, 0), (&scratch, 1), (&i_buf, 2)],
         &[],
         &[],

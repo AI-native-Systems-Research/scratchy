@@ -34,3 +34,9 @@ template <typename T>
 
 SCRATCHY_KERNEL(capture_rows_f16, capture_rows<half>)
 SCRATCHY_KERNEL(capture_rows_bf16, capture_rows<bfloat>)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Capture the target's hidden rows for the drafter.
+SCRATCHY_DECLARE(capture_rows, kernel(CaptureRows), work(Moves), seq_scope(AllRows),
+                 symbol(capture_rows_{act}), act: DequantDtype)

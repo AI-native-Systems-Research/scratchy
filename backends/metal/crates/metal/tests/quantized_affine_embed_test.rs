@@ -273,18 +273,20 @@ fn dispatch_affine_embed(
     let elem_size = dtype.elem_size();
     let out_buf = common::shared_zeroed(&device, n_out * elem_size);
 
-    let kernel_name = format!(
-        "affine_embed_{}_s_{}_gs_{}_b_4",
-        dtype.symbol_infix(),
-        ScaleDtype::F16.symbol_infix(),
-        group_size
-    );
+    let kernel_name = scratchy_target_metal::tape::kernels::affine_embed(
+        dtype,
+        ScaleDtype::F16,
+        scratchy_target_metal::tape::ids::PackedGroupSize::of(group_size),
+        scratchy_target_metal::tape::ids::PackedBits::B4,
+    )
+    .expect("a 4-bit embed at the group")
+    .function;
     // `hidden_size` is constant slot 0 — see `AFFINE_EMBED_HIDDEN_SIZE`
     // in `quantized_dequantize.metal`.
     let constants: Vec<ConstantValue> = std::iter::once(ConstantValue::uint(0u16, hidden_size))
         .chain(codes.constant())
         .collect();
-    let pipeline = baked_pipeline(&device, "quantized_dequantize", &kernel_name, constants)
+    let pipeline = baked_pipeline(&device, "quantized_dequantize", kernel_name, constants)
         .expect("affine_embed pipeline");
 
     // Replicates `MetalAffineEmbed::execute`'s 2D grid exactly.
@@ -508,17 +510,19 @@ fn dispatch_affine_embed_b2<TScale: Copy>(
     let n_out = indices.len() * hidden_size as usize;
     let out_buf = common::shared_zeroed(&device, n_out * dtype.elem_size());
 
-    let kernel_name = format!(
-        "affine_embed_{}_s_{}_gs_{}_b_2",
-        dtype.symbol_infix(),
-        scale_dtype.symbol_infix(),
-        group_size
-    );
+    let kernel_name = scratchy_target_metal::tape::kernels::affine_embed(
+        dtype,
+        scale_dtype,
+        scratchy_target_metal::tape::ids::PackedGroupSize::of(group_size),
+        scratchy_target_metal::tape::ids::PackedBits::of(2),
+    )
+    .expect("a 2-bit embed at the group")
+    .function;
     // `hidden_size` is constant slot 0 — see `AFFINE_EMBED_HIDDEN_SIZE`
     // in `quantized_dequantize.metal`.
     let constants: Vec<ConstantValue> =
         std::iter::once(ConstantValue::uint(0u16, hidden_size)).collect();
-    let pipeline = baked_pipeline(&device, "quantized_dequantize", &kernel_name, constants)
+    let pipeline = baked_pipeline(&device, "quantized_dequantize", kernel_name, constants)
         .expect("affine_embed b2 pipeline");
 
     // Replicates `MetalAffineEmbed::execute`'s 2D grid at bits=2: one

@@ -382,3 +382,15 @@ template <typename T_act, typename T_scale, const int group_size>
 // gpt-oss-120b-mlx-2Bit ships bf16 activations + bf16 scales, gs=64.
 DEFINE_AFFINE_EMBED_B2(bf16, bfloat, bf16, bfloat, 64)
 DEFINE_AFFINE_EMBED_B2(f16,  half,   f16,  half,   64)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Dequantize affine codes.
+SCRATCHY_DECLARE(affine_dequantize, symbol(affine_dequantize_{act}_s_{scale}_gs_{group}_b_{bits}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32))
+
+// An affine-coded embedding gather.
+SCRATCHY_DECLARE(affine_embed, kernel(PackedEmbed), work(Computes), seq_scope(AllRows),
+                 symbol(affine_embed_{act}_s_{scale}_gs_{group}_b_{bits}), act: DequantDtype,
+                 scale: ScaleDtype, group: PackedGroupSize(u32), bits: PackedBits(u32))

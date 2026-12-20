@@ -465,3 +465,9 @@ template <typename T>
 INST_GDN_SCAN_PIPELINED(f16,  half)
 INST_GDN_SCAN_PIPELINED(bf16, bfloat)
 INST_GDN_SCAN_PIPELINED(f32,  float)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Gated DeltaNet: `gdn_scan_pipelined`.
+SCRATCHY_DECLARE(gdn_scan_pipelined, kernel(GatedDeltaNet), work(Computes), seq_scope(AllRows),
+                 symbol(gdn_scan_pipelined_{act}), act: CastDtype)

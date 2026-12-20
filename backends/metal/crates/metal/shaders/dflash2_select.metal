@@ -514,3 +514,21 @@ SCRATCHY_KERNEL(draft_select_top16_sharded_bf16, draft_select_top16_sharded<bflo
 SCRATCHY_KERNEL(draft_select_top16_sharded_f32, draft_select_top16_sharded<float>)
 SCRATCHY_KERNEL(draft_select_edges_f16, draft_select_edges<half>)
 SCRATCHY_KERNEL(draft_select_edges_bf16, draft_select_edges<bfloat>)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// The drafter's selection walk.
+SCRATCHY_DECLARE(draft_select_dflash, kernel(DraftSelectWalk), work(Computes), seq_scope(AllRows),
+                 symbol(draft_select_dflash))
+
+// The drafter's selection edges.
+SCRATCHY_DECLARE(draft_select_edges, kernel(DraftSelectEdges), work(Computes), seq_scope(AllRows),
+                 symbol(draft_select_edges_{act}), act: DequantDtype)
+
+// The drafter's top-16, sharded.
+SCRATCHY_DECLARE(draft_select_top16_sharded, kernel(DraftSelectTop16), work(Computes),
+                 seq_scope(AllRows), symbol(draft_select_top16_sharded_{act}), act: CastDtype)
+
+// The verify step's rows.
+SCRATCHY_DECLARE(draft_verify_rows, kernel(DraftVerifyRows), work(Computes), seq_scope(AllRows),
+                 symbol(draft_verify_rows))

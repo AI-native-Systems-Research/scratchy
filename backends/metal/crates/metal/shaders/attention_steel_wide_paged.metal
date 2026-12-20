@@ -21,3 +21,13 @@
 
 INST_STEEL_WIDE_PAGED(f16, half)
 INST_STEEL_WIDE_PAGED(bf16, bfloat)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Prefill attention, steel tiles, wide heads.
+SCRATCHY_DECLARE(attention_steel_wide_paged, kernel(AttentionPrefillSdpaPaged), work(Computes),
+                 seq_scope(AllRows), symbol(attention_steel_wide_paged_{act}), act: MetalDtype)
+
+// Rope the cached keys once, steel, wide heads.
+SCRATCHY_DECLARE(rope_once_steel_wide, kernel(RopeOnceSteel), work(Computes), seq_scope(RowZero),
+                 symbol(rope_once_steel_wide_{act}), act: MetalDtype)

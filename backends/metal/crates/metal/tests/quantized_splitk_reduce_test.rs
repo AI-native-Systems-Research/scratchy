@@ -24,7 +24,7 @@ mod common;
 use objc2_metal::{MTLComputePipelineState, MTLSize};
 use scratchy_target_metal::aot::baked_pipeline;
 use scratchy_target_metal::device::detect_device;
-use scratchy_target_metal::quantized::{DequantDtype, splitk_reduce_kernel_static_name};
+use scratchy_target_metal::quantized::DequantDtype;
 use scratchy_target_metal::specialized_pipeline_cache::ConstantValue;
 
 /// SplitMix64 — same deterministic PRNG used by the qmv/qmm tests.
@@ -62,8 +62,8 @@ fn run_splitk_reduce_mtl4(
         ConstantValue::uint(1, n),
         ConstantValue::uint(2, split_k),
     ];
-    let kernel_name = splitk_reduce_kernel_static_name(dtype);
-    let pso = baked_pipeline(device, "quantized_splitk_reduce", kernel_name, constants)
+    let kernel = scratchy_target_metal::tape::kernels::splitk_reduce_sum(dtype);
+    let pso = baked_pipeline(device, kernel.library, kernel.function, constants)
         .expect("splitk_reduce pipeline");
 
     let nthreads = m as u64 * n as u64;

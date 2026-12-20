@@ -64,3 +64,10 @@ template <typename T>
 INSTANTIATE_MWS(float16, half)
 INSTANTIATE_MWS(bfloat16, bfloat)
 INSTANTIATE_MWS(float32, float)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// The experts' weighted sum.
+SCRATCHY_DECLARE(moe_weighted_sum, kernel(MoeWeightedSum), work(Computes), seq_scope(AllRows),
+                 symbol(moe_weighted_sum_{act}),
+                 act: CastDtype[float16 = F16, bfloat16 = Bf16, float32 = F32])

@@ -870,3 +870,20 @@ kernel void sample_finalize(
     }
 }
 #endif
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// The sampler: `sample_count_compact`.
+SCRATCHY_DECLARE(sample_count_compact, symbol(sample_count_compact))
+
+// The sampler: `sample_finalize`.
+SCRATCHY_DECLARE(sample_finalize, symbol(sample_finalize))
+
+// The sampler: `sample_softmax_materialize`.
+SCRATCHY_DECLARE(sample_softmax_materialize, symbol(sample_softmax_materialize))
+
+// The sampler's descent, by round.
+SCRATCHY_DECLARE(sample_descent_round, symbol(sample_descent_round_{round}), round: u32)
+
+// The sampler's softmax reduction.
+SCRATCHY_DECLARE(sample_softmax_reduce, symbol(sample_softmax_reduce_{cast}), cast: CastDtype)

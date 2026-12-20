@@ -30,3 +30,9 @@ template <typename U>
 }
 
 SCRATCHY_KERNEL(slice_trailing_cols_u32, slice_trailing_cols<uint>)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Slice trailing u32 columns.
+SCRATCHY_DECLARE(slice_trailing_cols_u32, kernel(SliceTrailingColsU32), work(Moves),
+                 seq_scope(AllRows), symbol(slice_trailing_cols_u32))

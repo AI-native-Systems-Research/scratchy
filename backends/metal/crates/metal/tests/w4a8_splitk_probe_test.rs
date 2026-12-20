@@ -133,7 +133,12 @@ fn w4a8_against_split_k_at_qwen38_27b_shapes() {
                     let tag = if g == picked { tag + "*" } else { tag };
                     (
                         tag,
-                        g.static_name(act, scale, GROUP),
+                        g.kernel(
+                            act,
+                            scale,
+                            scratchy_target_metal::tape::ids::PackedGroupSize::of(GROUP),
+                        )
+                        .function,
                         g.cols(),
                         g.simdgroups(),
                     )

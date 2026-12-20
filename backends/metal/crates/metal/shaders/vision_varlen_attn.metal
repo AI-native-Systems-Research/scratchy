@@ -117,3 +117,9 @@ template <typename T>
 INST_VISION_VARLEN_ATTN(f16,  half)
 INST_VISION_VARLEN_ATTN(bf16, bfloat)
 INST_VISION_VARLEN_ATTN(f32,  float)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Vision attention over variable-length images.
+SCRATCHY_DECLARE(vision_varlen_attn, kernel(VisionVarlenAttn), work(Computes), seq_scope(AllRows),
+                 symbol(vision_varlen_attn_{act}), act: CastDtype)

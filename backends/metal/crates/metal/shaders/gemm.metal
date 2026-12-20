@@ -629,3 +629,22 @@ INST_GEMV_NORMED_ROWS(f16, half, f16, half)
 INST_GEMV_NORMED_ROWS(bf16, bfloat, f16, half)
 INST_GEMV_NORMED_ROWS(bf16, bfloat, bf16, bfloat)
 INST_GEMV_NORMED_ROWS(f16, half, bf16, bfloat)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Dense GEMM, blocked body.
+SCRATCHY_DECLARE(gemm_blocked, symbol(gemm_{act}_blocked), act: MetalDtype)
+
+// Dense GEMM.
+SCRATCHY_DECLARE(gemm, symbol(gemm_{act}_specialized), act: MetalDtype)
+
+// Dense GEMV.
+SCRATCHY_DECLARE(gemv, symbol(gemv_{act}_specialized), act: MetalDtype)
+
+// A one-row GEMV normalizing its input as it loads it.
+SCRATCHY_DECLARE(gemv_normed, kernel(NormedGemv), work(Computes), seq_scope(AllRows),
+                 symbol(gemv_normed_{act}_s_{scale}), act: MetalDtype, scale: ScaleDtype)
+
+// The same over rows.
+SCRATCHY_DECLARE(gemv_normed_rows, kernel(NormedGemv), work(Computes), seq_scope(AllRows),
+                 symbol(gemv_normed_rows_{act}_s_{scale}), act: MetalDtype, scale: ScaleDtype)

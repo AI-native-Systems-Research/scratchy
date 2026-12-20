@@ -66,3 +66,8 @@ kernel void chain_advance(
     slot_mapping[tid] = new_slot;
     seqused_k[tid]    = new_pos + 1u;
 }
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// The spec-decode chain's advance between K-step drafts.
+SCRATCHY_DECLARE(chain_advance, symbol(chain_advance))

@@ -269,3 +269,9 @@ template <typename T>
 INST_GDN_DECODE(f16,  half)
 INST_GDN_DECODE(bf16, bfloat)
 INST_GDN_DECODE(f32,  float)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Gated DeltaNet: `gdn_decode`.
+SCRATCHY_DECLARE(gdn_decode, kernel(GatedDeltaNet), work(Computes), seq_scope(AllRows),
+                 symbol(gdn_decode_{act}), act: CastDtype)

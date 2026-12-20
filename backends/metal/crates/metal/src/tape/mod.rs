@@ -12,7 +12,7 @@ pub mod facts;
 pub mod ids;
 pub mod kernel_bindings;
 pub mod kernel_constants;
-pub mod kernel_identity;
+pub mod kernels;
 pub mod lowered;
 pub mod lowering;
 pub mod quantized;

@@ -102,3 +102,8 @@ kernel void mtp_chain(
         next_rope[ulong(s) * MTP_ROPE + i] = rope_row[i];
     }
 }
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// A multi-token-prediction head's chain between its passes.
+SCRATCHY_DECLARE(mtp_chain, symbol(mtp_chain))

@@ -27,8 +27,7 @@ use scratchy_target_metal::specialized_pipeline_cache::{
 use scratchy_target_metal::tape::kernel_constants::CodesLayout;
 use scratchy_target_metal::tape::quantized::{
     DequantDtype, SMALL_M_SIMDGROUPS, SMALL_M_TILE_COLS, ScaleDtype, SmallMTile, W4a8Gemm,
-    W4a8Rows, W4a8SplitK, W4a8Tile, small_m_kernel_static_name, w4a8_quant_static_name,
-    w4a8_scratch_bytes,
+    W4a8Rows, W4a8SplitK, W4a8Tile, small_m_kernel, w4a8_quant_kernel, w4a8_scratch_bytes,
 };
 
 /// Weight bytes one timed command buffer streams, so its submit costs a few percent at most.
@@ -131,7 +130,13 @@ fn small_m_steps_in_a_w4a8_bucket_at_qwen38_27b_shapes() {
             let picked = W4a8Gemm::for_small_m(n, k, BUCKET);
             let mut cells = vec![Cell {
                 tag: "twin".into(),
-                symbol: small_m_kernel_static_name(act, scale, GROUP, twin),
+                symbol: small_m_kernel(
+                    act,
+                    scale,
+                    scratchy_target_metal::tape::ids::PackedGroupSize::of(GROUP),
+                    twin,
+                )
+                .function,
                 cols: SMALL_M_TILE_COLS,
                 rows: twin.rows(),
                 threads: 32 * SMALL_M_SIMDGROUPS,
@@ -148,7 +153,13 @@ fn small_m_steps_in_a_w4a8_bucket_at_qwen38_27b_shapes() {
                 };
                 Cell {
                     tag: if Some(g) == picked { tag + "*" } else { tag },
-                    symbol: g.static_name(act, scale, GROUP),
+                    symbol: g
+                        .kernel(
+                            act,
+                            scale,
+                            scratchy_target_metal::tape::ids::PackedGroupSize::of(GROUP),
+                        )
+                        .function,
                     cols: g.cols(),
                     rows: g.rows(),
                     threads: 32 * g.simdgroups(),
@@ -163,7 +174,7 @@ fn small_m_steps_in_a_w4a8_bucket_at_qwen38_27b_shapes() {
                 .expect(symbol)
             };
             let psos: Vec<_> = cells.iter().map(|c| pso(c.symbol)).collect();
-            let quant = pso(w4a8_quant_static_name(W4a8Rows::Dense, act));
+            let quant = pso(w4a8_quant_kernel(W4a8Rows::Dense, act).function);
             let time = |cell: Option<usize>| {
                 let mut batch = Mtl4DispatchBatch::begin(&device).expect("mtl4 batch");
                 let dispatches = if cell.is_some() { iters } else { 512 };

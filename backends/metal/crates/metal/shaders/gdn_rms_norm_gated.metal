@@ -236,3 +236,13 @@ INST_GDN_RMS_NORM_GATED_SIMD(f16,  half)
 INST_GDN_RMS_NORM_GATED_SIMD(bf16, bfloat)
 INST_GDN_RMS_NORM_GATED_SIMD(f32,  float)
 #endif
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Gated DeltaNet: `gdn_rms_norm_gated`.
+SCRATCHY_DECLARE(gdn_rms_norm_gated, kernel(GatedDeltaNet), work(Computes), seq_scope(AllRows),
+                 symbol(gdn_rms_norm_gated_{act}), act: CastDtype)
+
+// Gated DeltaNet: `gdn_rms_norm_gated_simd`.
+SCRATCHY_DECLARE(gdn_rms_norm_gated_simd, kernel(GatedDeltaNet), work(Computes), seq_scope(AllRows),
+                 symbol(gdn_rms_norm_gated_simd_{act}), act: CastDtype)

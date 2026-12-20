@@ -122,7 +122,6 @@
 1	backends/metal/crates/metal/src/interpreter/metal/worker.rs	ByRank::len
 1	backends/metal/crates/metal/src/interpreter/metal/worker.rs	MetalWorker::count_dispatches
 1	backends/metal/crates/metal/src/interpreter/metal/worker.rs	MetalWorker::run_bucket_mtl4
-1	backends/metal/crates/metal/src/interpreter/metal/worker.rs	MetalWorker::run_bucket_mtl4_range
 2	backends/metal/crates/metal/src/interpreter/metal/worker.rs	StepFacts
 1	backends/metal/crates/metal/src/kv_int8.rs	Int8BlockBytes::codes
 3	backends/metal/crates/metal/src/kv_int8.rs	Int8BlockBytes::of
@@ -147,7 +146,7 @@
 1	backends/metal/crates/metal/src/lib.rs	steel_paged::SteelWideTile::bq
 2	backends/metal/crates/metal/src/lib.rs	steel_paged::SteelWideTile::of
 1	backends/metal/crates/metal/src/lib.rs	steel_paged::SteelWideTile::threads
-1	backends/metal/crates/metal/src/lib.rs	steel_paged::rope_once_steel_symbol
+1	backends/metal/crates/metal/src/lib.rs	steel_paged::rope_once_steel_kernel
 1	backends/metal/crates/metal/src/logprobs.rs	LogprobsKernels::row_bytes
 7	backends/metal/crates/metal/src/logprobs.rs	LogprobsLayout
 3	backends/metal/crates/metal/src/logprobs.rs	LogprobsLayout::addresses
@@ -298,7 +297,6 @@
 3	backends/metal/crates/metal/src/tape/quantized.rs	W4a8Gemm::for_small_m
 1	backends/metal/crates/metal/src/tape/quantized.rs	W4a8Gemm::rows
 1	backends/metal/crates/metal/src/tape/quantized.rs	W4a8Gemm::simdgroups
-1	backends/metal/crates/metal/src/tape/quantized.rs	W4a8Gemm::static_name
 1	backends/metal/crates/metal/src/tape/quantized.rs	W4a8SplitK::ways
 1	backends/metal/crates/metal/src/tape/quantized.rs	W4a8SplitRows::rows
 1	backends/metal/crates/metal/src/tape/quantized.rs	W4a8Tile::cols
@@ -314,19 +312,10 @@
 4	backends/metal/crates/metal/src/tape/quantized.rs	pick_qmv_kernel_wide
 1	backends/metal/crates/metal/src/tape/quantized.rs	pick_qvm_kernel
 3	backends/metal/crates/metal/src/tape/quantized.rs	qmm_n_dispatch_shape
-2	backends/metal/crates/metal/src/tape/quantized.rs	qmm_n_kernel_name
 3	backends/metal/crates/metal/src/tape/quantized.rs	qmm_t_dispatch_shape
-2	backends/metal/crates/metal/src/tape/quantized.rs	qmm_t_kernel_name
-1	backends/metal/crates/metal/src/tape/quantized.rs	qmm_w4a8_pair_static_name
-1	backends/metal/crates/metal/src/tape/quantized.rs	qmm_w4a8_splitk_static_name
-1	backends/metal/crates/metal/src/tape/quantized.rs	qmm_w4a8_static_name
-1	backends/metal/crates/metal/src/tape/quantized.rs	qmm_w8a8_splitk_static_name
 3	backends/metal/crates/metal/src/tape/quantized.rs	qmv_dispatch_shape
 2	backends/metal/crates/metal/src/tape/quantized.rs	qmv_fast_covers
-2	backends/metal/crates/metal/src/tape/quantized.rs	qmv_kernel_name
 4	backends/metal/crates/metal/src/tape/quantized.rs	qvm_dispatch_shape
-2	backends/metal/crates/metal/src/tape/quantized.rs	qvm_kernel_name
-1	backends/metal/crates/metal/src/tape/quantized.rs	small_m_kernel_static_name
 3	backends/metal/crates/metal/src/tape/quantized.rs	w4a8_scratch_bytes
 2	backends/metal/crates/metal/src/tape/step.rs	CaptureSlot
 3	backends/metal/crates/metal/src/tape/step.rs	HeadLanes::of

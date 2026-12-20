@@ -27,7 +27,6 @@
 1	backends/metal/crates/metal/tests/quantized_b3_test.rs	run_case_bf16
 1	backends/metal/crates/metal/tests/quantized_b8_test.rs	make_inputs_b8_f32
 1	backends/metal/crates/metal/tests/quantized_b8_test.rs	run_case_bf16
-1	backends/metal/crates/metal/tests/quantized_qmm_n_test.rs	run_qmm_n_bf16
 1	backends/metal/crates/metal/tests/quantized_qmm_test.rs	build_qmm_t_pipeline
 1	backends/metal/crates/metal/tests/quantized_qmm_test.rs	run_qmm_t_bf16
 1	backends/metal/crates/metal/tests/quantized_qmv_test.rs	dispatch_qmv
@@ -35,7 +34,6 @@
 1	backends/metal/crates/metal/tests/quantized_qmv_test.rs	run_qmv_bf16_codes
 1	backends/metal/crates/metal/tests/quantized_qmv_test.rs	run_qmv_bf16_s_bf16
 1	backends/metal/crates/metal/tests/quantized_qmv_test.rs	run_qmv_bf16_with_packed_prefix
-1	backends/metal/crates/metal/tests/quantized_qvm_test.rs	run_qvm_bf16
 8	backends/metal/crates/models/src/lib.rs	(file)
 1	backends/metal/crates/models/tests/carrier_parity.rs	imp::Case
 1	backends/metal/crates/worker/src/gpu_worker.rs	<MetalWorker as Worker>::execute_model

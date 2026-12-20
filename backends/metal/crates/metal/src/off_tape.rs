@@ -26,10 +26,10 @@ use crate::tape::kernel_constants::{
     GrammarMaskConstants, LogprobsConstants, MtpChainConstants, PackedQmvConstants,
     PackedQmvWideConstants, TargetSamplingConstants,
 };
+use crate::tape::kernels;
 use crate::tape::lowered::{BakedKernel, MetalDtype};
 use crate::tape::quantized::{
-    DequantDtype, QmvKernel, ScaleDtype, pick_qmv_kernel, pick_qmv_kernel_wide,
-    qmv_kernel_static_name,
+    DequantDtype, QmvKernel, ScaleDtype, pick_qmv_kernel, pick_qmv_kernel_wide, qmv_kernel,
 };
 
 /// A multi-token-prediction head drafting over the first `prefix` token ids of its target's
@@ -69,9 +69,9 @@ impl VocabSuffix {
     /// The keys of its kernels for `dtype` activations: a matvec for each row count and way of
     /// reading codes, and the argmax across the prefix's logits and the suffix's.
     pub fn kernel_keys(self, dtype: MetalDtype) -> SuffixKernels<PipelineKey, Vec<PipelineKey>> {
-        let (dequant, argmax_split) = match dtype {
-            MetalDtype::F16 => (DequantDtype::F16, "argmax_split_f16"),
-            MetalDtype::Bf16 => (DequantDtype::Bf16, "argmax_split_bf16"),
+        let dequant = match dtype {
+            MetalDtype::F16 => DequantDtype::F16,
+            MetalDtype::Bf16 => DequantDtype::Bf16,
         };
         let rows = |codes| {
             (1..=self.verify_rows)
@@ -84,9 +84,8 @@ impl VocabSuffix {
                 as_written: rows(CodesLayout::AsWritten),
                 offset8: rows(CodesLayout::Offset8),
             },
-            argmax: PipelineKey::new(
-                "argmax",
-                argmax_split,
+            argmax: PipelineKey::of(
+                kernels::argmax_split(dtype),
                 vec![
                     ConstantValue::uint(0, self.prefix),
                     ConstantValue::uint(1, self.rows),
@@ -98,7 +97,7 @@ impl VocabSuffix {
     /// Its key, `dtype` activations, its codes read as `codes`.
     fn qmv_key(self, dtype: DequantDtype, codes: CodesLayout, m: u32) -> PipelineKey {
         let kernel = self.qmv_kernel(m);
-        let name = qmv_kernel_static_name(kernel, dtype, self.scale, self.bits, self.group);
+        let qmv = qmv_kernel(kernel, dtype, self.scale, self.bits, self.group);
         let (k, n) = (KDimI32(self.hidden as i32), NDimI32(self.rows as i32));
         let constants: Vec<ConstantValue> = match kernel {
             QmvKernel::Wide { .. } => PackedQmvWideConstants {
@@ -110,7 +109,7 @@ impl VocabSuffix {
             .into(),
             _ => PackedQmvConstants { k, n, codes }.into(),
         };
-        PipelineKey::new("quantized_qmv", name, constants)
+        PipelineKey::of(qmv.symbol(), constants)
     }
 }
 
@@ -225,22 +224,7 @@ impl OffTape<PipelineKey, Vec<PipelineKey>> {
             Dflash2Role::Drafter(accept) => (Some(accept), None),
             Dflash2Role::Target { block_rows } => (None, Some(block_rows)),
         };
-        let (argmax, dual_write, logprobs, grammar_mask, cast) = match dtype {
-            MetalDtype::F16 => (
-                "argmax_f16",
-                "argmax_f16_dual_write",
-                "logprobs_topk_f16",
-                "grammar_mask_f16",
-                CastDtype::F16,
-            ),
-            MetalDtype::Bf16 => (
-                "argmax_bf16",
-                "argmax_bf16_dual_write",
-                "logprobs_topk_bf16",
-                "grammar_mask_bf16",
-                CastDtype::Bf16,
-            ),
-        };
+        let cast = CastDtype::from(dtype);
         let vocab_suffix = vocab_suffix.map(|suffix| {
             assert_eq!(
                 suffix.prefix,
@@ -249,7 +233,7 @@ impl OffTape<PipelineKey, Vec<PipelineKey>> {
             );
             suffix.kernel_keys(dtype)
         });
-        let argmax_key = |f| PipelineKey::new("argmax", f, ArgmaxConstants { vocab }.into());
+        let argmax_key = |f| PipelineKey::of(f, ArgmaxConstants { vocab }.into());
         let words_per_row = BitsetWords(crate::grammar_mask::words_per_row(vocab.get()));
         let grammar = GrammarMaskConstants {
             vocab,
@@ -257,34 +241,30 @@ impl OffTape<PipelineKey, Vec<PipelineKey>> {
         };
         Self {
             vocab,
-            argmax: argmax_key(argmax),
-            argmax_dual_write: argmax_key(dual_write),
-            logprobs: PipelineKey::new("logprobs", logprobs, LogprobsConstants { vocab }.into()),
-            grammar_mask: PipelineKey::new("grammar_mask", grammar_mask, grammar.into()),
+            argmax: argmax_key(kernels::argmax(dtype)),
+            argmax_dual_write: argmax_key(kernels::argmax_dual_write(dtype)),
+            logprobs: PipelineKey::of(
+                kernels::logprobs_topk(dtype),
+                LogprobsConstants { vocab }.into(),
+            ),
+            grammar_mask: PipelineKey::of(kernels::grammar_mask(dtype), grammar.into()),
             sampler: [false, true].map(|t| SamplerStage::ALL.map(|s| s.key(vocab, cast, t))),
-            chain_advance: PipelineKey::new(
-                "chain_advance",
-                "chain_advance",
+            chain_advance: PipelineKey::of(
+                kernels::chain_advance(),
                 ChainAdvanceConstants { block_size }.into(),
             ),
-            mtp_chain: head.map(|c| PipelineKey::new("mtp_chain", "mtp_chain", c.into())),
-            select_rows: drafts.then(|| PipelineKey::new("select_rows", "select_rows", Vec::new())),
+            mtp_chain: head.map(|c| PipelineKey::of(kernels::mtp_chain(), c.into())),
+            select_rows: drafts.then(|| PipelineKey::of(kernels::select_rows(), Vec::new())),
             vocab_suffix,
-            dflash2_accept: accept
-                .map(|c| PipelineKey::new("dflash2_accept", "dflash2_accept", c.into())),
+            dflash2_accept: accept.map(|c| PipelineKey::of(kernels::dflash2_accept(), c.into())),
             dflash2_sampling: block_rows.map(|rows| {
-                let key = |f16, bf16| {
-                    let symbol = match dtype {
-                        MetalDtype::F16 => f16,
-                        _ => bf16,
-                    };
-                    let constants = TargetSamplingConstants { vocab, rows };
-                    PipelineKey::new("dflash2_target_sampling", symbol, constants.into())
+                let key = |symbol| {
+                    PipelineKey::of(symbol, TargetSamplingConstants { vocab, rows }.into())
                 };
                 TargetSampling {
-                    mass: key("dflash2_sample_mass_f16", "dflash2_sample_mass_bf16"),
-                    search: key("dflash2_sample_search_f16", "dflash2_sample_search_bf16"),
-                    draw: key("dflash2_sample_draw_f16", "dflash2_sample_draw_bf16"),
+                    mass: key(kernels::dflash2_sample_mass(dtype)),
+                    search: key(kernels::dflash2_sample_search(dtype)),
+                    draw: key(kernels::dflash2_sample_draw(dtype)),
                 }
             }),
         }

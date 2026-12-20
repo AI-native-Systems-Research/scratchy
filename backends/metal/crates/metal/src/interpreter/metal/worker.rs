@@ -1139,33 +1139,6 @@ impl<W: CanonicalParams> MetalWorker<W> {
             .unwrap_or(0)
     }
 
-    /// True if this bucket's tape contains an `AvgPool2d` dispatch — the
-    /// gemma3-mm SigLIP projector's spatial pool. That op (and the
-    /// `soft_emb_norm -> mm_input_projection` tail after it) hits an
-    /// in-command-buffer write→read coherence failure at the 4096-patch
-    /// scale: the projector gemm reads the soft-emb-norm output as
-    /// all-zero (silent all-zero vision embeds → garbled text) UNLESS a
-    /// command-buffer boundary (commit + host-wait) separates the
-    /// writer from the reader. In-CB `Dispatch→Dispatch` barriers — even
-    /// `visibility=Device`, even forced on every dispatch — do NOT fix
-    /// it; only the CB boundary does. The pool serializes such buckets
-    /// via [`run_dump_segment`]-style chunked commits. Cheap to scan
-    /// (handful of steps) and the result gates a once-per-image path.
-    pub fn bucket_has_avg_pool_2d(&self, bucket: &W::Bucket) -> bool
-    where
-        W: BakedBuckets,
-    {
-        self.bucket_bakings
-            .get(bucket.picked().index())
-            .and_then(|b| b.mtl4_steps.as_ref())
-            .map(|steps| {
-                steps
-                    .iter()
-                    .any(|s| s.kernel == StepKernel::Kernel(KernelId::AvgPool2d))
-            })
-            .unwrap_or(false)
-    }
-
     /// Phase A.3 MTL4 execution path. Encodes the
     /// bucket's `mtl4_steps` onto a caller-provided MTL4 compute
     /// encoder using pre-baked `MTL4ArgumentTable`s. The caller owns
@@ -1186,34 +1159,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         W: BakedBuckets,
     {
         let picked = bucket.picked();
-        self.run_bucket_mtl4_inner(picked, num_seqs, sampled_rows, reads, enc, None)
-    }
-
-    /// Activation-dump replay segment: encode only the flat dispatch
-    /// indices in `range` (counting every dispatch slot in step order,
-    /// including runtime-gate-skipped ones, so indices stay aligned
-    /// with the lowered command order / the [`DumpCmd`] sidecar).
-    /// Used by the pool's `run_dump_pass` to re-run the tape in
-    /// segments with a host wait + arena readback between them.
-    pub fn run_bucket_mtl4_range(
-        &self,
-        bucket: &W::Bucket,
-        num_seqs: u32,
-        sampled_rows: crate::tape::ids::SampledRowCount,
-        enc: &ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
-        range: std::ops::Range<usize>,
-    ) -> Result<(), WorkerError>
-    where
-        W: BakedBuckets,
-    {
-        self.run_bucket_mtl4_inner(
-            bucket.picked(),
-            num_seqs,
-            sampled_rows,
-            super::ForwardReads::Outputs,
-            enc,
-            Some(range),
-        )
+        self.run_bucket_mtl4_inner(picked, num_seqs, sampled_rows, reads, enc)
     }
 
     /// The bucket `picked` proves the request fits, at the request's tokens.
@@ -1224,7 +1170,6 @@ impl<W: CanonicalParams> MetalWorker<W> {
         sampled_rows: crate::tape::ids::SampledRowCount,
         reads: super::ForwardReads,
         enc: &ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
-        range: Option<std::ops::Range<usize>>,
     ) -> Result<(), WorkerError> {
         let (bucket, num_tokens) = (picked.index(), picked.tokens().get());
         use ::objc2_metal::{
@@ -1249,15 +1194,12 @@ impl<W: CanonicalParams> MetalWorker<W> {
         // at macro time from the tape's dataflow. Runtime does zero analysis — just emits a
         // `Dispatch→Dispatch` barrier wherever the flag fires.
         // Flat dispatch index across all steps. Counts EVERY dispatch
-        // slot (including range-filtered and gate-skipped ones) so it
-        // stays aligned with the lowered command order — the contract
-        // the `DumpCmd` sidecar / `run_bucket_mtl4_range` rely on.
+        // slot (including gate-skipped ones) so it stays aligned with the
+        // lowered command order (`baking.live`).
         let mut flat_idx: usize = 0;
         // Opt-in kernel tape (forward-local; published once at encode end).
-        // Only the full forward is captured — dump-replay ranges are skipped so
-        // the tape always reflects a complete dispatch sequence.
         #[cfg(feature = "forward-telemetry")]
-        let tape_enabled = range.is_none() && ForwardTelemetry::global().is_enabled();
+        let tape_enabled = ForwardTelemetry::global().is_enabled();
         #[cfg(feature = "forward-telemetry")]
         let mut tape: Vec<TapeEntry> = if tape_enabled {
             Vec::with_capacity(mtl4_steps.iter().map(|s| s.dispatches.len()).sum())
@@ -1297,25 +1239,11 @@ impl<W: CanonicalParams> MetalWorker<W> {
                     carried = carried.max(*need_barrier);
                     continue;
                 }
-                // The compiler's own hazard-analysis verdict for the tape,
-                // captured before runtime overrides (force/range) mutate it.
+                // The compiler's own hazard-analysis verdict for the tape, before a skipped
+                // dispatch's carried fence raises it.
                 #[cfg(feature = "forward-telemetry")]
                 let compiler_barrier = *need_barrier;
-                // In range mode: skip dispatches outside the segment,
-                // and suppress the fence on the segment's FIRST
-                // dispatch — its predecessor ran in a previous command
-                // buffer (commit + host wait = stronger ordering), and
-                // a leading barrier on an empty encoder is something
-                // the production path never emits.
-                let mut need_barrier = *need_barrier;
-                if let Some(r) = &range {
-                    if !r.contains(&this_idx) {
-                        continue;
-                    }
-                    if this_idx == r.start {
-                        need_barrier = Fence::None;
-                    }
-                }
+                let need_barrier = *need_barrier;
                 if !gate_matches(*gate, facts) {
                     // Skipped: e.g. the lm_head slice (`UnlessEveryRowSampled`)
                     // on a step that samples every row, or the every-row
@@ -1530,7 +1458,7 @@ fn kernel_kind(id: StepKernel) -> KernelKind {
         K::GatherSampledRows | K::PutSampledRowsBack | K::Softmax | K::SliceTrailingColsU32 => {
             KernelKind::Sample
         }
-        K::VisionLayerNorm | K::VisionRope | K::VisionVarlenAttn | K::AvgPool2d | K::VisionGelu => {
+        K::VisionLayerNorm | K::VisionRope | K::VisionVarlenAttn | K::VisionGelu => {
             KernelKind::Vision
         }
         K::ScalarWeightMul

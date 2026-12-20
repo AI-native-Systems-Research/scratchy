@@ -2301,3 +2301,87 @@ INST_GATHER_QMV_ALL_B2(f16,  half,   f16, half,    64)
 INST_GATHER_QMV_ALL_B2(bf16, bfloat, f16, half,    64)
 INST_GATHER_QMV_ALL_B2(bf16, bfloat, bf16, bfloat, 64)
 INST_GATHER_QMV_ALL_B2(f16,  half,   bf16, bfloat, 64)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// `<mode>_gather_qmv`: every packed-code family's.
+SCRATCHY_DECLARE(gather_qmv, kernel(PackedGatherQmv), work(Computes), seq_scope(AllRows),
+                 symbol({mode}_gather_qmv_{act}_s_{scale}_gs_{group}_b_{bits}), mode: CodesFormat,
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32))
+
+// `<mode>_gather_qmv_fast`: every packed-code family's.
+SCRATCHY_DECLARE(gather_qmv_fast, kernel(PackedGatherQmvFast), work(Computes), seq_scope(AllRows),
+                 symbol({mode}_gather_qmv_fast_{act}_s_{scale}_gs_{group}_b_{bits}),
+                 mode: CodesFormat, act: DequantDtype, scale: ScaleDtype,
+                 group: PackedGroupSize(u32), bits: PackedBits(u32))
+
+// `<mode>_gather_qmv_gated`: every packed-code family's.
+SCRATCHY_DECLARE(gather_qmv_gated, kernel(MoeGateUpAct), work(Computes), seq_scope(AllRows),
+                 symbol({mode}_gather_qmv_gated_{act}_s_{scale}_gs_{group}_b_{bits}),
+                 mode: CodesFormat, act: DequantDtype, scale: ScaleDtype,
+                 group: PackedGroupSize(u32), bits: PackedBits(u32))
+
+// `<mode>_gather_qmv_gated_fast`: every packed-code family's.
+SCRATCHY_DECLARE(gather_qmv_gated_fast, kernel(MoeGateUpAct), work(Computes), seq_scope(AllRows),
+                 symbol({mode}_gather_qmv_gated_fast_{act}_s_{scale}_gs_{group}_b_{bits}),
+                 mode: CodesFormat, act: DequantDtype, scale: ScaleDtype,
+                 group: PackedGroupSize(u32), bits: PackedBits(u32))
+
+// `<mode>_gather_qmv_combine`: every packed-code family's.
+SCRATCHY_DECLARE(gather_qmv_combine, kernel(MoeDownCombine), work(Computes), seq_scope(AllRows),
+                 symbol({mode}_gather_qmv_combine_{act}_s_{scale}_gs_{group}_b_{bits}),
+                 mode: CodesFormat, act: DequantDtype, scale: ScaleDtype,
+                 group: PackedGroupSize(u32), bits: PackedBits(u32))
+
+// `<mode>_gather_qmv_combine_fast`: every packed-code family's.
+SCRATCHY_DECLARE(gather_qmv_combine_fast, kernel(MoeDownCombine), work(Computes),
+                 seq_scope(AllRows),
+                 symbol({mode}_gather_qmv_combine_fast_{act}_s_{scale}_gs_{group}_b_{bits}),
+                 mode: CodesFormat, act: DequantDtype, scale: ScaleDtype,
+                 group: PackedGroupSize(u32), bits: PackedBits(u32))
+
+SCRATCHY_DECLARE(affine_qmv_gated, kernel(PackedQmvGated), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmv_gated_{act}_s_{scale}_gs_{group}_b_{bits}), act: DequantDtype,
+                 scale: ScaleDtype, group: PackedGroupSize(u32), bits: PackedBits(u32))
+
+SCRATCHY_DECLARE(affine_qmv_gated_fast, kernel(PackedQmvGated), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmv_gated_fast_{act}_s_{scale}_gs_{group}_b_{bits}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32))
+
+// Affine qmv.
+SCRATCHY_DECLARE(affine_qmv, kernel(PackedQmv), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmv_{act}_s_{scale}_gs_{group}_b_{bits}_batch_{batch}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), batch: u32)
+
+// Affine qmv, fast body.
+SCRATCHY_DECLARE(affine_qmv_fast, kernel(PackedQmvFast), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmv_fast_{act}_s_{scale}_gs_{group}_b_{bits}_batch_{batch}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), batch: u32)
+
+// Affine qmv, fast body, its fold twin.
+SCRATCHY_DECLARE(affine_qmv_fast_t8, kernel(PackedQmvFast), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmv_fast_{act}_s_{scale}_gs_{group}_b_{bits}_t8_batch_{batch}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), batch: u32)
+
+// Affine qmv by quadgroups.
+SCRATCHY_DECLARE(affine_qmv_quad, kernel(PackedQmvQuad), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmv_quad_{act}_s_{scale}_gs_{group}_b_{bits}_d_{d}_batch_{batch}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), d: u32, batch: u32)
+
+// Affine qmv, tiny rows.
+SCRATCHY_DECLARE(affine_qmv_tiny, kernel(PackedQmvTiny), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmv_tiny_{act}_s_{scale}_gs_{group}_b_{bits}_batch_{batch}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), batch: u32)
+
+// Affine qmv, several vectors.
+SCRATCHY_DECLARE(affine_qmv_wide, kernel(PackedQmvWide), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmv_wide_{act}_s_{scale}_gs_{group}_b_{bits}_nv_{nv}_kl_8_batch_{batch}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), nv: u32, batch: u32)

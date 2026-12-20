@@ -245,3 +245,35 @@ SCRATCHY_KERNEL(tanh_soft_cap_f16_specialized, tanh_soft_cap<half>)
 SCRATCHY_KERNEL(tanh_soft_cap_bf16_specialized, tanh_soft_cap<bfloat>)
 SCRATCHY_KERNEL(tanh_soft_cap_sampled_f16, tanh_soft_cap_sampled<half>)
 SCRATCHY_KERNEL(tanh_soft_cap_sampled_bf16, tanh_soft_cap_sampled<bfloat>)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+SCRATCHY_DECLARE(bias_add, kernel(BiasAdd), work(Computes), seq_scope(AllRows),
+                 symbol(bias_add_{act}_specialized), act: MetalDtype)
+
+SCRATCHY_DECLARE(concat_rows, kernel(ConcatRows), work(Moves), seq_scope(AllRows),
+                 symbol(concat_rows_{act}), act: MetalDtype)
+
+SCRATCHY_DECLARE(copy_rows, kernel(LoadRows), work(Moves), seq_scope(AllRows),
+                 symbol(copy_rows_{act}), act: MetalDtype)
+
+SCRATCHY_DECLARE(mm_embed_splice, kernel(MmEmbedSplice), work(Moves), seq_scope(AllRows),
+                 symbol(mm_embed_splice_{act}), act: MetalDtype)
+
+SCRATCHY_DECLARE(residual_add, kernel(Add), work(Computes), seq_scope(AllRows),
+                 symbol(residual_add_{act}_specialized), act: MetalDtype)
+
+SCRATCHY_DECLARE(scalar_mul, kernel(ScalarMul), work(Computes), seq_scope(AllRows),
+                 symbol(scalar_mul_{act}_specialized), act: MetalDtype)
+
+SCRATCHY_DECLARE(scalar_mul_sampled, kernel(ScalarMul), work(Computes), seq_scope(AllRows),
+                 symbol(scalar_mul_sampled_{act}), act: MetalDtype)
+
+SCRATCHY_DECLARE(scalar_weight_mul, kernel(ScalarWeightMul), work(Computes), seq_scope(AllRows),
+                 symbol(scalar_weight_mul_{act}_specialized), act: MetalDtype)
+
+SCRATCHY_DECLARE(tanh_soft_cap, kernel(TanhSoftCap), work(Computes), seq_scope(AllRows),
+                 symbol(tanh_soft_cap_{act}_specialized), act: MetalDtype)
+
+SCRATCHY_DECLARE(tanh_soft_cap_sampled, kernel(TanhSoftCap), work(Computes), seq_scope(AllRows),
+                 symbol(tanh_soft_cap_sampled_{act}), act: MetalDtype)

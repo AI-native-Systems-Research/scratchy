@@ -23,7 +23,7 @@ use scratchy_target_metal::aot::baked_pipeline;
 use scratchy_target_metal::cpu_reference::affine_qvm_b4_bf16 as cpu_qvm_bf16;
 use scratchy_target_metal::device::detect_device;
 use scratchy_target_metal::quantized::{
-    DequantDtype, QvmKernel, ScaleDtype, pick_qvm_kernel, qvm_dispatch_shape, qvm_kernel_name,
+    DequantDtype, QvmKernel, ScaleDtype, pick_qvm_kernel, qvm_dispatch_shape, qvm_kernel,
 };
 use scratchy_target_metal::specialized_pipeline_cache::ConstantValue;
 
@@ -76,7 +76,7 @@ fn make_inputs_bf16(
     (packed, scales, biases, x)
 }
 
-// CPU reference now lives in `scratchy_target_metal::cpu_reference`
+// The CPU reference is `scratchy_target_metal::cpu_reference`
 // (imported above as `cpu_qvm_bf16`). Shares the transpose=false
 // matmul with qmm_n.
 
@@ -88,15 +88,12 @@ fn make_inputs_bf16(
 /// threads come from `qvm_dispatch_shape`.
 ///
 /// Returns `None` if the host has no MTL4 queue (caller skips).
-#[allow(clippy::too_many_arguments)]
 fn run_qvm_bf16(
     packed: &[u8],
     scales: &[half::f16],
     biases: &[half::f16],
     x: &[half::bf16],
-    m: usize,
-    n: usize,
-    k: usize,
+    (m, n, k): (usize, usize, usize),
     group_size: u32,
     expected_kernel: QvmKernel,
 ) -> Option<Vec<half::bf16>> {
@@ -143,8 +140,15 @@ fn run_qvm_bf16(
             ConstantValue::int(5, split_k as i32),
         ],
     };
-    let kernel_name = qvm_kernel_name(kernel, DequantDtype::Bf16, ScaleDtype::F16, group_size, 4);
-    let pipeline = baked_pipeline(&device, "quantized_qvm", &kernel_name, constants)
+    let kernel_name = qvm_kernel(
+        kernel,
+        DequantDtype::Bf16,
+        ScaleDtype::F16,
+        scratchy_target_metal::tape::ids::PackedGroupSize::of(group_size),
+        scratchy_target_metal::tape::ids::PackedBits::B4,
+    )
+    .function;
+    let pipeline = baked_pipeline(&device, "quantized_qvm", kernel_name, constants)
         .expect("qvm specialized pipeline");
 
     let (tg, tpg) = qvm_dispatch_shape(kernel, m as u32, n as u32, 1, group_size);
@@ -239,9 +243,7 @@ fn affine_qvm_b4_bf16_standard_k_small_matches_cpu_reference() {
         &scales,
         &biases,
         &x,
-        m,
-        n,
-        k,
+        (m, n, k),
         group_size as u32,
         expected_kernel,
     ) else {
@@ -282,9 +284,7 @@ fn affine_qvm_b4_bf16_split_k8_k_2048_matches_cpu_reference() {
         &scales,
         &biases,
         &x,
-        m,
-        n,
-        k,
+        (m, n, k),
         group_size as u32,
         expected_kernel,
     ) else {
@@ -325,9 +325,7 @@ fn affine_qvm_b4_bf16_split_k8_k_8192_matches_cpu_reference() {
         &scales,
         &biases,
         &x,
-        m,
-        n,
-        k,
+        (m, n, k),
         group_size as u32,
         expected_kernel,
     ) else {
@@ -369,9 +367,7 @@ fn affine_qvm_b4_bf16_split_k32_k_16384_matches_cpu_reference() {
         &scales,
         &biases,
         &x,
-        m,
-        n,
-        k,
+        (m, n, k),
         group_size as u32,
         expected_kernel,
     ) else {
@@ -410,9 +406,7 @@ fn affine_qvm_b4_bf16_standard_m_2_matches_cpu_reference() {
         &scales,
         &biases,
         &x,
-        m,
-        n,
-        k,
+        (m, n, k),
         group_size as u32,
         expected_kernel,
     ) else {

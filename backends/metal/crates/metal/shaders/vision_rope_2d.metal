@@ -122,3 +122,13 @@ template <typename T>
 INST_VISION_ROPE_2D_INTERLEAVED(f16,  half)
 INST_VISION_ROPE_2D_INTERLEAVED(bf16, bfloat)
 INST_VISION_ROPE_2D_INTERLEAVED(f32,  float)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Vision 2-D rope.
+SCRATCHY_DECLARE(vision_rope_2d, kernel(VisionRope), work(Computes), seq_scope(AllRows),
+                 symbol(vision_rope_2d_{act}), act: CastDtype)
+
+// Vision 2-D rope, interleaved pairs.
+SCRATCHY_DECLARE(vision_rope_2d_interleaved, kernel(VisionRope), work(Computes), seq_scope(AllRows),
+                 symbol(vision_rope_2d_interleaved_{act}), act: CastDtype)

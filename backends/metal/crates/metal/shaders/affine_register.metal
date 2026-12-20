@@ -347,3 +347,12 @@ template <typename T, uint L>
 
 INST_REGISTER(bf16, bfloat)
 INST_REGISTER(f16, half)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// The register-resident 4-bit decode matvec.
+SCRATCHY_DECLARE(affine_register_decode, symbol(affine_register_decode_{act}_l_{lanes}),
+                 act: DequantDtype, lanes: u32)
+
+// Its operand preparation.
+SCRATCHY_DECLARE(affine_register_prepare, symbol(affine_register_prepare_{act}), act: DequantDtype)

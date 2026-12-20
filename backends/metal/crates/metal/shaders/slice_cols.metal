@@ -39,3 +39,9 @@ template <typename T>
 
 SCRATCHY_KERNEL(slice_cols_f16, slice_cols<half>)
 SCRATCHY_KERNEL(slice_cols_bf16, slice_cols<bfloat>)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Slice columns.
+SCRATCHY_DECLARE(slice_cols, kernel(SliceCols), work(Moves), seq_scope(AllRows),
+                 symbol(slice_cols_{act}), act: MetalDtype)

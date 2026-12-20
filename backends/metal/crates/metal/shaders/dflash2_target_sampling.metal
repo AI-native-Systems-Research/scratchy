@@ -895,3 +895,14 @@ template <typename L>
 
 INST_TSAMPLE(f16, half)
 INST_TSAMPLE(bf16, bfloat)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// DFlash2's target sampling: draw.
+SCRATCHY_DECLARE(dflash2_sample_draw, symbol(dflash2_sample_draw_{act}), act: MetalDtype)
+
+// DFlash2's target sampling: mass.
+SCRATCHY_DECLARE(dflash2_sample_mass, symbol(dflash2_sample_mass_{act}), act: MetalDtype)
+
+// DFlash2's target sampling: search.
+SCRATCHY_DECLARE(dflash2_sample_search, symbol(dflash2_sample_search_{act}), act: MetalDtype)

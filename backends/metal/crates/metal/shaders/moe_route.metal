@@ -61,3 +61,10 @@ INST_MOE_ROUTE(float16, half, 32)
 INST_MOE_ROUTE(bfloat16, bfloat, 32)
 INST_MOE_ROUTE(float16, half, 64)
 INST_MOE_ROUTE(bfloat16, bfloat, 64)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// A router's top-k.
+SCRATCHY_DECLARE(moe_route, kernel(MoeRoute), work(Computes), seq_scope(AllRows),
+                 symbol(moe_route_{act}_bn{bn}), act: MetalDtype[float16 = F16, bfloat16 = Bf16],
+                 bn: u32)

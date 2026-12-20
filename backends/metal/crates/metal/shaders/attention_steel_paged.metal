@@ -23,10 +23,10 @@
 //   - `attention_steel_paged_instantiations.h` (this include) — the
 //     `INST_STEEL_PAGED(tag, type, bd)` expansion lines.
 //   - `steel_paged_kernels_generated.rs` — the Rust dispatcher's
-//     symbol table, mirroring the same list.
+//     head-dim gate, mirroring the same list.
 //
 // Add a HEAD_DIM in build.rs and both sides pick it up. Adding it
-// here would link to `steel_paged_symbol()` returning `None` for the
+// here would leave `steel_paged_kernel()` returning `None` for the
 // new dim and the dispatcher would silently fall through to SDPA;
 // adding it in Rust without here would call `library.get_function()`
 // for an absent symbol and panic at pipeline-build time.
@@ -43,3 +43,23 @@
 
 INST_STEEL_PAGED_TILED(f16, half)
 INST_STEEL_PAGED_TILED(bf16, bfloat)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Prefill attention, steel tiles.
+SCRATCHY_DECLARE(attention_steel_paged, kernel(AttentionPrefillSdpaPaged), work(Computes),
+                 seq_scope(AllRows), symbol(attention_steel_paged_{act}), act: MetalDtype)
+
+// Prefill attention, steel tiles at a fixed head dim.
+SCRATCHY_DECLARE(attention_steel_paged_tiled, kernel(AttentionPrefillSdpaPaged), work(Computes),
+                 seq_scope(AllRows),
+                 symbol(attention_steel_paged_{act}_bq32_bk{bk}_bd{bd}_wm4_wn1_bs16),
+                 act: MetalDtype, bk: u32, bd: u32)
+
+// Rope the cached keys once, steel.
+SCRATCHY_DECLARE(rope_once_steel, kernel(RopeOnceSteel), work(Computes), seq_scope(RowZero),
+                 symbol(rope_once_steel_{act}), act: MetalDtype)
+
+// Rope the cached keys once, steel, at a fixed head dim.
+SCRATCHY_DECLARE(rope_once_steel_tiled, kernel(RopeOnceSteel), work(Computes), seq_scope(RowZero),
+                 symbol(rope_once_steel_{act}_bd{bd}_bs16), act: MetalDtype, bd: u32)

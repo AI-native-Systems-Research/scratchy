@@ -81,16 +81,15 @@ impl SamplerStage {
         Self::Finalize,
     ];
 
-    fn function(self, cast: CastDtype) -> &'static str {
-        match (self, cast) {
-            (Self::SoftmaxReduce, CastDtype::F16) => "sample_softmax_reduce_f16",
-            (Self::SoftmaxReduce, CastDtype::Bf16) => "sample_softmax_reduce_bf16",
-            (Self::SoftmaxReduce, CastDtype::F32) => "sample_softmax_reduce_f32",
-            (Self::SoftmaxMaterialize, _) => "sample_softmax_materialize",
-            (Self::DescentRound1, _) => "sample_descent_round_1",
-            (Self::DescentRound2, _) => "sample_descent_round_2",
-            (Self::CountCompact, _) => "sample_count_compact",
-            (Self::Finalize, _) => "sample_finalize",
+    fn symbol(self, cast: CastDtype) -> crate::tape::kernels::Symbol {
+        use crate::tape::kernels as k;
+        match self {
+            Self::SoftmaxReduce => k::sample_softmax_reduce(cast),
+            Self::SoftmaxMaterialize => k::sample_softmax_materialize(),
+            Self::DescentRound1 => k::sample_descent_round(1).expect("round 1"),
+            Self::DescentRound2 => k::sample_descent_round(2).expect("round 2"),
+            Self::CountCompact => k::sample_count_compact(),
+            Self::Finalize => k::sample_finalize(),
         }
     }
 
@@ -100,7 +99,7 @@ impl SamplerStage {
         let spills = matches!(self, Self::SoftmaxMaterialize | Self::Finalize);
         let telemetry = spills.then_some(telemetry);
         let constants = SamplerConstants { vocab, telemetry };
-        PipelineKey::new("sampling", self.function(cast), constants.into())
+        PipelineKey::of(self.symbol(cast), constants.into())
     }
 }
 

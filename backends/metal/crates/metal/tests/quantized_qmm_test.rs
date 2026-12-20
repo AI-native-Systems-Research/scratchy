@@ -28,7 +28,7 @@ use scratchy_target_metal::cpu_reference::affine_qmm_t_b4_bf16 as cpu_qmm_t_bf16
 use scratchy_target_metal::device::detect_device;
 use scratchy_target_metal::quantized::{
     DequantDtype, NaxDequant, QmmTKernel, ScaleDtype, pick_qmm_t_kernel, qmm_t_dispatch_shape,
-    qmm_t_kernel_name,
+    qmm_t_kernel,
 };
 use scratchy_target_metal::specialized_pipeline_cache::ConstantValue;
 use scratchy_target_metal::tape::kernel_constants::CodesLayout;
@@ -40,7 +40,7 @@ type Device = Retained<ProtocolObject<dyn MTLDevice>>;
 
 /// Build the qmm_t compute pipeline exactly as
 /// `MetalAffineQmmT::execute_with_kernel` does — same symbol name
-/// (`qmm_t_kernel_name`) and the same K/N/M (+ `k_partition_size` for
+/// (`qmm_t_kernel`) and the same K/N/M (+ `k_partition_size` for
 /// SplitK) function constants on slots 0/1/2(/3). The MTL4 dispatch
 /// helper then binds the buffers + grid; this mirrors the production
 /// `bake_mtl4_steps` path instead of the classic `MetalStream` encoder.
@@ -61,7 +61,15 @@ fn build_qmm_t_pipeline(
         QmmTKernel::Nax(_) => n.is_multiple_of(64),
         _ => n.is_multiple_of(32),
     };
-    let kernel_name = qmm_t_kernel_name(kernel, dtype, scale_dtype, group_size, bits, aligned_n);
+    let kernel_name = qmm_t_kernel(
+        kernel,
+        dtype,
+        scale_dtype,
+        PackedBits::new(bits).unwrap(),
+        PackedGroupSize::new(group_size).unwrap(),
+        aligned_n,
+    )
+    .function;
     let mut constants = vec![
         ConstantValue::int(0, k as i32),
         ConstantValue::int(1, n as i32),
@@ -78,7 +86,7 @@ fn build_qmm_t_pipeline(
         QmmTKernel::Nax(_) => "quantized_qmm_nax",
         _ => "quantized_qmm",
     };
-    baked_pipeline(device, library, &kernel_name, constants).expect("qmm_t pipeline")
+    baked_pipeline(device, library, kernel_name, constants).expect("qmm_t pipeline")
 }
 
 // ─────────────────────────────────────────────────────────────────

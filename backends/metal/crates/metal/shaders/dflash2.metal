@@ -801,3 +801,47 @@ template <typename T>
 
 INST_DRAFT_ACT(f16, half)
 INST_DRAFT_ACT(bf16, bfloat)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// The DFlash2 drafter: `draft_attention_reduce`.
+SCRATCHY_DECLARE(draft_attention_reduce, kernel(DraftAttentionReduce), work(Computes),
+                 seq_scope(AllRows), symbol(draft_attention_reduce_{act}), act: DequantDtype)
+
+// The DFlash2 drafter: `draft_attention_reorder`.
+SCRATCHY_DECLARE(draft_attention_reorder, kernel(DraftAttentionReorder), work(Moves),
+                 seq_scope(AllRows), symbol(draft_attention_reorder_{act}), act: DequantDtype)
+
+// The DFlash2 drafter: `draft_attention_split`.
+SCRATCHY_DECLARE(draft_attention_split, kernel(DraftAttentionSplit), work(Computes),
+                 seq_scope(AllRows), symbol(draft_attention_split_{act}), act: DequantDtype)
+
+// The DFlash2 drafter: `draft_conv`.
+SCRATCHY_DECLARE(draft_conv, kernel(DraftConv), work(Computes), seq_scope(AllRows),
+                 symbol(draft_conv_{act}), act: DequantDtype)
+
+// The DFlash2 drafter: `draft_window_load`.
+SCRATCHY_DECLARE(draft_window_load, kernel(DraftWindowLoad), work(Computes), seq_scope(AllRows),
+                 symbol(draft_window_load_{act}), act: DequantDtype)
+
+// The DFlash2 drafter: `draft_window_store_commit`.
+SCRATCHY_DECLARE(draft_window_store_commit, kernel(DraftWindowStoreCommit), work(Computes),
+                 seq_scope(AllRows), symbol(draft_window_store_commit_{act}), act: DequantDtype)
+
+// The DFlash2 drafter: `prefill_draft_window_store`.
+SCRATCHY_DECLARE(prefill_draft_window_store, kernel(DraftWindowStorePrefill), work(Computes),
+                 seq_scope(AllRows), symbol(prefill_draft_window_store_{act}), act: DequantDtype)
+
+// The DFlash2 drafter: `draft_attention_qkv`, its rope tables at `rope`.
+SCRATCHY_DECLARE(draft_attention_qkv, kernel(DraftAttentionQkv), work(Computes), seq_scope(AllRows),
+                 symbol(draft_attention_qkv_{act}_rope_{rope}), act: DequantDtype, rope: CastDtype)
+
+// The DFlash2 drafter: `draft_context_kv_commit`, its rope tables at `rope`.
+SCRATCHY_DECLARE(draft_context_kv_commit, kernel(DraftContextCommit), work(Computes),
+                 seq_scope(AllRows), symbol(draft_context_kv_commit_{act}_rope_{rope}),
+                 act: DequantDtype, rope: CastDtype)
+
+// The DFlash2 drafter: `prefill_draft_context_kv`, its rope tables at `rope`.
+SCRATCHY_DECLARE(prefill_draft_context_kv, kernel(DraftContextPrefill), work(Computes),
+                 seq_scope(AllRows), symbol(prefill_draft_context_kv_{act}_rope_{rope}),
+                 act: DequantDtype, rope: CastDtype)

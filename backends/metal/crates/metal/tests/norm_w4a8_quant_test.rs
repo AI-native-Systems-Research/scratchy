@@ -14,7 +14,7 @@ use scratchy_target_metal::aot::baked_build;
 use scratchy_target_metal::detect_device;
 use scratchy_target_metal::mtl4_dispatch::Mtl4DispatchBatch;
 use scratchy_target_metal::quantized::{
-    DequantDtype, W4a8Rows, w4a8_quant_static_name, w4a8_scratch_bytes,
+    DequantDtype, W4a8Rows, w4a8_quant_kernel, w4a8_scratch_bytes,
 };
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
@@ -163,7 +163,7 @@ fn case(
         cache,
         &PipelineKey::new(
             "quantized_qmm_nax",
-            w4a8_quant_static_name(W4a8Rows::Dense, act.act()),
+            w4a8_quant_kernel(W4a8Rows::Dense, act.act()).function,
             vec![
                 ConstantValue::int(0, k as i32),
                 ConstantValue::int(2, scratch_rows as i32),

@@ -29,8 +29,8 @@ use scratchy_target_metal::tape::ids::{PackedBits, PackedGroupSize};
 use scratchy_target_metal::tape::kernel_constants::{CodesLayout, PackedQmvWideConstants};
 use scratchy_target_metal::tape::quantized::{
     DequantDtype, SMALL_M_SIMDGROUPS, SMALL_M_TILE_COLS, ScaleDtype, SmallMTile, W4a8Gemm,
-    W4a8Rows, pick_qmv_kernel_wide, qmv_dispatch_shape, qmv_kernel_static_name,
-    small_m_kernel_static_name, w4a8_quant_static_name, w4a8_scratch_bytes,
+    W4a8Rows, pick_qmv_kernel_wide, qmv_dispatch_shape, qmv_kernel, small_m_kernel,
+    w4a8_quant_kernel, w4a8_scratch_bytes,
 };
 
 /// Weight bytes one timed command buffer streams, so its submit costs a few percent at most.
@@ -170,13 +170,14 @@ fn small_m_steps_in_the_eight_row_bucket_at_qwen38_27b_shapes() {
                 Run::Rows {
                     pso: pso(
                         "quantized_qmv",
-                        qmv_kernel_static_name(
+                        qmv_kernel(
                             wide,
                             act,
                             scale,
                             PackedBits::new(4).unwrap(),
                             PackedGroupSize::new(GROUP).unwrap(),
-                        ),
+                        )
+                        .function,
                         wide_constants,
                     ),
                     grid: (gx, gy),
@@ -188,7 +189,13 @@ fn small_m_steps_in_the_eight_row_bucket_at_qwen38_27b_shapes() {
                 Run::Rows {
                     pso: pso(
                         "quantized_qmm_nax",
-                        small_m_kernel_static_name(act, scale, GROUP, twin),
+                        small_m_kernel(
+                            act,
+                            scale,
+                            scratchy_target_metal::tape::ids::PackedGroupSize::of(GROUP),
+                            twin,
+                        )
+                        .function,
                         consts(BUCKET),
                     ),
                     grid: (n / SMALL_M_TILE_COLS, live.div_ceil(twin.rows())),
@@ -203,12 +210,20 @@ fn small_m_steps_in_the_eight_row_bucket_at_qwen38_27b_shapes() {
                             // The scratch is laid out for the 16-row tile in either bucket.
                             quant: pso(
                                 "quantized_qmm_nax",
-                                w4a8_quant_static_name(W4a8Rows::Dense, act),
+                                w4a8_quant_kernel(W4a8Rows::Dense, act).function,
                                 consts(PAIR_BUCKET),
                             ),
                             gemm: pso(
                                 "quantized_qmm_nax",
-                                small.static_name(act, scale, GROUP),
+                                small
+                                    .kernel(
+                                        act,
+                                        scale,
+                                        scratchy_target_metal::tape::ids::PackedGroupSize::of(
+                                            GROUP,
+                                        ),
+                                    )
+                                    .function,
                                 consts(rows),
                             ),
                             grid: (n / small.cols(), 1),

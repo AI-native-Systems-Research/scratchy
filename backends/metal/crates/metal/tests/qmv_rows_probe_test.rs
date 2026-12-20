@@ -29,7 +29,7 @@ use scratchy_target_metal::tape::kernel_constants::{
 };
 use scratchy_target_metal::tape::quantized::{
     DequantDtype, QmvKernel, ScaleDtype, pick_qmv_kernel, pick_qmv_kernel_wide, qmv_dispatch_shape,
-    qmv_kernel_static_name,
+    qmv_kernel,
 };
 use scratchy_target_metal::tape::step::{Eps, GainOffset, QmvEnds, RowNorm};
 
@@ -121,13 +121,14 @@ fn qmv_rows_plain_and_normalizing_on_load() {
                     1 => pick_qmv_kernel(s.n, s.k, s.bits),
                     _ => pick_qmv_kernel_wide(s.n, s.k, s.bits, m, true),
                 };
-                let name = qmv_kernel_static_name(
+                let name = qmv_kernel(
                     kernel,
                     DequantDtype::Bf16,
                     ScaleDtype::Bf16,
                     PackedBits::new(s.bits).unwrap(),
                     PackedGroupSize::new(GROUP).unwrap(),
-                );
+                )
+                .function;
                 let (k_dim, n_dim) = (KDimI32(s.k as i32), NDimI32(s.n as i32));
                 let codes = CodesLayout::AsWritten;
                 let mut constants: Vec<ConstantValue> = match kernel {
@@ -200,7 +201,7 @@ const BUCKET_SHAPES: &[Shape] = &[
 #[ignore = "measurement probe, not an assertion: run with --ignored --nocapture"]
 fn qmv_wide_against_small_m_twin_by_bucket() {
     use scratchy_target_metal::tape::quantized::{
-        SMALL_M_SIMDGROUPS, SMALL_M_TILE_COLS, SmallMTile, small_m_kernel_static_name,
+        SMALL_M_SIMDGROUPS, SMALL_M_TILE_COLS, SmallMTile, small_m_kernel,
     };
     let Some(di) = detect_device() else {
         eprintln!("skipping: no Metal device");
@@ -241,13 +242,14 @@ fn qmv_wide_against_small_m_twin_by_bucket() {
         for bucket in [4u32, 8] {
             let m = MDimI32(bucket as i32);
             let kernel = pick_qmv_kernel_wide(s.n, s.k, s.bits, bucket, true);
-            let wide_name = qmv_kernel_static_name(
+            let wide_name = qmv_kernel(
                 kernel,
                 DequantDtype::Bf16,
                 ScaleDtype::Bf16,
                 PackedBits::new(s.bits).unwrap(),
                 PackedGroupSize::new(GROUP).unwrap(),
-            );
+            )
+            .function;
             let wide_constants: Vec<ConstantValue> = PackedQmvWideConstants {
                 k: k_dim,
                 n: n_dim,
@@ -266,8 +268,13 @@ fn qmv_wide_against_small_m_twin_by_bucket() {
                 qmv_dispatch_shape(kernel, bucket, s.n, 1),
             ));
             let tile = SmallMTile::for_bucket(bucket).expect("a small-M bucket");
-            let twin_name =
-                small_m_kernel_static_name(DequantDtype::Bf16, ScaleDtype::Bf16, GROUP, tile);
+            let twin_name = small_m_kernel(
+                DequantDtype::Bf16,
+                ScaleDtype::Bf16,
+                scratchy_target_metal::tape::ids::PackedGroupSize::of(GROUP),
+                tile,
+            )
+            .function;
             let twin_constants: Vec<ConstantValue> = PackedQmmTConstants {
                 k: k_dim,
                 n: n_dim,
@@ -407,13 +414,14 @@ fn norm_folded_into_its_readers_on_a_chip_emulated_by_width() {
                 .collect();
             let matvec = |n: u32, ends: QmvEnds| {
                 let kernel = pick_qmv_kernel_wide(n, hidden, 4, rows, true);
-                let name = qmv_kernel_static_name(
+                let name = qmv_kernel(
                     kernel,
                     DequantDtype::Bf16,
                     ScaleDtype::Bf16,
                     PackedBits::new(4).unwrap(),
                     PackedGroupSize::new(GROUP).unwrap(),
-                );
+                )
+                .function;
                 let mut constants: Vec<ConstantValue> = PackedQmvWideConstants {
                     k: KDimI32(hidden as i32),
                     n: NDimI32(n as i32),
@@ -522,7 +530,7 @@ const NARROW_ITERS: usize = 2000;
 fn narrow_projection_at_verify_buckets() {
     use scratchy_target_metal::tape::quantized::{
         NaxDequant, QmmTKernel, SMALL_M_SIMDGROUPS, SMALL_M_TILE_COLS, SmallMTile,
-        qmm_t_dispatch_shape, qmm_t_kernel_static_name, small_m_kernel_static_name,
+        qmm_t_dispatch_shape, qmm_t_kernel, small_m_kernel,
     };
     let Some(di) = detect_device() else {
         eprintln!("skipping: no Metal device");
@@ -562,14 +570,15 @@ fn narrow_projection_at_verify_buckets() {
         {
             let mut cells = Vec::new();
             let nax = QmmTKernel::Nax(NaxDequant::Loader);
-            let name = qmm_t_kernel_static_name(
+            let name = qmm_t_kernel(
                 nax,
                 DequantDtype::Bf16,
                 ScaleDtype::Bf16,
                 PackedBits::new(4).unwrap(),
                 PackedGroupSize::new(GROUP).unwrap(),
                 n.is_multiple_of(64),
-            );
+            )
+            .function;
             let c: Vec<ConstantValue> = PackedQmmTConstants {
                 k: k_dim,
                 n: n_dim,
@@ -583,8 +592,13 @@ fn narrow_projection_at_verify_buckets() {
             if let Some(tile) =
                 SmallMTile::for_bucket(m).filter(|_| n.is_multiple_of(SMALL_M_TILE_COLS))
             {
-                let name =
-                    small_m_kernel_static_name(DequantDtype::Bf16, ScaleDtype::Bf16, GROUP, tile);
+                let name = small_m_kernel(
+                    DequantDtype::Bf16,
+                    ScaleDtype::Bf16,
+                    scratchy_target_metal::tape::ids::PackedGroupSize::of(GROUP),
+                    tile,
+                )
+                .function;
                 let c: Vec<ConstantValue> = PackedQmmTConstants {
                     k: k_dim,
                     n: n_dim,
@@ -604,13 +618,14 @@ fn narrow_projection_at_verify_buckets() {
                 ));
             }
             for kernel in [pick_qmv_kernel_wide(n, k, 4, m, true), QmvKernel::Fast] {
-                let name = qmv_kernel_static_name(
+                let name = qmv_kernel(
                     kernel,
                     DequantDtype::Bf16,
                     ScaleDtype::Bf16,
                     PackedBits::new(4).unwrap(),
                     PackedGroupSize::new(GROUP).unwrap(),
-                );
+                )
+                .function;
                 let c: Vec<ConstantValue> = match kernel {
                     QmvKernel::Wide { .. } => PackedQmvWideConstants {
                         k: k_dim,

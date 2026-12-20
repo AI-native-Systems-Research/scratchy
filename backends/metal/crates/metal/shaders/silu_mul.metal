@@ -127,3 +127,14 @@ template <typename T>
 
 INST_SWIGLU_OAI_MUL(f16,  half)
 INST_SWIGLU_OAI_MUL(bf16, bfloat)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+SCRATCHY_DECLARE(gelu_mul, kernel(GeluMul), work(Computes), seq_scope(AllRows),
+                 symbol(gelu_mul_{act}), act: DequantDtype)
+
+SCRATCHY_DECLARE(silu_mul, kernel(SiluMul), work(Computes), seq_scope(AllRows),
+                 symbol(silu_mul_{act}), act: DequantDtype)
+
+SCRATCHY_DECLARE(swiglu_oai_mul, kernel(SwigluOaiMul), work(Computes), seq_scope(AllRows),
+                 symbol(swiglu_oai_mul_{act}), act: DequantDtype)

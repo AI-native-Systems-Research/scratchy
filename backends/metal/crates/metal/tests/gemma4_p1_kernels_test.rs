@@ -740,9 +740,9 @@ fn steel_nax_paged_bd128_matches_ref() {
     consts.push(ConstantValue::uint(99, 0)); // (unused by nax kernel)
 
     let tile = scratchy_target_metal::steel_paged::NaxTile::of(128, 16).expect("NAX bd128");
-    let key = PipelineKey::new(
-        "attention_steel_nax_paged",
-        tile.symbol("f16"),
+    let key = PipelineKey::of(
+        tile.kernel(scratchy_target_metal::tape::lowered::MetalDtype::F16)
+            .symbol(),
         [consts.clone(), tile.constants().to_vec()].concat(),
     );
     let pipeline = baked_build(&cache, &key).expect("steel_nax_paged pipeline");
@@ -842,9 +842,9 @@ fn steel_nax_paged_limiter_bench() {
     consts[6] = ConstantValue::uint(6, 128);
     consts.push(ConstantValue::uint(99, 0));
     let tile = scratchy_target_metal::steel_paged::NaxTile::of(128, 16).expect("NAX bd128");
-    let key = PipelineKey::new(
-        "attention_steel_nax_paged",
-        tile.symbol("f16"),
+    let key = PipelineKey::of(
+        tile.kernel(scratchy_target_metal::tape::lowered::MetalDtype::F16)
+            .symbol(),
         [consts.clone(), tile.constants().to_vec()].concat(),
     );
     let pipeline = baked_build(&cache, &key).expect("steel_nax_paged pipeline");
@@ -1006,17 +1006,17 @@ fn run_rope_on_read_nax_case(case: NaxRopeCase) {
     ];
     // Rope-once kernel reads constants 1,2,5,6,8,9 + the cache; instantiated
     // per (dtype, head_dim) like the attention kernel.
-    let rope_symbol = scratchy_target_metal::steel_paged::NaxTile::rope_once_symbol("f16");
-    let rope_pipe = baked_build(
-        &cache,
-        &PipelineKey::new("attention_steel_nax_paged", rope_symbol, consts.clone()),
+    let rope_symbol = scratchy_target_metal::steel_paged::NaxTile::rope_once_kernel(
+        scratchy_target_metal::tape::lowered::MetalDtype::F16,
     )
-    .expect("rope_once_nax pipeline");
+    .symbol();
+    let rope_pipe = baked_build(&cache, &PipelineKey::of(rope_symbol, consts.clone()))
+        .expect("rope_once_nax pipeline");
     let nax = scratchy_target_metal::steel_paged::NaxTile::of(head_dim as u32, block_size as u32)
         .expect("NAX tile");
-    let key = PipelineKey::new(
-        "attention_steel_nax_paged",
-        nax.symbol("f16"),
+    let key = PipelineKey::of(
+        nax.kernel(scratchy_target_metal::tape::lowered::MetalDtype::F16)
+            .symbol(),
         [consts, nax.constants().to_vec()].concat(),
     );
     let pipeline = baked_build(&cache, &key).expect("steel_nax_paged pipeline");
@@ -1289,9 +1289,11 @@ fn steel_wide_paged_bd512_case(block_size: usize) {
     let run = |consts: Vec<ConstantValue>, extra: &[&Buffer]| -> Option<Vec<f32>> {
         let tile = scratchy_target_metal::steel_paged::SteelWideTile::of(512, block_size as u32)
             .expect("wide bd512");
-        let key = PipelineKey::new(
-            "attention_steel_wide_paged",
-            scratchy_target_metal::steel_paged::SteelWideTile::symbol("f16"),
+        let key = PipelineKey::of(
+            scratchy_target_metal::steel_paged::SteelWideTile::kernel(
+                scratchy_target_metal::tape::lowered::MetalDtype::F16,
+            )
+            .symbol(),
             [consts, tile.constants().to_vec()].concat(),
         );
         let pipeline = baked_build(&cache, &key).expect("steel wide paged pipeline");
@@ -1415,9 +1417,11 @@ fn steel_wide_paged_limiter_bench() {
     consts[6] = ConstantValue::uint(6, 128);
     consts.push(ConstantValue::uint(99, 0));
     let tile = scratchy_target_metal::steel_paged::SteelWideTile::of(512, 32).expect("wide bd512");
-    let key = PipelineKey::new(
-        "attention_steel_wide_paged",
-        scratchy_target_metal::steel_paged::SteelWideTile::symbol("f16"),
+    let key = PipelineKey::of(
+        scratchy_target_metal::steel_paged::SteelWideTile::kernel(
+            scratchy_target_metal::tape::lowered::MetalDtype::F16,
+        )
+        .symbol(),
         [consts.clone(), tile.constants().to_vec()].concat(),
     );
     let pipeline = baked_build(&cache, &key).expect("pipeline");
@@ -3822,8 +3826,7 @@ fn steel_nax_paged_bd256_matches_ref_and_vs_steel() {
     // `symbol` over `case`'s whole prompt: its output, seconds a call over `reps` calls, and the
     // inputs rounded to f16.
     let run = |case: &AttnCase,
-               library: &'static str,
-               symbol: &'static str,
+               kernel: scratchy_target_metal::tape::kernels::Kernel,
                (bq, width): (usize, usize),
                reps: usize| {
         let num_blocks = case.kv_len.div_ceil(block_size);
@@ -3848,7 +3851,7 @@ fn steel_nax_paged_bd256_matches_ref_and_vs_steel() {
                 .constants(),
         );
         let pipeline =
-            baked_build(&cache, &PipelineKey::new(library, symbol, consts)).expect("pipeline");
+            baked_build(&cache, &PipelineKey::of(kernel.symbol(), consts)).expect("pipeline");
         let bufs = [
             &out_buf,
             &q_buf,
@@ -3888,9 +3891,12 @@ fn steel_nax_paged_bd256_matches_ref_and_vs_steel() {
     };
     let nax = scratchy_target_metal::steel_paged::NaxTile::of(256, 16)
         .expect("NAX bd256")
-        .symbol("f16");
-    let steel =
-        scratchy_target_metal::steel_paged::steel_paged_symbol("f16", 256).expect("steel bd256");
+        .kernel(scratchy_target_metal::tape::lowered::MetalDtype::F16);
+    let steel = scratchy_target_metal::steel_paged::steel_paged_kernel(
+        scratchy_target_metal::tape::lowered::MetalDtype::F16,
+        scratchy_ir::model_facts::HeadDim::new(256),
+    )
+    .expect("steel bd256");
 
     let small = AttnCase {
         num_q_heads: 16,
@@ -3899,7 +3905,7 @@ fn steel_nax_paged_bd256_matches_ref_and_vs_steel() {
         kv_len: 70,
         window: 0,
     };
-    let (got, _, q_r, k_r, v_r) = run(&small, "attention_steel_nax_paged", nax, (64, 256), 0);
+    let (got, _, q_r, k_r, v_r) = run(&small, nax, (64, 256), 0);
     let positions: Vec<usize> = (0..small.kv_len).collect();
     let scale = 1.0 / (small.head_dim as f32).sqrt();
     let want = attn_ref(&q_r, &k_r, &v_r, &small, block_size, &positions, scale);
@@ -3915,7 +3921,7 @@ fn steel_nax_paged_bd256_matches_ref_and_vs_steel() {
         kv_len: 200,
         ..small
     };
-    let (got, _, q_r, k_r, v_r) = run(&windowed, "attention_steel_nax_paged", nax, (64, 256), 0);
+    let (got, _, q_r, k_r, v_r) = run(&windowed, nax, (64, 256), 0);
     let positions: Vec<usize> = (0..windowed.kv_len).collect();
     let want = attn_ref(&q_r, &k_r, &v_r, &windowed, block_size, &positions, scale);
     let max_err = (got.iter().zip(&want))
@@ -3932,11 +3938,8 @@ fn steel_nax_paged_bd256_matches_ref_and_vs_steel() {
         ..small
     };
     let flop = 2.0 * 2.0 * (4096f64 * 4096.0 / 2.0) * 256.0 * 16.0;
-    for (name, library, symbol, bq) in [
-        ("steel", "attention_steel_paged", steel, (32, 128)),
-        ("nax", "attention_steel_nax_paged", nax, (64, 256)),
-    ] {
-        let (_, secs, ..) = run(&big, library, symbol, bq, 20);
+    for (name, kernel, bq) in [("steel", steel, (32, 128)), ("nax", nax, (64, 256))] {
+        let (_, secs, ..) = run(&big, kernel, bq, 20);
         eprintln!(
             "BENCH {name} paged bd256 m=4096 16q/2kv: {:.3} ms/call, {:.2} TFLOP/s",
             secs * 1e3,
@@ -3993,9 +3996,9 @@ fn steel_nax_paged_ignores_rows_past_kv_len() {
         let nax =
             scratchy_target_metal::steel_paged::NaxTile::of(head_dim as u32, block_size as u32)
                 .expect("NAX tile");
-        let key = PipelineKey::new(
-            "attention_steel_nax_paged",
-            nax.symbol("f16"),
+        let key = PipelineKey::of(
+            nax.kernel(scratchy_target_metal::tape::lowered::MetalDtype::F16)
+                .symbol(),
             [consts, nax.constants().to_vec()].concat(),
         );
         let pipeline = baked_build(&cache, &key).expect("NAX pipeline");

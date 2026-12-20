@@ -91,22 +91,24 @@ fn split_verify_attention_matches_the_plain_tile() {
         ];
         let tile = scratchy_target_metal::steel_paged::NaxTile::of(HD as u32, BS as u32)
             .expect("NAX bd256");
-        let (pack_sym, split_sym) = tile.verify_symbols("bf16").expect("the wide tile");
+        let (pack, split) = tile
+            .verify_kernels(scratchy_target_metal::tape::lowered::MetalDtype::Bf16)
+            .expect("the wide tile");
         let tiled = [consts.clone(), tile.constants().to_vec()].concat();
-        let nax_tiled = |sym: &'static str, extra: &[ConstantValue]| {
+        let nax_tiled = |kernel: scratchy_target_metal::tape::kernels::Kernel,
+                         extra: &[ConstantValue]| {
             baked_build(
                 &cache,
-                &PipelineKey::new(
-                    "attention_steel_nax_paged",
-                    sym,
-                    [tiled.clone(), extra.to_vec()].concat(),
-                ),
+                &PipelineKey::of(kernel.symbol(), [tiled.clone(), extra.to_vec()].concat()),
             )
-            .expect(sym)
+            .expect(kernel.function)
         };
-        let split = nax_tiled(split_sym, &[ConstantValue::uint(34, SPLITS as u32)]);
-        let pack = nax_tiled(pack_sym, &[]);
-        let plain = nax_tiled(tile.symbol("bf16"), &[]);
+        let split = nax_tiled(split, &[ConstantValue::uint(34, SPLITS as u32)]);
+        let pack = nax_tiled(pack, &[]);
+        let plain = nax_tiled(
+            tile.kernel(scratchy_target_metal::tape::lowered::MetalDtype::Bf16),
+            &[],
+        );
         let combine_groups = scratchy_target_metal::kv_int8::combine_groups(HD as u32);
         let combine = baked_build(
             &cache,

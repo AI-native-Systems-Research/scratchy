@@ -93,16 +93,27 @@ fn dispatch_gather_qmv(
 ) -> bool {
     let bits: u32 = 4;
     // The lowering's Fast-vs-Generic rule.
+    let affine = scratchy_target_metal::tape::codes::CodesFormat::Affine;
     let kernel = if scratchy_target_metal::tape::quantized::qmv_fast_covers(n_out, k) {
-        "affine_gather_qmv_fast"
+        scratchy_target_metal::tape::kernels::gather_qmv_fast(
+            affine,
+            dtype,
+            scale_dtype,
+            scratchy_target_metal::tape::ids::PackedGroupSize::of(group_size),
+            scratchy_target_metal::tape::ids::PackedBits::of(bits),
+        )
     } else {
-        "affine_gather_qmv"
+        scratchy_target_metal::tape::kernels::gather_qmv(
+            affine,
+            dtype,
+            scale_dtype,
+            scratchy_target_metal::tape::ids::PackedGroupSize::of(group_size),
+            scratchy_target_metal::tape::ids::PackedBits::of(bits),
+        )
     };
-    let dt = dtype.symbol_infix();
-    let sdt = scale_dtype.symbol_infix();
-    let kernel_name = format!("{kernel}_{dt}_s_{sdt}_gs_{group_size}_b_{bits}");
+    let kernel_name = kernel.expect("a gather qmv at the group").function;
     let constants = gather_constants(k, n_out, top_k).into();
-    let pipeline = baked_pipeline(device, "quantized_qmv", &kernel_name, constants)
+    let pipeline = baked_pipeline(device, "quantized_qmv", kernel_name, constants)
         .expect("gather qmv pipeline");
 
     // grid = (1, n_out/8, num_tokens*top_k); threads_per_tg = (32, 2, 1).

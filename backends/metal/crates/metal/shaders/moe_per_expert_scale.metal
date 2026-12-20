@@ -48,3 +48,10 @@ template <typename T>
 
 INST_MPES(float16,  half)
 INST_MPES(bfloat16, bfloat)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Scale each expert's output.
+SCRATCHY_DECLARE(moe_per_expert_scale, kernel(MoePerExpertScale), work(Computes),
+                 seq_scope(AllRows), symbol(moe_per_expert_scale_{act}),
+                 act: MetalDtype[float16 = F16, bfloat16 = Bf16])

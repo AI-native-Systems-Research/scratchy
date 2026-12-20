@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! ⭐ METAL'S PACKED-CODE KERNEL FAMILIES, ONE ROW EACH ([`codes!`]): the scheme facts each
 //! family's kernels compute (its [`Row`]), stated once, beside what its kernels make of them —
-//! their symbol stem, whether they read codes rewritten, how the NAX and W4A8 expert GEMMs load
+//! whether they read codes rewritten, how the NAX and W4A8 expert GEMMs load
 //! them.
 //!
 //! A weight of packed codes is read through the first family whose row computes its scheme
@@ -20,6 +20,15 @@ pub enum CodesScale {
     /// A float, in the checkpoint's scale dtype (`ScaleDtype`).
     Float,
     /// An OCP E8M0 exponent byte: the scale is `2^(byte - 127)`.
+    E8m0,
+}
+
+/// A family's scales as its kernels are instantiated at: the checkpoint's float dtype, or E8M0
+/// exponents (the `_s_<scale>` of a symbol, `build_declare.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KernelScale {
+    F16,
+    Bf16,
     E8m0,
 }
 
@@ -44,13 +53,12 @@ const fn scale_of(row: Row) -> CodesScale {
     }
 }
 
-/// Declares the families: each one's kernel symbol stem (MLX's `mode` spelling), the row of
+/// Declares the families: each one's row of
 /// schemes it computes, and what its kernels make of its codes.
 macro_rules! codes {
     ($(
         $(#[$doc:meta])*
         $name:ident {
-            mode: $mode:literal,
             row: $row:expr,
             rewritable: $rewritable:literal,
             nax: $nax:expr,
@@ -80,13 +88,6 @@ macro_rules! codes {
                 }
             }
 
-            /// Its kernels' symbol stem (MLX's `mode` spelling).
-            pub const fn mode(self) -> &'static str {
-                match self {
-                    $(Self::$name => $mode,)+
-                }
-            }
-
             /// The schemes its kernels compute.
             pub const fn row(self) -> Row {
                 Self::ROWS[self as usize]
@@ -95,6 +96,16 @@ macro_rules! codes {
             /// How its per-group scale is stored.
             pub const fn scale(self) -> CodesScale {
                 Self::SCALES[self as usize]
+            }
+
+            /// Its scales as its kernels are instantiated at, for a model whose float scales are
+            /// `scale`.
+            pub const fn kernel_scale(self, scale: scratchy_tensors::ScaleDtype) -> KernelScale {
+                match (self.scale(), scale) {
+                    (CodesScale::Float, scratchy_tensors::ScaleDtype::F16) => KernelScale::F16,
+                    (CodesScale::Float, scratchy_tensors::ScaleDtype::Bf16) => KernelScale::Bf16,
+                    (CodesScale::E8m0, _) => KernelScale::E8m0,
+                }
             }
 
             /// Whether it stores a per-group offset beside each scale.
@@ -132,7 +143,6 @@ codes! {
     /// MLX-affine: unsigned codes in groups of `group` inputs, each group's value
     /// `scale * q + bias`.
     Affine {
-        mode: "affine",
         row: super::typed::AFFINE_ROW,
         rewritable: true,
         nax: NaxLoader::Block,
@@ -141,7 +151,6 @@ codes! {
     /// MXFP4 (OCP microscaling FP4): E2M1 codes, two a byte, in groups of 32 inputs, each group's
     /// value `2^(e - 127) * e2m1(q)` for its E8M0 exponent byte `e`. No bias.
     Mxfp4 {
-        mode: "mxfp4",
         row: super::typed::MXFP4_ROW,
         rewritable: false,
         nax: NaxLoader::Producer,

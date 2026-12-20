@@ -180,14 +180,15 @@ fn run_affine_dequant(
     let n_out = n * k;
     let out_buf = common::shared_zeroed(&device, n_out * std::mem::size_of::<half::f16>());
 
-    let kernel_name = format!(
-        "affine_dequantize_{}_s_{}_gs_{}_b_{}",
-        dtype.symbol_infix(),
-        ScaleDtype::F16.symbol_infix(),
-        group_size,
-        4,
-    );
-    let pipeline = baked_pipeline(&device, "quantized_dequantize", &kernel_name, Vec::new())
+    let kernel_name = scratchy_target_metal::tape::kernels::affine_dequantize(
+        dtype,
+        ScaleDtype::F16,
+        scratchy_target_metal::tape::ids::PackedGroupSize::of(group_size),
+        scratchy_target_metal::tape::ids::PackedBits::B4,
+    )
+    .expect("a 4-bit dequantize at the group")
+    .function;
+    let pipeline = baked_pipeline(&device, "quantized_dequantize", kernel_name, Vec::new())
         .expect("dequant pipeline");
 
     // nthreads = out_n_elements / packs_per_int (packs_per_int = 2 for bits=4).

@@ -1373,3 +1373,49 @@ INST_MXFP4_GATHER_QMM_T(bf16, bfloat, true, true)
 INST_MXFP4_GATHER_QMM_T(bf16, bfloat, false, false)
 INST_MXFP4_GATHER_QMM_T_C(bf16, bfloat, f16, half, true, true)
 INST_MXFP4_GATHER_QMM_T_C(bf16, bfloat, f16, half, false, false)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Affine qmm, transposed weights.
+SCRATCHY_DECLARE(affine_qmm_t, kernel(PackedQmmT), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmm_t_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_{batch}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), aligned: bool, batch: u32)
+
+// Affine qmm, transposed weights. At a compute dtype.
+SCRATCHY_DECLARE(affine_qmm_t_compute, kernel(PackedQmmT), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmm_t_{act}_c_{compute}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_{batch}),
+                 act: DequantDtype, compute: DequantDtype, scale: ScaleDtype,
+                 group: PackedGroupSize(u32), bits: PackedBits(u32), aligned: bool, batch: u32)
+
+// `<mode>_gather_qmm_t`: every packed-code family's gathered qmm, transposed weights.
+SCRATCHY_DECLARE(gather_qmm_t, kernel(PackedGatherQmmT), work(Computes), seq_scope(AllRows),
+                 symbol({mode}_gather_qmm_t_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_{batch}),
+                 mode: CodesFormat, act: DequantDtype, scale: KernelScale,
+                 group: PackedGroupSize(u32), bits: PackedBits(u32), aligned: bool, batch: u32)
+
+// `<mode>_gather_qmm_t`: every packed-code family's gathered qmm, transposed weights, at a compute dtype.
+SCRATCHY_DECLARE(gather_qmm_t_compute, kernel(PackedGatherQmmT), work(Computes), seq_scope(AllRows),
+                 symbol({mode}_gather_qmm_t_{act}_c_{compute}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_{batch}),
+                 mode: CodesFormat, act: DequantDtype, compute: DequantDtype, scale: KernelScale,
+                 group: PackedGroupSize(u32), bits: PackedBits(u32), aligned: bool, batch: u32)
+
+// Affine qmm, split over K.
+SCRATCHY_DECLARE(affine_qmm_t_splitk, kernel(PackedQmmTSplitK), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmm_t_splitk_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), aligned: bool)
+
+// Affine qmm, split over K, at a compute dtype.
+SCRATCHY_DECLARE(affine_qmm_t_splitk_compute, kernel(PackedQmmTSplitK), work(Computes),
+                 seq_scope(AllRows),
+                 symbol(affine_qmm_t_splitk_{act}_c_{compute}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}),
+                 act: DequantDtype, compute: DequantDtype, scale: ScaleDtype,
+                 group: PackedGroupSize(u32), bits: PackedBits(u32), aligned: bool)
+
+// Affine qmm, untransposed weights.
+SCRATCHY_DECLARE(affine_qmm_n, kernel(PackedQmmT), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmm_n_{act}_s_{scale}_gs_{group}_b_{bits}_batch_{batch}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), batch: u32)
+

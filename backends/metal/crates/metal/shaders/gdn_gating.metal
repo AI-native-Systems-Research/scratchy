@@ -77,3 +77,9 @@ template <typename T>
 INST_GDN_GATING(f16,  half)
 INST_GDN_GATING(bf16, bfloat)
 INST_GDN_GATING(f32,  float)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Gated DeltaNet: `gdn_gating`.
+SCRATCHY_DECLARE(gdn_gating, kernel(GatedDeltaNet), work(Computes), seq_scope(AllRows),
+                 symbol(gdn_gating_{act}), act: CastDtype)

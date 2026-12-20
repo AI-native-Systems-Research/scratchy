@@ -54,3 +54,8 @@ template <typename T>
 
 INST_GATE_SPLIT(f16,  half)
 INST_GATE_SPLIT(bf16, bfloat)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+SCRATCHY_DECLARE(gate_split, kernel(GateSplit), work(Moves), seq_scope(AllRows),
+                 symbol(gate_split_{act}), act: DequantDtype)

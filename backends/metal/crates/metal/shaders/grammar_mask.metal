@@ -62,3 +62,8 @@ template <typename T>
 
 SCRATCHY_KERNEL(grammar_mask_f16, grammar_mask<half>)
 SCRATCHY_KERNEL(grammar_mask_bf16, grammar_mask<bfloat>)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// A request's grammar mask over its logits.
+SCRATCHY_DECLARE(grammar_mask, symbol(grammar_mask_{act}), act: MetalDtype)

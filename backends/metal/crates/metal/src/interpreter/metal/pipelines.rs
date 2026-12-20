@@ -62,7 +62,7 @@ use crate::specialized_pipeline_cache::{ConstantValue, PipelineKey, SpecializedP
 use crate::stream::MetalStreamError;
 use scratchy_ir::CanonicalParams;
 
-use super::lowered::{DispatchShape, GemmDims, KernelId, LoweredCommand, MetalDtype};
+use super::lowered::{DispatchShape, GemmDims, LoweredCommand, MetalDtype};
 use crate::tape::constants::TapeVariant;
 
 /// Outputs one threadgroup of the dense GEMV computes (MLX's `blockM`): the fewest a GEMV
@@ -137,7 +137,7 @@ impl GemmBody {
 
 // The lowering bakes each command's library, function and constants onto its `LoweredCommand`
 // from the model's `ModelFacts`, so no runtime kernel→constants match exists. The `tests`
-// module's `kernel_msl_names` / `constants_for` are test-only stand-ins; a new kernel adds one arm
+// module's `kernel_symbol` / `constants_for` are test-only stand-ins; a new kernel adds one arm
 // in `lower_one`.
 
 /// High-level wrapper around [`SpecializedPipelineCache`] that knows
@@ -254,19 +254,19 @@ pub fn gemm_pipeline(
             ConstantValue::int(2, m as i32),
         ];
         return Ok((
-            PipelineKey::new("quantized_qmm_nax", "gemm_nax_bf16_dense", constants),
+            PipelineKey::of(crate::tape::kernels::gemm_nax_bf16_dense(), constants),
             dispatch,
         ));
     }
     // The kernel, the outputs a threadgroup covers along N (and M), and its threads.
-    let (function, tile, threads) = match (dtype, gemv, body) {
-        (MetalDtype::F16, false, _) => ("gemm_f16_specialized", 8, 32),
-        (MetalDtype::Bf16, false, GemmBody::Tile | GemmBody::Nax) => {
-            ("gemm_bf16_specialized", 8, 32)
-        }
-        (MetalDtype::Bf16, false, GemmBody::Blocked) => ("gemm_bf16_blocked", 32, 128),
-        (MetalDtype::F16, true, _) => ("gemv_f16_specialized", GEMV_ROWS, 256),
-        (MetalDtype::Bf16, true, _) => ("gemv_bf16_specialized", GEMV_ROWS, 256),
+    use crate::tape::kernels as k;
+    let blocked = (body == GemmBody::Blocked)
+        .then(|| k::gemm_blocked(dtype))
+        .flatten();
+    let (symbol, tile, threads) = match (gemv, blocked) {
+        (true, _) => (k::gemv(dtype), GEMV_ROWS, 256),
+        (false, Some(blocked)) => (blocked, 32, 128),
+        (false, None) => (k::gemm(dtype), 8, 32),
     };
     let dispatch = DispatchShape {
         threadgroups: (
@@ -286,14 +286,11 @@ pub fn gemm_pipeline(
         ConstantValue::uint(1, n),
         ConstantValue::uint(2, k),
     ];
-    Ok((PipelineKey::new("gemm", function, constants), dispatch))
+    Ok((PipelineKey::of(symbol, constants), dispatch))
 }
 
 #[derive(Debug)]
 pub enum PipelineLookupError {
-    /// `KernelId::Reshape` is metadata-only. Callers should drop it
-    /// before reaching this layer; the lowering pass already does so.
-    MetadataOnly(KernelId),
     /// Cache build error (shader compile, function constant mismatch,
     /// pipeline state construction). The wrapped variant carries the
     /// underlying message verbatim.
@@ -303,10 +300,6 @@ pub enum PipelineLookupError {
 impl std::fmt::Display for PipelineLookupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::MetadataOnly(k) => write!(
-                f,
-                "specialized pipeline lookup: {k:?} is a metadata-only op (lowering should drop it)"
-            ),
             Self::Build(e) => write!(f, "specialized pipeline build: {e}"),
         }
     }
@@ -317,6 +310,8 @@ impl std::error::Error for PipelineLookupError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tape::kernels::Symbol;
+    use crate::tape::lowered::KernelId;
     use scratchy_ir::CanonicalParams;
 
     /// The body a GEMM's rows and columns call for on a GPU with the matrix unit and one without.
@@ -418,218 +413,39 @@ mod tests {
         cap: crate::tape::ids::MaxBlocksPerSeq(128),
     };
 
-    // ── Test-only kernel→symbol/constants mapping ─────────────────
+    // ── Test-only kernel→family mapping ─────────────────
     //
-    // The production lowering pass picks `library` / `function` /
-    // `constants` per-instruction in `lower_one()` and bakes them
-    // into the `LoweredCommand` directly, so production no longer
-    // needs a runtime `(KernelId, dtype) → ...` match. These helpers
-    // exist solely to let the device-bound goldens below request a
-    // pipeline by `(KernelId, bucket_m, dtype)` without standing up
-    // a synthetic instruction stream + lowering pass for each test.
-    //
-    // They are NOT a parallel source of truth — they redundantly
-    // encode the same kernel symbol layout as the lowering arms,
-    // and a divergence shows up immediately as a "no library /
-    // unknown function" error on the next test run. New kernels do
-    // not need entries here; without one the tests just won't
-    // exercise that kernel's pipeline build (which is fine — the
-    // production smoke test on a real model already does).
+    // The production lowering pass picks each command's kernel in `lower_one()` and bakes it into
+    // the `LoweredCommand`. These helpers let the device-bound goldens below request a pipeline by
+    // `(KernelId, bucket_m, dtype)` without standing up a synthetic instruction stream: each names
+    // the generated family (`crate::tape::kernels`) a kernel of the probes runs, never a symbol.
 
-    fn kernel_msl_names(
-        kernel: KernelId,
-        bucket_m: u32,
-        dtype: MetalDtype,
-    ) -> Result<(&'static str, &'static str), PipelineLookupError> {
-        Ok(match (kernel, dtype) {
-            (KernelId::Embed, MetalDtype::F16) => ("embed", "embed_f16_specialized"),
-            (KernelId::Embed, MetalDtype::Bf16) => ("embed", "embed_bf16_specialized"),
-            (KernelId::RmsNorm, MetalDtype::F16) => ("rmsnorm", "rmsnorm_f16_s_f16_specialized"),
-            (KernelId::RmsNorm, MetalDtype::Bf16) => {
-                ("rmsnorm", "rmsnorm_bf16_s_f16_specialized")
+    fn kernel_symbol(kernel: KernelId, bucket_m: u32, dtype: MetalDtype) -> Symbol {
+        use crate::tape::kernels as k;
+        let scale = scratchy_tensors::ScaleDtype::F16;
+        match kernel {
+            KernelId::Embed => k::embed(dtype),
+            KernelId::RmsNorm => k::rmsnorm(dtype, scale),
+            KernelId::FusedAddRmsNorm => k::fused_add_rmsnorm(dtype, scale),
+            KernelId::FusedGateUpSiluMul if bucket_m == 1 => {
+                k::fused_gate_up_silu_mul_decode(dtype)
             }
-            (KernelId::FusedAddRmsNorm, MetalDtype::F16) => (
-                "fused_add_rmsnorm",
-                "fused_add_rmsnorm_f16_s_f16_specialized",
+            KernelId::FusedGateUpSiluMul => k::fused_gate_up_silu_mul_gemm_steel(dtype),
+            KernelId::RopeAppend => k::rope_append(dtype),
+            KernelId::AttentionViaCache => k::attention_via_cache(dtype),
+            KernelId::AttentionPrefillSdpaPaged => k::attention_prefill_sdpa_v2_paged(dtype),
+            KernelId::RopeOnceNax => k::rope_once_nax(dtype),
+            // A representative hd64 (SmolLM) instantiation: production keys on the command's own.
+            KernelId::RopeOnceSteel => k::rope_once_steel_tiled(dtype, 64).expect("hd64"),
+            KernelId::RopeOnceGqaShared => k::rope_once_gqa_shared(dtype),
+            KernelId::Add => k::residual_add(dtype),
+            KernelId::ScalarMul => k::scalar_mul(dtype),
+            other => unreachable!(
+                "kernel_symbol: {other:?} is not wired into the synthetic test helper; production \
+                 lookup uses `pipeline_for_command(cmd)` directly"
             ),
-            (KernelId::FusedAddRmsNorm, MetalDtype::Bf16) => (
-                "fused_add_rmsnorm",
-                "fused_add_rmsnorm_bf16_s_f16_specialized",
-            ),
-            (KernelId::FusedGateUpSiluMul, MetalDtype::F16) if bucket_m == 1 => (
-                "fused_gate_up_silu_mul",
-                "fused_gate_up_silu_mul_decode_f16_specialized",
-            ),
-            (KernelId::FusedGateUpSiluMul, MetalDtype::F16) => (
-                "fused_gate_up_silu_mul",
-                "fused_gate_up_silu_mul_gemm_steel_f16_specialized",
-            ),
-            (KernelId::FusedGateUpSiluMul, MetalDtype::Bf16) if bucket_m == 1 => (
-                "fused_gate_up_silu_mul",
-                "fused_gate_up_silu_mul_decode_bf16_specialized",
-            ),
-            (KernelId::FusedGateUpSiluMul, MetalDtype::Bf16) => (
-                "fused_gate_up_silu_mul",
-                "fused_gate_up_silu_mul_gemm_steel_bf16_specialized",
-            ),
-            (KernelId::RopeAppend, MetalDtype::F16) => ("rope", "rope_append_f16_specialized"),
-            (KernelId::RopeAppend, MetalDtype::Bf16) => ("rope", "rope_append_bf16_specialized"),
-            (KernelId::AttentionViaCache, MetalDtype::F16) => {
-                ("attention", "attention_via_cache_v2_f16_specialized")
-            }
-            (KernelId::AttentionViaCache, MetalDtype::Bf16) => {
-                ("attention", "attention_via_cache_v2_bf16_specialized")
-            }
-            (KernelId::AttentionPrefillSdpaPaged, MetalDtype::F16) => (
-                "attention",
-                "attention_prefill_sdpa_v2_paged_f16_specialized",
-            ),
-            (KernelId::AttentionPrefillSdpaPaged, MetalDtype::Bf16) => (
-                "attention",
-                "attention_prefill_sdpa_v2_paged_bf16_specialized",
-            ),
-            (KernelId::RopeOnceNax, MetalDtype::F16) => {
-                ("attention_steel_nax_paged", "rope_once_nax_f16")
-            }
-            (KernelId::RopeOnceNax, MetalDtype::Bf16) => {
-                ("attention_steel_nax_paged", "rope_once_nax_bf16")
-            }
-            // Production dispatch keys on cmd.library/function (baked at
-            // lowering with the live head dim); this synthetic-helper arm
-            // returns a representative hd64 (SmolLM) symbol.
-            (KernelId::RopeOnceSteel, MetalDtype::F16) => {
-                ("attention_steel_paged", "rope_once_steel_f16_bd64_bs16")
-            }
-            (KernelId::RopeOnceSteel, MetalDtype::Bf16) => {
-                ("attention_steel_paged", "rope_once_steel_bf16_bd64_bs16")
-            }
-            (KernelId::RopeOnceGqaShared, MetalDtype::F16) => {
-                ("attention", "rope_once_gqa_shared_f16_specialized")
-            }
-            (KernelId::RopeOnceGqaShared, MetalDtype::Bf16) => {
-                ("attention", "rope_once_gqa_shared_bf16_specialized")
-            }
-            (KernelId::Add, MetalDtype::F16) => ("elementwise", "residual_add_f16_specialized"),
-            (KernelId::Add, MetalDtype::Bf16) => ("elementwise", "residual_add_bf16_specialized"),
-            (KernelId::ScalarMul, MetalDtype::F16) => ("elementwise", "scalar_mul_f16_specialized"),
-            (KernelId::ScalarMul, MetalDtype::Bf16) => {
-                ("elementwise", "scalar_mul_bf16_specialized")
-            }
-            (KernelId::Reshape, _) => {
-                return Err(PipelineLookupError::MetadataOnly(KernelId::Reshape));
-            }
-            // PackedQmv* / PackedQmmT* aren't exercised through this
-            // synthetic-instruction-stream test helper — production
-            // pipeline lookup goes through `pipeline_for_command(cmd)`
-            // which keys on `cmd.library` / `cmd.function` directly
-            // (the lowering pass bakes both via `qmv_kernel_static_name`
-            // / `qmm_t_kernel_static_name`). When the PackedQmm path
-            // wants helper coverage in this module, add arms that return
-            // `("quantized_qmv", qmv_kernel_static_name(...))` etc.
-            (
-                KernelId::PackedQmvQuad
-                | KernelId::PackedQmvFast
-                | KernelId::PackedQmv
-                | KernelId::PackedQmvGated
-                | KernelId::PackedQmvWide
-                | KernelId::PackedQmvTiny
-                | KernelId::PackedQmmT
-                | KernelId::PackedQmmTSplitK
-                | KernelId::PackedQmmTNax
-                | KernelId::PackedQmmSmallM
-                | KernelId::PackedW4a8Quant
-                | KernelId::PackedQmmW4a8
-                | KernelId::PackedQmmW8a8
-                | KernelId::PackedGatherW4a8Quant
-                | KernelId::PackedGatherW4a8ActQuant
-                | KernelId::PackedGatherQmmW4a8
-                | KernelId::PackedEmbed
-                | KernelId::SiluMul
-                | KernelId::GeluMul
-                | KernelId::SwigluOaiMul
-                | KernelId::GateApply
-                | KernelId::GateSplit
-                | KernelId::GateScale
-                | KernelId::GatedDeltaNet
-                | KernelId::SliceCols
-                | KernelId::HeadMatmul
-                | KernelId::MlaRopeQ
-                | KernelId::MlaAppend
-                | KernelId::MlaAttend
-                | KernelId::MlaAttendMerge
-                | KernelId::MlaOwnKeys
-                | KernelId::CaptureRows
-                | KernelId::DraftConv
-                | KernelId::DraftAttentionQkv
-                | KernelId::DraftAttentionSplit
-                | KernelId::DraftAttentionReduce
-                | KernelId::DraftAttentionReorder
-                | KernelId::DraftContextCommit
-                | KernelId::DraftContextPrefill
-                | KernelId::DraftWindowStoreCommit
-                | KernelId::DraftWindowStorePrefill
-                | KernelId::DraftWindowLoad
-                | KernelId::DraftSelectTop16
-                | KernelId::DraftSelectEdges
-                | KernelId::DraftSelectWalk
-                | KernelId::DraftVerifyRows
-                | KernelId::SplitKReduceSum
-            | KernelId::RmsNormUnit
-            | KernelId::ScalarWeightMul
-            | KernelId::NormAddScalarMul
-            | KernelId::RowProgram
-            | KernelId::NormedGemv
-            | KernelId::RopeAppendNormed
-            | KernelId::KvStage
-            | KernelId::TanhSoftCap
-            | KernelId::GatherSampledRows
-            | KernelId::PutSampledRowsBack
-            | KernelId::Softmax
-            | KernelId::ArgPartitionTopK
-            | KernelId::TakeAlongAxis
-            | KernelId::SliceTrailingColsU32
-            | KernelId::PackedGatherQmvFast
-            | KernelId::PackedGatherQmv
-            | KernelId::MoeGateUpAct
-            | KernelId::MoeDownCombine
-            | KernelId::MoeRoute
-            | KernelId::PackedGatherQmmT
-            | KernelId::PackedGatherQmmTNax
-            | KernelId::MoeGroupOffsets
-            | KernelId::MoeGroupScatter
-            | KernelId::MoeGroupScatterQ8
-            | KernelId::MoeWeightedSum
-            | KernelId::MoePerExpertScale
-            | KernelId::VisionLayerNorm
-            | KernelId::VisionRope
-            | KernelId::VisionVarlenAttn
-            | KernelId::EmbeddingGather
-            | KernelId::AvgPool2d
-            | KernelId::VisionGelu
-            | KernelId::KvAppend
-            | KernelId::LoadRows
-            | KernelId::ConcatRows
-            | KernelId::MmEmbedSplice
-            | KernelId::AttentionDecodeInt8
-            | KernelId::AttentionDecodeCombine
-            | KernelId::AttentionVerifyPack
-            | KernelId::AttentionVerifySplit
-            // BiasAdd specialized pipeline reads `num_cols` from
-            // `function_constant(0)`. The test helper's
-            // `(kernel, bucket_m)` API can't supply a per-call N;
-            // production wiring goes through
-            // `pipeline_for_command(cmd)` which carries the constants
-            // on the LoweredCommand directly.
-            | KernelId::BiasAdd,
-                _,
-            ) => {
-                unreachable!(
-                    "kernel_msl_names: Packed*/SiluMul/SplitKReduceSum/BiasAdd not wired into the \
-                     synthetic test helper — see comment above; production lookup uses \
-                     `pipeline_for_command(cmd)` directly"
-                );
-            }
-        })
+        }
+        .symbol()
     }
 
     fn constants_for<W: CanonicalParams>(
@@ -734,7 +550,6 @@ mod tests {
                 v
             }
             KernelId::Add | KernelId::ScalarMul => Vec::new(),
-            KernelId::Reshape => return Err(PipelineLookupError::MetadataOnly(KernelId::Reshape)),
             KernelId::PackedQmvQuad
             | KernelId::PackedQmvFast
             | KernelId::PackedQmv
@@ -815,7 +630,6 @@ mod tests {
             | KernelId::VisionRope
             | KernelId::VisionVarlenAttn
             | KernelId::EmbeddingGather
-            | KernelId::AvgPool2d
             | KernelId::VisionGelu
             | KernelId::KvAppend
             | KernelId::LoadRows
@@ -854,9 +668,8 @@ mod tests {
             bucket_m: u32,
             dtype: MetalDtype,
         ) -> Result<ComputePipelineState, PipelineLookupError> {
-            let (library, function) = kernel_msl_names(kernel, bucket_m, dtype)?;
             let constants = constants_for::<W>(kernel, bucket_m)?;
-            let key = PipelineKey::new(library, function, constants);
+            let key = PipelineKey::of(kernel_symbol(kernel, bucket_m, dtype), constants);
             crate::aot::baked_build(&self.cache, &key).map_err(PipelineLookupError::Build)
         }
     }
@@ -870,9 +683,8 @@ mod tests {
                 .into_iter()
                 .flat_map(|m| [MetalDtype::F16, MetalDtype::Bf16].map(|dtype| (m, dtype)))
             {
-                let (library, function) = kernel_msl_names(kernel, m, dtype).expect("norm");
                 let constants = constants_for::<TinyLlamaProbe>(kernel, m).expect("norm");
-                keys.push(PipelineKey::new(library, function, constants));
+                keys.push(PipelineKey::of(kernel_symbol(kernel, m, dtype), constants));
             }
         }
         let cache =
@@ -1003,12 +815,6 @@ mod tests {
         assert_eq!(bag[0], ConstantValue::uint(3, 1));
         assert_eq!(bag[1], ConstantValue::uint(4, 5632));
         assert_eq!(bag[2], ConstantValue::uint(5, 2048));
-    }
-
-    #[test]
-    fn reshape_is_rejected_as_metadata_only() {
-        let err = constants_for::<TinyLlamaProbe>(KernelId::Reshape, 1).unwrap_err();
-        assert!(matches!(err, PipelineLookupError::MetadataOnly(_)));
     }
 
     /// Device-bound smoke test for the Phase 5.B.3 specialized

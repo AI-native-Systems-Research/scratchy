@@ -544,3 +544,14 @@ INST_ROPE_APPEND_NORMED(f16,  half,   f16,  half)
 INST_ROPE_APPEND_NORMED(bf16, bfloat, f16,  half)
 INST_ROPE_APPEND_NORMED(bf16, bfloat, bf16, bfloat)
 INST_ROPE_APPEND_NORMED(f16,  half,   bf16, bfloat)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Rope Q/K and write K/V to the paged cache.
+SCRATCHY_DECLARE(rope_append, kernel(RopeAppend), work(Computes), seq_scope(AllRows),
+                 symbol(rope_append_{act}_specialized), act: MetalDtype)
+
+// The same after a per-head norm.
+SCRATCHY_DECLARE(rope_append_normed, kernel(RopeAppendNormed), work(Computes), seq_scope(AllRows),
+                 symbol(rope_append_normed_{act}_s_{scale}_specialized), act: MetalDtype,
+                 scale: ScaleDtype)

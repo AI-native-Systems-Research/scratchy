@@ -70,3 +70,13 @@ SCRATCHY_KERNEL(gather_sampled_rows_f16_specialized, gather_sampled_rows<half>)
 SCRATCHY_KERNEL(gather_sampled_rows_bf16_specialized, gather_sampled_rows<bfloat>)
 SCRATCHY_KERNEL(put_sampled_rows_back_f16_specialized, put_sampled_rows_back<half>)
 SCRATCHY_KERNEL(put_sampled_rows_back_bf16_specialized, put_sampled_rows_back<bfloat>)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Gather the sampled rows.
+SCRATCHY_DECLARE(gather_sampled_rows, kernel(GatherSampledRows), work(Moves), seq_scope(AllRows),
+                 symbol(gather_sampled_rows_{act}_specialized), act: MetalDtype)
+
+// Put the sampled rows back.
+SCRATCHY_DECLARE(put_sampled_rows_back, kernel(PutSampledRowsBack), work(Moves), seq_scope(AllRows),
+                 symbol(put_sampled_rows_back_{act}_specialized), act: MetalDtype)

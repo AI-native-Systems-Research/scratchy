@@ -2722,3 +2722,38 @@ kernel void attention_prefill_sdpa_gqa_shared_bf16_specialized(
     }
 }
 #endif
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Decode attention over the int8 KV store.
+SCRATCHY_DECLARE(attention_decode_gqa_int8, kernel(AttentionDecodeInt8), work(Computes),
+                 seq_scope(AllRows), symbol(attention_decode_gqa_int8_{act}_specialized),
+                 act: MetalDtype)
+
+// Prefill attention over keys roped once, shared by a kv head.
+SCRATCHY_DECLARE(attention_prefill_sdpa_gqa_shared, kernel(AttentionPrefillSdpaPaged),
+                 work(Computes), seq_scope(AllRows),
+                 symbol(attention_prefill_sdpa_gqa_shared_{act}_specialized), act: MetalDtype)
+
+// Prefill attention over the paged cache, the sdpa_vector port.
+SCRATCHY_DECLARE(attention_prefill_sdpa_v2_paged, kernel(AttentionPrefillSdpaPaged), work(Computes),
+                 seq_scope(AllRows), symbol(attention_prefill_sdpa_v2_paged_{act}_specialized),
+                 act: MetalDtype)
+
+// Decode attention over the paged cache.
+SCRATCHY_DECLARE(attention_via_cache, kernel(AttentionViaCache), work(Computes), seq_scope(AllRows),
+                 symbol(attention_via_cache_v2_{act}_specialized), act: MetalDtype)
+
+// Combine of a split decode attention's partials.
+SCRATCHY_DECLARE(attention_via_cache_combine, kernel(AttentionDecodeCombine), work(Computes),
+                 seq_scope(AllRows), symbol(attention_via_cache_v2_combine_{act}_specialized),
+                 act: MetalDtype)
+
+// Stage KV rows for a reader.
+SCRATCHY_DECLARE(kv_stage, kernel(KvStage), work(Computes), seq_scope(AllRows),
+                 symbol(kv_stage_{act}), act: MetalDtype)
+
+// Rope the cached keys once per kv head.
+SCRATCHY_DECLARE(rope_once_gqa_shared, kernel(RopeOnceGqaShared), work(Computes),
+                 seq_scope(RowZero), symbol(rope_once_gqa_shared_{act}_specialized),
+                 act: MetalDtype)

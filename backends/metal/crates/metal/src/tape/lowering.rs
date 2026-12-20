@@ -51,18 +51,19 @@ use crate::quantized::{
     DequantDtype, NaxDequant, QmmNNax, QmmTKernel, QmvKernel, SMALL_M_TILE_COLS, ScaleDtype,
     SmallMTile, W4A8_GROUPED_TILE, W4A8_SMALL_M_ROWS, W4A8_TILE_ROWS, W4a8Act, W4a8Gemm, W4a8Rows,
     W4a8Tile, get_qmv_batch_limit, narrow_matvec, pick_qmm_t_batch_kernel, pick_qmm_t_kernel,
-    pick_qmv_kernel, pick_qmv_kernel_wide, qmm_t_dispatch_shape,
-    qmm_t_kernel_static_name_with_compute, qmm_w4a8_static_name, qmv_dispatch_shape,
-    qmv_kernel_static_name, small_m_kernel_static_name, splitk_reduce_kernel_static_name,
-    w4a8_act_quant_static_name, w4a8_quant_static_name, w4a8_scratch_bytes,
+    pick_qmv_kernel, pick_qmv_kernel_wide, qmm_t_dispatch_shape, qmm_t_kernel_with_compute,
+    qmm_w4a8_kernel, qmv_dispatch_shape, qmv_kernel, small_m_kernel, w4a8_act_quant_kernel,
+    w4a8_quant_kernel, w4a8_scratch_bytes,
 };
+use crate::sampling::CastDtype;
 use crate::specialized_pipeline_cache::ConstantValue;
 
 use crate::tape::lowered::{
     Activation, ActivationWidth, Binding, DecodePartials, DispatchShape, Fence, GatedCommand, Gemm,
-    GemmDims, GemmWeight, IntoBaked, KernelId, LogitsRows, LoweredCommand, LoweredMetalTape,
-    LoweringError, MScaleAxis, MScaling, MetalDtype, PlayLive, RowTile, RuntimeBindingKind,
-    RuntimeGate, SetAxis, SplitSteps, TapeCommand, WeightTensor, baked, baked_commands,
+    GemmDims, GemmWeight, IntoBaked, Kernel, KernelId, LogitsRows, LoweredCommand,
+    LoweredMetalTape, LoweringError, MScaleAxis, MScaling, MetalDtype, PlayLive, RowTile,
+    RuntimeBindingKind, RuntimeGate, SetAxis, SplitSteps, TapeCommand, WeightTensor, baked,
+    baked_commands,
 };
 
 /// Where one bucket's tape is baked: the bucket, its two halves' tape
@@ -547,53 +548,24 @@ fn affine_qmv_command(
 ) -> LoweredCommand {
     let (n, k) = (g.n.get(), g.k.get());
     let (tg, tpg) = qmv_dispatch_shape(kernel, rows, n, /*B=*/ 1);
-    let (kernel_id, constants) = match kernel {
-        QmvKernel::Quad { .. } => (
-            KernelId::PackedQmvQuad,
-            super::kernel_constants::PackedQmvConstants {
-                k: super::ids::KDimI32(k as i32),
-                n: super::ids::NDimI32(n as i32),
-                codes,
-            }
-            .into_baked(),
-        ),
-        QmvKernel::Fast | QmvKernel::FastFold => (
-            KernelId::PackedQmvFast,
-            super::kernel_constants::PackedQmvConstants {
-                k: super::ids::KDimI32(k as i32),
-                n: super::ids::NDimI32(n as i32),
-                codes,
-            }
-            .into_baked(),
-        ),
-        QmvKernel::Generic => (
-            KernelId::PackedQmv,
-            super::kernel_constants::PackedQmvConstants {
-                k: super::ids::KDimI32(k as i32),
-                n: super::ids::NDimI32(n as i32),
-                codes,
-            }
-            .into_baked(),
-        ),
-        QmvKernel::Tiny => (
-            KernelId::PackedQmvTiny,
-            super::kernel_constants::PackedQmvConstants {
-                k: super::ids::KDimI32(k as i32),
-                n: super::ids::NDimI32(n as i32),
-                codes,
-            }
-            .into_baked(),
-        ),
-        QmvKernel::Wide { .. } => (
-            KernelId::PackedQmvWide,
-            super::kernel_constants::PackedQmvWideConstants {
-                k: super::ids::KDimI32(k as i32),
-                n: super::ids::NDimI32(n as i32),
-                m: super::ids::MDimI32(rows as i32),
-                codes,
-            }
-            .into_baked(),
-        ),
+    let constants = match kernel {
+        QmvKernel::Quad { .. }
+        | QmvKernel::Fast
+        | QmvKernel::FastFold
+        | QmvKernel::Generic
+        | QmvKernel::Tiny => super::kernel_constants::PackedQmvConstants {
+            k: super::ids::KDimI32(k as i32),
+            n: super::ids::NDimI32(n as i32),
+            codes,
+        }
+        .into_baked(),
+        QmvKernel::Wide { .. } => super::kernel_constants::PackedQmvWideConstants {
+            k: super::ids::KDimI32(k as i32),
+            n: super::ids::NDimI32(n as i32),
+            m: super::ids::MDimI32(rows as i32),
+            codes,
+        }
+        .into_baked(),
     };
     let constants = baked(
         constants
@@ -619,18 +591,16 @@ fn affine_qmv_command(
             set_axis,
         }),
     };
-    LoweredCommand {
-        kernel: kernel_id,
-        library: "quantized_qmv",
-        function: qmv_kernel_static_name(kernel, dtype, scale_dtype, g.bits, g.group_size),
+    LoweredCommand::new(
+        qmv_kernel(kernel, dtype, scale_dtype, g.bits, g.group_size),
         constants,
-        dispatch: DispatchShape {
+        DispatchShape {
             threadgroups: tg,
             threads_per_threadgroup: tpg,
             m_scaling,
         },
-        bindings: baked(bindings),
-    }
+        baked(bindings),
+    )
 }
 
 /// The weights a matvec's ends read ([`QmvEnds`]): its folded norm's gain at 15 — its site's
@@ -659,22 +629,6 @@ fn linear_bias(w: RowSources<'_>) -> Result<(SourceIx, WeightTensor), LoweringEr
     Ok((w.of(WeightKind::Linear, 0)?, WeightTensor::Bias))
 }
 
-/// The sampled rows' gather and put-back kernels, each with its f16 and bf16 symbols.
-const GATHER: (KernelId, [&str; 2]) = (
-    KernelId::GatherSampledRows,
-    [
-        "gather_sampled_rows_f16_specialized",
-        "gather_sampled_rows_bf16_specialized",
-    ],
-);
-const PUT_BACK: (KernelId, [&str; 2]) = (
-    KernelId::PutSampledRowsBack,
-    [
-        "put_sampled_rows_back_f16_specialized",
-        "put_sampled_rows_back_bf16_specialized",
-    ],
-);
-
 /// The step's sampled rows of `slot` to its front, in order, in place: row `i` swapped with
 /// sampled row `i` — the lm_head slice's input, or every row's logits compacted.
 pub(crate) fn gather_sampled_rows_command(
@@ -682,7 +636,11 @@ pub(crate) fn gather_sampled_rows_command(
     slot: Slot,
     row_stride: RowStride,
 ) -> LoweredCommand {
-    sample_slice_command(p, slot, row_stride, GATHER)
+    sample_slice_command(
+        super::kernels::gather_sampled_rows(p.act_dtype()),
+        slot,
+        row_stride,
+    )
 }
 
 /// The gather undone over `slot`, in place: row `i` swapped back to sampled row `i`.
@@ -691,29 +649,26 @@ pub(crate) fn put_sampled_rows_back_command(
     slot: Slot,
     row_stride: RowStride,
 ) -> LoweredCommand {
-    sample_slice_command(p, slot, row_stride, PUT_BACK)
+    sample_slice_command(
+        super::kernels::put_sampled_rows_back(p.act_dtype()),
+        slot,
+        row_stride,
+    )
 }
 
-fn sample_slice_command(
-    p: &ModelFacts,
-    slot: Slot,
-    row_stride: RowStride,
-    (kernel, [f16_symbol, bf16_symbol]): (KernelId, [&'static str; 2]),
-) -> LoweredCommand {
+fn sample_slice_command(kernel: Kernel, slot: Slot, row_stride: RowStride) -> LoweredCommand {
     // One thread per column, walking the sampled rows in order: the rows
     // move in place, so one thread per row would race (see the shader).
     const THREADS_PER_TG: u32 = 256;
-    LoweredCommand {
+    LoweredCommand::new(
         kernel,
-        library: "sample_rows",
-        function: pick_specialized_symbol(f16_symbol, bf16_symbol, p.act_dtype()),
-        constants: super::kernel_constants::SampleRowsConstants { row_stride }.into_baked(),
-        dispatch: DispatchShape {
+        super::kernel_constants::SampleRowsConstants { row_stride }.into_baked(),
+        DispatchShape {
             threadgroups: (row_stride.get().div_ceil(THREADS_PER_TG), 1, 1),
             threads_per_threadgroup: (THREADS_PER_TG, 1, 1),
             m_scaling: None,
         },
-        bindings: baked(vec![
+        baked(vec![
             Binding::ArenaSlot {
                 slot: slot.get(),
                 binding_index: 0,
@@ -727,7 +682,7 @@ fn sample_slice_command(
                 binding_index: 2,
             },
         ]),
-    }
+    )
 }
 
 /// `kv_stage`'s threads per threadgroup for a page of `page_rows` rows: a simdgroup a row, up to a
@@ -748,11 +703,9 @@ fn kv_stage_command(
     bucket_m: u32,
 ) -> Result<LoweredCommand, LoweringError> {
     let global = masked(p, mask)?;
-    Ok(LoweredCommand {
-        kernel: KernelId::KvStage,
-        library: "attention",
-        function: pick_specialized_symbol("kv_stage_f16", "kv_stage_bf16", p.act_dtype()),
-        constants: super::kernel_constants::KvStageConstants {
+    Ok(LoweredCommand::new(
+        super::kernels::kv_stage(p.act_dtype()),
+        super::kernel_constants::KvStageConstants {
             head_dim: super::ids::HeadDim(global.head_dim().get()),
             num_kv_heads: super::ids::NumKvHeads(global.kv_heads().get()),
             block_size: super::ids::BlockSize(global.page().get()),
@@ -763,17 +716,17 @@ fn kv_stage_command(
             }),
         }
         .into_baked(),
-        dispatch: DispatchShape {
+        DispatchShape {
             threadgroups: (1, global.kv_heads().get(), bucket_m),
             threads_per_threadgroup: (kv_stage_threads_per_threadgroup(global.page().get()), 1, 1),
             m_scaling: None,
         },
-        bindings: super::kernel_bindings::KvStageBindingSet {
+        super::kernel_bindings::KvStageBindingSet {
             kv_layer: super::ids::LayerId(layer),
             operand,
         }
         .into_baked(),
-    })
+    ))
 }
 
 /// `Binding::Runtime`s for `kinds`, bound from index `first`.
@@ -907,18 +860,16 @@ fn slice_cols_command(
     bucket_m: u32,
 ) -> LoweredCommand {
     let n = eff_m * width.get();
-    LoweredCommand {
-        kernel: KernelId::SliceCols,
-        library: "slice_cols",
-        function: pick_specialized_symbol("slice_cols_f16", "slice_cols_bf16", p.act_dtype()),
-        constants: super::kernel_constants::SliceColsConstants {
+    LoweredCommand::new(
+        super::kernels::slice_cols(p.act_dtype()),
+        super::kernel_constants::SliceColsConstants {
             in_cols: in_width,
             offset,
             cols: width,
             elements: super::ids::ElementCount(n),
         }
         .into_baked(),
-        dispatch: {
+        {
             let mut d = DispatchShape::dispatch_1d(n, THREADS_PER_GROUP);
             d.m_scaling = Some(MScaling {
                 set_axis: None,
@@ -927,7 +878,7 @@ fn slice_cols_command(
             });
             d
         },
-        bindings: baked(vec![
+        baked(vec![
             Binding::ArenaSlot {
                 slot: input.0,
                 binding_index: 0,
@@ -937,7 +888,7 @@ fn slice_cols_command(
                 binding_index: 1,
             },
         ]),
-    }
+    )
 }
 
 /// The simdgroup steel paged attention's Q rows a threadgroup; a NAX instantiation carries its own
@@ -1007,18 +958,15 @@ fn mla_attend(
         .flatten();
     if let Some(tiles) = tiles {
         let queries = tiles.queries().get();
-        let (library, function) = tiles.kernel(p.act_dtype());
         let mut bindings = vec![Binding::ArenaSlot {
             slot: out,
             binding_index: 0,
         }];
         bindings.extend(attend_bindings());
         bindings.extend(lse(8));
-        return Ok(vec![LoweredCommand {
-            kernel: KernelId::MlaAttend,
-            library,
-            function,
-            constants: super::kernel_constants::MlaConstants {
+        return Ok(vec![LoweredCommand::new(
+            tiles.kernel(p.act_dtype()),
+            super::kernel_constants::MlaConstants {
                 mla: *mla,
                 cache: Some(cache),
                 attend: Some(super::kernel_constants::MlaAttend {
@@ -1030,7 +978,7 @@ fn mla_attend(
             }
             .into_baked(),
             // One grid-Z layer a sequence: a threadgroup's queries never straddle two.
-            dispatch: DispatchShape {
+            DispatchShape {
                 threadgroups: ((bucket_m * mla.heads().get()).div_ceil(queries), 1, 1),
                 threads_per_threadgroup: (tiles.threads().get(), 1, 1),
                 m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -1041,8 +989,8 @@ fn mla_attend(
                     bucket_m: super::ids::BucketM(bucket_m),
                 }),
             },
-            bindings: baked(bindings),
-        }]);
+            baked(bindings),
+        )]);
     }
     let tiling = mla_attend_tiling(mla.heads().get(), mla.latent().get(), bucket_m)?;
     let parts = tiling.parts.get();
@@ -1076,48 +1024,40 @@ fn mla_attend(
             Some(4 * bucket_m * mla.heads().get() * parts * tiling.partial.get()),
         ),
     };
-    let attend = LoweredCommand {
-        kernel: KernelId::MlaAttend,
-        library: "mla",
-        function: pick_specialized_symbol("mla_attend_f16", "mla_attend_bf16", p.act_dtype()),
-        constants: constants(),
-        dispatch: DispatchShape {
+    let attend = LoweredCommand::new(
+        super::kernels::mla_attend(p.act_dtype()),
+        constants(),
+        DispatchShape {
             threadgroups: (eff_m, mla.heads().get() / tiling.heads_per_tg.get(), parts),
             threads_per_threadgroup: (32 * tiling.simdgroups.get(), 1, 1),
             m_scaling,
         },
-        bindings: baked(
+        baked(
             std::iter::once(written)
                 .chain(attend_bindings())
                 .chain(lse(8))
                 .collect(),
         ),
-    };
+    );
     let Some(bytes) = partials else {
         return Ok(vec![attend]);
     };
     *splitk_scratch_bytes = (*splitk_scratch_bytes).max(bytes);
-    let merge = LoweredCommand {
-        kernel: KernelId::MlaAttendMerge,
-        library: "mla",
-        function: pick_specialized_symbol(
-            "mla_attend_merge_f16",
-            "mla_attend_merge_bf16",
-            p.act_dtype(),
-        ),
-        constants: constants(),
-        dispatch: DispatchShape {
+    let merge = LoweredCommand::new(
+        super::kernels::mla_attend_merge(p.act_dtype()),
+        constants(),
+        DispatchShape {
             threadgroups: (eff_m, mla.heads().get(), 1),
             threads_per_threadgroup: (tiling.merge_threads.get(), 1, 1),
             m_scaling,
         },
-        bindings: baked(
+        baked(
             [output, Binding::Scratch { binding_index: 1 }]
                 .into_iter()
                 .chain(lse(2))
                 .collect(),
         ),
-    };
+    );
     Ok(vec![attend, merge])
 }
 
@@ -1173,34 +1113,32 @@ fn mla_own_rows(
         })
     };
     let threads = mla_row_threads(heads * mla.rope().get());
-    let own_keys = LoweredCommand {
-        kernel: KernelId::MlaOwnKeys,
-        library: "mla",
-        function: pick_specialized_symbol("mla_own_keys_f16", "mla_own_keys_bf16", p.act_dtype()),
-        constants: super::kernel_constants::MlaConstants {
+    let own_keys = LoweredCommand::new(
+        super::kernels::mla_own_keys(p.act_dtype()),
+        super::kernel_constants::MlaConstants {
             mla,
             cache: None,
             attend: None,
             row: Some(mla_row(p, threads)?),
         }
         .into_baked(),
-        dispatch: DispatchShape {
+        DispatchShape {
             threadgroups: (bucket_m, 1, 1),
             threads_per_threadgroup: (threads.get(), 1, 1),
             m_scaling: by_rows(MScaleAxis::X),
         },
-        bindings: baked(vec![
+        baked(vec![
             Binding::ArenaSlot {
                 slot: k_pe,
                 binding_index: 0,
             },
             scratch(k_at, 1),
         ]),
-    };
+    );
     // A head's decompression: every head reads the whole latent row (stride 0).
     let decompress = |ix: SourceIx,
                       layer: LayerId,
-                      (library, function): (&'static str, &'static str),
+                      kernel: Kernel,
                       (tg, tpg): ((u32, u32, u32), (u32, u32, u32)),
                       n: u32,
                       out_at: u32,
@@ -1214,11 +1152,9 @@ fn mla_own_rows(
             },
             scratch(out_at, 4),
         ]);
-        LoweredCommand {
-            kernel: KernelId::HeadMatmul,
-            library,
-            function,
-            constants: PackedHeadQmmTConstants {
+        LoweredCommand::new(
+            kernel.tagged(KernelId::HeadMatmul),
+            PackedHeadQmmTConstants {
                 qmm: PackedQmmTConstants {
                     k: KDimI32(latent as i32),
                     n: NDimI32(n as i32),
@@ -1230,24 +1166,24 @@ fn mla_own_rows(
                 out_stride,
             }
             .into_baked(),
-            dispatch: DispatchShape {
+            DispatchShape {
                 threadgroups: tg,
                 threads_per_threadgroup: tpg,
                 m_scaling: by_rows(MScaleAxis::Y),
             },
-            bindings: baked(bindings),
-        }
+            baked(bindings),
+        )
     };
     // The keys' un-rotated parts: the query embedding's weight read untransposed, on the matrix
     // unit where it takes the shape.
     let (dequant, scale) = (dequant_dtype_for(p), scale_dtype_for(p));
     let (k_kernel, k_shape) = match nax.and_then(|_| QmmNNax::at(nope, latent, f.keys)) {
         Some(kernel) => (
-            ("quantized_qmm_nax", kernel.symbol(dequant, scale)),
+            kernel.kernel(dequant, scale),
             QmmNNax::dispatch(bucket_m, nope, heads),
         ),
         None => (
-            ("quantized_qmm", f.keys.symbol(dequant, scale)),
+            f.keys.kernel(dequant, scale),
             qmm_t_dispatch_shape(QmmTKernel::Standard, bucket_m, nope, heads),
         ),
     };
@@ -1282,27 +1218,11 @@ fn mla_own_rows(
         v_at,
         None,
     );
-    let tag = match p.act_dtype() {
-        MetalDtype::Bf16 => "bf16",
-        _ => "f16",
-    };
     // The matrix unit's paged attention, its tile's constants after the family's, its dense values
     // at binding 11 and the log-sum-exps at 12; else the simdgroup steel one's, at 10 and 11.
-    let (library, function, bq, threads, v_binding) = match tile {
-        Some(t) => (
-            "attention_steel_nax_paged",
-            t.symbol(tag),
-            t.bq(),
-            t.threads(),
-            11,
-        ),
-        None => (
-            "attention_steel_paged",
-            f.head.symbol(p.act_dtype() == MetalDtype::Bf16),
-            BQ_STEEL,
-            128,
-            10,
-        ),
+    let (kernel, bq, threads, v_binding) = match tile {
+        Some(t) => (t.kernel(p.act_dtype()), t.bq(), t.threads(), 11),
+        None => (f.head.kernel(p.act_dtype()), BQ_STEEL, 128, 10),
     };
     let constants: Vec<ConstantValue> = super::kernel_constants::AttentionPrefillPagedConstants {
         geom: super::continuation_witness::KvGeometry::resolve(
@@ -1325,18 +1245,16 @@ fn mla_own_rows(
         dense: Some(1),
     }
     .into();
-    let attend = LoweredCommand {
-        kernel: KernelId::AttentionPrefillSdpaPaged,
-        library,
-        function,
-        constants: baked(
+    let attend = LoweredCommand::new(
+        kernel,
+        baked(
             constants
                 .into_iter()
                 .chain(tile.map(|t| t.constants()).into_iter().flatten())
                 .collect(),
         ),
-        dispatch: steel_paged_dispatch(heads, bucket_m, bq, threads),
-        bindings: baked(vec![
+        steel_paged_dispatch(heads, bucket_m, bq, threads),
+        baked(vec![
             Binding::ArenaSlot {
                 slot: out,
                 binding_index: 0,
@@ -1354,7 +1272,7 @@ fn mla_own_rows(
             scratch(v_at, v_binding),
             scratch(lse_at, v_binding + 1),
         ]),
-    };
+    );
     Ok(vec![own_keys, k, v, attend])
 }
 
@@ -1478,7 +1396,7 @@ fn route_small_m(
     else {
         return Ok(cmds);
     };
-    let group_size = group.get();
+    let group_size = group;
     // The weight this row's matmul binds — its vote is every reader's (`codes_for`).
     let ix = w.of(WeightKind::Linear, 0)?;
     // The small-M kernels read the codes as stored, signed (offset-8). The bf16 twin
@@ -1534,8 +1452,11 @@ fn route_small_m(
     let small_w4a8 = (w4a8.zip(W4a8Gemm::for_small_m(n, k, bucket_m)))
         .filter(|_| class == crate::tape::lowered::GenClass::M5Wide);
     if let Some((&gemm, kernel)) = small_w4a8 {
+        let small_m = kernel.kernel(dequant_dtype_for(p), scale_dtype_for(p), group_size);
         let small_m = LoweredCommand {
-            function: kernel.static_name(dequant_dtype_for(p), scale_dtype_for(p), group_size),
+            kernel: small_m.kernel,
+            library: small_m.library,
+            function: small_m.function,
             dispatch: DispatchShape {
                 threadgroups: (n / kernel.cols(), bucket_m / kernel.rows(), 1),
                 threads_per_threadgroup: (32 * kernel.simdgroups(), 1, 1),
@@ -1574,12 +1495,10 @@ fn route_small_m(
             axis: crate::tape::lowered::MScaleAxis::Y,
             bucket_m: super::ids::BucketM(bucket_m),
         });
-        let quant = LoweredCommand {
-            kernel: KernelId::PackedW4a8Quant,
-            library: "quantized_qmm_nax",
-            function: w4a8_quant_static_name(W4a8Rows::Dense, dtype),
+        let quant = LoweredCommand::new(
+            w4a8_quant_kernel(W4a8Rows::Dense, dtype),
             // The scratch's rows are the tile's: the GEMM reads its chunk scales past them.
-            constants: baked(
+            baked(
                 [
                     ConstantValue::int(0, k as i32),
                     ConstantValue::int(2, rows as i32),
@@ -1588,19 +1507,19 @@ fn route_small_m(
                 .chain(codes.constant())
                 .collect(),
             ),
-            dispatch: DispatchShape {
+            DispatchShape {
                 threadgroups: ((k / 64).div_ceil(16), bucket_m, 1),
                 threads_per_threadgroup: (128, 1, 1),
                 m_scaling: scaling,
             },
-            bindings: baked(vec![
+            baked(vec![
                 Binding::ArenaSlot {
                     slot: in_slot,
                     binding_index: 0,
                 },
                 Binding::Scratch { binding_index: 1 },
             ]),
-        };
+        );
         let mut bindings =
             affine_qmm_bindings(in_slot, out_slot, layer, w.of(WeightKind::Linear, 0)?);
         for b in bindings.iter_mut() {
@@ -1614,24 +1533,22 @@ fn route_small_m(
                 *b = Binding::Scratch { binding_index: 3 };
             }
         }
-        let gemm = LoweredCommand {
-            kernel: KernelId::PackedQmmW4a8,
-            library: "quantized_qmm_nax",
-            function: kernel.static_name(dtype, scale_dtype_for(p), group_size),
-            constants: super::kernel_constants::PackedQmmTConstants {
+        let gemm = LoweredCommand::new(
+            kernel.kernel(dtype, scale_dtype_for(p), group_size),
+            super::kernel_constants::PackedQmmTConstants {
                 k: super::ids::KDimI32(k as i32),
                 n: super::ids::NDimI32(n as i32),
                 m: super::ids::MDimI32(bucket_m as i32),
                 codes,
             }
             .into_baked(),
-            dispatch: DispatchShape {
+            DispatchShape {
                 threadgroups: (n / kernel.cols(), 1, 1),
                 threads_per_threadgroup: (32 * kernel.simdgroups(), 1, 1),
                 m_scaling: scaling,
             },
-            bindings: baked(bindings),
-        };
+            baked(bindings),
+        );
         // The pre-pass first, so the next matmul of the activation reads its scratch as it is.
         return Ok([GatedCommand::gated(quant, OnlyIfSmallMTokens)]
             .into_iter()
@@ -1647,23 +1564,16 @@ fn route_small_m(
     if matches!(codes, super::kernel_constants::CodesLayout::Planes { .. }) {
         return Ok(cmds);
     }
-    let small_m = LoweredCommand {
-        kernel: KernelId::PackedQmmSmallM,
-        library: "quantized_qmm_nax",
-        function: small_m_kernel_static_name(
-            dequant_dtype_for(p),
-            scale_dtype_for(p),
-            group_size,
-            tile,
-        ),
-        constants: super::kernel_constants::PackedQmmTConstants {
+    let small_m = LoweredCommand::new(
+        small_m_kernel(dequant_dtype_for(p), scale_dtype_for(p), group_size, tile),
+        super::kernel_constants::PackedQmmTConstants {
             k: super::ids::KDimI32(k as i32),
             n: super::ids::NDimI32(n as i32),
             m: super::ids::MDimI32(bucket_m as i32),
             codes,
         }
         .into_baked(),
-        dispatch: DispatchShape {
+        DispatchShape {
             threadgroups: (n / SMALL_M_TILE_COLS, bucket_m.div_ceil(tile.rows()), 1),
             threads_per_threadgroup: (32 * crate::quantized::SMALL_M_SIMDGROUPS, 1, 1),
             m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -1672,13 +1582,13 @@ fn route_small_m(
                 bucket_m: super::ids::BucketM(bucket_m),
             }),
         },
-        bindings: baked(affine_qmm_bindings(
+        baked(affine_qmm_bindings(
             in_slot,
             out_slot,
             layer,
             w.of(WeightKind::Linear, 0)?,
         )),
-    };
+    );
     Ok(cmds
         .into_iter()
         .map(|c| GatedCommand::gated(c.command, UnlessSmallMTokens))
@@ -1786,47 +1696,52 @@ fn route_gdn(
     }
     let gdn = gdn(p)?;
     let known = GdnStepsKnown::at(p, bucket_m);
+    let act = CastDtype::from(dequant_dtype_for(p));
+    let (decode, verify) = (
+        super::kernels::gdn_decode(act),
+        super::kernels::gdn_verify(act),
+    );
     let library = |c: &GatedCommand| c.dispatch().map(|c| c.library);
-    let decodes = cmds.iter().any(|c| library(c) == Some("gdn_decode"));
+    let decodes = cmds.iter().any(|c| library(c) == Some(decode.library));
     let hv = gdn.v_dim().get();
     let pipelines = gdn.k_dim().get() == 128 && hv.is_multiple_of(GDN_PIPE_ROWS);
-    let simd = gdn_scan_simd_static_name(dequant_dtype_for(p));
+    let simd = super::kernels::gdn_scan_simd(act);
     // A plain step's scan: the simd scan's geometry (0-4) and Mamba-2's selective form (5-7), not
     // its drafts (8) nor their lanes.
-    let pipelined = |scan: &LoweredCommand| LoweredCommand {
-        kernel: KernelId::GatedDeltaNet,
-        library: "gdn_scan_pipelined",
-        function: gdn_scan_pipelined_static_name(dequant_dtype_for(p)),
-        constants: baked(
-            (scan.constants.iter())
-                .filter(|c| c.index != GDN_SCAN_DRAFTS_SLOT)
-                .copied()
-                .chain([ConstantValue::uint(GDN_PIPE_TB_SLOT, GDN_PIPE_TB)])
-                .collect(),
-        ),
-        dispatch: DispatchShape {
-            threadgroups: (gdn.v_heads().get() * hv / GDN_PIPE_ROWS, 1, 1),
-            threads_per_threadgroup: (128, 1, 1),
-            m_scaling: Some(MScaling {
-                axis: MScaleAxis::Z,
-                bucket_m: BucketM(1),
-                set_axis: Some(crate::tape::lowered::SetAxis::Seqs(MScaleAxis::Z)),
-            }),
-        },
-        bindings: baked(
-            (scan.bindings.iter())
-                .filter(|b| {
-                    !matches!(
-                        b,
-                        Binding::Runtime {
-                            kind: RuntimeBindingKind::GdnSsmLanes { .. },
-                            ..
-                        }
-                    )
-                })
-                .copied()
-                .collect(),
-        ),
+    let pipelined = |scan: &LoweredCommand| {
+        LoweredCommand::new(
+            super::kernels::gdn_scan_pipelined(CastDtype::from(dequant_dtype_for(p))),
+            baked(
+                (scan.constants.iter())
+                    .filter(|c| c.index != GDN_SCAN_DRAFTS_SLOT)
+                    .copied()
+                    .chain([ConstantValue::uint(GDN_PIPE_TB_SLOT, GDN_PIPE_TB)])
+                    .collect(),
+            ),
+            DispatchShape {
+                threadgroups: (gdn.v_heads().get() * hv / GDN_PIPE_ROWS, 1, 1),
+                threads_per_threadgroup: (128, 1, 1),
+                m_scaling: Some(MScaling {
+                    axis: MScaleAxis::Z,
+                    bucket_m: BucketM(1),
+                    set_axis: Some(crate::tape::lowered::SetAxis::Seqs(MScaleAxis::Z)),
+                }),
+            },
+            baked(
+                (scan.bindings.iter())
+                    .filter(|b| {
+                        !matches!(
+                            b,
+                            Binding::Runtime {
+                                kind: RuntimeBindingKind::GdnSsmLanes { .. },
+                                ..
+                            }
+                        )
+                    })
+                    .copied()
+                    .collect(),
+            ),
+        )
     };
     let decoded = |d: bool, q: bool| decodes && d && q;
     let piped = |d: bool, q: bool| pipelines && !d && q;
@@ -1837,14 +1752,14 @@ fn route_gdn(
     // A bucket wider than a verify lane carrying the verify pair (`gdn_verify`): it runs the steps
     // whose every sequence holds a lane's rows at most, and the commands after it every other step.
     let lane_split =
-        bucket_m > GDN_VERIFY_ROWS && cmds.iter().any(|c| library(c) == Some("gdn_verify"));
+        bucket_m > GDN_VERIFY_ROWS && cmds.iter().any(|c| library(c) == Some(verify.library));
     let lane_gate = |gate: Option<RuntimeGate>, lane: RuntimeGate| match lane_split {
         true => Some(RuntimeGate::and(gate, &[lane])),
         false => gate,
     };
     let mut out = Vec::with_capacity(cmds.len() + 2);
     for c in cmds {
-        if library(&c) == Some("gdn_verify") {
+        if library(&c) == Some(verify.library) {
             out.push(GatedCommand {
                 command: c.command,
                 gate: lane_gate(None, RuntimeGate::OnlyIfLaneRows),
@@ -1852,10 +1767,11 @@ fn route_gdn(
             continue;
         }
         let at = out.len();
-        let scan =
-            |c: &LoweredCommand| pipelines && c.library == "gdn_scan_varlen" && c.function == simd;
+        let scan = |c: &LoweredCommand| {
+            pipelines && c.library == simd.library && c.function == simd.function
+        };
         match c.command {
-            TapeCommand::Dispatch(command) if command.library == "gdn_decode" => {
+            TapeCommand::Dispatch(command) if command.library == decode.library => {
                 out.extend(gated(command.into(), &decoded));
             }
             TapeCommand::Dispatch(command) if scan(&command) => {
@@ -1995,32 +1911,26 @@ fn int8_decode_commands(
     let (cache, rope_on_read) = decode_cache(p, mask.class(), chunked, w)?;
     let query_rows = QueryRows::for_bucket(bucket_m);
     let (sinks, kv_layer) = (w.sinks(), super::ids::LayerId(layer));
-    let symbol = |f16, bf16| pick_specialized_symbol(f16, bf16, p.act_dtype());
     let m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
         set_axis: None,
         axis: crate::tape::lowered::MScaleAxis::X,
         bucket_m: super::ids::BucketM(bucket_m),
     });
     let q_heads = q_heads(p)?;
-    let attention = LoweredCommand {
-        kernel: KernelId::AttentionDecodeInt8,
-        library: "attention",
-        function: symbol(
-            "attention_decode_gqa_int8_f16_specialized",
-            "attention_decode_gqa_int8_bf16_specialized",
-        ),
-        constants: AttentionDecodeInt8Constants {
+    let attention = LoweredCommand::new(
+        super::kernels::attention_decode_gqa_int8(p.act_dtype()),
+        AttentionDecodeInt8Constants {
             cache,
             query_rows,
             shape,
         }
         .into_baked(),
-        dispatch: DispatchShape {
+        DispatchShape {
             threadgroups: (bucket_m, q_heads / shape.heads(), shape.splits()),
             threads_per_threadgroup: (hd, 1, 1),
             m_scaling,
         },
-        bindings: AttentionDecodeInt8BindingSet {
+        AttentionDecodeInt8BindingSet {
             output: super::ids::ArenaSlotIdx(out),
             q: super::ids::ArenaSlotIdx(q),
             kv_layer,
@@ -2028,15 +1938,10 @@ fn int8_decode_commands(
             query_rows,
         }
         .into_baked(),
-    };
-    let combine = LoweredCommand {
-        kernel: KernelId::AttentionDecodeCombine,
-        library: "attention",
-        function: symbol(
-            "attention_via_cache_v2_combine_f16_specialized",
-            "attention_via_cache_v2_combine_bf16_specialized",
-        ),
-        constants: AttentionDecodeCombineConstants {
+    );
+    let combine = LoweredCommand::new(
+        super::kernels::attention_via_cache_combine(p.act_dtype()),
+        AttentionDecodeCombineConstants {
             cache,
             query_rows,
             shape,
@@ -2046,18 +1951,18 @@ fn int8_decode_commands(
             },
         }
         .into_baked(),
-        dispatch: DispatchShape {
+        DispatchShape {
             threadgroups: (bucket_m, q_heads, 1),
             threads_per_threadgroup: (32 * shape.combine_groups(), 1, 1),
             m_scaling,
         },
-        bindings: AttentionDecodeCombineBindingSet {
+        AttentionDecodeCombineBindingSet {
             output: super::ids::ArenaSlotIdx(out),
             kv_layer,
             sinks,
         }
         .into_baked(),
-    };
+    );
     Ok([attention, combine])
 }
 
@@ -2183,28 +2088,13 @@ fn quantizing_norm(norm: &GatedCommand, quant: &GatedCommand) -> Option<GatedCom
     ))
 }
 
-/// The quantizing twin of an RMSNorm kernel symbol (`rmsnorm.metal`'s `INST_RMSNORM_W4A8Q`,
-/// `fused_add_rmsnorm.metal`'s `INST_FUSED_ARN_W4A8Q`).
+/// The quantizing twin of an RMSNorm kernel: the same norm writing its rows quantized for a W4A8
+/// reader too.
 fn quantizing_symbol(plain: &str) -> Option<&'static str> {
-    Some(match plain {
-        "rmsnorm_f16_s_f16_specialized" => "rmsnorm_w4a8q_f16_s_f16_specialized",
-        "rmsnorm_bf16_s_f16_specialized" => "rmsnorm_w4a8q_bf16_s_f16_specialized",
-        "rmsnorm_f16_s_bf16_specialized" => "rmsnorm_w4a8q_f16_s_bf16_specialized",
-        "rmsnorm_bf16_s_bf16_specialized" => "rmsnorm_w4a8q_bf16_s_bf16_specialized",
-        "fused_add_rmsnorm_f16_s_f16_specialized" => {
-            "fused_add_rmsnorm_w4a8q_f16_s_f16_specialized"
-        }
-        "fused_add_rmsnorm_bf16_s_f16_specialized" => {
-            "fused_add_rmsnorm_w4a8q_bf16_s_f16_specialized"
-        }
-        "fused_add_rmsnorm_f16_s_bf16_specialized" => {
-            "fused_add_rmsnorm_w4a8q_f16_s_bf16_specialized"
-        }
-        "fused_add_rmsnorm_bf16_s_bf16_specialized" => {
-            "fused_add_rmsnorm_w4a8q_bf16_s_bf16_specialized"
-        }
-        _ => return None,
-    })
+    use super::kernels as k;
+    let twin = (k::rmsnorm_of(plain).map(|(a, s)| k::rmsnorm_w4a8q(a, s)))
+        .or_else(|| k::fused_add_rmsnorm_of(plain).map(|(a, s)| k::fused_add_rmsnorm_w4a8q(a, s)));
+    twin.map(|t| t.function)
 }
 
 /// A loop span the walk has entered but not yet left.
@@ -2618,15 +2508,15 @@ fn pair_w4a8_gemms(
         return;
     }
     let pair_symbol = |f: &str| -> Option<&'static str> {
-        use crate::quantized::{W4a8SplitK, qmm_w4a8_pair_static_name};
-        let kernels = (W4a8SplitK::ALL.into_iter().map(W4a8Gemm::SplitK))
-            .chain(W4a8SplitK::ALL.into_iter().map(W4a8Gemm::SmallM));
-        kernels
-            .flat_map(|k| [DequantDtype::F16, DequantDtype::Bf16].map(|d| (k, d)))
-            .flat_map(|(k, d)| [ScaleDtype::F16, ScaleDtype::Bf16].map(|s| (k, d, s)))
-            .flat_map(|(k, d, s)| [64, 128].map(|g| (k, d, s, g)))
-            .find(|&(k, d, s, g)| k.static_name(d, s, g) == f)
-            .and_then(|(k, d, s, g)| qmm_w4a8_pair_static_name(k, d, s, g))
+        use super::kernels as k;
+        let pair = (k::affine_qmm_w4a8_splitk_of(f))
+            .and_then(|(d, s, g, tn, ks)| k::affine_qmm_w4a8_splitk_pair(d, s, g, tn, ks))
+            .or_else(|| {
+                (k::affine_qmm_w4a8_splitk_tm_of(f)).and_then(|(d, s, g, tm, tn, ks)| {
+                    k::affine_qmm_w4a8_splitk_pair_tm(d, s, g, tm, tn, ks)
+                })
+            });
+        pair.map(|p| p.function)
     };
     let n_of = |c: &LoweredCommand| (c.constants.iter()).find(|v| v.index == 1).map(|v| v.bits);
     let pairs = |a: &GatedCommand, b: &GatedCommand| -> Option<GatedCommand> {
@@ -2822,7 +2712,6 @@ fn sdpa_paged_command(
     bindings: super::kernel_bindings::AttentionPrefillPagedBindingSet,
     bucket_m: u32,
 ) -> LoweredCommand {
-    use crate::tape::kernel_identity::{AttentionSdpaPagedBf16, AttentionSdpaPagedF16};
     let dispatch = DispatchShape {
         threadgroups: (q_heads, bucket_m, 1),
         threads_per_threadgroup: (1024, 1, 1),
@@ -2832,12 +2721,12 @@ fn sdpa_paged_command(
             bucket_m: super::ids::BucketM(bucket_m),
         }),
     };
-    match p.act_dtype() {
-        crate::tape::lowered::MetalDtype::Bf16 => {
-            LoweredCommand::for_kernel::<AttentionSdpaPagedBf16>(constants, bindings, dispatch)
-        }
-        _ => LoweredCommand::for_kernel::<AttentionSdpaPagedF16>(constants, bindings, dispatch),
-    }
+    LoweredCommand::new(
+        super::kernels::attention_prefill_sdpa_v2_paged(p.act_dtype()),
+        baked(constants.into()),
+        dispatch,
+        baked(bindings.into()),
+    )
 }
 
 /// The splits a verify step's packed attention spreads a sequence's keys over: at 4 sequences of 8
@@ -2846,8 +2735,8 @@ fn sdpa_paged_command(
 const VERIFY_SPLITS: u32 = 4;
 
 /// The geometry of a layer class a verify lane attention lowers at.
-struct VerifyLaneShape<'a> {
-    dtype_tag: &'a str,
+struct VerifyLaneShape {
+    act: MetalDtype,
     tile: crate::steel_paged::NaxTile,
     class: scratchy_ir::model_facts::HeadGeometry,
     bucket_m: u32,
@@ -2864,7 +2753,7 @@ struct VerifyLaneShape<'a> {
 /// with them). `None` keeps the plain twin alone.
 fn verify_lane_attention(
     p: &ModelFacts,
-    s: VerifyLaneShape<'_>,
+    s: VerifyLaneShape,
     plain: &LoweredCommand,
     moe_scratch_bytes: &mut u32,
 ) -> Option<[LoweredCommand; 3]> {
@@ -2873,7 +2762,7 @@ fn verify_lane_attention(
     let (q_heads, num_kv_heads) = (s.class.q_heads().get(), s.class.kv_heads().get());
     let gqa = s.class.gqa().get();
     let scale = p.attention()?.scale().get();
-    let (pack_sym, split_sym) = s.tile.verify_symbols(s.dtype_tag)?;
+    let (pack_kernel, split_kernel) = s.tile.verify_kernels(s.act)?;
     let tile_rows = s.tile.bq();
     let fits = gqa * crate::op_abi::METAL_LANE_VERIFY_ROWS <= tile_rows && s.bucket_m <= tile_rows;
     if !fits {
@@ -2895,8 +2784,9 @@ fn verify_lane_attention(
     let q = *plain.bindings.iter().find(|b| arena(b, 1))?;
     let out = *plain.bindings.iter().find(|b| arena(b, 0))?;
     let pack = LoweredCommand {
-        kernel: KernelId::AttentionVerifyPack,
-        function: pack_sym,
+        kernel: pack_kernel.kernel,
+        library: pack_kernel.library,
+        function: pack_kernel.function,
         dispatch: DispatchShape {
             threadgroups: (tile_rows, num_kv_heads, m),
             threads_per_threadgroup: (hd, 1, 1),
@@ -2913,8 +2803,9 @@ fn verify_lane_attention(
         ..*plain
     };
     let split = LoweredCommand {
-        kernel: KernelId::AttentionVerifySplit,
-        function: split_sym,
+        kernel: split_kernel.kernel,
+        library: split_kernel.library,
+        function: split_kernel.function,
         constants: baked(
             (plain.constants.iter())
                 .copied()
@@ -2932,19 +2823,12 @@ fn verify_lane_attention(
                 .chain([scratch_at(10, packed_bytes)])
                 .collect(),
         ),
-        ..*plain
     };
-    let combine = LoweredCommand {
-        kernel: KernelId::AttentionDecodeCombine,
-        library: "attention",
-        function: pick_specialized_symbol(
-            "attention_via_cache_v2_combine_f16_specialized",
-            "attention_via_cache_v2_combine_bf16_specialized",
-            p.act_dtype(),
-        ),
+    let combine = LoweredCommand::new(
+        super::kernels::attention_via_cache_combine(p.act_dtype()),
         // The combine's own slots (`attention.metal`): the geometry, ATTN_SPLITS and its
         // simdgroups, ATTN_INT8 unset.
-        constants: baked(vec![
+        baked(vec![
             ConstantValue::uint(0, hd),
             ConstantValue::uint(1, q_heads),
             ConstantValue::uint(2, num_kv_heads),
@@ -2956,7 +2840,7 @@ fn verify_lane_attention(
             ConstantValue::uint(18, VERIFY_SPLITS),
             ConstantValue::uint(25, crate::kv_int8::combine_groups(hd)),
         ]),
-        dispatch: DispatchShape {
+        DispatchShape {
             threadgroups: (m, q_heads, 1),
             threads_per_threadgroup: (32 * crate::kv_int8::combine_groups(hd), 1, 1),
             m_scaling: Some(MScaling {
@@ -2965,11 +2849,11 @@ fn verify_lane_attention(
                 set_axis: None,
             }),
         },
-        bindings: baked(vec![
+        baked(vec![
             out,
             scratch_at(super::kernel_bindings::DECODE_PARTIALS_SLOT, packed_bytes),
         ]),
-    };
+    );
     Some([pack, split, combine])
 }
 
@@ -3193,12 +3077,10 @@ fn lower_one(
                 bindings.push(source(ix, WeightTensor::Weight, layer, binding_index));
                 site += 1;
             }
-            LoweredCommand {
-                kernel: KernelId::RowProgram,
-                library: "row_program",
-                function: row_program_kernel_static_name(p, scale_dtype_for(p)),
-                constants: Vec::<ConstantValue>::from(&**r).into_baked(),
-                dispatch: DispatchShape {
+            LoweredCommand::new(
+                super::kernels::row_program(p.act_dtype(), scale_dtype_for(p)),
+                Vec::<ConstantValue>::from(&**r).into_baked(),
+                DispatchShape {
                     threadgroups: (bucket_m, 1, 1),
                     threads_per_threadgroup: (super::kernel_constants::NORM_THREADS, 1, 1),
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -3207,20 +3089,14 @@ fn lower_one(
                         bucket_m: super::ids::BucketM(bucket_m),
                     }),
                 },
-                bindings: baked(bindings),
-            }
+                baked(bindings),
+            )
         }
 
         // ── Token embedding ────────────────────────────────────────
-        I::Embed(Slot(out_slot), width) => LoweredCommand {
-            kernel: KernelId::Embed,
-            library: "embed",
-            function: pick_specialized_symbol(
-                "embed_f16_specialized",
-                "embed_bf16_specialized",
-                p.act_dtype(),
-            ),
-            constants: super::kernel_constants::EmbedConstants {
+        I::Embed(Slot(out_slot), width) => LoweredCommand::new(
+            super::kernels::embed(p.act_dtype()),
+            super::kernel_constants::EmbedConstants {
                 bucket_m: super::ids::BucketM(bucket_m),
                 // Embedding-table row stride = the rows the step writes: the residual-stream
                 // width (NOT Q_SIZE — they differ when head_dim != hidden/num_heads, e.g.
@@ -3231,7 +3107,7 @@ fn lower_one(
             // 1D dispatch over the `bucket_m` tokens; one thread per
             // token gathers a row from `embed_tokens.weight`. Scales
             // proportionally with actual M at dispatch time.
-            dispatch: {
+            {
                 let mut d = DispatchShape::dispatch_1d(bucket_m, THREADS_PER_GROUP);
                 d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                     set_axis: None,
@@ -3240,7 +3116,7 @@ fn lower_one(
                 });
                 d
             },
-            bindings: baked(vec![
+            baked(vec![
                 // out: arena[out_slot]
                 Binding::ArenaSlot {
                     slot: *out_slot,
@@ -3259,7 +3135,7 @@ fn lower_one(
                     binding_index: 2,
                 },
             ]),
-        },
+        ),
 
         // ── Standalone RMSNorm ─────────────────────────────────────
         // The step is `RmsNorm(in_slot, out_slot, ...)`. An earlier
@@ -3272,15 +3148,13 @@ fn lower_one(
             LayerId(layer),
             HiddenSize(hidden_size),
             RowsPerToken(m_multiplier),
-        ) => LoweredCommand {
-            kernel: KernelId::RmsNorm,
-            library: "rmsnorm",
+        ) => LoweredCommand::new(
             // Symbol names are `rmsnorm_<T_act>_s_<T_scale>_specialized`.
             // `scale_dtype_for(p)` flips between `_s_f16_` (Llama
             // family) and `_s_bf16_` (Qwen3 family) based on the
             // canonical's on-disk scale-storage convention.
-            function: rmsnorm_kernel_static_name(p, scale_dtype_for(p)),
-            constants: super::kernel_constants::RmsNormConstants {
+            super::kernels::rmsnorm(p.act_dtype(), scale_dtype_for(p)),
+            super::kernel_constants::RmsNormConstants {
                 // Total row count = bucket_m * m_multiplier. For
                 // standard residual-stream norms m_multiplier=1
                 // (rows-per-token). For per-head q_norm/k_norm
@@ -3303,7 +3177,7 @@ fn lower_one(
             // `n = num_tokens`. Setting `baseline = bucket_m * m_mult`
             // and `s.bucket_m = bucket_m` makes `scaled = num_tokens *
             // m_mult` — exactly the per-head row count we need.
-            dispatch: DispatchShape {
+            DispatchShape {
                 threadgroups: (bucket_m * *m_multiplier, 1, 1),
                 threads_per_threadgroup: (norm_threads(QSize(*hidden_size)), 1, 1),
                 m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -3312,7 +3186,7 @@ fn lower_one(
                     bucket_m: super::ids::BucketM(bucket_m),
                 }),
             },
-            bindings: baked(vec![
+            baked(vec![
                 Binding::ArenaSlot {
                     slot: *out_slot,
                     binding_index: 0,
@@ -3328,7 +3202,7 @@ fn lower_one(
                     2,
                 ),
             ]),
-        },
+        ),
 
         // ── Scalar-offset RMSNorm (Gemma `rmsnorm(x, weight + 1.0)`) ─
         // Identical to `RmsNorm` except the `(1 + w)` offset rides the
@@ -3343,18 +3217,16 @@ fn lower_one(
             GainOffset(offset),
             HiddenSize(hidden_size),
             RowsPerToken(m_multiplier),
-        ) => LoweredCommand {
-            kernel: KernelId::RmsNorm,
-            library: "rmsnorm",
-            function: rmsnorm_kernel_static_name(p, scale_dtype_for(p)),
-            constants: super::kernel_constants::RmsNormConstants {
+        ) => LoweredCommand::new(
+            super::kernels::rmsnorm(p.act_dtype(), scale_dtype_for(p)),
+            super::kernel_constants::RmsNormConstants {
                 bucket_m: super::ids::BucketM(bucket_m * *m_multiplier),
                 q_size: super::ids::QSize(*hidden_size),
                 rms_norm_eps: super::ids::RmsNormEps(p.eps().get()),
                 weight_offset: *offset,
             }
             .into_baked(),
-            dispatch: DispatchShape {
+            DispatchShape {
                 threadgroups: (bucket_m * *m_multiplier, 1, 1),
                 threads_per_threadgroup: (norm_threads(QSize(*hidden_size)), 1, 1),
                 m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -3363,7 +3235,7 @@ fn lower_one(
                     bucket_m: super::ids::BucketM(bucket_m),
                 }),
             },
-            bindings: baked(vec![
+            baked(vec![
                 Binding::ArenaSlot {
                     slot: *out_slot,
                     binding_index: 0,
@@ -3379,7 +3251,7 @@ fn lower_one(
                     2,
                 ),
             ]),
-        },
+        ),
 
         // ── Unit-gain RMSNorm (mlx RMSNormNoScale — Gemma4 v_norm) ─
         // Same row math as `RmsNorm` with gain ≡ 1 and NO weight
@@ -3391,25 +3263,19 @@ fn lower_one(
             Slot(out_slot),
             HiddenSize(hidden_size),
             RowsPerToken(m_multiplier),
-        ) => LoweredCommand {
-            kernel: KernelId::RmsNormUnit,
-            library: "rmsnorm",
-            function: pick_specialized_symbol(
-                "rmsnorm_unit_f16_specialized",
-                "rmsnorm_unit_bf16_specialized",
-                p.act_dtype(),
-            ),
+        ) => LoweredCommand::new(
+            super::kernels::rmsnorm_unit(p.act_dtype()),
             // The unit kernel declares fn-consts 0..2 only (no
             // WEIGHT_OFFSET slot 3); RmsNormConstants sets 0..3 and the
             // extra constant is tolerated.
-            constants: super::kernel_constants::RmsNormConstants {
+            super::kernel_constants::RmsNormConstants {
                 bucket_m: super::ids::BucketM(bucket_m * *m_multiplier),
                 q_size: super::ids::QSize(*hidden_size),
                 rms_norm_eps: super::ids::RmsNormEps(p.eps().get()),
                 weight_offset: 0.0,
             }
             .into_baked(),
-            dispatch: DispatchShape {
+            DispatchShape {
                 threadgroups: (bucket_m * *m_multiplier, 1, 1),
                 threads_per_threadgroup: (norm_threads(QSize(*hidden_size)), 1, 1),
                 m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -3418,7 +3284,7 @@ fn lower_one(
                     bucket_m: super::ids::BucketM(bucket_m),
                 }),
             },
-            bindings: baked(vec![
+            baked(vec![
                 Binding::ArenaSlot {
                     slot: *out_slot,
                     binding_index: 0,
@@ -3428,22 +3294,16 @@ fn lower_one(
                     binding_index: 1,
                 },
             ]),
-        },
+        ),
 
         // ── Multiply by a loaded [1]-shaped weight (Gemma4 layer_scalar) ─
         // out = in * w[0] over the [M, HIDDEN_SIZE] hidden state.
         // Exact-thread elementwise dispatch like `Add`; the weight
         // loads through the RmsNorm-kind accessor (a 1-element gain).
-        I::ScalarWeightMul(Slot(in_slot), Slot(out_slot), LayerId(layer)) => LoweredCommand {
-            kernel: KernelId::ScalarWeightMul,
-            library: "elementwise",
-            function: pick_specialized_symbol(
-                "scalar_weight_mul_f16_specialized",
-                "scalar_weight_mul_bf16_specialized",
-                p.act_dtype(),
-            ),
-            constants: &[],
-            dispatch: {
+        I::ScalarWeightMul(Slot(in_slot), Slot(out_slot), LayerId(layer)) => LoweredCommand::new(
+            super::kernels::scalar_weight_mul(p.act_dtype()),
+            &[],
+            {
                 let mut d = DispatchShape::dispatch_1d(
                     eff_m * (p.hidden().get() as u32),
                     THREADS_PER_GROUP,
@@ -3455,7 +3315,7 @@ fn lower_one(
                 });
                 d
             },
-            bindings: baked(vec![
+            baked(vec![
                 Binding::ArenaSlot {
                     slot: *out_slot,
                     binding_index: 0,
@@ -3471,7 +3331,7 @@ fn lower_one(
                     2,
                 ),
             ]),
-        },
+        ),
 
         // ── Fused residual-add + RMSNorm ───────────────────────────
         I::FusedAddRmsNorm(
@@ -3481,11 +3341,9 @@ fn lower_one(
             HiddenSize(hidden_size),
             _m_multiplier,
         ) => {
-            LoweredCommand {
-                kernel: KernelId::FusedAddRmsNorm,
-                library: "fused_add_rmsnorm",
-                function: fused_add_rmsnorm_kernel_static_name(p, scale_dtype_for(p)),
-                constants: super::kernel_constants::RmsNormConstants {
+            LoweredCommand::new(
+                super::kernels::fused_add_rmsnorm(p.act_dtype(), scale_dtype_for(p)),
+                super::kernel_constants::RmsNormConstants {
                     bucket_m: super::ids::BucketM(bucket_m),
                     // Per-instruction hidden_size — see I::RmsNorm
                     // arm. FusedAddRmsNorm is always on the residual
@@ -3496,7 +3354,7 @@ fn lower_one(
                     weight_offset: p.norm_offset().get(),
                 }
                 .into_baked(),
-                dispatch: DispatchShape {
+                DispatchShape {
                     threadgroups: (bucket_m, 1, 1),
                     threads_per_threadgroup: (norm_threads(QSize(*hidden_size)), 1, 1),
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -3505,7 +3363,7 @@ fn lower_one(
                         bucket_m: super::ids::BucketM(bucket_m),
                     }),
                 },
-                bindings: baked(vec![
+                baked(vec![
                     // residual: read+write (in-place add target,
                     // norm-input source)
                     Binding::ArenaSlot {
@@ -3523,7 +3381,7 @@ fn lower_one(
                         2,
                     ),
                 ]),
-            }
+            )
         }
 
         // ── FusedAddRmsNorm with per-instruction offset (Gemma3) ───
@@ -3537,18 +3395,16 @@ fn lower_one(
             Slot(residual_slot),
             LayerId(layer),
             GainOffset(offset),
-        ) => LoweredCommand {
-            kernel: KernelId::FusedAddRmsNorm,
-            library: "fused_add_rmsnorm",
-            function: fused_add_rmsnorm_kernel_static_name(p, scale_dtype_for(p)),
-            constants: super::kernel_constants::RmsNormConstants {
+        ) => LoweredCommand::new(
+            super::kernels::fused_add_rmsnorm(p.act_dtype(), scale_dtype_for(p)),
+            super::kernel_constants::RmsNormConstants {
                 bucket_m: super::ids::BucketM(bucket_m),
                 q_size: super::ids::QSize(p.hidden().get() as u32),
                 rms_norm_eps: super::ids::RmsNormEps(p.eps().get()),
                 weight_offset: *offset,
             }
             .into_baked(),
-            dispatch: DispatchShape {
+            DispatchShape {
                 threadgroups: (bucket_m, 1, 1),
                 threads_per_threadgroup: (norm_threads(QSize(p.hidden().get() as u32)), 1, 1),
                 m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -3557,7 +3413,7 @@ fn lower_one(
                     bucket_m: super::ids::BucketM(bucket_m),
                 }),
             },
-            bindings: baked(vec![
+            baked(vec![
                 Binding::ArenaSlot {
                     slot: *residual_slot,
                     binding_index: 0,
@@ -3573,7 +3429,7 @@ fn lower_one(
                     2,
                 ),
             ]),
-        },
+        ),
 
         // ── Gemma4 post-FFN tail: rmsnorm → add → scalar_weight_mul ─
         I::NormAdd(Slot(delta), Slot(residual), Slot(out), norm, HiddenSize(hidden)) => {
@@ -3590,12 +3446,10 @@ fn lower_one(
                 slot: *slot,
                 binding_index,
             };
-            LoweredCommand {
-                kernel: KernelId::NormAddScalarMul,
-                library: "fused_add_rmsnorm",
-                function: norm_add_scalar_mul_kernel_static_name(p, scale_dtype_for(p)),
-                constants: constants.into_baked(),
-                dispatch: DispatchShape {
+            LoweredCommand::new(
+                super::kernels::norm_add_scalar_mul(p.act_dtype(), scale_dtype_for(p)),
+                constants.into_baked(),
+                DispatchShape {
                     threadgroups: (bucket_m, 1, 1),
                     threads_per_threadgroup: (norm_threads(QSize(*hidden)), 1, 1),
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -3604,7 +3458,7 @@ fn lower_one(
                         bucket_m: super::ids::BucketM(bucket_m),
                     }),
                 },
-                bindings: baked(vec![
+                baked(vec![
                     arena(delta, 0),
                     arena(residual, 1),
                     arena(out, 2),
@@ -3615,7 +3469,7 @@ fn lower_one(
                         3,
                     ),
                 ]),
-            }
+            )
         }
         I::NormAddScalarMul(
             Slot(delta_slot),
@@ -3624,20 +3478,18 @@ fn lower_one(
             LayerId(layer),
             HiddenSize(hidden_size),
         ) => {
-            LoweredCommand {
-                kernel: KernelId::NormAddScalarMul,
-                library: "fused_add_rmsnorm",
-                function: norm_add_scalar_mul_kernel_static_name(p, scale_dtype_for(p)),
+            LoweredCommand::new(
+                super::kernels::norm_add_scalar_mul(p.act_dtype(), scale_dtype_for(p)),
                 // Same fn-const quartet as FusedAddRmsNorm (M, hidden,
                 // eps, weight_offset) — the kernel reuses FUSED_ARN_*.
-                constants: super::kernel_constants::RmsNormConstants {
+                super::kernel_constants::RmsNormConstants {
                     bucket_m: super::ids::BucketM(bucket_m),
                     q_size: super::ids::QSize(*hidden_size),
                     rms_norm_eps: super::ids::RmsNormEps(p.eps().get()),
                     weight_offset: p.norm_offset().get(),
                 }
                 .into_baked(),
-                dispatch: DispatchShape {
+                DispatchShape {
                     threadgroups: (bucket_m, 1, 1),
                     threads_per_threadgroup: (norm_threads(QSize(*hidden_size)), 1, 1),
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -3646,7 +3498,7 @@ fn lower_one(
                         bucket_m: super::ids::BucketM(bucket_m),
                     }),
                 },
-                bindings: baked(vec![
+                baked(vec![
                     // 0: delta (down-proj output; norm input, read)
                     Binding::ArenaSlot {
                         slot: *delta_slot,
@@ -3677,7 +3529,7 @@ fn lower_one(
                         4,
                     ),
                 ]),
-            }
+            )
         }
 
         // ── Generic dense GEMM ─────────────────────────────────────
@@ -3747,7 +3599,7 @@ fn lower_one(
             let n_v = *n;
             let k_v = *k;
             let (group, width_bits) = (*group, *width_bits);
-            let (bits_v, gs) = (width_bits.get(), group.get());
+            let (bits_v, gs) = (width_bits.get(), group);
             let vl = *vector_limit;
             // The weight this row's matmul binds — its vote is every reader's (`codes_for`).
             let ix = w.of(WeightKind::Linear, 0)?;
@@ -3855,7 +3707,7 @@ fn lower_one(
                     width_bits,
                     is_nax,
                 );
-                let (library, function) = qmm_t_symbol(p, profile, kernel, width_bits, group, n_v);
+                let qmm = qmm_t_symbol(p, profile, kernel, width_bits, group, n_v);
                 // The matrix unit's int8 lane: a pre-pass quantizes the activations per
                 // (row, 64-chunk) into the shared scratch, then the GEMM multiplies them against
                 // the codes — 4-bit offset-8 codes as stored (W4A8), or 8-bit codes as written,
@@ -3873,8 +3725,7 @@ fn lower_one(
                         // A grid too sparse for the wide class's cores splits K instead.
                         let kernel = W4a8Gemm::for_shape(tile, n_v, k_v, bucket_m, gen_class);
                         (
-                            KernelId::PackedQmmW4a8,
-                            kernel.static_name(dtype, scale_dtype, gs),
+                            kernel.kernel(dtype, scale_dtype, gs),
                             kernel.cols(),
                             kernel.simdgroups(),
                         )
@@ -3892,8 +3743,7 @@ fn lower_one(
                         && n_v.is_multiple_of(crate::quantized::W4A8_SPLIT_K_COLS) =>
                     {
                         Some((
-                            KernelId::PackedQmmW8a8,
-                            crate::quantized::qmm_w8a8_splitk_static_name(
+                            crate::quantized::qmm_w8a8_splitk_kernel(
                                 dtype,
                                 scale_dtype,
                                 gs,
@@ -3905,7 +3755,7 @@ fn lower_one(
                     }
                     _ => None,
                 };
-                if let Some((gemm_kernel, gemm_function, cols, simdgroups)) = int8_gemm {
+                if let Some((gemm_kernel, cols, simdgroups)) = int8_gemm {
                     *splitk_scratch_bytes =
                         (*splitk_scratch_bytes).max(w4a8_scratch_bytes(bucket_m, k_v));
                     let rows = || {
@@ -3915,12 +3765,10 @@ fn lower_one(
                             bucket_m: super::ids::BucketM(bucket_m),
                         })
                     };
-                    let quant = LoweredCommand {
-                        kernel: KernelId::PackedW4a8Quant,
-                        library: "quantized_qmm_nax",
-                        function: w4a8_quant_static_name(W4a8Rows::Dense, dtype),
+                    let quant = LoweredCommand::new(
+                        w4a8_quant_kernel(W4a8Rows::Dense, dtype),
                         // No N: the matmuls of one activation share its pre-pass.
-                        constants: baked(
+                        baked(
                             [
                                 ConstantValue::int(0, k_v as i32),
                                 ConstantValue::int(2, bucket_m as i32),
@@ -3929,19 +3777,19 @@ fn lower_one(
                             .chain(codes.constant())
                             .collect(),
                         ),
-                        dispatch: DispatchShape {
+                        DispatchShape {
                             threadgroups: ((k_v / 64).div_ceil(16), bucket_m, 1),
                             threads_per_threadgroup: (128, 1, 1),
                             m_scaling: rows(),
                         },
-                        bindings: baked(vec![
+                        baked(vec![
                             Binding::ArenaSlot {
                                 slot: *in_slot,
                                 binding_index: 0,
                             },
                             Binding::Scratch { binding_index: 1 },
                         ]),
-                    };
+                    );
                     let mut bindings = affine_qmm_bindings(
                         *in_slot,
                         *out_slot,
@@ -3959,34 +3807,30 @@ fn lower_one(
                             *b = Binding::Scratch { binding_index: 3 };
                         }
                     }
-                    let gemm = LoweredCommand {
-                        kernel: gemm_kernel,
-                        library: "quantized_qmm_nax",
-                        function: gemm_function,
-                        constants: super::kernel_constants::PackedQmmTConstants {
+                    let gemm = LoweredCommand::new(
+                        gemm_kernel,
+                        super::kernel_constants::PackedQmmTConstants {
                             k: super::ids::KDimI32(k_v as i32),
                             n: super::ids::NDimI32(n_v as i32),
                             m: super::ids::MDimI32(bucket_m as i32),
                             codes,
                         }
                         .into_baked(),
-                        dispatch: DispatchShape {
+                        DispatchShape {
                             threadgroups: (n_v / cols, bucket_m / W4A8_TILE_ROWS, 1),
                             threads_per_threadgroup: (32 * simdgroups, 1, 1),
                             m_scaling: rows(),
                         },
-                        bindings: baked(bindings),
-                    };
+                        baked(bindings),
+                    );
                     return dispatched(vec![quant, gemm]);
                 }
                 match kernel {
                     QmmTKernel::Nax(_) => {
                         let (tg, tpg) = qmm_t_dispatch_shape(kernel, bucket_m, n_v, /*B=*/ 1);
-                        LoweredCommand {
-                            kernel: KernelId::PackedQmmTNax,
-                            library,
-                            function,
-                            constants: super::kernel_constants::PackedQmmTConstants {
+                        LoweredCommand::new(
+                            qmm,
+                            super::kernel_constants::PackedQmmTConstants {
                                 k: super::ids::KDimI32(k_v as i32),
                                 n: super::ids::NDimI32(n_v as i32),
                                 m: super::ids::MDimI32(bucket_m as i32),
@@ -3995,7 +3839,7 @@ fn lower_one(
                                 ),
                             }
                             .into_baked(),
-                            dispatch: DispatchShape {
+                            DispatchShape {
                                 threadgroups: tg,
                                 threads_per_threadgroup: tpg,
                                 // qmm_t NAX grid = (n_tiles, m_tiles=ceil(M/64), B)
@@ -4005,21 +3849,19 @@ fn lower_one(
                                     bucket_m: super::ids::BucketM(bucket_m),
                                 }),
                             },
-                            bindings: baked(affine_qmm_bindings(
+                            baked(affine_qmm_bindings(
                                 *in_slot,
                                 *out_slot,
                                 super::ids::LayerId(*layer + layer_offset),
                                 w.of(WeightKind::Linear, 0)?,
                             )),
-                        }
+                        )
                     }
                     QmmTKernel::Standard => {
                         let (tg, tpg) = qmm_t_dispatch_shape(kernel, bucket_m, n_v, /*B=*/ 1);
-                        LoweredCommand {
-                            kernel: KernelId::PackedQmmT,
-                            library,
-                            function,
-                            constants: super::kernel_constants::PackedQmmTConstants {
+                        LoweredCommand::new(
+                            qmm,
+                            super::kernel_constants::PackedQmmTConstants {
                                 k: super::ids::KDimI32(k_v as i32),
                                 n: super::ids::NDimI32(n_v as i32),
                                 m: super::ids::MDimI32(bucket_m as i32),
@@ -4028,7 +3870,7 @@ fn lower_one(
                                 ),
                             }
                             .into_baked(),
-                            dispatch: DispatchShape {
+                            DispatchShape {
                                 threadgroups: tg,
                                 threads_per_threadgroup: tpg,
                                 // qmm_t Standard grid = (n_tiles, m_tiles=ceil(M/32), B)
@@ -4038,13 +3880,13 @@ fn lower_one(
                                     bucket_m: super::ids::BucketM(bucket_m),
                                 }),
                             },
-                            bindings: baked(affine_qmm_bindings(
+                            baked(affine_qmm_bindings(
                                 *in_slot,
                                 *out_slot,
                                 super::ids::LayerId(*layer + layer_offset),
                                 w.of(WeightKind::Linear, 0)?,
                             )),
-                        }
+                        )
                     }
                     QmmTKernel::SplitK {
                         split_k,
@@ -4065,16 +3907,14 @@ fn lower_one(
                         *splitk_scratch_bytes = (*splitk_scratch_bytes).max(scratch_bytes);
 
                         let (tg, tpg) = qmm_t_dispatch_shape(kernel, bucket_m, n_v, /*B=*/ 1);
-                        let qmm_t_cmd = LoweredCommand {
-                            kernel: KernelId::PackedQmmTSplitK,
-                            library,
-                            function,
+                        let qmm_t_cmd = LoweredCommand::new(
+                            qmm,
                             // SplitK needs FOUR function constants:
                             // (0=K, 1=N, 2=M, 3=k_partition_size) per
                             // `quantized_qmm.metal`; missing `k_partition_size` (slot 3)
                             // leaves the partition stride undefined and
                             // every layer's prefill output is garbage.
-                            constants: super::kernel_constants::PackedQmmTSplitKConstants {
+                            super::kernel_constants::PackedQmmTSplitKConstants {
                                 k: super::ids::KDimI32(k_v as i32),
                                 n: super::ids::NDimI32(n_v as i32),
                                 m: super::ids::MDimI32(bucket_m as i32),
@@ -4086,7 +3926,7 @@ fn lower_one(
                                 ),
                             }
                             .into_baked(),
-                            dispatch: DispatchShape {
+                            DispatchShape {
                                 threadgroups: tg,
                                 threads_per_threadgroup: tpg,
                                 // qmm_t SplitK grid = (n_tiles, m_tiles=ceil(M/32), split_k)
@@ -4096,29 +3936,27 @@ fn lower_one(
                                     bucket_m: super::ids::BucketM(bucket_m),
                                 }),
                             },
-                            bindings: baked(affine_qmm_splitk_bindings(
+                            baked(affine_qmm_splitk_bindings(
                                 *in_slot,
                                 super::ids::LayerId(*layer + layer_offset),
                                 w.of(WeightKind::Linear, 0)?,
                             )),
-                        };
+                        );
 
                         // splitk_reduce_sum: bindings (0=output → out_slot,
                         // 1=intermediate → Scratch), function constants
                         // (0=M, 1=N, 2=split_k), 1D dispatch over M*N
                         // output elements.
                         let nthreads = bucket_m.saturating_mul(n_v);
-                        let reduce_cmd = LoweredCommand {
-                            kernel: KernelId::SplitKReduceSum,
-                            library: "quantized_splitk_reduce",
-                            function: splitk_reduce_kernel_static_name(dtype),
-                            constants: super::kernel_constants::SplitKReduceSumConstants {
+                        let reduce_cmd = LoweredCommand::new(
+                            super::kernels::splitk_reduce_sum(dtype),
+                            super::kernel_constants::SplitKReduceSumConstants {
                                 bucket_m: super::ids::BucketM(bucket_m),
                                 n: super::ids::NDim(n_v),
                                 split_k: super::ids::SplitK(split_k),
                             }
                             .into_baked(),
-                            dispatch: {
+                            {
                                 let mut d = DispatchShape::dispatch_1d(nthreads, THREADS_PER_GROUP);
                                 // groups = ceil(bucket_m * n_v / TPG) is linear
                                 // in M; proportional scaling shrinks it for
@@ -4130,14 +3968,14 @@ fn lower_one(
                                 });
                                 d
                             },
-                            bindings: baked(vec![
+                            baked(vec![
                                 Binding::ArenaSlot {
                                     slot: *out_slot,
                                     binding_index: 0,
                                 },
                                 Binding::Scratch { binding_index: 1 },
                             ]),
-                        };
+                        );
                         return dispatched(vec![qmm_t_cmd, reduce_cmd]);
                     }
                 }
@@ -4167,11 +4005,9 @@ fn lower_one(
                  and silently passes raw gate_proj output downstream"
             );
             let n = bucket_m * width;
-            LoweredCommand {
-                kernel: KernelId::SiluMul,
-                library: "silu_mul",
-                function: silu_mul_static_name(dtype),
-                constants: super::kernel_constants::SiluMulConstants {
+            LoweredCommand::new(
+                super::kernels::silu_mul(dtype),
+                super::kernel_constants::SiluMulConstants {
                     n: super::ids::HiddenSize(n),
                 }
                 .into_baked(),
@@ -4181,7 +4017,7 @@ fn lower_one(
                 // for now match the elementwise convention used by
                 // `KernelId::Add` / `KernelId::ScalarMul`. Scales
                 // proportionally with M at dispatch time.
-                dispatch: {
+                {
                     let mut d = DispatchShape::dispatch_1d(n, THREADS_PER_GROUP);
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
@@ -4190,7 +4026,7 @@ fn lower_one(
                     });
                     d
                 },
-                bindings: baked(vec![
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *out_slot,
                         binding_index: 0,
@@ -4204,7 +4040,7 @@ fn lower_one(
                         binding_index: 2,
                     },
                 ]),
-            }
+            )
         }
 
         // ── Fused gelu_tanh(gate) * up — GeGLU q-MLP tail (Gemma) ──
@@ -4216,15 +4052,13 @@ fn lower_one(
         I::GeluMul(Slot(gate_slot), Slot(up_slot), Slot(out_slot)) => {
             let dtype = dequant_dtype_for(p);
             let n = bucket_m * (intermediate(p)?.get() as u32);
-            LoweredCommand {
-                kernel: KernelId::GeluMul,
-                library: "silu_mul",
-                function: gelu_mul_static_name(dtype),
-                constants: super::kernel_constants::SiluMulConstants {
+            LoweredCommand::new(
+                super::kernels::gelu_mul(dtype),
+                super::kernel_constants::SiluMulConstants {
                     n: super::ids::HiddenSize(n),
                 }
                 .into_baked(),
-                dispatch: {
+                {
                     let mut d = DispatchShape::dispatch_1d(n, THREADS_PER_GROUP);
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
@@ -4233,7 +4067,7 @@ fn lower_one(
                     });
                     d
                 },
-                bindings: baked(vec![
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *out_slot,
                         binding_index: 0,
@@ -4247,7 +4081,7 @@ fn lower_one(
                         binding_index: 2,
                     },
                 ]),
-            }
+            )
         }
 
         // ── Qwen3.5 attention output gate: out = attn * sigmoid(gate) ──
@@ -4256,15 +4090,13 @@ fn lower_one(
             // out is [M, num_heads * head_dim]; one thread per element,
             // m_scaling rescales the X axis to the runtime token count.
             let n = bucket_m * base(p)?.q_width();
-            LoweredCommand {
-                kernel: KernelId::GateApply,
-                library: "gate_apply",
-                function: gate_apply_static_name(dtype),
-                constants: super::kernel_constants::SiluMulConstants {
+            LoweredCommand::new(
+                super::kernels::gate_apply(dtype),
+                super::kernel_constants::SiluMulConstants {
                     n: super::ids::HiddenSize(n),
                 }
                 .into_baked(),
-                dispatch: {
+                {
                     let mut d = DispatchShape::dispatch_1d(n, THREADS_PER_GROUP);
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
@@ -4273,7 +4105,7 @@ fn lower_one(
                     });
                     d
                 },
-                bindings: baked(vec![
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *out_slot,
                         binding_index: 0,
@@ -4287,7 +4119,7 @@ fn lower_one(
                         binding_index: 2,
                     },
                 ]),
-            }
+            )
         }
 
         // ── Splash's DFlash2 drafter: each kernel dispatched as its host op dispatches it
@@ -4297,19 +4129,17 @@ fn lower_one(
             let dtype = dequant_dtype_for(p);
             let hidden = p.hidden().get() as u32;
             let n = eff_m * hidden;
-            LoweredCommand {
-                kernel: KernelId::CaptureRows,
-                library: "dflash2_capture",
-                function: draft_pick(dtype, "capture_rows_f16", "capture_rows_bf16"),
-                constants: super::kernel_constants::CaptureConstants {
+            LoweredCommand::new(
+                super::kernels::capture_rows(dtype),
+                super::kernel_constants::CaptureConstants {
                     hidden,
                     slot: capture.slot,
                     slots: capture.slots,
                     elements: n,
                 }
                 .into_baked(),
-                dispatch: draft_rows_1d(n, bucket_m),
-                bindings: baked(vec![
+                draft_rows_1d(n, bucket_m),
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *input,
                         binding_index: 0,
@@ -4319,7 +4149,7 @@ fn lower_one(
                         binding_index: 1,
                     },
                 ]),
-            }
+            )
         }
         I::DraftConv(c) => {
             let dtype = dequant_dtype_for(p);
@@ -4330,13 +4160,11 @@ fn lower_one(
                 slot: slot.0,
                 binding_index,
             };
-            LoweredCommand {
-                kernel: KernelId::DraftConv,
-                library: "dflash2",
-                function: draft_pick(dtype, "draft_conv_f16", "draft_conv_bf16"),
-                constants: draft_constants(p, c.residual.is_some())?,
-                dispatch: draft_lanes_grid(groups, g, bucket_m, 1),
-                bindings: baked(vec![
+            LoweredCommand::new(
+                super::kernels::draft_conv(dtype),
+                draft_constants(p, c.residual.is_some())?,
+                draft_lanes_grid(groups, g, bucket_m, 1),
+                baked(vec![
                     arena(c.input, 0),
                     arena(c.dynamic, 1),
                     source(w.of(WeightKind::Tensor, 0)?, WeightTensor::Weight, layer, 2),
@@ -4344,7 +4172,7 @@ fn lower_one(
                     arena(c.residual.unwrap_or(c.input), 3),
                     arena(c.output, 4),
                 ]),
-            }
+            )
         }
         I::DraftAttention(Slot(qkv), Slot(out), LayerId(layer)) => {
             let dtype = dequant_dtype_for(p);
@@ -4371,17 +4199,11 @@ fn lower_one(
             let reorder_groups = (g.rows * g.query_heads * g.head_dim).div_ceil(THREADS_PER_GROUP);
             let splits = crate::dflash2::ATTENTION_SPLITS;
             return dispatched(vec![
-                LoweredCommand {
-                    kernel: KernelId::DraftAttentionQkv,
-                    library: "dflash2",
-                    function: draft_pick(
-                        dtype,
-                        "draft_attention_qkv_f16_rope_f16",
-                        "draft_attention_qkv_bf16_rope_bf16",
-                    ),
+                LoweredCommand::new(
+                    super::kernels::draft_attention_qkv(dtype, CastDtype::from(dtype)),
                     constants,
-                    dispatch: draft_lanes_grid(prepare_groups, g, bucket_m, 1),
-                    bindings: baked(vec![
+                    draft_lanes_grid(prepare_groups, g, bucket_m, 1),
+                    baked(vec![
                         Binding::ArenaSlot {
                             slot: *qkv,
                             binding_index: 0,
@@ -4404,18 +4226,12 @@ fn lower_one(
                         scratch(s.query_keys, 6),
                         scratch(s.query_values, 7),
                     ]),
-                },
-                LoweredCommand {
-                    kernel: KernelId::DraftAttentionSplit,
-                    library: "dflash2",
-                    function: draft_pick(
-                        dtype,
-                        "draft_attention_split_f16",
-                        "draft_attention_split_bf16",
-                    ),
+                ),
+                LoweredCommand::new(
+                    super::kernels::draft_attention_split(dtype),
                     constants,
-                    dispatch: draft_lanes_grid(g.kv_heads, g, bucket_m, splits),
-                    bindings: baked(vec![
+                    draft_lanes_grid(g.kv_heads, g, bucket_m, splits),
+                    baked(vec![
                         scratch(s.queries, 0),
                         runtime(RuntimeBindingKind::DraftRingKeys { layer }, 1),
                         runtime(RuntimeBindingKind::DraftRingValues { layer }, 2),
@@ -4425,37 +4241,25 @@ fn lower_one(
                         scratch(s.query_values, 6),
                         scratch(s.partials, 7),
                     ]),
-                },
-                LoweredCommand {
-                    kernel: KernelId::DraftAttentionReduce,
-                    library: "dflash2",
-                    function: draft_pick(
-                        dtype,
-                        "draft_attention_reduce_f16",
-                        "draft_attention_reduce_bf16",
-                    ),
+                ),
+                LoweredCommand::new(
+                    super::kernels::draft_attention_reduce(dtype),
                     constants,
-                    dispatch: draft_lanes_grid(g.kv_heads, g, bucket_m, 1),
-                    bindings: baked(vec![scratch(s.queries, 0), scratch(s.partials, 1)]),
-                },
-                LoweredCommand {
-                    kernel: KernelId::DraftAttentionReorder,
-                    library: "dflash2",
-                    function: draft_pick(
-                        dtype,
-                        "draft_attention_reorder_f16",
-                        "draft_attention_reorder_bf16",
-                    ),
+                    draft_lanes_grid(g.kv_heads, g, bucket_m, 1),
+                    baked(vec![scratch(s.queries, 0), scratch(s.partials, 1)]),
+                ),
+                LoweredCommand::new(
+                    super::kernels::draft_attention_reorder(dtype),
                     constants,
-                    dispatch: draft_lanes_grid(reorder_groups, g, bucket_m, 1),
-                    bindings: baked(vec![
+                    draft_lanes_grid(reorder_groups, g, bucket_m, 1),
+                    baked(vec![
                         scratch(s.queries, 0),
                         Binding::ArenaSlot {
                             slot: *out,
                             binding_index: 1,
                         },
                     ]),
-                },
+                ),
             ]);
         }
         I::DraftContextKv(Slot(kv), LayerId(layer)) => {
@@ -4487,17 +4291,11 @@ fn lower_one(
             let tasks = eff_m * g.kv_heads;
             // A cycle's commit, then a prompt's: `route_draft_commit` gates them apart.
             return dispatched(vec![
-                LoweredCommand {
-                    kernel: KernelId::DraftContextCommit,
-                    library: "dflash2",
-                    function: draft_pick(
-                        dtype,
-                        "draft_context_kv_commit_f16_rope_f16",
-                        "draft_context_kv_commit_bf16_rope_bf16",
-                    ),
+                LoweredCommand::new(
+                    super::kernels::draft_context_kv_commit(dtype, CastDtype::from(dtype)),
                     constants,
-                    dispatch: draft_tasks(tasks, bucket_m),
-                    bindings: baked(
+                    draft_tasks(tasks, bucket_m),
+                    baked(
                         (head.iter().copied())
                             .chain([
                                 runtime(RuntimeBindingKind::DraftRetained, 7),
@@ -4506,18 +4304,12 @@ fn lower_one(
                             ])
                             .collect(),
                     ),
-                },
-                LoweredCommand {
-                    kernel: KernelId::DraftContextPrefill,
-                    library: "dflash2",
-                    function: draft_pick(
-                        dtype,
-                        "prefill_draft_context_kv_f16_rope_f16",
-                        "prefill_draft_context_kv_bf16_rope_bf16",
-                    ),
+                ),
+                LoweredCommand::new(
+                    super::kernels::prefill_draft_context_kv(dtype, CastDtype::from(dtype)),
                     constants,
-                    dispatch: draft_tasks(tasks, bucket_m),
-                    bindings: baked(
+                    draft_tasks(tasks, bucket_m),
+                    baked(
                         (head.iter().copied())
                             .chain([
                                 runtime(RuntimeBindingKind::CuSeqlensQ, 7),
@@ -4525,7 +4317,7 @@ fn lower_one(
                             ])
                             .collect(),
                     ),
-                },
+                ),
             ]);
         }
         I::DraftWindowStore(Slot(context)) | I::DraftWindowLoad(Slot(context)) => {
@@ -4548,15 +4340,14 @@ fn lower_one(
                 runtime(RuntimeBindingKind::Positions, 2),
                 runtime(RuntimeBindingKind::DraftRingSlots, 3),
             ];
-            let command =
-                |kernel, f16: &'static str, bf16: &'static str, tail: &[Binding]| LoweredCommand {
+            let command = |kernel, tail: &[Binding]| {
+                LoweredCommand::new(
                     kernel,
-                    library: "dflash2",
-                    function: draft_pick(dtype, f16, bf16),
                     constants,
                     dispatch,
-                    bindings: baked(head.iter().chain(tail).copied().collect()),
-                };
+                    baked(head.iter().chain(tail).copied().collect()),
+                )
+            };
             let rows = [
                 runtime(RuntimeBindingKind::CuSeqlensQ, 4),
                 runtime(RuntimeBindingKind::NumTokensU32, 5),
@@ -4565,28 +4356,16 @@ fn lower_one(
                 // A cycle's commit, then a prompt's: `route_draft_commit` gates them apart.
                 I::DraftWindowStore(_) => vec![
                     command(
-                        KernelId::DraftWindowStoreCommit,
-                        "draft_window_store_commit_f16",
-                        "draft_window_store_commit_bf16",
+                        super::kernels::draft_window_store_commit(dtype),
                         &[
                             runtime(RuntimeBindingKind::DraftRetained, 4),
                             runtime(RuntimeBindingKind::CuSeqlensQ, 5),
                             runtime(RuntimeBindingKind::NumTokensU32, 6),
                         ],
                     ),
-                    command(
-                        KernelId::DraftWindowStorePrefill,
-                        "prefill_draft_window_store_f16",
-                        "prefill_draft_window_store_bf16",
-                        &rows,
-                    ),
+                    command(super::kernels::prefill_draft_window_store(dtype), &rows),
                 ],
-                _ => vec![command(
-                    KernelId::DraftWindowLoad,
-                    "draft_window_load_f16",
-                    "draft_window_load_bf16",
-                    &rows,
-                )],
+                _ => vec![command(super::kernels::draft_window_load(dtype), &rows)],
             });
         }
         I::DraftSelect(Slot(logits), Slot(selector)) => {
@@ -4620,17 +4399,11 @@ fn lower_one(
                 }),
             };
             return dispatched(vec![
-                LoweredCommand {
-                    kernel: KernelId::DraftSelectTop16,
-                    library: "dflash2_select",
-                    function: draft_pick(
-                        dtype,
-                        "draft_select_top16_sharded_f16",
-                        "draft_select_top16_sharded_bf16",
-                    ),
+                LoweredCommand::new(
+                    super::kernels::draft_select_top16_sharded(CastDtype::from(dtype)),
                     constants,
-                    dispatch: one(rows * SAMPLING_SHARDS, THREADS_PER_GROUP),
-                    bindings: baked(vec![
+                    one(rows * SAMPLING_SHARDS, THREADS_PER_GROUP),
+                    baked(vec![
                         Binding::ArenaSlot {
                             slot: *logits,
                             binding_index: 0,
@@ -4638,18 +4411,12 @@ fn lower_one(
                         scratch(s.partial_ids, 1),
                         scratch(s.partial_values, 2),
                     ]),
-                },
-                LoweredCommand {
-                    kernel: KernelId::DraftSelectEdges,
-                    library: "dflash2_select",
-                    function: draft_pick(
-                        dtype,
-                        "draft_select_edges_f16",
-                        "draft_select_edges_bf16",
-                    ),
+                ),
+                LoweredCommand::new(
+                    super::kernels::draft_select_edges(dtype),
                     constants,
-                    dispatch: one(rows, crate::dflash2::EDGE_THREADS),
-                    bindings: baked(vec![
+                    one(rows, crate::dflash2::EDGE_THREADS),
+                    baked(vec![
                         scratch(s.partial_ids, 0),
                         scratch(s.partial_values, 1),
                         output(O::Candidates, 2),
@@ -4673,14 +4440,12 @@ fn lower_one(
                         runtime(RuntimeBindingKind::InputIds, 7),
                         runtime(RuntimeBindingKind::NumTokensU32, 8),
                     ]),
-                },
-                LoweredCommand {
-                    kernel: KernelId::DraftSelectWalk,
-                    library: "dflash2_select",
-                    function: "draft_select_dflash",
+                ),
+                LoweredCommand::new(
+                    super::kernels::draft_select_dflash(),
                     constants,
-                    dispatch: one(lanes, 1),
-                    bindings: baked(vec![
+                    one(lanes, 1),
+                    baked(vec![
                         output(O::Candidates, 0),
                         output(O::Unary, 1),
                         scratch(s.partial_values, 2),
@@ -4690,24 +4455,22 @@ fn lower_one(
                         runtime(RuntimeBindingKind::DraftLaneParams, 6),
                         runtime(RuntimeBindingKind::NumTokensU32, 7),
                     ]),
-                },
-                LoweredCommand {
-                    kernel: KernelId::DraftVerifyRows,
-                    library: "dflash2_select",
-                    function: "draft_verify_rows",
+                ),
+                LoweredCommand::new(
+                    super::kernels::draft_verify_rows(),
                     constants,
-                    dispatch: DispatchShape {
+                    DispatchShape {
                         threadgroups: (1, 1, 1),
                         threads_per_threadgroup: (1, 1, 1),
                         m_scaling: None,
                     },
-                    bindings: baked(vec![
+                    baked(vec![
                         output(O::Confidence, 0),
                         output(O::VerifyRows, 1),
                         runtime(RuntimeBindingKind::DraftLaneParams, 2),
                         runtime(RuntimeBindingKind::NumTokensU32, 3),
                     ]),
-                },
+                ),
             ]);
         }
 
@@ -4721,16 +4484,14 @@ fn lower_one(
             // (cols stays hidden_size, so the row index is M-invariant).
             let cols = p.hidden().get() as u32;
             let n = bucket_m * cols;
-            LoweredCommand {
-                kernel: KernelId::GateScale,
-                library: "gate_scale",
-                function: gate_scale_static_name(dtype),
-                constants: super::kernel_constants::GateScaleConstants {
+            LoweredCommand::new(
+                super::kernels::gate_scale(dtype),
+                super::kernel_constants::GateScaleConstants {
                     n: super::ids::HiddenSize(n),
                     cols,
                 }
                 .into_baked(),
-                dispatch: {
+                {
                     let mut d = DispatchShape::dispatch_1d(n, THREADS_PER_GROUP);
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
@@ -4739,7 +4500,7 @@ fn lower_one(
                     });
                     d
                 },
-                bindings: baked(vec![
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *out_slot,
                         binding_index: 0,
@@ -4757,7 +4518,7 @@ fn lower_one(
                         binding_index: 3,
                     },
                 ]),
-            }
+            )
         }
 
         // ── Qwen3.5 attention output-gate split (per-head deinterleave) ──
@@ -4766,17 +4527,15 @@ fn lower_one(
             // Each output is [M, num_heads * head_dim]; one thread per
             // output element writes both the query and gate halves.
             let n = bucket_m * base(p)?.q_width();
-            LoweredCommand {
-                kernel: KernelId::GateSplit,
-                library: "gate_split",
-                function: gate_split_static_name(dtype),
-                constants: super::kernel_constants::GateSplitConstants {
+            LoweredCommand::new(
+                super::kernels::gate_split(dtype),
+                super::kernel_constants::GateSplitConstants {
                     n: super::ids::HiddenSize(n),
                     head_dim: base(p)?.head_dim().get(),
                     num_heads: q_heads(p)?,
                 }
                 .into_baked(),
-                dispatch: {
+                {
                     let mut d = DispatchShape::dispatch_1d(n, THREADS_PER_GROUP);
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
@@ -4785,7 +4544,7 @@ fn lower_one(
                     });
                     d
                 },
-                bindings: baked(vec![
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *q_slot,
                         binding_index: 0,
@@ -4799,7 +4558,7 @@ fn lower_one(
                         binding_index: 2,
                     },
                 ]),
-            }
+            )
         }
 
         // ── MLX-affine int4 quantized embedding (P6) ─────────────
@@ -4853,11 +4612,10 @@ fn lower_one(
                 hidden_size * bits_v / 8
             };
             let groups_x = packs_per_row.div_ceil(THREADS_PER_GROUP);
-            LoweredCommand {
-                kernel: KernelId::PackedEmbed,
-                library: "quantized_dequantize",
-                function: affine_embed_kernel_static_name(dtype, scale_dtype, group, width_bits),
-                constants: super::kernel_constants::PackedEmbedConstants {
+            LoweredCommand::new(
+                super::kernels::affine_embed(dtype, scale_dtype, group, width_bits)
+                    .expect("`affine_embed` is instantiated at these axes"),
+                super::kernel_constants::PackedEmbedConstants {
                     hidden_size: super::ids::HiddenSize(hidden_size),
                     // A row gather reads each row's codes whole: as the device stores them,
                     // never planes (its table is its own tensor; a tied lm_head is not 4-bit
@@ -4865,7 +4623,7 @@ fn lower_one(
                     codes: super::kernel_constants::CodesLayout::of(profile, bits_v),
                 }
                 .into_baked(),
-                dispatch: DispatchShape {
+                DispatchShape {
                     threadgroups: (groups_x, bucket_m, 1),
                     threads_per_threadgroup: (THREADS_PER_GROUP, 1, 1),
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -4874,7 +4632,7 @@ fn lower_one(
                         bucket_m: super::ids::BucketM(bucket_m),
                     }),
                 },
-                bindings: baked(vec![
+                baked(vec![
                     source(
                         w.of(WeightKind::Embedding, 0)?,
                         WeightTensor::Weight,
@@ -4902,7 +4660,7 @@ fn lower_one(
                         binding_index: 4,
                     },
                 ]),
-            }
+            )
         }
 
         // ── Fused gate-up SwiGLU MLP (GEMM + SwiGLU in one dispatch) ──
@@ -4944,7 +4702,7 @@ fn lower_one(
             if bucket_m != 1 {
                 return Err(LoweringError::OneRowFold { bucket_m });
             }
-            let (n, k, gs, bits) = (g.n.get(), g.k.get(), g.group_size.get(), g.bits.get());
+            let (n, k, bits) = (g.n.get(), g.k.get(), g.bits.get());
             let codes = codes_for(
                 p,
                 profile,
@@ -4966,12 +4724,12 @@ fn lower_one(
             // `affine_qmv_fast`'s shape rule, for both matvecs — and the block rows the gated
             // kernel then runs (`gated_tile_rows`).
             let fast = crate::tape::quantized::qmv_fast_covers(n, k);
-            let suffix = if fast { "_fast" } else { "" };
-            let (d, s) = (
-                dequant_infix(dequant_dtype_for(p)),
-                scale_infix(scale_dtype_for(p)),
-            );
-            let symbol = format!("affine_qmv_gated{suffix}_{d}_s_{s}_gs_{gs}_b_{bits}");
+            let (d, s) = (dequant_dtype_for(p), scale_dtype_for(p));
+            let gated = match fast {
+                true => super::kernels::affine_qmv_gated_fast(d, s, g.group_size, g.bits),
+                false => super::kernels::affine_qmv_gated(d, s, g.group_size, g.bits),
+            }
+            .expect("the gated qmv is instantiated at the affine formats a model stores");
             let layer = super::ids::LayerId(g.layer.get() + layer_offset);
             let mut bindings = affine_qmm_bindings(
                 g.input.get(),
@@ -4995,21 +4753,19 @@ fn lower_one(
                 },
                 other => other,
             }));
-            LoweredCommand {
-                kernel: KernelId::PackedQmvGated,
-                library: "quantized_qmv",
-                function: leak_symbol(symbol),
-                constants: (Vec::<ConstantValue>::from(constants).into_iter())
+            LoweredCommand::new(
+                gated,
+                (Vec::<ConstantValue>::from(constants).into_iter())
                     .chain(Vec::from(g.ends))
                     .collect::<Vec<_>>()
                     .into_baked(),
-                dispatch: DispatchShape {
+                DispatchShape {
                     threadgroups: (1, n / crate::tape::quantized::gated_tile_rows(fast), 1),
                     threads_per_threadgroup: (32, 4, 1),
                     m_scaling: None,
                 },
-                bindings: baked(bindings),
-            }
+                baked(bindings),
+            )
         }
         // Dense GeGLU (Gemma3 text MLP) — same fused gate/up GEMM +
         // activation-mul kernel as SiLU; the `IS_GELU` fn-const flips
@@ -5068,15 +4824,9 @@ fn lower_one(
             let query_only = *write == KvWrite::None;
             // The query alone binds its slot, the rotary table and the positions.
             let bound = |b: &Binding| !query_only || matches!(b.index(), 0 | 3 | 4);
-            LoweredCommand {
-                kernel: KernelId::RopeAppend,
-                library: "rope",
-                function: pick_specialized_symbol(
-                    "rope_append_f16_specialized",
-                    "rope_append_bf16_specialized",
-                    p.act_dtype(),
-                ),
-                constants: super::kernel_constants::RopeAppendConstants {
+            LoweredCommand::new(
+                super::kernels::rope_append(p.act_dtype()),
+                super::kernel_constants::RopeAppendConstants {
                     head_dim: super::ids::HeadDim(hd),
                     num_q_heads: super::ids::NumQHeads(q_heads(p)?),
                     num_kv_heads: super::ids::NumKvHeads(n_kv),
@@ -5091,7 +4841,7 @@ fn lower_one(
                     query_only,
                 }
                 .into_baked(),
-                dispatch: DispatchShape {
+                DispatchShape {
                     threadgroups: (bucket_m, n_q_heads, 1),
                     threads_per_threadgroup: (hd, 1, 1),
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -5100,7 +4850,7 @@ fn lower_one(
                         bucket_m: super::ids::BucketM(bucket_m),
                     }),
                 },
-                bindings: baked(
+                baked(
                     Vec::from(super::kernel_bindings::RopeAppendBindingSet {
                         q_out: super::ids::ArenaSlotIdx(*q_out_slot),
                         k_out: super::ids::ArenaSlotIdx(*k_out_slot),
@@ -5113,7 +4863,7 @@ fn lower_one(
                     .chain(codec.into_iter().flat_map(|(_, b)| b))
                     .collect(),
                 ),
-            }
+            )
         }
 
         // ── Un-rotated KV cache append (no-RoPE attention) ─────────
@@ -5129,11 +4879,9 @@ fn lower_one(
                 geometry.kv_heads().get(),
                 geometry.page().get(),
             );
-            LoweredCommand {
-                kernel: KernelId::KvAppend,
-                library: "kv_append",
-                function: pick_specialized_symbol("kv_append_f16", "kv_append_bf16", p.act_dtype()),
-                constants: super::kernel_constants::KvAppendConstants {
+            LoweredCommand::new(
+                super::kernels::kv_append(p.act_dtype()),
+                super::kernel_constants::KvAppendConstants {
                     head_dim: super::ids::HeadDim(hd),
                     num_kv_heads: super::ids::NumKvHeads(n_kv),
                     block_size: super::ids::BlockSize(bs),
@@ -5141,7 +4889,7 @@ fn lower_one(
                     int8: codec.as_ref().map(|(c, _)| *c),
                 }
                 .into_baked(),
-                dispatch: DispatchShape {
+                DispatchShape {
                     threadgroups: (bucket_m, n_kv, 1),
                     threads_per_threadgroup: (hd, 1, 1),
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -5150,7 +4898,7 @@ fn lower_one(
                         bucket_m: super::ids::BucketM(bucket_m),
                     }),
                 },
-                bindings: baked(
+                baked(
                     Vec::from(super::kernel_bindings::KvAppendBindingSet {
                         k: super::ids::ArenaSlotIdx(*k_slot),
                         v: super::ids::ArenaSlotIdx(*v_slot),
@@ -5160,7 +4908,7 @@ fn lower_one(
                     .chain(codec.into_iter().flat_map(|(_, b)| b))
                     .collect(),
                 ),
-            }
+            )
         }
 
         // ── Gemma4 norm-prologue rope: per-head q/k rmsnorm + v unit-
@@ -5190,11 +4938,9 @@ fn lower_one(
                 .ok_or(LoweringError::UnstagedHeadDim { head_dim: hd })?;
             let pairing = rope_lanes(p, &geometry, is_global)?;
             let n_q_heads = q_heads(p)?;
-            LoweredCommand {
-                kernel: KernelId::RopeAppendNormed,
-                library: "rope",
-                function: rope_append_normed_kernel_static_name(p, scale_dtype_for(p)),
-                constants: super::kernel_constants::RopeAppendNormedConstants {
+            LoweredCommand::new(
+                super::kernels::rope_append_normed(p.act_dtype(), scale_dtype_for(p)),
+                super::kernel_constants::RopeAppendNormedConstants {
                     head_dim: staged,
                     num_q_heads: super::ids::NumQHeads(n_q_heads),
                     num_kv_heads: super::ids::NumKvHeads(n_kv),
@@ -5209,7 +4955,7 @@ fn lower_one(
                     int8: codec.as_ref().map(|(c, _)| *c),
                 }
                 .into_baked(),
-                dispatch: DispatchShape {
+                DispatchShape {
                     threadgroups: (bucket_m, n_q_heads, 1),
                     threads_per_threadgroup: (hd, 1, 1),
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -5221,7 +4967,7 @@ fn lower_one(
                 // q_out aliases the raw q storage (in-place norm+rotate,
                 // staged through TG memory); k/v bind their RAW slots
                 // read-only — the kernel writes K/V to the cache only.
-                bindings: baked(
+                baked(
                     Vec::from(super::kernel_bindings::RopeAppendNormedBindingSet {
                         q_out: super::ids::ArenaSlotIdx(*q_out_slot),
                         k_in: super::ids::ArenaSlotIdx(*k_slot),
@@ -5235,7 +4981,7 @@ fn lower_one(
                     .chain(codec.into_iter().flat_map(|(_, b)| b))
                     .collect(),
                 ),
-            }
+            )
         }
 
         // ── Decode-bucket attention (single query token / seq) ─────
@@ -5265,15 +5011,9 @@ fn lower_one(
                 super::ids::NumQHeads(n_q_heads),
                 super::ids::NumKvHeads(global(p)?.kv_heads().get()),
             );
-            LoweredCommand {
-                kernel: KernelId::AttentionViaCache,
-                library: "attention",
-                function: pick_specialized_symbol(
-                    "attention_via_cache_v2_f16_specialized",
-                    "attention_via_cache_v2_bf16_specialized",
-                    p.act_dtype(),
-                ),
-                constants: super::kernel_constants::AttentionViaCacheConstants {
+            LoweredCommand::new(
+                super::kernels::attention_via_cache(p.act_dtype()),
+                super::kernel_constants::AttentionViaCacheConstants {
                     cache,
                     sinks: match w.sinks() {
                         Some(_) => super::kernel_constants::SinkColumn::Present,
@@ -5283,7 +5023,7 @@ fn lower_one(
                     query_rows: QueryRows::for_bucket(bucket_m),
                 }
                 .into_baked(),
-                dispatch: DispatchShape {
+                DispatchShape {
                     threadgroups: (bucket_m, n_q_heads / served.get(), 1),
                     threads_per_threadgroup: (1024, 1, 1),
                     // AttentionViaCache (decode) — bucket_m == 1 here
@@ -5295,7 +5035,7 @@ fn lower_one(
                         bucket_m: super::ids::BucketM(bucket_m),
                     }),
                 },
-                bindings: super::kernel_bindings::AttentionViaCacheBindingSet {
+                super::kernel_bindings::AttentionViaCacheBindingSet {
                     output: super::ids::ArenaSlotIdx(*out_slot),
                     q: super::ids::ArenaSlotIdx(*q_slot),
                     kv_layer: super::ids::LayerId(*layer + layer_offset),
@@ -5304,7 +5044,7 @@ fn lower_one(
                     query_rows: QueryRows::for_bucket(bucket_m),
                 }
                 .into_baked(),
-            }
+            )
         }
 
         // ── Prefill-bucket attention reading from the paged KV cache ─
@@ -5351,10 +5091,7 @@ fn lower_one(
                     0,
                 )
             };
-            let steel_dtype_tag: &str = match p.act_dtype() {
-                crate::tape::lowered::MetalDtype::Bf16 => "bf16",
-                _ => "f16",
-            };
+            let act = p.act_dtype();
             let is_nax = profile.is_some_and(|p| crate::targets::is_nax_capable(p.generation));
             let nax_kernel = is_nax
                 .then(|| crate::steel_paged::NaxTile::of(head_dim, block_size))
@@ -5380,12 +5117,9 @@ fn lower_one(
             // completions prompts; same behavior on both kernels and
             // on mlx_lm.server.
             //
-            // The four (kernel, dtype) combinations are typed ZSTs in
-            // `super::kernel_identity`; routing through `for_kernel<K>`
-            // means the (library, function, KERNEL_ID) trio comes from
-            // one source. Bug class #8 — drift between the three
-            // independent `&'static str` fields — can't recur.
-            use crate::steel_paged::steel_paged_symbol;
+            // Each (kernel, dtype) is a generated `Kernel` (`super::kernels`): the
+            // (library, function, KernelId) trio comes from the shader's one declaration.
+            // Bug class #8 — drift between three independent fields — can't recur.
             // Spans rope-on-read, the class's, as its writer paired it. None when !ROPE_ON_READ.
             let read = rope_on_read_params(p, !sliding)?;
             let (ror_rot, ror_on, ror_bind) = (
@@ -5397,8 +5131,8 @@ fn lower_one(
             // `attention_steel_paged.metal` for the model's HEAD_DIM
             // (BD template arg). The instantiation list is owned by
             // `scratchy-target-metal/build.rs::STEEL_PAGED_HEAD_DIMS`
-            // and exposed here through `steel_paged_symbol()` —
-            // `Some(symbol)` means the (dtype, head_dim) combo is
+            // and exposed here through `steel_paged_kernel()` —
+            // `Some(kernel)` means the (dtype, head_dim) combo is
             // built; `None` means we must fall through to SDPA.
             //
             // Routing a HEAD_DIM that's NOT instantiated through
@@ -5419,7 +5153,7 @@ fn lower_one(
             // it over 32-token pages, so Gemma4 global prefill runs it (and
             // anything else the wide table misses still falls back to
             // SDPA-paged).
-            let steel_symbol = steel_paged_symbol(steel_dtype_tag, head_dim);
+            let steel_symbol = crate::steel_paged::steel_paged_kernel(act, class.head_dim());
             // Chunked-prefill long-context correctness (the launch-claude bug):
             // the steel/NAX/gqa_shared paged prefill reads pre-roped K from the
             // rope-once-to-scratch buffer (rope-on-read is the universal
@@ -5591,12 +5325,8 @@ fn lower_one(
             // sdpa_vector path. (`gqa` / `use_gqa_shared` / `gqa_shared_spans`
             // were computed above so `constants.k_scratch` could be set.)
             if use_steel {
-                // Symbol came from the codegen'd table above
-                // (`steel_symbol.is_some()` is the gate). Build the
-                // command directly instead of going through
-                // `for_kernel::<K>` — there's no typed ZST for steel
-                // because BD lives in the symbol name; see the
-                // comment in `kernel_identity.rs`.
+                // The kernel came from the generated family above (its
+                // `is_some()` is the gate): BD is one of its axes.
                 //
                 // NAX (matrix-accelerator) wins when it has an instantiation
                 // (M5+, `nax_paged_kernel`); it shares the simdgroup steel
@@ -5604,20 +5334,14 @@ fn lower_one(
                 // pair and the thread count. The WIDE steel kernel is next
                 // (pre-NAX hd512). Falls back to the simdgroup
                 // `attention_steel_paged` symbol otherwise.
-                let (library, function, threads) = match nax_kernel.filter(|_| use_nax) {
-                    Some(nax) => (
-                        "attention_steel_nax_paged",
-                        nax.symbol(steel_dtype_tag),
-                        nax.threads(),
-                    ),
+                let (attention_kernel, threads) = match nax_kernel.filter(|_| use_nax) {
+                    Some(nax) => (nax.kernel(act), nax.threads()),
                     None => match steel_wide_kernel.filter(|_| use_steel_wide) {
                         Some(wide) => (
-                            "attention_steel_wide_paged",
-                            crate::steel_paged::SteelWideTile::symbol(steel_dtype_tag),
+                            crate::steel_paged::SteelWideTile::kernel(act),
                             wide.threads(),
                         ),
                         None => (
-                            "attention_steel_paged",
                             steel_symbol.expect("steel_symbol is Some when use_steel is true"),
                             128,
                         ),
@@ -5634,14 +5358,12 @@ fn lower_one(
                     let c: Vec<ConstantValue> = c.into();
                     baked(c.into_iter().chain(tile.into_iter().flatten()).collect())
                 };
-                let attn_cmd = LoweredCommand {
-                    kernel: KernelId::AttentionPrefillSdpaPaged,
-                    library,
-                    function,
-                    constants: with_tile(constants),
-                    dispatch: steel_paged_dispatch(q_heads, bucket_m, bq_steel, threads),
-                    bindings: bindings.into_baked(),
-                };
+                let attn_cmd = LoweredCommand::new(
+                    attention_kernel,
+                    with_tile(constants),
+                    steel_paged_dispatch(q_heads, bucket_m, bq_steel, threads),
+                    bindings.into_baked(),
+                );
                 if roped_k_scratch {
                     // Three commands: (1) RopeOnce{Nax,Steel} ropes the cache's K
                     // into the shared scratch (sized per-layer below); (2) the
@@ -5654,27 +5376,14 @@ fn lower_one(
                     // match, the scratch layout is [pages, heads, PAGE, bd]);
                     // classic simdgroup steel (hd 64/96/128/256, incl. SmolLM
                     // hd64) → `rope_once_steel`.
-                    let (rope_kernel, rope_library, rope_sym) = if use_nax {
-                        (
-                            KernelId::RopeOnceNax,
-                            "attention_steel_nax_paged",
-                            crate::steel_paged::NaxTile::rope_once_symbol(steel_dtype_tag),
-                        )
+                    let rope_kernel = if use_nax {
+                        crate::steel_paged::NaxTile::rope_once_kernel(act)
                     } else if use_steel_wide {
-                        (
-                            KernelId::RopeOnceSteel,
-                            "attention_steel_wide_paged",
-                            crate::steel_paged::SteelWideTile::rope_once_symbol(steel_dtype_tag),
-                        )
+                        crate::steel_paged::SteelWideTile::rope_once_kernel(act)
                     } else {
-                        (
-                            KernelId::RopeOnceSteel,
-                            "attention_steel_paged",
-                            crate::steel_paged::rope_once_steel_symbol(steel_dtype_tag, head_dim)
-                                .expect(
-                                    "rope_once_steel_symbol is Some when use_steel is true \
-                                 (steel head_dim instantiated)",
-                                ),
+                        crate::steel_paged::rope_once_steel_kernel(act, head_dim).expect(
+                            "rope_once_steel_kernel is Some when use_steel is true \
+                             (steel head_dim instantiated)",
                         )
                     };
                     let elem_bytes = match p.act_dtype() {
@@ -5697,23 +5406,21 @@ fn lower_one(
                     // y = one logical block per row (the bucket's, until the worker sets the step's).
                     let rot_half = ror_rot.map(|r| r.width().get() / 2).unwrap_or(0).max(1);
                     let rope_threads = num_kv_heads * block_size * rot_half;
-                    let rope_cmd = LoweredCommand {
-                        kernel: rope_kernel,
-                        library: rope_library,
-                        function: rope_sym,
-                        constants: constants.into_baked(),
-                        dispatch: DispatchShape {
+                    let rope_cmd = LoweredCommand::new(
+                        rope_kernel,
+                        constants.into_baked(),
+                        DispatchShape {
                             threadgroups: (rope_threads.div_ceil(64), bucket_pages, 1),
                             threads_per_threadgroup: (64, 1, 1),
                             // The worker sets y to the step's block-table width.
                             m_scaling: None,
                         },
-                        bindings: super::kernel_bindings::RopeOnceNaxBindingSet {
+                        super::kernel_bindings::RopeOnceNaxBindingSet {
                             kv_layer: super::ids::LayerId(*layer + layer_offset),
                             table: w.table(!sliding)?,
                         }
                         .into_baked(),
-                    };
+                    );
                     let plain = LoweredCommand {
                         constants: with_tile(plain_constants),
                         bindings: bindings_for(false, false).into_baked(),
@@ -5727,7 +5434,7 @@ fn lower_one(
                             verify_lane_attention(
                                 p,
                                 VerifyLaneShape {
-                                    dtype_tag: steel_dtype_tag,
+                                    act,
                                     tile,
                                     class,
                                     bucket_m,
@@ -5745,16 +5452,10 @@ fn lower_one(
             } else if use_gqa_shared {
                 let gqa_shared = |constants: super::kernel_constants::AttentionPrefillPagedConstants,
                                   bindings: super::kernel_bindings::AttentionPrefillPagedBindingSet| {
-                    LoweredCommand {
-                        kernel: KernelId::AttentionPrefillSdpaPaged,
-                        library: "attention",
-                        function: pick_specialized_symbol(
-                            "attention_prefill_sdpa_gqa_shared_f16_specialized",
-                            "attention_prefill_sdpa_gqa_shared_bf16_specialized",
-                            p.act_dtype(),
-                        ),
-                        constants: constants.into_baked(),
-                        dispatch: DispatchShape {
+                    LoweredCommand::new(
+                        super::kernels::attention_prefill_sdpa_gqa_shared(p.act_dtype()),
+                        constants.into_baked(),
+                        DispatchShape {
                             // One TG per (kv_head, query); `32 × gqa`
                             // threads = one simdgroup per q-head (gqa <=
                             // 32 keeps this within the 1024-thread cap).
@@ -5766,8 +5467,8 @@ fn lower_one(
                                 bucket_m: super::ids::BucketM(bucket_m),
                             }),
                         },
-                        bindings: bindings.into_baked(),
-                    }
+                        bindings.into_baked(),
+                    )
                 };
                 let attn_cmd = gqa_shared(constants, bindings);
                 if gqa_shared_spans {
@@ -5779,8 +5480,7 @@ fn lower_one(
                     // in smem, for steps with several sequences. head_dim 512
                     // (gemma4 global) has no steel/NAX instantiation, so this is
                     // the path launch-claude takes.
-                    let rope_sym = crate::steel_paged::rope_once_gqa_shared_symbol(steel_dtype_tag)
-                        .expect("rope_once_gqa_shared_symbol is Some for f16/bf16");
+                    let rope_kernel = crate::steel_paged::rope_once_gqa_shared_kernel(act);
                     // f16 and bf16 are both 2 B/elem.
                     let elem_bytes = 2u32;
                     // Size the rope-once scratch to the PER-SEQUENCE block capacity
@@ -5800,12 +5500,10 @@ fn lower_one(
                     // Same decode as the rope_once_gqa_shared kernel's gid.x.
                     let rot_half = ror_rot.map(|r| r.width().get() / 2).unwrap_or(0).max(1);
                     let rope_threads = num_kv_heads * block_size * rot_half;
-                    let rope_cmd = LoweredCommand {
-                        kernel: KernelId::RopeOnceGqaShared,
-                        library: "attention",
-                        function: rope_sym,
-                        constants: constants.into_baked(),
-                        dispatch: DispatchShape {
+                    let rope_cmd = LoweredCommand::new(
+                        rope_kernel,
+                        constants.into_baked(),
+                        DispatchShape {
                             threadgroups: (rope_threads.div_ceil(64), bucket_pages, 1),
                             threads_per_threadgroup: (64, 1, 1),
                             // The worker sets y to the step's block-table width.
@@ -5813,12 +5511,12 @@ fn lower_one(
                         },
                         // Same 5 bindings as RopeOnceNax (scratch out, block
                         // table, k_cache, seq_used_k, class-resolved cos_sin).
-                        bindings: super::kernel_bindings::RopeOnceNaxBindingSet {
+                        super::kernel_bindings::RopeOnceNaxBindingSet {
                             kv_layer: super::ids::LayerId(*layer + layer_offset),
                             table: w.table(!sliding)?,
                         }
                         .into_baked(),
-                    };
+                    );
                     let plain = gqa_shared(plain_constants, bindings_for(false, false));
                     let reroping = gqa_shared(reroping_constants, bindings_for(false, true));
                     return dispatched(vec![rope_cmd, attn_cmd, plain, reroping]);
@@ -5845,15 +5543,9 @@ fn lower_one(
                 super::ids::NumQHeads(n_q_heads),
                 super::ids::NumKvHeads(base(p)?.kv_heads().get()),
             );
-            LoweredCommand {
-                kernel: KernelId::AttentionViaCache,
-                library: "attention",
-                function: pick_specialized_symbol(
-                    "attention_via_cache_v2_f16_specialized",
-                    "attention_via_cache_v2_bf16_specialized",
-                    p.act_dtype(),
-                ),
-                constants: super::kernel_constants::AttentionViaCacheConstants {
+            LoweredCommand::new(
+                super::kernels::attention_via_cache(p.act_dtype()),
+                super::kernel_constants::AttentionViaCacheConstants {
                     cache,
                     sinks: match w.sinks() {
                         Some(_) => super::kernel_constants::SinkColumn::Present,
@@ -5863,7 +5555,7 @@ fn lower_one(
                     query_rows: QueryRows::for_bucket(bucket_m),
                 }
                 .into_baked(),
-                dispatch: DispatchShape {
+                DispatchShape {
                     threadgroups: (bucket_m, n_q_heads / served.get(), 1),
                     threads_per_threadgroup: (1024, 1, 1),
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -5872,7 +5564,7 @@ fn lower_one(
                         bucket_m: super::ids::BucketM(bucket_m),
                     }),
                 },
-                bindings: super::kernel_bindings::AttentionViaCacheBindingSet {
+                super::kernel_bindings::AttentionViaCacheBindingSet {
                     output: super::ids::ArenaSlotIdx(*out_slot),
                     q: super::ids::ArenaSlotIdx(*q_slot),
                     kv_layer: super::ids::LayerId(*layer + layer_offset),
@@ -5881,26 +5573,20 @@ fn lower_one(
                     query_rows: QueryRows::for_bucket(bucket_m),
                 }
                 .into_baked(),
-            }
+            )
         }
 
         // ── Plain residual add ─────────────────────────────────────
-        I::Add(Slot(delta_slot), Slot(residual_slot), width) => LoweredCommand {
-            kernel: KernelId::Add,
-            library: "elementwise",
-            function: pick_specialized_symbol(
-                "residual_add_f16_specialized",
-                "residual_add_bf16_specialized",
-                p.act_dtype(),
-            ),
+        I::Add(Slot(delta_slot), Slot(residual_slot), width) => LoweredCommand::new(
+            super::kernels::residual_add(p.act_dtype()),
             // Token-parallel kernel reads element count from dispatch
             // shape; no function constants.
-            constants: &[],
+            &[],
             // Token-parallel; reduction is per-element so the dispatch
             // covers `M * width` elements, `width` the step's own (the
             // residual stream's). `eff_m` is bucket_m for these
             // block-residual adds (they precede the merger reshape).
-            dispatch: {
+            {
                 let mut d = DispatchShape::dispatch_1d(eff_m * width.get(), THREADS_PER_GROUP);
                 d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                     set_axis: None,
@@ -5909,7 +5595,7 @@ fn lower_one(
                 });
                 d
             },
-            bindings: baked(vec![
+            baked(vec![
                 Binding::ArenaSlot {
                     slot: *residual_slot,
                     binding_index: 0,
@@ -5919,18 +5605,12 @@ fn lower_one(
                     binding_index: 1,
                 },
             ]),
-        },
+        ),
 
         // ── Scalar-multiply broadcast ──────────────────────────────
-        I::ScalarMul(Slot(in_slot), Slot(out_slot), Scale(scale), width) => LoweredCommand {
-            kernel: KernelId::ScalarMul,
-            library: "elementwise",
-            function: pick_specialized_symbol(
-                "scalar_mul_f16_specialized",
-                "scalar_mul_bf16_specialized",
-                p.act_dtype(),
-            ),
-            constants: super::kernel_constants::ScalarMulConstants {
+        I::ScalarMul(Slot(in_slot), Slot(out_slot), Scale(scale), width) => LoweredCommand::new(
+            super::kernels::scalar_mul(p.act_dtype()),
+            super::kernel_constants::ScalarMulConstants {
                 scale: *scale,
                 elements: super::ids::ElementCount(eff_m * width.get()),
             }
@@ -5952,12 +5632,8 @@ fn lower_one(
             // takes a typed `ActivationWidth`, so passing the query width here
             // is now a COMPILE error — the bug is unrepresentable, not
             // guarded at runtime.
-            dispatch: DispatchShape::activation_broadcast(
-                eff_m,
-                *width,
-                super::ids::BucketM(bucket_m),
-            ),
-            bindings: baked(vec![
+            DispatchShape::activation_broadcast(eff_m, *width, super::ids::BucketM(bucket_m)),
+            baked(vec![
                 Binding::ArenaSlot {
                     slot: *out_slot,
                     binding_index: 0,
@@ -5970,7 +5646,7 @@ fn lower_one(
                 // constant on the specialized pipeline (Phase 5.B);
                 // no runtime binding needed.
             ]),
-        },
+        ),
 
         // ── The logit tail over the sampled rows (Gemma's soft cap, Granite's scale) ──
         //
@@ -5979,27 +5655,22 @@ fn lower_one(
         // alone — the rows the logits buffer holds.
         I::SampledLogits(Slot(in_slot), Slot(out_slot), op, width) => {
             let width = width.get();
-            let (kernel, symbols, constants, [input, output]) = match op {
+            let (kernel, constants, [input, output]) = match op {
                 LogitOp::SoftCap => (
-                    KernelId::TanhSoftCap,
-                    ["tanh_soft_cap_sampled_f16", "tanh_soft_cap_sampled_bf16"],
+                    super::kernels::tanh_soft_cap_sampled(p.act_dtype()),
                     ConstantValue::float(1, final_softcap(p)?.get()),
                     [0, 1],
                 ),
                 LogitOp::Scale(Scale(scale)) => (
-                    KernelId::ScalarMul,
-                    ["scalar_mul_sampled_f16", "scalar_mul_sampled_bf16"],
+                    super::kernels::scalar_mul_sampled(p.act_dtype()),
                     ConstantValue::float(2, *scale),
                     [1, 0],
                 ),
             };
-            let [f16, bf16] = symbols;
-            LoweredCommand {
+            LoweredCommand::new(
                 kernel,
-                library: "elementwise",
-                function: pick_specialized_symbol(f16, bf16, p.act_dtype()),
-                constants: baked(vec![constants, ConstantValue::uint(6, width)]),
-                dispatch: DispatchShape {
+                baked(vec![constants, ConstantValue::uint(6, width)]),
+                DispatchShape {
                     threadgroups: (width.div_ceil(THREADS_PER_GROUP), bucket_m, 1),
                     threads_per_threadgroup: (THREADS_PER_GROUP, 1, 1),
                     m_scaling: Some(MScaling {
@@ -6008,7 +5679,7 @@ fn lower_one(
                         set_axis: Some(SetAxis::SampledRows(MScaleAxis::Y)),
                     }),
                 },
-                bindings: baked(vec![
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *in_slot,
                         binding_index: input,
@@ -6018,7 +5689,7 @@ fn lower_one(
                         binding_index: output,
                     },
                 ]),
-            }
+            )
         }
 
         // ── Final logit softcapping (Gemma2/Gemma4) ────────────────
@@ -6029,26 +5700,16 @@ fn lower_one(
         // exact-thread dispatch like `Add` — a one-row bucket's, whose
         // row is the one it samples.
         I::TanhSoftCap(Slot(in_slot), Slot(out_slot), width) => {
-            LoweredCommand {
-                kernel: KernelId::TanhSoftCap,
-                library: "elementwise",
-                function: pick_specialized_symbol(
-                    "tanh_soft_cap_f16_specialized",
-                    "tanh_soft_cap_bf16_specialized",
-                    p.act_dtype(),
-                ),
+            LoweredCommand::new(
+                super::kernels::tanh_soft_cap(p.act_dtype()),
                 // Slot 1: elementwise.metal's fn-const indices are
                 // file-scoped (slot 0 = BIAS_ADD_NUM_COLS).
-                constants: baked(vec![ConstantValue::float(1, final_softcap(p)?.get())]),
+                baked(vec![ConstantValue::float(1, final_softcap(p)?.get())]),
                 // Final logit softcap runs over the logits row (`width` =
                 // vocab). Same typed broadcast as the granite ScalarMul:
                 // passing head geometry is a compile error.
-                dispatch: DispatchShape::activation_broadcast(
-                    eff_m,
-                    *width,
-                    super::ids::BucketM(bucket_m),
-                ),
-                bindings: baked(vec![
+                DispatchShape::activation_broadcast(eff_m, *width, super::ids::BucketM(bucket_m)),
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *in_slot,
                         binding_index: 0,
@@ -6058,7 +5719,7 @@ fn lower_one(
                         binding_index: 1,
                     },
                 ]),
-            }
+            )
         }
 
         // ── Per-row bias broadcast (singleton, non-synth path) ────
@@ -6079,16 +5740,10 @@ fn lower_one(
         // dense or MLX-affine (Qwen2 4bit ships one).
         I::MetalBiasAdd(Slot(in_slot), Slot(out_slot), LayerId(layer), NDim(n)) => {
             let (bias, which) = linear_bias(w)?;
-            LoweredCommand {
-                kernel: KernelId::BiasAdd,
-                library: "elementwise",
-                function: pick_specialized_symbol(
-                    "bias_add_f16_specialized",
-                    "bias_add_bf16_specialized",
-                    p.act_dtype(),
-                ),
-                constants: baked(vec![ConstantValue::uint(0, *n)]),
-                dispatch: {
+            LoweredCommand::new(
+                super::kernels::bias_add(p.act_dtype()),
+                baked(vec![ConstantValue::uint(0, *n)]),
+                {
                     // `eff_m * n` baseline (eff_m shrinks by the merge factor
                     // for the merger's post-reshape bias_adds); m_scaling
                     // keeps the FULL bucket_m so the runtime num_tokens
@@ -6101,7 +5756,7 @@ fn lower_one(
                     });
                     d
                 },
-                bindings: baked(vec![
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *in_slot,
                         binding_index: 0,
@@ -6112,7 +5767,7 @@ fn lower_one(
                         binding_index: 2,
                     },
                 ]),
-            }
+            )
         }
 
         // ── The KV codec (int8): its row's guard gates every command ──
@@ -6167,22 +5822,16 @@ fn lower_one(
         )?,
         I::MlaRopeQ(Slot(q), Slot(out), mla) => {
             let threads = mla_row_threads(mla.q_head());
-            LoweredCommand {
-                kernel: KernelId::MlaRopeQ,
-                library: "mla",
-                function: pick_specialized_symbol(
-                    "mla_rope_q_f16",
-                    "mla_rope_q_bf16",
-                    p.act_dtype(),
-                ),
-                constants: super::kernel_constants::MlaConstants {
+            LoweredCommand::new(
+                super::kernels::mla_rope_q(p.act_dtype()),
+                super::kernel_constants::MlaConstants {
                     mla: *mla,
                     cache: None,
                     attend: None,
                     row: Some(mla_row(p, threads)?),
                 }
                 .into_baked(),
-                dispatch: DispatchShape {
+                DispatchShape {
                     threadgroups: (eff_m, mla.heads().get(), 1),
                     threads_per_threadgroup: (threads.get(), 1, 1),
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -6191,7 +5840,7 @@ fn lower_one(
                         bucket_m: super::ids::BucketM(bucket_m),
                     }),
                 },
-                bindings: baked(vec![
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *q,
                         binding_index: 0,
@@ -6206,7 +5855,7 @@ fn lower_one(
                     },
                     mla_cos_sin(w, 3)?,
                 ]),
-            }
+            )
         }
         I::MlaAppend(Slot(latent), Slot(k_pe), Slot(out), LayerId(layer), mla) => {
             let kv_layer = super::ids::LayerId(*layer + layer_offset);
@@ -6215,22 +5864,16 @@ fn lower_one(
                 binding_index,
             };
             let threads = mla_row_threads(mla.row());
-            LoweredCommand {
-                kernel: KernelId::MlaAppend,
-                library: "mla",
-                function: pick_specialized_symbol(
-                    "mla_append_f16",
-                    "mla_append_bf16",
-                    p.act_dtype(),
-                ),
-                constants: super::kernel_constants::MlaConstants {
+            LoweredCommand::new(
+                super::kernels::mla_append(p.act_dtype()),
+                super::kernel_constants::MlaConstants {
                     mla: *mla,
                     cache: Some(mla_cache(p, crate::BLOCKS_PER_CHUNK)?),
                     attend: None,
                     row: Some(mla_row(p, threads)?),
                 }
                 .into_baked(),
-                dispatch: DispatchShape {
+                DispatchShape {
                     threadgroups: (eff_m, 1, 1),
                     threads_per_threadgroup: (threads.get(), 1, 1),
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -6239,7 +5882,7 @@ fn lower_one(
                         bucket_m: super::ids::BucketM(bucket_m),
                     }),
                 },
-                bindings: baked(vec![
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *latent,
                         binding_index: 0,
@@ -6257,7 +5900,7 @@ fn lower_one(
                     runtime(RuntimeBindingKind::SlotMapping { layer: kv_layer }, 5),
                     runtime(RuntimeBindingKind::KvCacheK { layer: kv_layer }, 6),
                 ]),
-            }
+            )
         }
         I::MlaAttend(Slot(q_latent), Slot(q), Slot(out), LayerId(layer), mla) => {
             let kv_layer = super::ids::LayerId(*layer + layer_offset);
@@ -6383,7 +6026,7 @@ fn lower_one(
             // The scan's constants (0-4), the conv width (5), the norm's eps (6), then `extra`;
             // `gdn_decode`'s bindings (0-13), then — a model that drafts, at `gdn_verify` — its
             // draft lanes (14, 15).
-            let fused = |library, function, extra: &[ConstantValue], lanes: bool, tgs_y: u32| {
+            let fused = |command: Kernel, extra: &[ConstantValue], lanes: bool, tgs_y: u32| {
                 let mut constants = scan_constants();
                 constants.extend([
                     ConstantValue::uint(5, kernel),
@@ -6413,9 +6056,9 @@ fn lower_one(
                     ]);
                 }
                 LoweredCommand {
-                    kernel: KernelId::GatedDeltaNet,
-                    library,
-                    function,
+                    kernel: command.kernel,
+                    library: command.library,
+                    function: command.function,
                     constants: baked(constants),
                     dispatch: DispatchShape {
                         threadgroups: (1, tgs_y, 1),
@@ -6442,7 +6085,14 @@ fn lower_one(
                 && hv.is_multiple_of(32)
                 && hv <= 256
                 && kernel <= 8)
-                .then(|| fused("gdn_decode", gdn_decode_static_name(dtype), &[], false, nk));
+                .then(|| {
+                    fused(
+                        super::kernels::gdn_decode(CastDtype::from(dtype)),
+                        &[],
+                        false,
+                        nk,
+                    )
+                });
             if let Some(decode) = decode
                 && GdnStepsKnown::at(p, bucket_m).run(|d, q| d && q) == GuardRun::Gated(None)
             {
@@ -6482,15 +6132,13 @@ fn lower_one(
                     // threadgroup has read their seed: the command after, a barrier apart, a
                     // threadgroup a (sequence, key head).
                     let qk_state = fused(
-                        "gdn_verify",
-                        gdn_verify_qk_state_static_name(dtype),
+                        super::kernels::gdn_verify_qk_state(CastDtype::from(dtype)),
                         &rows,
                         lanes,
                         nk,
                     );
                     let verify = fused(
-                        "gdn_verify",
-                        gdn_verify_static_name(dtype),
+                        super::kernels::gdn_verify(CastDtype::from(dtype)),
                         &rows,
                         lanes,
                         nv,
@@ -6643,20 +6291,19 @@ fn lower_one(
         I::MeanSubRmsNorm(Slot(in_slot), Slot(out_slot), LayerId(layer), width) => {
             let layer_id = super::ids::LayerId(*layer + layer_offset);
             let ix = w.of(WeightKind::RmsNorm, 0)?;
-            LoweredCommand {
-                kernel: KernelId::VisionLayerNorm,
-                library: "vision_layernorm",
-                function: vision_layernorm_static_name(
-                    p.act_dtype(),
-                    norm_gain_dtype(p, WeightKind::RmsNorm),
-                ),
-                constants: baked(vec![
+            LoweredCommand::new(
+                super::kernels::vision_layernorm(
+                    CastDtype::from(p.act_dtype()),
+                    CastDtype::from(norm_gain_dtype(p, WeightKind::RmsNorm)),
+                )
+                .expect("`vision_layernorm` is instantiated at these axes"),
+                baked(vec![
                     ConstantValue::uint(0, eff_m),
                     ConstantValue::uint(1, width.get()),
                     ConstantValue::float(2, p.eps().get()),
                     ConstantValue::uint(3, 0),
                 ]),
-                dispatch: DispatchShape {
+                DispatchShape {
                     threadgroups: (eff_m, 1, 1),
                     threads_per_threadgroup: (THREADS_PER_GROUP, 1, 1),
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -6665,7 +6312,7 @@ fn lower_one(
                         bucket_m: super::ids::BucketM(bucket_m),
                     }),
                 },
-                bindings: baked(vec![
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *out_slot,
                         binding_index: 0,
@@ -6677,7 +6324,7 @@ fn lower_one(
                     source(ix, WeightTensor::Weight, layer_id, 2),
                     source(ix, WeightTensor::Weight, layer_id, 3),
                 ]),
-            }
+            )
         }
 
         // Faithful to the cuda `Instruction::MeanSubRmsNormBiasAdd` eval
@@ -6691,20 +6338,19 @@ fn lower_one(
         I::MeanSubRmsNormBiasAdd(Slot(in_slot), Slot(out_slot), LayerId(layer), width) => {
             let layer_id = super::ids::LayerId(*layer + layer_offset);
             let ix = w.of(WeightKind::LayerNorm, 0)?;
-            LoweredCommand {
-                kernel: KernelId::VisionLayerNorm,
-                library: "vision_layernorm",
-                function: vision_layernorm_static_name(
-                    p.act_dtype(),
-                    norm_gain_dtype(p, WeightKind::LayerNorm),
-                ),
-                constants: baked(vec![
+            LoweredCommand::new(
+                super::kernels::vision_layernorm(
+                    CastDtype::from(p.act_dtype()),
+                    CastDtype::from(norm_gain_dtype(p, WeightKind::LayerNorm)),
+                )
+                .expect("`vision_layernorm` is instantiated at these axes"),
+                baked(vec![
                     ConstantValue::uint(0, eff_m),
                     ConstantValue::uint(1, width.get()),
                     ConstantValue::float(2, p.eps().get()),
                     ConstantValue::uint(3, 1),
                 ]),
-                dispatch: DispatchShape {
+                DispatchShape {
                     threadgroups: (eff_m, 1, 1),
                     threads_per_threadgroup: (THREADS_PER_GROUP, 1, 1),
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -6713,7 +6359,7 @@ fn lower_one(
                         bucket_m: super::ids::BucketM(bucket_m),
                     }),
                 },
-                bindings: baked(vec![
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *out_slot,
                         binding_index: 0,
@@ -6725,7 +6371,7 @@ fn lower_one(
                     source(ix, WeightTensor::Weight, layer_id, 2),
                     source(ix, WeightTensor::Bias, layer_id, 3),
                 ]),
-            }
+            )
         }
 
         // ── Standalone elementwise activations (`activation.metal`) ──
@@ -6740,16 +6386,16 @@ fn lower_one(
         // tanh GELU in the blocks, erf GELU in the projector).
         I::Activation(Slot(in_slot), Slot(out_slot), width, act) => {
             let n_elems = eff_m * width.get();
-            let (f16, bf16) = match act {
-                UnaryAct::GeluTanh => ("gelu_tanh_f16", "gelu_tanh_bf16"),
-                UnaryAct::GeluErf => ("gelu_erf_f16", "gelu_erf_bf16"),
-                UnaryAct::QuickGelu => ("quick_gelu_f16", "quick_gelu_bf16"),
-                UnaryAct::Relu2 => ("relu2_f16", "relu2_bf16"),
+            let kernel = match act {
+                UnaryAct::GeluTanh => super::kernels::gelu_tanh(p.act_dtype()),
+                UnaryAct::GeluErf => super::kernels::gelu_erf(p.act_dtype()),
+                UnaryAct::QuickGelu => super::kernels::quick_gelu(p.act_dtype()),
+                UnaryAct::Relu2 => super::kernels::relu2(p.act_dtype()),
             };
             LoweredCommand {
-                kernel: KernelId::VisionGelu,
-                library: "activation",
-                function: pick_specialized_symbol(f16, bf16, p.act_dtype()),
+                kernel: kernel.kernel,
+                library: kernel.library,
+                function: kernel.function,
                 constants: gelu_constants(n_elems),
                 dispatch: {
                     let mut d = DispatchShape::dispatch_1d(n_elems, THREADS_PER_GROUP);
@@ -6780,17 +6426,15 @@ fn lower_one(
         // the tail.
         I::Concat(Slot(a_slot), Slot(b_slot), Slot(out_slot), left, right) => {
             let n_elems = eff_m * (left.get() + right.get());
-            LoweredCommand {
-                kernel: KernelId::ConcatRows,
-                library: "elementwise",
-                function: concat_rows_static_name(p.act_dtype()),
-                constants: super::kernel_constants::ConcatRowsConstants {
+            LoweredCommand::new(
+                super::kernels::concat_rows(p.act_dtype()),
+                super::kernel_constants::ConcatRowsConstants {
                     elements: super::ids::ElementCount(n_elems),
                     left: *left,
                     right: *right,
                 }
                 .into_baked(),
-                dispatch: {
+                {
                     let mut d = DispatchShape::dispatch_1d(n_elems, THREADS_PER_GROUP);
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
@@ -6799,7 +6443,7 @@ fn lower_one(
                     });
                     d
                 },
-                bindings: baked(vec![
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *out_slot,
                         binding_index: 0,
@@ -6813,7 +6457,7 @@ fn lower_one(
                         binding_index: 2,
                     },
                 ]),
-            }
+            )
         }
 
         // ── Host-staged rows materialization ──────────────────────
@@ -6838,15 +6482,13 @@ fn lower_one(
                 }
             };
             let n_elems = eff_m * width as u32;
-            LoweredCommand {
-                kernel: KernelId::LoadRows,
-                library: "elementwise",
-                function: copy_rows_static_name(p.act_dtype()),
-                constants: super::kernel_constants::CopyRowsConstants {
+            LoweredCommand::new(
+                super::kernels::copy_rows(p.act_dtype()),
+                super::kernel_constants::CopyRowsConstants {
                     elements: super::ids::ElementCount(n_elems),
                 }
                 .into_baked(),
-                dispatch: {
+                {
                     let mut d = DispatchShape::dispatch_1d(n_elems, THREADS_PER_GROUP);
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
@@ -6855,7 +6497,7 @@ fn lower_one(
                     });
                     d
                 },
-                bindings: baked(vec![
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *out_slot,
                         binding_index: 0,
@@ -6865,7 +6507,7 @@ fn lower_one(
                         binding_index: 1,
                     },
                 ]),
-            }
+            )
         }
 
         // ── Vision 2D NeoX RoPE (Qwen3.5-VL ViT) ────────────────────
@@ -6905,26 +6547,31 @@ fn lower_one(
             };
             let interleaved =
                 vision(p)?.pairing() == scratchy_ir::model_facts::VisionRopePairing::Interleaved;
-            let rope_cmd = |out_slot: u32, in_slot: u32| LoweredCommand {
-                kernel: KernelId::VisionRope,
-                library: "vision_rope_2d",
-                function: vision_rope_2d_static_name(p.act_dtype(), interleaved),
-                constants: baked(consts()),
-                dispatch: dispatch(),
-                bindings: baked(vec![
-                    Binding::ArenaSlot {
-                        slot: out_slot,
-                        binding_index: 0,
-                    },
-                    Binding::ArenaSlot {
-                        slot: in_slot,
-                        binding_index: 1,
-                    },
-                    Binding::Runtime {
-                        kind: RuntimeBindingKind::VisionRopeFreqs,
-                        binding_index: 2,
-                    },
-                ]),
+            let rope = if interleaved {
+                super::kernels::vision_rope_2d_interleaved(CastDtype::from(p.act_dtype()))
+            } else {
+                super::kernels::vision_rope_2d(CastDtype::from(p.act_dtype()))
+            };
+            let rope_cmd = |out_slot: u32, in_slot: u32| {
+                LoweredCommand::new(
+                    rope,
+                    baked(consts()),
+                    dispatch(),
+                    baked(vec![
+                        Binding::ArenaSlot {
+                            slot: out_slot,
+                            binding_index: 0,
+                        },
+                        Binding::ArenaSlot {
+                            slot: in_slot,
+                            binding_index: 1,
+                        },
+                        Binding::Runtime {
+                            kind: RuntimeBindingKind::VisionRopeFreqs,
+                            binding_index: 2,
+                        },
+                    ]),
+                )
             };
             return dispatched(vec![
                 rope_cmd(*q_out_slot, *q_slot),
@@ -6960,18 +6607,16 @@ fn lower_one(
         I::EncoderAttention(Slot(q_slot), Slot(k_slot), Slot(v_slot), Slot(out_slot)) => {
             let hd = base(p)?.head_dim().get();
             let nh = q_heads(p)?;
-            LoweredCommand {
-                kernel: KernelId::VisionVarlenAttn,
-                library: "vision_varlen_attn",
-                function: vision_varlen_attn_static_name(p.act_dtype()),
-                constants: baked(vec![
+            LoweredCommand::new(
+                super::kernels::vision_varlen_attn(CastDtype::from(p.act_dtype())),
+                baked(vec![
                     ConstantValue::uint(0, hd),
                     ConstantValue::uint(1, nh),
                     ConstantValue::uint(2, bucket_m),
                     ConstantValue::uint(3, eff_m),
                     ConstantValue::float(4, attention(p)?.scale().get()),
                 ]),
-                dispatch: {
+                {
                     let mut d = DispatchShape::dispatch_1d(eff_m * nh, 64);
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
@@ -6980,7 +6625,7 @@ fn lower_one(
                     });
                     d
                 },
-                bindings: baked(vec![
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *out_slot,
                         binding_index: 0,
@@ -7002,7 +6647,7 @@ fn lower_one(
                         binding_index: 4,
                     },
                 ]),
-            }
+            )
         }
 
         I::VarlenAttention(Slot(q_slot), Slot(k_slot), Slot(v_slot), Slot(out_slot), segments) => {
@@ -7022,11 +6667,9 @@ fn lower_one(
             };
             let hd = vision(p)?.head_dim().get();
             let nh = vision(p)?.heads().get();
-            LoweredCommand {
-                kernel: KernelId::VisionVarlenAttn,
-                library: "vision_varlen_attn",
-                function: vision_varlen_attn_static_name(p.act_dtype()),
-                constants: baked(vec![
+            LoweredCommand::new(
+                super::kernels::vision_varlen_attn(CastDtype::from(p.act_dtype())),
+                baked(vec![
                     ConstantValue::uint(0, hd),
                     ConstantValue::uint(1, nh),
                     // Safe upper bound on segment count (= max tokens);
@@ -7037,7 +6680,7 @@ fn lower_one(
                     ConstantValue::uint(3, eff_m),
                     ConstantValue::float(4, vision(p)?.scale().get()),
                 ]),
-                dispatch: {
+                {
                     // 1 thread per (query token, head); 64 threads/tg.
                     let mut d = DispatchShape::dispatch_1d(eff_m * nh, 64);
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
@@ -7047,7 +6690,7 @@ fn lower_one(
                     });
                     d
                 },
-                bindings: baked(vec![
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *out_slot,
                         binding_index: 0,
@@ -7069,7 +6712,7 @@ fn lower_one(
                         binding_index: 4,
                     },
                 ]),
-            }
+            )
         }
 
         // ── Row gather by runtime index buffer (Qwen2.5-VL) ────────
@@ -7087,16 +6730,14 @@ fn lower_one(
                 GatherIndices::ReverseIndices => RuntimeBindingKind::VisionReverseIndices,
             };
             let n_elems = eff_m * width.get();
-            LoweredCommand {
-                kernel: KernelId::EmbeddingGather,
-                library: "embedding_gather",
-                function: embedding_gather_static_name(p.act_dtype()),
-                constants: super::kernel_constants::EmbeddingGatherConstants {
+            LoweredCommand::new(
+                super::kernels::embedding_gather_rows(p.act_dtype()),
+                super::kernel_constants::EmbeddingGatherConstants {
                     elements: super::ids::ElementCount(n_elems),
                     width: *width,
                 }
                 .into_baked(),
-                dispatch: {
+                {
                     let mut d = DispatchShape::dispatch_1d(n_elems, THREADS_PER_GROUP);
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
@@ -7105,7 +6746,7 @@ fn lower_one(
                     });
                     d
                 },
-                bindings: baked(vec![
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *out_slot,
                         binding_index: 0,
@@ -7119,7 +6760,7 @@ fn lower_one(
                         binding_index: 2,
                     },
                 ]),
-            }
+            )
         }
 
         // ── Metadata-only: no Metal dispatch ───────────────────────
@@ -7146,15 +6787,13 @@ fn lower_one(
         // arm's; mm_embeds rows are HIDDEN_SIZE wide).
         I::SpliceMmEmbeds(Slot(slot)) => {
             let hidden = p.hidden().get() as u32;
-            LoweredCommand {
-                kernel: KernelId::MmEmbedSplice,
-                library: "elementwise",
-                function: mm_embed_splice_static_name(p.act_dtype()),
-                constants: super::kernel_constants::MmEmbedSpliceConstants {
+            LoweredCommand::new(
+                super::kernels::mm_embed_splice(p.act_dtype()),
+                super::kernel_constants::MmEmbedSpliceConstants {
                     hidden: HiddenSize(hidden),
                 }
                 .into_baked(),
-                dispatch: DispatchShape {
+                DispatchShape {
                     threadgroups: (hidden.div_ceil(THREADS_PER_GROUP), bucket_m, 1),
                     threads_per_threadgroup: (THREADS_PER_GROUP, 1, 1),
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -7163,7 +6802,7 @@ fn lower_one(
                         bucket_m: super::ids::BucketM(bucket_m),
                     }),
                 },
-                bindings: baked(vec![
+                baked(vec![
                     Binding::ArenaSlot {
                         slot: *slot,
                         binding_index: 0,
@@ -7177,7 +6816,7 @@ fn lower_one(
                         binding_index: 2,
                     },
                 ]),
-            }
+            )
         }
     };
 
@@ -7204,14 +6843,6 @@ const MLP_STEEL_THREADS: u32 = 128;
 /// (`fused_gate_up_silu_mul_decode_*_specialized`). Matches the
 /// MLX gemv port's `blockM = BM*SM*TM = 4`.
 const MLP_DECODE_BLOCK_M: u32 = 4;
-
-/// A DFlash2 drafter kernel's symbol at the activation dtype.
-fn draft_pick(dtype: DequantDtype, f16: &'static str, bf16: &'static str) -> &'static str {
-    match dtype {
-        DequantDtype::F16 => f16,
-        DequantDtype::Bf16 => bf16,
-    }
-}
 
 /// The drafter's geometry its kernels index by: its block (its drafts and their anchor) and its
 /// attention's heads.
@@ -7468,12 +7099,12 @@ const _: () = assert!(
 const HEAD_MATMUL_SIMDGROUPS: u32 = 8;
 const HEAD_MATMUL_ROWS_PER_SG: u32 = 4;
 
-/// A picked qmm_t kernel's library and symbol at `p`'s activations and an affine weight's codes
-/// (`bits` in groups of `group`) over `n` output columns. The matrix unit's tile aligns N to 64
-/// columns, the others to 32. On M1, whose bf16 simdgroup MMA is emulation (~1.7× slower than
-/// f16), a bf16 model's int4 standard and split-K matmuls compute in f16: they read bf16, cast on
-/// the tile populate and store bf16, so the residual stream is unchanged. The mixed-compute
-/// (`_c_f16_`) kernels are instantiated for int4 alone, and the matrix unit has hardware bf16.
+/// A picked qmm_t kernel at `p`'s activations and an affine weight's codes (`bits` in groups of
+/// `group`) over `n` output columns. The matrix unit's tile aligns N to 64 columns, the others to
+/// 32. On M1, whose bf16 simdgroup MMA is emulation (~1.7× slower than f16), a bf16 model's int4
+/// standard and split-K matmuls compute in f16: they read bf16, cast on the tile populate and store
+/// bf16, so the residual stream is unchanged. The mixed-compute (`_c_f16_`) kernels are
+/// instantiated for int4 alone, and the matrix unit has hardware bf16.
 fn qmm_t_symbol(
     p: &ModelFacts,
     profile: Option<&crate::targets::MetalTargetProfile>,
@@ -7481,12 +7112,8 @@ fn qmm_t_symbol(
     bits: PackedBits,
     group: PackedGroupSize,
     n: u32,
-) -> (&'static str, &'static str) {
+) -> Kernel {
     let dtype = dequant_dtype_for(p);
-    let (library, tile) = match kernel {
-        QmmTKernel::Nax(_) => ("quantized_qmm_nax", kernel.tile()),
-        QmmTKernel::Standard | QmmTKernel::SplitK { .. } => ("quantized_qmm", kernel.tile()),
-    };
     let f16_compute = profile
         .is_some_and(|p| crate::targets::bf16_simdgroup_is_slow_path(p.generation))
         && dtype == DequantDtype::Bf16
@@ -7496,16 +7123,16 @@ fn qmm_t_symbol(
         true => DequantDtype::F16,
         false => dtype,
     };
-    let function = qmm_t_kernel_static_name_with_compute(
+    let aligned = n.is_multiple_of(kernel.tile());
+    qmm_t_kernel_with_compute(
         kernel,
         dtype,
         compute,
         scale_dtype_for(p),
         bits,
         group,
-        n.is_multiple_of(tile),
-    );
-    (library, function)
+        aligned,
+    )
 }
 
 /// A per-head matmul's command: the affine kernel over packed blocks, or the dense one. From an
@@ -7546,13 +7173,11 @@ fn lower_head_matmul(
             is_nax,
         ));
         let (tg, tpg) = qmm_t_dispatch_shape(kernel, bucket_m, n_head, heads);
-        let (library, function) = qmm_t_symbol(p, Some(profile), kernel, bits, group_size, n_head);
-        return Ok(LoweredCommand {
+        let qmm = qmm_t_symbol(p, Some(profile), kernel, bits, group_size, n_head);
+        return Ok(LoweredCommand::new(
             // The head matmul's command: its weight is read as written, the matvec's way.
-            kernel: KernelId::HeadMatmul,
-            library,
-            function,
-            constants: super::kernel_constants::PackedHeadQmmTConstants {
+            qmm.tagged(KernelId::HeadMatmul),
+            super::kernel_constants::PackedHeadQmmTConstants {
                 qmm: super::kernel_constants::PackedQmmTConstants {
                     k: super::ids::KDimI32(k as i32),
                     n: super::ids::NDimI32(n_head as i32),
@@ -7564,7 +7189,7 @@ fn lower_head_matmul(
                 out_stride: None,
             }
             .into_baked(),
-            dispatch: DispatchShape {
+            DispatchShape {
                 threadgroups: tg,
                 threads_per_threadgroup: tpg,
                 m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
@@ -7573,17 +7198,17 @@ fn lower_head_matmul(
                     bucket_m: super::ids::BucketM(bucket_m),
                 }),
             },
-            bindings: baked(affine_qmm_bindings(hm.input.0, hm.output.0, layer, ix)),
-        });
+            baked(affine_qmm_bindings(hm.input.0, hm.output.0, layer, ix)),
+        ));
     }
-    let (function, affine, mut bindings) = match hm.weight {
+    let (kernel, affine, mut bindings) = match hm.weight {
         HeadWeight::Packed { group_size, bits } => (
-            head_qmv_static_name(p.act_dtype(), scale_dtype_for(p)),
+            super::kernels::head_qmv(p.act_dtype(), scale_dtype_for(p)),
             Some((group_size, bits)),
             affine_weight_bindings(ix, layer).to_vec(),
         ),
         HeadWeight::Dense => (
-            pick_specialized_symbol("head_mv_f16", "head_mv_bf16", p.act_dtype()),
+            super::kernels::head_mv(p.act_dtype()),
             None,
             vec![source(ix, WeightTensor::Weight, layer, 0)],
         ),
@@ -7598,11 +7223,9 @@ fn lower_head_matmul(
             binding_index: 4,
         },
     ]);
-    Ok(LoweredCommand {
-        kernel: KernelId::HeadMatmul,
-        library: "head_matmul",
-        function,
-        constants: super::kernel_constants::HeadMatmulConstants {
+    Ok(LoweredCommand::new(
+        kernel,
+        super::kernel_constants::HeadMatmulConstants {
             heads: super::ids::NumQHeads(heads),
             k: hm.lanes.k(),
             n_head: super::ids::NDim(n / heads),
@@ -7612,7 +7235,7 @@ fn lower_head_matmul(
             affine,
         }
         .into_baked(),
-        dispatch: DispatchShape {
+        DispatchShape {
             threadgroups: (
                 eff_m,
                 n.div_ceil(HEAD_MATMUL_SIMDGROUPS * HEAD_MATMUL_ROWS_PER_SG),
@@ -7625,81 +7248,8 @@ fn lower_head_matmul(
                 bucket_m: super::ids::BucketM(bucket_m),
             }),
         },
-        bindings: baked(bindings),
-    })
-}
-
-/// `head_qmv_<act>_s_<scale>`.
-fn head_qmv_static_name(act: MetalDtype, scale: ScaleDtype) -> &'static str {
-    match (act, scale) {
-        (MetalDtype::F16, ScaleDtype::F16) => "head_qmv_f16_s_f16",
-        (MetalDtype::F16, ScaleDtype::Bf16) => "head_qmv_f16_s_bf16",
-        (MetalDtype::Bf16, ScaleDtype::F16) => "head_qmv_bf16_s_f16",
-        (MetalDtype::Bf16, ScaleDtype::Bf16) => "head_qmv_bf16_s_bf16",
-    }
-}
-
-/// Pick the f16-or-bf16 specialization for a kernel that follows the
-/// `<base>_<dtype>_specialized` naming convention, so each lowering arm
-/// spells out only the two symbol names it owns.
-fn pick_specialized_symbol(
-    f16_symbol: &'static str,
-    bf16_symbol: &'static str,
-    dtype: MetalDtype,
-) -> &'static str {
-    match dtype {
-        MetalDtype::F16 => f16_symbol,
-        MetalDtype::Bf16 => bf16_symbol,
-    }
-}
-
-/// Static `&'static str` for the `silu_mul_<dtype>` symbol exported
-/// by `silu_mul.metal`. Same `&'static str` constraint as the qmv /
-/// qmm name helpers — `LoweredCommand::function` can't allocate.
-fn silu_mul_static_name(dtype: DequantDtype) -> &'static str {
-    match dtype {
-        DequantDtype::F16 => "silu_mul_f16",
-        DequantDtype::Bf16 => "silu_mul_bf16",
-    }
-}
-
-/// `gelu_mul_<dtype>` sibling (decomposed GeGLU tail) — same
-/// `silu_mul.metal` library.
-fn gelu_mul_static_name(dtype: DequantDtype) -> &'static str {
-    match dtype {
-        DequantDtype::F16 => "gelu_mul_f16",
-        DequantDtype::Bf16 => "gelu_mul_bf16",
-    }
-}
-
-/// `swiglu_oai_mul_<dtype>` sibling (gpt-oss SwiGLU-OAI decomposed tail) —
-/// same `silu_mul.metal` library.
-fn swiglu_oai_mul_static_name(dtype: DequantDtype) -> &'static str {
-    match dtype {
-        DequantDtype::F16 => "swiglu_oai_mul_f16",
-        DequantDtype::Bf16 => "swiglu_oai_mul_bf16",
-    }
-}
-
-fn gate_apply_static_name(dtype: DequantDtype) -> &'static str {
-    match dtype {
-        DequantDtype::F16 => "gate_apply_f16",
-        DequantDtype::Bf16 => "gate_apply_bf16",
-    }
-}
-
-fn gate_split_static_name(dtype: DequantDtype) -> &'static str {
-    match dtype {
-        DequantDtype::F16 => "gate_split_f16",
-        DequantDtype::Bf16 => "gate_split_bf16",
-    }
-}
-
-fn gate_scale_static_name(dtype: DequantDtype) -> &'static str {
-    match dtype {
-        DequantDtype::F16 => "gate_scale_f16",
-        DequantDtype::Bf16 => "gate_scale_bf16",
-    }
+        baked(bindings),
+    ))
 }
 
 // ── Gated-DeltaNet kernel symbol pickers ──────────────────────────
@@ -7708,27 +7258,6 @@ fn gate_scale_static_name(dtype: DequantDtype) -> &'static str {
 // RMSNorm, the model-dtype arena `out_slot`). The scan reads ALL-f32
 // scratch (conv_out/g/beta/ssm/o), so it is always the `_f32`
 // instantiation regardless of the model dtype.
-fn gdn_conv1d_varlen_static_name(dtype: DequantDtype) -> &'static str {
-    match dtype {
-        DequantDtype::F16 => "gdn_conv1d_varlen_f16",
-        DequantDtype::Bf16 => "gdn_conv1d_varlen_bf16",
-    }
-}
-
-fn gdn_gating_static_name(dtype: DequantDtype) -> &'static str {
-    match dtype {
-        DequantDtype::F16 => "gdn_gating_f16",
-        DequantDtype::Bf16 => "gdn_gating_bf16",
-    }
-}
-
-fn gdn_scan_simd_static_name(dtype: DequantDtype) -> &'static str {
-    match dtype {
-        DequantDtype::F16 => "gdn_scan_simd_f16",
-        DequantDtype::Bf16 => "gdn_scan_simd_bf16",
-    }
-}
-
 /// Tokens per block the pipelined GDN prefill scan stages. Kernel P's
 /// default; the TB sweep on qwen3.6-27b (T ∈ {1024, 2048, 4096}) put every
 /// TB ∈ {8, 12, 16, 24} within run-to-run variance of each other.
@@ -7738,53 +7267,9 @@ const GDN_PIPE_TB: u32 = 12;
 /// two rows a thread.
 const GDN_PIPE_ROWS: u32 = 32;
 
-fn gdn_scan_pipelined_static_name(dtype: DequantDtype) -> &'static str {
-    match dtype {
-        DequantDtype::F16 => "gdn_scan_pipelined_f16",
-        DequantDtype::Bf16 => "gdn_scan_pipelined_bf16",
-    }
-}
-
-fn gdn_decode_static_name(dtype: DequantDtype) -> &'static str {
-    match dtype {
-        DequantDtype::F16 => "gdn_decode_f16",
-        DequantDtype::Bf16 => "gdn_decode_bf16",
-    }
-}
-
 /// The most rows a bucket of `gdn_verify` steps holds (its shader's `GDN_VER_ROWS`, at most 8: a
 /// simdgroup a row's norms): the verify-sized buckets.
 const GDN_VERIFY_ROWS: u32 = crate::op_abi::METAL_LANE_VERIFY_ROWS;
-
-fn gdn_verify_static_name(dtype: DequantDtype) -> &'static str {
-    match dtype {
-        DequantDtype::F16 => "gdn_verify_f16",
-        DequantDtype::Bf16 => "gdn_verify_bf16",
-    }
-}
-
-fn gdn_verify_qk_state_static_name(dtype: DequantDtype) -> &'static str {
-    match dtype {
-        DequantDtype::F16 => "gdn_verify_qk_state_f16",
-        DequantDtype::Bf16 => "gdn_verify_qk_state_bf16",
-    }
-}
-
-fn gdn_rms_norm_gated_static_name(dtype: DequantDtype) -> &'static str {
-    match dtype {
-        DequantDtype::F16 => "gdn_rms_norm_gated_f16",
-        DequantDtype::Bf16 => "gdn_rms_norm_gated_bf16",
-    }
-}
-
-/// The simdgroup form of [`gdn_rms_norm_gated_static_name`]'s kernel (see
-/// [`recurrent_norm`] for when the lowering picks it).
-fn gdn_rms_norm_gated_simd_static_name(dtype: DequantDtype) -> &'static str {
-    match dtype {
-        DequantDtype::F16 => "gdn_rms_norm_gated_simd_f16",
-        DequantDtype::Bf16 => "gdn_rms_norm_gated_simd_bf16",
-    }
-}
 
 /// Dtype the gain/bias buffers of a norm bundle actually hold on the
 /// device — the LOADER decides it, so it follows the bundle kind:
@@ -7806,17 +7291,6 @@ fn norm_gain_dtype(p: &ModelFacts, bundle: WeightKind) -> ScaleDtype {
             MetalDtype::Bf16 => ScaleDtype::Bf16,
         },
         other => panic!("norm_gain_dtype: {other:?} is not a norm bundle"),
-    }
-}
-
-/// `vision_layernorm.metal` host-name picker,
-/// `vision_layernorm_<T_act>_s_<T_scale>`. The gain dtype comes from [`norm_gain_dtype`], NOT from the activation.
-fn vision_layernorm_static_name(dtype: MetalDtype, scale: ScaleDtype) -> &'static str {
-    match (dtype, scale) {
-        (MetalDtype::F16, ScaleDtype::F16) => "vision_layernorm_f16_s_f16",
-        (MetalDtype::F16, ScaleDtype::Bf16) => "vision_layernorm_f16_s_bf16",
-        (MetalDtype::Bf16, ScaleDtype::F16) => "vision_layernorm_bf16_s_f16",
-        (MetalDtype::Bf16, ScaleDtype::Bf16) => "vision_layernorm_bf16_s_bf16",
     }
 }
 
@@ -7860,18 +7334,10 @@ fn fused_gate_up_mul_cmd(
     // Both activations share the `fused_gate_up_silu_mul` symbols; the
     // decode (slots 3/4/5/9) and steel (6/7/8/10) variants keep distinct
     // fn-const slots so they don't clash when the library is loaded.
-    let function = if bucket_m == 1 {
-        pick_specialized_symbol(
-            "fused_gate_up_silu_mul_decode_f16_specialized",
-            "fused_gate_up_silu_mul_decode_bf16_specialized",
-            p.act_dtype(),
-        )
+    let kernel = if bucket_m == 1 {
+        super::kernels::fused_gate_up_silu_mul_decode(p.act_dtype())
     } else {
-        pick_specialized_symbol(
-            "fused_gate_up_silu_mul_gemm_steel_f16_specialized",
-            "fused_gate_up_silu_mul_gemm_steel_bf16_specialized",
-            p.act_dtype(),
-        )
+        super::kernels::fused_gate_up_silu_mul_gemm_steel(p.act_dtype())
     };
     let constants: Vec<ConstantValue> = if bucket_m == 1 {
         super::kernel_constants::FusedGateUpSiluMulDecodeConstants {
@@ -7893,9 +7359,9 @@ fn fused_gate_up_mul_cmd(
         .into()
     };
     Ok(LoweredCommand {
-        kernel: KernelId::FusedGateUpSiluMul,
-        library: "fused_gate_up_silu_mul",
-        function,
+        kernel: kernel.kernel,
+        library: kernel.library,
+        function: kernel.function,
         constants: baked(constants),
         dispatch: DispatchShape {
             threadgroups,
@@ -7929,62 +7395,10 @@ fn fused_gate_up_mul_cmd(
     })
 }
 
-fn embedding_gather_static_name(dtype: MetalDtype) -> &'static str {
-    match dtype {
-        MetalDtype::F16 => "embedding_gather_rows_f16",
-        MetalDtype::Bf16 => "embedding_gather_rows_bf16",
-    }
-}
-
-/// `vision_rope_2d.metal` host-name picker. `interleaved` selects the
-/// adjacent-pair (GPT-J / MoonViT) entry points over the NeoX
-/// rotate_half ones — driven by the vision tower's rope pairing (the
-/// `vision_rope_style` config key).
-fn vision_rope_2d_static_name(dtype: MetalDtype, interleaved: bool) -> &'static str {
-    match (dtype, interleaved) {
-        (MetalDtype::F16, false) => "vision_rope_2d_f16",
-        (MetalDtype::Bf16, false) => "vision_rope_2d_bf16",
-        (MetalDtype::F16, true) => "vision_rope_2d_interleaved_f16",
-        (MetalDtype::Bf16, true) => "vision_rope_2d_interleaved_bf16",
-    }
-}
-
-/// `vision_varlen_attn.metal` host-name picker.
-fn vision_varlen_attn_static_name(dtype: MetalDtype) -> &'static str {
-    match dtype {
-        MetalDtype::F16 => "vision_varlen_attn_f16",
-        MetalDtype::Bf16 => "vision_varlen_attn_bf16",
-    }
-}
-
-/// `elementwise.metal` `copy_rows` host-name picker (LoadRows blit).
-fn copy_rows_static_name(dtype: MetalDtype) -> &'static str {
-    match dtype {
-        MetalDtype::F16 => "copy_rows_f16",
-        MetalDtype::Bf16 => "copy_rows_bf16",
-    }
-}
-
-/// `elementwise.metal` `concat_rows` host-name picker (row concatenation).
-fn concat_rows_static_name(dtype: MetalDtype) -> &'static str {
-    match dtype {
-        MetalDtype::F16 => "concat_rows_f16",
-        MetalDtype::Bf16 => "concat_rows_bf16",
-    }
-}
-
-/// `elementwise.metal` `mm_embed_splice` host-name picker (MM splice).
-fn mm_embed_splice_static_name(dtype: MetalDtype) -> &'static str {
-    match dtype {
-        MetalDtype::F16 => "mm_embed_splice_f16",
-        MetalDtype::Bf16 => "mm_embed_splice_bf16",
-    }
-}
-
 /// Convert the lowering-side dtype enum to the kernel-dispatcher one.
 /// `MetalDtype` is the lowering vocabulary; `DequantDtype` is what
-/// `quantized.rs` speaks (and what `qmv_kernel_static_name` /
-/// `qmm_t_kernel_static_name` consume). Same two cases either way —
+/// `quantized.rs` speaks (and what `qmv_kernel` /
+/// `qmm_t_kernel` consume). Same two cases either way —
 /// the duplicate enum exists because the kernel-dispatcher crate
 /// can't depend on lowering types.
 fn dequant_dtype_for(p: &ModelFacts) -> DequantDtype {
@@ -8062,111 +7476,6 @@ fn elem_size_bytes(dtype: DequantDtype) -> u32 {
     match dtype {
         DequantDtype::F16 | DequantDtype::Bf16 => 2,
     }
-}
-
-/// Format the kernel symbol name for a `MetalStep::RmsNorm`
-/// lowering. Matches the `INST_RMSNORM` instantiations in
-/// `shaders/rmsnorm.metal` — `rmsnorm_<T_act>_s_<T_scale>_specialized`.
-/// Mirrors P10b's in-register cast pattern: RMSNorm gains stay in their on-disk
-/// dtype on the device, the kernel reads them through a `T_scale`
-/// pointer and casts to `T_act` in registers.
-fn rmsnorm_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype) -> &'static str {
-    use ScaleDtype as S;
-    match (p.act_dtype(), scale_dtype) {
-        (MetalDtype::F16, S::F16) => "rmsnorm_f16_s_f16_specialized",
-        (MetalDtype::Bf16, S::F16) => "rmsnorm_bf16_s_f16_specialized",
-        (MetalDtype::F16, S::Bf16) => "rmsnorm_f16_s_bf16_specialized",
-        (MetalDtype::Bf16, S::Bf16) => "rmsnorm_bf16_s_bf16_specialized",
-    }
-}
-
-/// As [`rmsnorm_kernel_static_name`] for `MetalStep::FusedAddRmsNorm`.
-/// Symbol naming: `fused_add_rmsnorm_<T_act>_s_<T_scale>_specialized`,
-/// matching the `INST_FUSED_ARN` instantiations in
-/// `shaders/fused_add_rmsnorm.metal`.
-fn fused_add_rmsnorm_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype) -> &'static str {
-    use ScaleDtype as S;
-    match (p.act_dtype(), scale_dtype) {
-        (MetalDtype::F16, S::F16) => "fused_add_rmsnorm_f16_s_f16_specialized",
-        (MetalDtype::Bf16, S::F16) => "fused_add_rmsnorm_bf16_s_f16_specialized",
-        (MetalDtype::F16, S::Bf16) => "fused_add_rmsnorm_f16_s_bf16_specialized",
-        (MetalDtype::Bf16, S::Bf16) => "fused_add_rmsnorm_bf16_s_bf16_specialized",
-    }
-}
-
-/// `MetalStep::RowProgram` symbol: the activation dtype and the norms' gain dtype. A one-row
-/// bucket's is the one-row gemv; a multi-row bucket's the per-row variant (`gemv_normed_rows_*`),
-/// one threadgroup per (row block, token).
-fn normed_gemv_kernel_static_name(
-    p: &ModelFacts,
-    scale_dtype: ScaleDtype,
-    bucket_m: super::ids::BucketM,
-) -> &'static str {
-    use ScaleDtype as S;
-    match (p.act_dtype(), scale_dtype, bucket_m.0 == 1) {
-        (MetalDtype::F16, S::F16, true) => "gemv_normed_f16_s_f16",
-        (MetalDtype::Bf16, S::F16, true) => "gemv_normed_bf16_s_f16",
-        (MetalDtype::F16, S::Bf16, true) => "gemv_normed_f16_s_bf16",
-        (MetalDtype::Bf16, S::Bf16, true) => "gemv_normed_bf16_s_bf16",
-        (MetalDtype::F16, S::F16, false) => "gemv_normed_rows_f16_s_f16",
-        (MetalDtype::Bf16, S::F16, false) => "gemv_normed_rows_bf16_s_f16",
-        (MetalDtype::F16, S::Bf16, false) => "gemv_normed_rows_f16_s_bf16",
-        (MetalDtype::Bf16, S::Bf16, false) => "gemv_normed_rows_bf16_s_bf16",
-    }
-}
-
-fn row_program_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype) -> &'static str {
-    use ScaleDtype as S;
-    match (p.act_dtype(), scale_dtype) {
-        (MetalDtype::F16, S::F16) => "row_program_f16_s_f16",
-        (MetalDtype::Bf16, S::F16) => "row_program_bf16_s_f16",
-        (MetalDtype::F16, S::Bf16) => "row_program_f16_s_bf16",
-        (MetalDtype::Bf16, S::Bf16) => "row_program_bf16_s_bf16",
-    }
-}
-
-/// `MetalStep::NormAddScalarMul` symbol — the norm-THEN-add mirror
-/// of `fused_add_rmsnorm_kernel_static_name`; same dtype enumeration,
-/// same `fused_add_rmsnorm` library.
-fn norm_add_scalar_mul_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype) -> &'static str {
-    use ScaleDtype as S;
-    match (p.act_dtype(), scale_dtype) {
-        (MetalDtype::F16, S::F16) => "norm_add_scalar_mul_f16_s_f16_specialized",
-        (MetalDtype::Bf16, S::F16) => "norm_add_scalar_mul_bf16_s_f16_specialized",
-        (MetalDtype::F16, S::Bf16) => "norm_add_scalar_mul_f16_s_bf16_specialized",
-        (MetalDtype::Bf16, S::Bf16) => "norm_add_scalar_mul_bf16_s_bf16_specialized",
-    }
-}
-
-/// `MetalStep::RopeAppendNormed` symbol — same dtype enumeration as
-/// the rmsnorm/fused_add_rmsnorm families (T_scale = on-disk gain
-/// dtype), `rope` library.
-fn rope_append_normed_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype) -> &'static str {
-    use ScaleDtype as S;
-    match (p.act_dtype(), scale_dtype) {
-        (MetalDtype::F16, S::F16) => "rope_append_normed_f16_s_f16_specialized",
-        (MetalDtype::Bf16, S::F16) => "rope_append_normed_bf16_s_f16_specialized",
-        (MetalDtype::F16, S::Bf16) => "rope_append_normed_f16_s_bf16_specialized",
-        (MetalDtype::Bf16, S::Bf16) => "rope_append_normed_bf16_s_bf16_specialized",
-    }
-}
-
-/// Format the kernel symbol name for an `PackedEmbed` lowering.
-/// Matches the `DEFINE_AFFINE_EMBED_B{2,3,4,8}` macro invocations in
-/// `shaders/quantized_dequantize.metal`
-/// (`affine_embed_<dtype>_s_<scale_dtype>_gs_<gs>_b_<bits>`). bits=8 is
-/// for MLX-native mixed/dynamic quant (OptiQ) 8-bit embeddings; bits=3
-/// for GLM-4.5-Air-3bit's quantized embed; bits=2 for
-/// gpt-oss-mlx-2Bit's quantized embed.
-fn affine_embed_kernel_static_name(
-    dtype: DequantDtype,
-    scale_dtype: ScaleDtype,
-    group_size: PackedGroupSize,
-    bits: PackedBits,
-) -> &'static str {
-    let (group_size, bits) = (group_size.get(), bits.get());
-    let (d, s) = (dequant_infix(dtype), scale_infix(scale_dtype));
-    leak_symbol(format!("affine_embed_{d}_s_{s}_gs_{group_size}_b_{bits}"))
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -8280,12 +7589,10 @@ fn recurrent_conv(
     }
     constants.push(ConstantValue::uint(6, block.get()));
     let tg_y = conv_dim.clamp(1, THREADS_PER_GROUP);
-    Ok(LoweredCommand {
-        kernel: KernelId::GatedDeltaNet,
-        library: "gdn_conv1d_varlen",
-        function: gdn_conv1d_varlen_static_name(dequant_dtype_for(p)),
-        constants: baked(constants),
-        dispatch: DispatchShape {
+    Ok(LoweredCommand::new(
+        super::kernels::gdn_conv1d_varlen(CastDtype::from(dequant_dtype_for(p))),
+        baked(constants),
+        DispatchShape {
             threadgroups: (1, conv_dim.div_ceil(tg_y), bucket_m.div_ceil(block.get())),
             threads_per_threadgroup: (1, tg_y, 1),
             // Z scales with the step's tokens (one layer per block of them, always at
@@ -8297,8 +7604,8 @@ fn recurrent_conv(
                 set_axis: Some(crate::tape::lowered::SetAxis::Seqs(MScaleAxis::X)),
             }),
         },
-        bindings: baked(bindings),
-    })
+        baked(bindings),
+    ))
 }
 
 /// The scans' constant slot of the drafts each sequence of a verify step carries
@@ -8386,7 +7693,7 @@ fn recurrent_scan(
     });
     // `inputs` at 2 and 3, the ssm state at 4..=7, then `tail`, then (selective) `D` at `skip`,
     // then — a model that drafts — the draft lanes' records at `skip + 1`.
-    let scan = |function,
+    let scan = |kernel: Kernel,
                 constants,
                 inputs: [Binding; 2],
                 tail: &[Binding],
@@ -8399,9 +7706,9 @@ fn recurrent_scan(
             bindings.push(runtime(RuntimeBindingKind::GdnSsmLanes { layer }, skip + 1));
         }
         LoweredCommand {
-            kernel: KernelId::GatedDeltaNet,
-            library: "gdn_scan_varlen",
-            function,
+            kernel: kernel.kernel,
+            library: kernel.library,
+            function: kernel.function,
             constants: baked(constants),
             dispatch: DispatchShape {
                 threadgroups: dispatch.0,
@@ -8417,11 +7724,10 @@ fn recurrent_scan(
             weight(WeightTensor::GdnALog, 8),
             weight(WeightTensor::GdnDtBias, 9),
         ];
-        let function = gdn_scan_simd_static_name(dtype);
         let dispatch = ((1, nv * hv / 4, 1), (32, 4, 1));
         let inputs = [arena(a, 2), arena(b, 3)];
         return vec![scan(
-            function,
+            super::kernels::gdn_scan_simd(CastDtype::from(dtype)),
             scan_constants,
             inputs,
             &gating,
@@ -8437,12 +7743,10 @@ fn recurrent_scan(
         gating_constants.push(ConstantValue::boolean(2, true));
         gating_constants.extend(dt.constants(3));
     }
-    let gating = LoweredCommand {
-        kernel: KernelId::GatedDeltaNet,
-        library: "gdn_gating",
-        function: gdn_gating_static_name(dtype),
-        constants: baked(gating_constants),
-        dispatch: {
+    let gating = LoweredCommand::new(
+        super::kernels::gdn_gating(CastDtype::from(dtype)),
+        baked(gating_constants),
+        {
             let mut d = DispatchShape::dispatch_1d(bucket_m * nv, THREADS_PER_GROUP);
             d.m_scaling = Some(MScaling {
                 axis: MScaleAxis::X,
@@ -8451,7 +7755,7 @@ fn recurrent_scan(
             });
             d
         },
-        bindings: baked(vec![
+        baked(vec![
             scratch(0, layout.g),
             scratch(1, layout.beta),
             arena(a, 2),
@@ -8459,14 +7763,14 @@ fn recurrent_scan(
             weight(WeightTensor::GdnALog, 4),
             weight(WeightTensor::GdnDtBias, 5),
         ]),
-    };
+    );
     let inputs = [scratch(2, layout.g), scratch(3, layout.beta)];
     let tgx = hv.clamp(1, THREADS_PER_GROUP);
     let dispatch = ((hv.div_ceil(tgx), nv, 1), (tgx, 1, 1));
     vec![
         gating,
         scan(
-            "gdn_scan_varlen_f32",
+            super::kernels::gdn_scan_varlen(CastDtype::F32),
             scan_constants,
             inputs,
             &[],
@@ -8528,24 +7832,25 @@ fn recurrent_norm(
     } else {
         1
     };
-    let (function, threadgroups_x, threads_x) = if simd_form {
+    let act = CastDtype::from(dequant_dtype_for(p));
+    let (kernel, threadgroups_x, threads_x) = if simd_form {
         constants.push(ConstantValue::uint(6, rows_per_tg));
         (
-            gdn_rms_norm_gated_simd_static_name(dequant_dtype_for(p)),
+            super::kernels::gdn_rms_norm_gated_simd(act),
             rows / rows_per_tg,
             32 * rows_per_tg,
         )
     } else {
         (
-            gdn_rms_norm_gated_static_name(dequant_dtype_for(p)),
+            super::kernels::gdn_rms_norm_gated(act),
             rows,
             width.next_power_of_two().min(THREADS_PER_GROUP),
         )
     };
     LoweredCommand {
-        kernel: KernelId::GatedDeltaNet,
-        library: "gdn_rms_norm_gated",
-        function,
+        kernel: kernel.kernel,
+        library: kernel.library,
+        function: kernel.function,
         constants: baked(constants),
         dispatch: DispatchShape {
             threadgroups: (threadgroups_x, 1, 1),
@@ -8683,85 +7988,6 @@ impl MoeScratchLayout {
     }
 }
 
-fn softmax_precise_symbol(p: &ModelFacts) -> &'static str {
-    match p.act_dtype() {
-        MetalDtype::F16 => "block_softmax_precise_float16",
-        MetalDtype::Bf16 => "block_softmax_precise_bfloat16",
-    }
-}
-
-fn take_along_axis_symbol(p: &ModelFacts) -> &'static str {
-    match p.act_dtype() {
-        MetalDtype::F16 => "take_along_axis_2d_contig_float16",
-        MetalDtype::Bf16 => "take_along_axis_2d_contig_bfloat16",
-    }
-}
-
-fn moe_weighted_sum_symbol(p: &ModelFacts) -> &'static str {
-    match p.act_dtype() {
-        MetalDtype::F16 => "moe_weighted_sum_float16",
-        MetalDtype::Bf16 => "moe_weighted_sum_bfloat16",
-    }
-}
-
-/// `c_arg_block_sort_<dtype>_uint32_bn<bn>_tn4` symbol picker for
-/// MoE router argsort. `bn=32` (N_PER_BLOCK=128) covers Mixtral E=8,
-/// Qwen2-MoE E=60, Qwen3-MoE E=128; Qwen3.5-MoE E=256 needs the
-/// `bn=64` (N_PER_BLOCK=256) instantiation. The router input is
-/// router-probs (Qwen) or router-logits (Mixtral), both in
-/// p.act_dtype().
-fn argpartition_symbol(p: &ModelFacts, num_experts: u32) -> &'static str {
-    match (p.act_dtype(), num_experts > 128) {
-        (MetalDtype::F16, false) => "c_arg_block_sort_float16_uint32_bn32_tn4",
-        (MetalDtype::Bf16, false) => "c_arg_block_sort_bfloat16_uint32_bn32_tn4",
-        (MetalDtype::F16, true) => "c_arg_block_sort_float16_uint32_bn64_tn4",
-        (MetalDtype::Bf16, true) => "c_arg_block_sort_bfloat16_uint32_bn64_tn4",
-    }
-}
-
-/// The routing kernel over `num_experts`: the argsort's dtype and threadgroup.
-fn moe_route_symbol(p: &ModelFacts, num_experts: u32) -> &'static str {
-    match (p.act_dtype(), num_experts > 128) {
-        (MetalDtype::F16, false) => "moe_route_float16_bn32",
-        (MetalDtype::Bf16, false) => "moe_route_bfloat16_bn32",
-        (MetalDtype::F16, true) => "moe_route_float16_bn64",
-        (MetalDtype::Bf16, true) => "moe_route_bfloat16_bn64",
-    }
-}
-
-/// Memoize + leak a formatted kernel symbol as `&'static str` (the type
-/// `LoweredCommand.function` requires). Distinct names are bounded by the
-/// (dtype, scale, gs, bits, …) cross-product, so the leak is a handful of
-/// small strings per process — the same convention as
-/// `quantized::qmv_kernel_static_name`.
-fn leak_symbol(name: String) -> &'static str {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = cache.lock().expect("leak_symbol cache poisoned");
-    if let Some(&v) = guard.get(&name) {
-        return v;
-    }
-    let leaked: &'static str = Box::leak(name.clone().into_boxed_str());
-    guard.insert(name, leaked);
-    leaked
-}
-
-fn dequant_infix(d: DequantDtype) -> &'static str {
-    match d {
-        DequantDtype::F16 => "f16",
-        DequantDtype::Bf16 => "bf16",
-    }
-}
-
-fn scale_infix(s: ScaleDtype) -> &'static str {
-    match s {
-        ScaleDtype::F16 => "f16",
-        ScaleDtype::Bf16 => "bf16",
-    }
-}
-
 /// The gather-matvec kernels of `quantized_qmv.metal`, by what each computes past its matvecs.
 #[derive(Clone, Copy)]
 enum GatherQmv {
@@ -8770,10 +7996,8 @@ enum GatherQmv {
     DownCombine,
 }
 
-/// The gather-matvec kernel over experts stored `format` at `bits` in groups of `group_size`:
-/// its MLX mode (`CodesFormat::mode`) is the symbol's stem — `affine_gather_qmv…`,
-/// `mxfp4_gather_qmv…` — and `scale_dtype` the model's (an MXFP4 kernel's folded norm gain; its
-/// own scales are E8M0 bytes).
+/// The gather-matvec kernel over experts stored `format` at `bits` in groups of `group_size`,
+/// `scale_dtype` the model's (an MXFP4 kernel's folded norm gain; its own scales are E8M0 bytes).
 fn gather_qmv_kernel(
     kernel: GatherQmv,
     n_out: u32,
@@ -8781,119 +8005,83 @@ fn gather_qmv_kernel(
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
     (format, group_size, bits): (CodesFormat, PackedGroupSize, PackedBits),
-) -> (KernelId, &'static str) {
-    let (group_size, bits) = (group_size.get(), bits.get());
-    // MLX-native mixed/dynamic quant (OptiQ) ships 8-bit experts on the
-    // sensitive edge layers; the `_b_{bits}` suffix selects the matching
-    // gather-qmv monomorphization.
+) -> Kernel {
+    use super::kernels as k;
+    // MLX-native mixed/dynamic quant (OptiQ) ships 8-bit experts on the sensitive edge layers:
+    // each width its own instantiation.
+    let (m, d, s, gs, b) = (format, dtype, scale_dtype, group_size, bits);
     let fast = crate::tape::quantized::qmv_fast_covers(n_out, k_in);
-    let (id, name) = match kernel {
-        GatherQmv::Plain if fast => (KernelId::PackedGatherQmvFast, "gather_qmv"),
-        GatherQmv::Plain => (KernelId::PackedGatherQmv, "gather_qmv"),
-        GatherQmv::GateUpAct => (KernelId::MoeGateUpAct, "gather_qmv_gated"),
-        GatherQmv::DownCombine => (KernelId::MoeDownCombine, "gather_qmv_combine"),
-    };
-    let fast = if fast { "_fast" } else { "" };
-    let (d, s) = (dequant_infix(dtype), scale_infix(scale_dtype));
-    let mode = format.mode();
-    let symbol = format!("{mode}_{name}{fast}_{d}_s_{s}_gs_{group_size}_b_{bits}");
-    (id, leak_symbol(symbol))
+    match (kernel, fast) {
+        (GatherQmv::Plain, true) => k::gather_qmv_fast(m, d, s, gs, b),
+        (GatherQmv::Plain, false) => k::gather_qmv(m, d, s, gs, b),
+        (GatherQmv::GateUpAct, true) => k::gather_qmv_gated_fast(m, d, s, gs, b),
+        (GatherQmv::GateUpAct, false) => k::gather_qmv_gated(m, d, s, gs, b),
+        (GatherQmv::DownCombine, true) => k::gather_qmv_combine_fast(m, d, s, gs, b),
+        (GatherQmv::DownCombine, false) => k::gather_qmv_combine(m, d, s, gs, b),
+    }
+    .expect("the gather matvec is instantiated at every expert format, group and width")
 }
 
-/// Symbol for the MoE grouped expert GEMM (`affine_gather_qmm_t_kernel`,
-/// quantized_qmm.metallib). Gemma4 ships f16 scales; bf16/f16 activation.
+/// The MoE grouped expert GEMM (`gather_qmm_t`, quantized_qmm.metallib) over experts stored
+/// `format`. Gemma4 ships f16 scales; bf16/f16 activation.
 ///
 /// `compute_dtype` is the Apple7 (M1) fast-path seam, mirroring
-/// [`crate::tape::quantized::qmm_t_kernel_static_name_with_compute`]: when it
-/// differs from `dtype` the symbol is the `_c_f16_` mixed-compute
-/// instantiation — the kernel reads bf16 `x` / writes bf16 `y` but runs its
-/// threadgroup tiles and simdgroup MMA in f16 (~1.7× faster than the
-/// emulated bf16 MMA). Mixed-compute is instantiated for bits=4 only (the
-/// W loader is nibble-specialized); any other width or combo falls back to
-/// the same-compute symbol, so a mis-dispatch is structurally impossible.
-///
-/// The experts' storage `format` names the family — its MLX mode the stem
-/// (`affine_gather_qmm_t…`, `mxfp4_gather_qmm_t…`), its scale the `_s_` infix
-/// ([`crate::quantized::codes_scale_infix`]).
-fn gather_qmm_t_symbol(
+/// [`crate::tape::quantized::qmm_t_kernel_with_compute`]: when it differs from `dtype` the kernel
+/// is the mixed-compute instantiation — it reads bf16 `x` / writes bf16 `y` but runs its
+/// threadgroup tiles and simdgroup MMA in f16 (~1.7× faster than the emulated bf16 MMA).
+/// Mixed-compute is instantiated for bits=4 only (the W loader is nibble-specialized); any other
+/// width or combo falls back to the same-compute kernel.
+fn gather_qmm_t_kernel(
     dtype: DequantDtype,
     compute_dtype: DequantDtype,
     scale_dtype: ScaleDtype,
     (format, group_size, bits): (CodesFormat, PackedGroupSize, PackedBits),
     aligned_n: bool,
-) -> &'static str {
-    let (group_size, bits) = (group_size.get(), bits.get());
-    let (d, s) = (
-        dequant_infix(dtype),
-        crate::quantized::codes_scale_infix(format, scale_dtype),
-    );
-    let mode = format.mode();
-    let aln = if aligned_n { "true" } else { "false" };
-    if bits == 4
-        && matches!(
-            (dtype, compute_dtype),
-            (DequantDtype::Bf16, DequantDtype::F16)
-        )
-    {
-        return leak_symbol(format!(
-            "{mode}_gather_qmm_t_{d}_c_f16_s_{s}_gs_{group_size}_b_4_alN_{aln}_batch_0"
-        ));
+) -> Kernel {
+    use super::kernels as k;
+    let (m, d, s) = (format, dtype, format.kernel_scale(scale_dtype));
+    let (gs, b) = (group_size, bits);
+    match (dtype, compute_dtype) {
+        (DequantDtype::Bf16, DequantDtype::F16) if b == PackedBits::B4 => {
+            k::gather_qmm_t_compute(m, d, DequantDtype::F16, s, gs, b, aligned_n, 0)
+        }
+        _ => k::gather_qmm_t(m, d, s, gs, b, aligned_n, 0),
     }
-    leak_symbol(format!(
-        "{mode}_gather_qmm_t_{d}_s_{s}_gs_{group_size}_b_{bits}_alN_{aln}_batch_0"
-    ))
+    .expect("the grouped expert GEMM is instantiated at every expert format, group and width")
 }
 
 /// The grouped expert GEMM on NAX for experts stored `format` under `dequant`, when one is
 /// instantiated at their group ([`super::kernel_constants::NaxLoader::takes`]) — the aligned-N
 /// variant only: NAX is
 /// dispatched only when N % 64 == 0.
-fn gather_qmm_t_nax_symbol(
+fn gather_qmm_t_nax_kernel(
     dequant: NaxDequant,
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
     (format, group_size, bits): (CodesFormat, PackedGroupSize, PackedBits),
-) -> Option<&'static str> {
-    let (group_size, bits) = (group_size.get(), bits.get());
-    format.nax().takes(group_size).then(|| {
-        let (d, s) = (
-            dequant_infix(dtype),
-            crate::quantized::codes_scale_infix(format, scale_dtype),
-        );
-        let (mode, stem) = (format.mode(), dequant.symbol_stem());
-        leak_symbol(format!(
-            "{mode}_gather_{stem}_{d}_s_{s}_gs_{group_size}_b_{bits}_alN_true_batch_0"
-        ))
+) -> Option<Kernel> {
+    use super::kernels as k;
+    let (m, d, s) = (format, dtype, format.kernel_scale(scale_dtype));
+    let (gs, b) = (group_size, bits);
+    format.nax().takes(gs.get()).then(|| {
+        match dequant {
+            NaxDequant::Loader => k::gather_qmm_t_nax(m, d, s, gs, b, true, 0),
+            NaxDequant::Producer => k::gather_qmm_t_nax_producer(m, d, s, gs, b, true, 0),
+        }
+        .expect("the grouped NAX expert GEMM is instantiated at every group its loader takes")
     })
-}
-
-/// Symbol for `moe_group_scatter_<dtype>` (moe_group.metallib).
-fn moe_group_scatter_symbol(dtype: MetalDtype) -> &'static str {
-    match dtype {
-        MetalDtype::F16 => "moe_group_scatter_float16",
-        MetalDtype::Bf16 => "moe_group_scatter_bfloat16",
-    }
 }
 
 /// Build a `LoweredCommand` for one of the new MoE kernels with the
 /// usual fields filled in. Callers populate `bindings` + `dispatch` +
 /// `constants` then pass through.
 fn make_moe_command(
-    kernel: KernelId,
-    library: &'static str,
-    function: &'static str,
+    kernel: Kernel,
     constants: Vec<ConstantValue>,
     dispatch: DispatchShape,
     bindings: Vec<Binding>,
 ) -> LoweredCommand {
-    LoweredCommand {
-        kernel,
-        library,
-        function,
-        constants: baked(constants),
-        dispatch,
-        bindings: baked(bindings),
-    }
+    LoweredCommand::new(kernel, baked(constants), dispatch, baked(bindings))
 }
 
 /// The bake a MoE step lowers at.
@@ -9210,9 +8398,7 @@ fn lower_moe_step(
             constants.push(C::boolean(7, true));
         }
         Ok(cmd(
-            KernelId::PackedGatherW4a8ActQuant,
-            "quantized_qmm_nax",
-            w4a8_act_quant_static_name(tag, dtype),
+            w4a8_act_quant_kernel(tag, dtype),
             constants,
             grid(((inter / 64).div_ceil(16), mpad, 1), (128, 1, 1), None),
             bindings,
@@ -9240,10 +8426,10 @@ fn lower_moe_step(
                     bias_layer,
                 )?]);
             }
-            let (kernel, symbol) = match act {
-                GatedAct::Silu => (KernelId::SiluMul, silu_mul_static_name(dtype)),
-                GatedAct::Gelu => (KernelId::GeluMul, gelu_mul_static_name(dtype)),
-                GatedAct::SwigluOai => (KernelId::SwigluOaiMul, swiglu_oai_mul_static_name(dtype)),
+            let kernel = match act {
+                GatedAct::Silu => super::kernels::silu_mul(dtype),
+                GatedAct::Gelu => super::kernels::gelu_mul(dtype),
+                GatedAct::SwigluOai => super::kernels::swiglu_oai_mul(dtype),
             };
             let (rows, m_scaling) = match s.grouping {
                 MoeGrouping::Gathered | MoeGrouping::Sorted => (pairs, ms(A::X)),
@@ -9270,9 +8456,7 @@ fn lower_moe_step(
                 bindings.push(source(router()?, WeightTensor::MoeExpertUpLinearBias, l, 5));
                 constants.push(C::boolean(3, true));
             }
-            Ok(vec![cmd(
-                kernel, "silu_mul", symbol, constants, shape, bindings,
-            )])
+            Ok(vec![cmd(kernel, constants, shape, bindings)])
         };
     // The combine of the experts' down rows, at `bias_layer` the gpt-oss pair's expert adding its
     // down LINEAR bias before its score weights it — [E, hidden] at 5, TopKIndices at 4 naming the
@@ -9303,9 +8487,7 @@ fn lower_moe_step(
                 constants.push(C::boolean(3, true));
             }
             Ok(vec![cmd(
-                KernelId::MoeWeightedSum,
-                "moe_weighted_sum",
-                moe_weighted_sum_symbol(p),
+                super::kernels::moe_weighted_sum(CastDtype::from(p.act_dtype())),
                 constants,
                 shape,
                 bindings,
@@ -9358,7 +8540,7 @@ fn lower_moe_step(
         let (routed, route) = routed_here(routing, 4 * 128);
         let mut commands = each_step(route.as_slice(), bytes)?;
         let (gs, bits) = (first.group_size, first.width.bits());
-        let (kernel, symbol) = gather_kernel(GatherQmv::GateUpAct, inter, hidden, gs, bits);
+        let kernel = gather_kernel(GatherQmv::GateUpAct, inter, hidden, gs, bits);
         let mut bindings = expert_weights(first.proj, first.layer, 0)?;
         let (x, norm, gain) = normed_rows(&s, 3, first.rows)?;
         let region = match first.proj {
@@ -9435,39 +8617,32 @@ fn lower_moe_step(
             constants.push(C::boolean(4, true));
         }
         commands.push(TapeCommand::Dispatch(cmd(
-            kernel,
-            "quantized_qmv",
-            symbol,
-            constants,
-            shape,
-            bindings,
+            kernel, constants, shape, bindings,
         )));
         Ok::<_, LoweringError>(commands)
     };
     dispatched(match step {
         // Plain RMSNorm by the router gain: Gemma's `(1 + w)` offset does not apply to it.
-        S::RouterNorm(Slot(x), l, eps) => vec![LoweredCommand {
-            kernel: KernelId::RmsNorm,
-            library: "rmsnorm",
-            function: rmsnorm_kernel_static_name(p, scale_dtype),
-            constants: super::kernel_constants::RmsNormConstants {
+        S::RouterNorm(Slot(x), l, eps) => vec![LoweredCommand::new(
+            super::kernels::rmsnorm(p.act_dtype(), scale_dtype),
+            super::kernel_constants::RmsNormConstants {
                 bucket_m: super::ids::BucketM(bucket_m),
                 q_size: super::ids::QSize(router_in),
                 rms_norm_eps: super::ids::RmsNormEps(eps.0),
                 weight_offset: 0.0,
             }
             .into_baked(),
-            dispatch: grid(
+            grid(
                 (bucket_m, 1, 1),
                 (norm_threads(QSize(router_in)), 1, 1),
                 ms(A::X),
             ),
-            bindings: baked(vec![
+            baked(vec![
                 s.at(0, R::RouterNormed),
                 arena_at(1, x),
                 source(router()?, WeightTensor::GemmaRouterScale, layer(&l), 2),
             ]),
-        }],
+        )],
         // One row, a norm folded in: its own pre-norm, the router scale binding as the norm's
         // gain, or the RMSNorm whose rows it reads, that norm's gain (its row's `RmsNorm` weight).
         // m > 1: the same fold on `gemv_normed_rows` — one threadgroup per (row block, token),
@@ -9486,14 +8661,15 @@ fn lower_moe_step(
                 (_, None) => return Err(LoweringError::NormedRowsUnread),
             };
             let one_row = bucket_m == 1;
+            let gemv = if one_row {
+                super::kernels::gemv_normed(p.act_dtype(), scale_dtype)
+            } else {
+                super::kernels::gemv_normed_rows(p.act_dtype(), scale_dtype)
+            };
             vec![LoweredCommand {
-                kernel: KernelId::NormedGemv,
-                library: "gemm",
-                function: normed_gemv_kernel_static_name(
-                    p,
-                    scale_dtype,
-                    super::ids::BucketM(bucket_m),
-                ),
+                kernel: gemv.kernel,
+                library: gemv.library,
+                function: gemv.function,
                 constants: super::kernel_constants::NormedGemvConstants {
                     n: super::ids::NDim(e),
                     k: super::ids::KDim(router_in),
@@ -9543,9 +8719,7 @@ fn lower_moe_step(
             let bindings = vec![s.at(0, region), s.at(1, region)];
             let shape = grid((bucket_m, 1, 1), (256, 1, 1), ms(A::X));
             vec![cmd(
-                KernelId::Softmax,
-                "softmax",
-                softmax_precise_symbol(p),
+                super::kernels::block_softmax_precise(p.act_dtype()),
                 SoftmaxConstants { row }.into(),
                 shape,
                 bindings,
@@ -9556,11 +8730,10 @@ fn lower_moe_step(
             let bn = if e > 128 { 64 } else { 32 };
             let bindings = vec![s.at(0, R::RouterLogits), s.at(1, R::SortedExperts)];
             let shape = grid((1, bucket_m, 1), (bn, 1, 1), ms(A::Y));
-            let symbol = argpartition_symbol(p, e);
+            let sort = super::kernels::arg_block_sort(CastDtype::from(p.act_dtype()), bn)
+                .expect("the router argsort is instantiated at both widths");
             vec![cmd(
-                KernelId::ArgPartitionTopK,
-                "argpartition",
-                symbol,
+                sort,
                 ArgsortConstants { experts: b.experts }.into(),
                 shape,
                 bindings,
@@ -9568,11 +8741,8 @@ fn lower_moe_step(
         }
         S::TopK => {
             let bindings = vec![s.at(0, R::SortedExperts), s.at(1, R::TopKIndices)];
-            let (kernel, library) = (KernelId::SliceTrailingColsU32, "slice_trailing_cols");
             vec![cmd(
-                kernel,
-                library,
-                "slice_trailing_cols_u32",
+                super::kernels::slice_trailing_cols_u32(),
                 top_k_constants().into(),
                 per_k(k),
                 bindings,
@@ -9581,20 +8751,14 @@ fn lower_moe_step(
         S::GatherScores => {
             let (from, at_inds) = (s.at(0, R::RouterLogits), s.at(1, R::TopKIndices));
             let bindings = vec![from, at_inds, s.at(2, R::TopKScores)];
-            let symbol = take_along_axis_symbol(p);
-            let kernel = KernelId::TakeAlongAxis;
             vec![cmd(
-                kernel,
-                "take_along_axis",
-                symbol,
+                super::kernels::take_along_axis_2d_contig(p.act_dtype()),
                 top_k_constants().into(),
                 per_k(k),
                 bindings,
             )]
         }
         S::Scale(scale) => {
-            let (f16, bf16) = ("scalar_mul_f16_specialized", "scalar_mul_bf16_specialized");
-            let symbol = pick_specialized_symbol(f16, bf16, p.act_dtype());
             let bindings = vec![s.at(0, R::TopKScores), s.at(1, R::TopKScores)];
             let shape = rows_1d(pairs, THREADS_PER_GROUP, A::X);
             let constants = super::kernel_constants::ScalarMulConstants {
@@ -9603,26 +8767,18 @@ fn lower_moe_step(
             }
             .into();
             vec![cmd(
-                KernelId::ScalarMul,
-                "elementwise",
-                symbol,
+                super::kernels::scalar_mul(p.act_dtype()),
                 constants,
                 shape,
                 bindings,
             )]
         }
         S::Renorm => {
-            let symbol = match p.act_dtype() {
-                MetalDtype::F16 => "topk_renorm_float16",
-                MetalDtype::Bf16 => "topk_renorm_bfloat16",
-            };
             let bindings = vec![s.at(0, R::TopKScores), s.at(1, R::TopKScores)];
             let shape = grid((bucket_m, 1, 1), (256, 1, 1), ms(A::X));
             let row = ScoresRow::TopK(b.top_k);
             vec![cmd(
-                KernelId::Softmax,
-                "softmax",
-                symbol,
+                super::kernels::topk_renorm(p.act_dtype()),
                 SoftmaxConstants { row }.into(),
                 shape,
                 bindings,
@@ -9631,13 +8787,9 @@ fn lower_moe_step(
         S::ExpertScale(l) => {
             let scale = source(router()?, WeightTensor::GemmaPerExpertScale, layer(&l), 2);
             let bindings = vec![s.at(0, R::TopKScores), s.at(1, R::TopKIndices), scale];
-            let (kernel, library) = (KernelId::MoePerExpertScale, "moe_per_expert_scale");
             let shape = rows_1d(pairs, THREADS_PER_GROUP, A::X);
-            let symbol = moe_per_expert_scale_symbol(p);
             vec![cmd(
-                kernel,
-                library,
-                symbol,
+                super::kernels::moe_per_expert_scale(p.act_dtype()),
                 vec![C::uint(0, pairs)],
                 shape,
                 bindings,
@@ -9670,15 +8822,9 @@ fn lower_moe_step(
                 program,
             }
             .into();
-            let symbol = moe_route_symbol(p, e);
-            vec![cmd(
-                KernelId::MoeRoute,
-                "moe_route",
-                symbol,
-                constants,
-                shape,
-                bindings,
-            )]
+            let route = super::kernels::moe_route(p.act_dtype(), bn)
+                .expect("the routing kernel is instantiated at both widths");
+            vec![cmd(route, constants, shape, bindings)]
         }
         // Sorted or grouped: histogram + padded-offset scan, sentinel fill, scatter each
         // (token, expert) row to its padded slot — at padding 1 (sorted) or 64 (grouped).
@@ -9700,16 +8846,14 @@ fn lower_moe_step(
                 .into_iter()
                 .zip([pairs, e, s.l.mpad_max, k, hidden]);
             let scatter = scatter.map(|(i, v)| C::int(i, v as i32)).collect();
-            let (l, lib) = (&s.l, "moe_group");
+            let l = &s.l;
             // W4A8: the bucket's token rows are quantized once, into the `down_out` region
             // (unused until the unsort), and scattered as int8 rows + scales into `x_pad` — not
             // once per expert copy.
             let w4a8 = moe_w4a8(b, at, &s);
             let quant = w4a8.then(|| {
                 cmd(
-                    KernelId::PackedW4a8Quant,
-                    "quantized_qmm_nax",
-                    w4a8_quant_static_name(W4a8Rows::Dense, dtype),
+                    w4a8_quant_kernel(W4a8Rows::Dense, dtype),
                     vec![C::int(0, hidden as i32), C::int(2, bucket_m as i32)],
                     grid(
                         ((hidden / 64).div_ceil(16), bucket_m, 1),
@@ -9719,17 +8863,15 @@ fn lower_moe_step(
                     vec![arena_at(0, x), scratch_at(1, l.down_out)],
                 )
             });
-            let (scatter_kernel, scatter_symbol, scatter_src, scatter_threads) = if w4a8 {
+            let (scatter_kernel, scatter_src, scatter_threads) = if w4a8 {
                 (
-                    KernelId::MoeGroupScatterQ8,
-                    "moe_group_scatter_q8",
+                    super::kernels::moe_group_scatter_q8(),
                     scratch_at(2, l.down_out),
                     (hidden / 16).min(256),
                 )
             } else {
                 (
-                    KernelId::MoeGroupScatter,
-                    moe_group_scatter_symbol(p.act_dtype()),
+                    super::kernels::moe_group_scatter(CastDtype::from(p.act_dtype())),
                     arena_at(2, x),
                     hidden.min(256),
                 )
@@ -9739,9 +8881,7 @@ fn lower_moe_step(
                 .into_iter()
                 .chain([
                     cmd(
-                        KernelId::MoeGroupOffsets,
-                        lib,
-                        "moe_group_offsets",
+                        super::kernels::moe_group_offsets(),
                         offsets,
                         grid((l.mpad_max.max(e).div_ceil(256), 1, 1), (256, 1, 1), None),
                         vec![
@@ -9759,8 +8899,6 @@ fn lower_moe_step(
                     ),
                     cmd(
                         scatter_kernel,
-                        lib,
-                        scatter_symbol,
                         scatter,
                         grid((1, pairs, 1), (scatter_threads, 1, 1), ms(A::Y)),
                         vec![
@@ -9823,18 +8961,17 @@ fn lower_moe_step(
                 // The format's GEMM (`CodesFormat::w4a8`): affine's offset-8 int4 tiles, or
                 // MXFP4's E2M1 codes decoded split over K.
                 let format = b.quant.codes.format();
-                let (symbol, cols, threads) = match format.w4a8() {
+                let (kernel, cols, threads) = match format.w4a8() {
                     super::kernel_constants::W4a8Weights::Int4Offset8 => (
-                        qmm_w4a8_static_name(W4a8Rows::Grouped, dtype, scale_dtype, gs.get(), tile),
+                        qmm_w4a8_kernel(W4a8Rows::Grouped, dtype, scale_dtype, gs, tile),
                         tile.cols(),
                         32 * tile.simdgroups(),
                     ),
                     super::kernel_constants::W4a8Weights::StagedE2m1 => {
                         let split = crate::quantized::MXFP4_GROUPED_SPLIT;
                         (
-                            crate::quantized::mxfp4_gather_qmm_w4a8_splitk_static_name(
+                            crate::quantized::mxfp4_gather_qmm_w4a8_splitk_kernel(
                                 dtype,
-                                scale_dtype,
                                 b.quant.codes,
                                 split,
                             ),
@@ -9844,9 +8981,7 @@ fn lower_moe_step(
                     }
                 };
                 let gemm = cmd(
-                    KernelId::PackedGatherQmmW4a8,
-                    "quantized_qmm_nax",
-                    symbol,
+                    kernel,
                     constants,
                     grid(
                         (n_out / cols, mpad / W4A8_TILE_ROWS, 1),
@@ -9869,16 +9004,10 @@ fn lower_moe_step(
                     k_in,
                 );
                 let nax = (at.is_nax && n_out.is_multiple_of(64))
-                    .then(|| gather_qmm_t_nax_symbol(dequant, dtype, scale_dtype, codes))
+                    .then(|| gather_qmm_t_nax_kernel(dequant, dtype, scale_dtype, codes))
                     .flatten();
-                let (kernel, library, symbol, tile, threads) = if let Some(symbol) = nax {
-                    (
-                        KernelId::PackedGatherQmmTNax,
-                        "quantized_qmm_nax",
-                        symbol,
-                        64,
-                        dequant.threads(),
-                    )
+                let (kernel, tile, threads) = if let Some(kernel) = nax {
+                    (kernel, 64, dequant.threads())
                 } else {
                     let aligned = n_out.is_multiple_of(32);
                     // M1 fast-path: mirror of the qmm_t flip — on Apple7 the
@@ -9897,15 +9026,9 @@ fn lower_moe_step(
                     } else {
                         dtype
                     };
-                    let symbol =
-                        gather_qmm_t_symbol(dtype, compute_dtype, scale_dtype, codes, aligned);
-                    (
-                        KernelId::PackedGatherQmmT,
-                        "quantized_qmm",
-                        symbol,
-                        32,
-                        (32, 2, 2),
-                    )
+                    let kernel =
+                        gather_qmm_t_kernel(dtype, compute_dtype, scale_dtype, codes, aligned);
+                    (kernel, 32, (32, 2, 2))
                 };
                 let mpad = s.l.mpad_max;
                 let mut constants = dims;
@@ -9919,16 +9042,9 @@ fn lower_moe_step(
                 let indices = scratch_at(5, s.l.grp_indices_pad);
                 bindings.extend([x, s.at(4, out), indices]);
                 let tiles = (n_out.div_ceil(tile), mpad.div_ceil(tile), 1);
-                vec![cmd(
-                    kernel,
-                    library,
-                    symbol,
-                    constants,
-                    grid(tiles, threads, None),
-                    bindings,
-                )]
+                vec![cmd(kernel, constants, grid(tiles, threads, None), bindings)]
             } else {
-                let (kernel, symbol) = gather_kernel(GatherQmv::Plain, n_out, k_in, gs, bits);
+                let kernel = gather_kernel(GatherQmv::Plain, n_out, k_in, gs, bits);
                 let mut bindings = weights.clone();
                 let ((x, norm, gain), indices) = (normed_rows(&s, 3, rows)?, gather_indices(&s, 4));
                 bindings.extend([x, indices, s.at(5, out)]);
@@ -9945,7 +9061,7 @@ fn lower_moe_step(
                 }
                 .into();
                 qmv.extend(norm);
-                vec![cmd(kernel, "quantized_qmv", symbol, qmv, shape, bindings)]
+                vec![cmd(kernel, qmv, shape, bindings)]
             }
         }
         // Gathered or sorted: one command runs the gate and up matvecs of every pair and then
@@ -10007,7 +9123,7 @@ fn lower_moe_step(
         }
         S::DownCombine(down, Slot(out), ends) => {
             let (gs, bits) = (down.group_size, down.width.bits());
-            let (kernel, symbol) = gather_kernel(GatherQmv::DownCombine, hidden, inter, gs, bits);
+            let kernel = gather_kernel(GatherQmv::DownCombine, hidden, inter, gs, bits);
             let mut bindings = expert_weights(ExpertProj::Down, down.layer, 0)?;
             let (x, indices) = (rows_of(&s, 3, down.rows)?, s.at(4, R::TopKIndices));
             bindings.extend([x, indices, s.at(5, R::ExpertDown)]);
@@ -10037,14 +9153,7 @@ fn lower_moe_step(
                 bindings.push(source(router()?, bias, layer(&down.layer), 10));
                 constants.push(C::boolean(6, true));
             }
-            vec![cmd(
-                kernel,
-                "quantized_qmv",
-                symbol,
-                constants,
-                shape,
-                bindings,
-            )]
+            vec![cmd(kernel, constants, shape, bindings)]
         }
         // `out = act(gate) * up`, written over the gate rows; a bake that sorted runs every
         // padded row (the sort's static grid covered them), a grouped one skipping the rows the
@@ -10070,15 +9179,11 @@ fn lower_moe_step(
                 MoeGrouping::Grouped => (s.l.mpad_max, None),
             };
             let n = rows * inter;
-            let symbol = pick_specialized_symbol("relu2_f16", "relu2_bf16", p.act_dtype());
             let shape = grid((n.div_ceil(256), 1, 1), (256, 1, 1), m_scaling);
             let bindings = vec![s.at(0, R::ExpertUp), s.at(1, R::ExpertUp)];
-            let kernel = KernelId::VisionGelu;
             let constants = gelu_constants(n).to_vec();
             vec![cmd(
-                kernel,
-                "activation",
-                symbol,
+                super::kernels::relu2(p.act_dtype()),
                 constants,
                 shape,
                 bindings,
@@ -10097,14 +9202,6 @@ fn lower_moe_step(
             combine_command(out, None)?
         }
     })
-}
-
-/// `moe_per_expert_scale_{float16,bfloat16}` symbol picker.
-fn moe_per_expert_scale_symbol(p: &ModelFacts) -> &'static str {
-    match p.act_dtype() {
-        MetalDtype::F16 => "moe_per_expert_scale_float16",
-        MetalDtype::Bf16 => "moe_per_expert_scale_bfloat16",
-    }
 }
 
 #[cfg(test)]
@@ -11875,7 +10972,9 @@ mod tests {
     #[test]
     fn the_nax_tile_follows_the_head_dim_and_page() {
         use crate::steel_paged::NaxTile;
-        let tile = |hd, bs| NaxTile::of(hd, bs).map(|t| (t.symbol("bf16"), t.threads(), t.bq()));
+        let tile = |hd, bs| {
+            NaxTile::of(hd, bs).map(|t| (t.kernel(MetalDtype::Bf16).function, t.threads(), t.bq()))
+        };
         for hd in [64, 128] {
             assert_eq!(
                 tile(hd, 16),
@@ -12190,7 +11289,13 @@ mod tests {
             let p = tp();
             assert_eq!(
                 small.function,
-                small_m_kernel_static_name(dequant_dtype_for(&p), scale_dtype_for(&p), 64, tile)
+                small_m_kernel(
+                    dequant_dtype_for(&p),
+                    scale_dtype_for(&p),
+                    crate::tape::ids::PackedGroupSize::of(64),
+                    tile
+                )
+                .function
             );
             assert_eq!(
                 small.dispatch.threadgroups,
@@ -12381,7 +11486,9 @@ mod tests {
             );
             assert_eq!(
                 small.function,
-                kernel.static_name(dtype, scale, 64),
+                kernel
+                    .kernel(dtype, scale, crate::tape::ids::PackedGroupSize::of(64))
+                    .function,
                 "{case}"
             );
             assert!(small.function.contains("_tm_16_tn_32_ks_"), "{case}");
@@ -12492,7 +11599,9 @@ mod tests {
             );
             assert_eq!(
                 small.function,
-                kernel.static_name(dtype, scale, 64),
+                kernel
+                    .kernel(dtype, scale, crate::tape::ids::PackedGroupSize::of(64))
+                    .function,
                 "{case}"
             );
             assert_eq!(small.dispatch.threadgroups, (n / 32, 1, 1), "{case}");
@@ -12978,13 +12087,14 @@ mod tests {
         let p = tp();
         assert_eq!(
             qmm.function,
-            qmm_w4a8_static_name(
+            qmm_w4a8_kernel(
                 W4a8Rows::Dense,
                 dequant_dtype_for(&p),
                 scale_dtype_for(&p),
-                64,
+                crate::tape::ids::PackedGroupSize::of(64),
                 W4a8Tile::Cols128
             )
+            .function
         );
         assert_eq!(
             qmm.dispatch.threadgroups,
@@ -13092,7 +12202,13 @@ mod tests {
             let qmm = &tape.commands.get(1).lowered();
             let case = format!("{class:?} bucket {bucket_m} n {n} k {k}");
             assert_eq!(qmm.kernel, KernelId::PackedQmmW4a8, "{case}");
-            assert_eq!(qmm.function, kernel.static_name(dtype, scale, 64), "{case}");
+            assert_eq!(
+                qmm.function,
+                kernel
+                    .kernel(dtype, scale, crate::tape::ids::PackedGroupSize::of(64))
+                    .function,
+                "{case}"
+            );
             let rows = bucket_m / W4A8_TILE_ROWS;
             assert_eq!(qmm.dispatch.threadgroups, (grid, rows, 1), "{case}");
             assert_eq!(
@@ -13196,10 +12312,14 @@ mod tests {
             );
             let p = tp();
             for (norm, plain) in [
-                (RmsNorm, rmsnorm_kernel_static_name(&p, scale_dtype_for(&p))),
+                (
+                    RmsNorm,
+                    super::super::kernels::rmsnorm(p.act_dtype(), scale_dtype_for(&p)).function,
+                ),
                 (
                     FusedAddRmsNorm,
-                    fused_add_rmsnorm_kernel_static_name(&p, scale_dtype_for(&p)),
+                    (super::super::kernels::fused_add_rmsnorm(p.act_dtype(), scale_dtype_for(&p)))
+                        .function,
                 ),
             ] {
                 let i = at(norm);
@@ -13243,8 +12363,10 @@ mod tests {
             let p = tp();
             assert_eq!(
                 c.lowered().function,
-                quantizing_symbol(rmsnorm_kernel_static_name(&p, scale_dtype_for(&p)))
-                    .expect("a twin"),
+                quantizing_symbol(
+                    super::super::kernels::rmsnorm(p.act_dtype(), scale_dtype_for(&p)).function
+                )
+                .expect("a twin"),
                 "{case}"
             );
             assert_eq!(c.gate, None, "{case}: the norm runs on every step");
@@ -14650,7 +13772,7 @@ mod tests {
         let (s, act) = (MoeScratch::of(&block, 512, &p, &mut 0), &commands[2]);
         assert_eq!(
             act.lowered().function,
-            w4a8_act_quant_static_name(W4a8Act::Silu, dequant_dtype_for(&p))
+            w4a8_act_quant_kernel(W4a8Act::Silu, dequant_dtype_for(&p)).function
         );
         assert_eq!(
             act.lowered().bindings,
@@ -14708,7 +13830,7 @@ mod tests {
         );
         assert_eq!(
             relu2[0].lowered().function,
-            w4a8_act_quant_static_name(W4a8Act::Relu2, dequant_dtype_for(&p))
+            w4a8_act_quant_kernel(W4a8Act::Relu2, dequant_dtype_for(&p)).function
         );
         assert_eq!(
             relu2[0].lowered().bindings,

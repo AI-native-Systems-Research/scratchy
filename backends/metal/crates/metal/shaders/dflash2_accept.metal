@@ -126,3 +126,8 @@ inline void accept_greedy_lane(device const uint *draft_tokens, device uint *tar
     positions[row] = params.position + kept + row;
   }
 }
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// DFlash2's acceptance of a verify step's drafts.
+SCRATCHY_DECLARE(dflash2_accept, symbol(dflash2_accept))

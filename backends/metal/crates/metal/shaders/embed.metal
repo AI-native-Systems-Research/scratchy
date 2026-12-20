@@ -39,3 +39,9 @@ template <typename T>
 
 SCRATCHY_KERNEL(embed_f16_specialized, embed_specialized<half>)
 SCRATCHY_KERNEL(embed_bf16_specialized, embed_specialized<bfloat>)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Token embedding gather.
+SCRATCHY_DECLARE(embed, kernel(Embed), work(Moves), seq_scope(AllRows),
+                 symbol(embed_{act}_specialized), act: MetalDtype)

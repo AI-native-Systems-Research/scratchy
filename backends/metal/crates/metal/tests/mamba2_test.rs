@@ -316,11 +316,10 @@ impl Gpu {
 
     fn key(
         &self,
-        library: &'static str,
-        symbol: &'static str,
+        kernel: scratchy_target_metal::tape::kernels::Kernel,
         c: Vec<ConstantValue>,
     ) -> PipelineKey {
-        PipelineKey::new(library, symbol, c)
+        PipelineKey::of(kernel.symbol(), c)
     }
 
     /// Run one step's commands, as the lowering emits them a barrier apart, a record a sequence;
@@ -365,8 +364,7 @@ impl Gpu {
         let mut batch = Mtl4DispatchBatch::begin(dev)?;
 
         let conv = self.key(
-            "gdn_conv1d_varlen",
-            dtype.symbol("gdn_conv1d_varlen"),
+            scratchy_target_metal::tape::kernels::gdn_conv1d_varlen(dtype.into()),
             vec![
                 ConstantValue::uint(0, conv_dim as u32),
                 ConstantValue::uint(1, geo.kernel as u32),
@@ -417,7 +415,10 @@ impl Gpu {
             let mut c: Vec<ConstantValue> = scan_constants().into_iter().take(6).collect();
             c.extend(dt_slice(6));
             c.push(ConstantValue::uint(10, 12));
-            let scan = self.key("gdn_scan_pipelined", dtype.symbol("gdn_scan_pipelined"), c);
+            let scan = self.key(
+                scratchy_target_metal::tape::kernels::gdn_scan_pipelined(dtype.into()),
+                c,
+            );
             let mut b = vec![(&y, 0), (&conv_out, 1), (&zx_buf, 2), (&zx_buf, 3)];
             b.extend(state_bindings(4));
             b.extend([(&self.a_log, 8), (&self.dt_bias, 9), (&self.d, 10)]);
@@ -434,7 +435,10 @@ impl Gpu {
             let mut c = scan_constants();
             c.extend(dt_slice(6));
             c.extend(self.routed.then(|| ConstantValue::boolean(9, true)));
-            let scan = self.key("gdn_scan_varlen", dtype.symbol("gdn_scan_simd"), c);
+            let scan = self.key(
+                scratchy_target_metal::tape::kernels::gdn_scan_simd(dtype.into()),
+                c,
+            );
             let mut b = vec![(&y, 0), (&conv_out, 1), (&zx_buf, 2), (&zx_buf, 3)];
             b.extend(state_bindings(4));
             b.extend([(&self.a_log, 8), (&self.dt_bias, 9), (&self.d, 10)]);
@@ -454,7 +458,10 @@ impl Gpu {
                 ConstantValue::boolean(2, true),
             ];
             c.extend(dt_slice(3));
-            let gating = self.key("gdn_gating", dtype.symbol("gdn_gating"), c);
+            let gating = self.key(
+                scratchy_target_metal::tape::kernels::gdn_gating(dtype.into()),
+                c,
+            );
             batch.encode(
                 &baked_build(&self.cache, &gating).expect("gating pipeline"),
                 &[
@@ -472,7 +479,12 @@ impl Gpu {
                 size(THREADS, 1, 1),
             );
             batch.barrier();
-            let scan = self.key("gdn_scan_varlen", "gdn_scan_varlen_f32", scan_constants());
+            let scan = self.key(
+                scratchy_target_metal::tape::kernels::gdn_scan_varlen(
+                    scratchy_target_metal::sampling::CastDtype::F32,
+                ),
+                scan_constants(),
+            );
             let mut b = vec![(&y, 0), (&conv_out, 1), (&g_buf, 2), (&beta_buf, 3)];
             b.extend(state_bindings(4));
             b.push((&self.d, 8));
@@ -490,8 +502,7 @@ impl Gpu {
         batch.barrier();
         let width = inner / geo.groups;
         let norm = self.key(
-            "gdn_rms_norm_gated",
-            dtype.symbol("gdn_rms_norm_gated"),
+            scratchy_target_metal::tape::kernels::gdn_rms_norm_gated(dtype.into()),
             vec![
                 ConstantValue::uint(0, width as u32),
                 ConstantValue::uint(1, (tokens * geo.groups) as u32),
@@ -846,9 +857,8 @@ fn mamba2_gate_before_norm_matches_reference() {
                     }
                 }
             }
-            let key = PipelineKey::new(
-                "gdn_rms_norm_gated",
-                dtype.symbol("gdn_rms_norm_gated"),
+            let key = PipelineKey::of(
+                scratchy_target_metal::tape::kernels::gdn_rms_norm_gated(dtype.into()).symbol(),
                 vec![
                     ConstantValue::uint(0, width as u32),
                     ConstantValue::uint(1, (tokens * groups) as u32),

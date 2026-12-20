@@ -150,3 +150,13 @@ SCRATCHY_KERNEL(head_qmv_bf16_s_f16, head_qmv<bfloat, half>)
 SCRATCHY_KERNEL(head_qmv_bf16_s_bf16, head_qmv<bfloat, bfloat>)
 SCRATCHY_KERNEL(head_mv_f16, head_mv<half>)
 SCRATCHY_KERNEL(head_mv_bf16, head_mv<bfloat>)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// A per-head dense matvec.
+SCRATCHY_DECLARE(head_mv, kernel(HeadMatmul), work(Computes), seq_scope(AllRows),
+                 symbol(head_mv_{act}), act: MetalDtype)
+
+// A per-head 4-bit matvec.
+SCRATCHY_DECLARE(head_qmv, kernel(HeadMatmul), work(Computes), seq_scope(AllRows),
+                 symbol(head_qmv_{act}_s_{scale}), act: MetalDtype, scale: ScaleDtype)

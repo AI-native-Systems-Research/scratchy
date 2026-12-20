@@ -16,6 +16,7 @@
 
 mod common;
 
+use scratchy_target_metal::tape::ids::{PackedBits, PackedGroupSize};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -27,7 +28,7 @@ use scratchy_target_metal::cpu_reference::affine_qmv_b4_bf16 as cpu_qmv_bf16;
 use scratchy_target_metal::device::detect_device;
 use scratchy_target_metal::quantized::{
     DequantDtype, QmvKernel, ScaleDtype, pick_qmv_kernel, pick_qmv_kernel_wide, qmv_dispatch_shape,
-    qmv_kernel_name,
+    qmv_kernel,
 };
 use scratchy_target_metal::specialized_pipeline_cache::ConstantValue;
 use scratchy_target_metal::tape::kernel_constants::CodesLayout;
@@ -62,14 +63,14 @@ fn dispatch_qmv(
     wide_ok: bool,
 ) -> bool {
     let kernel = pick_qmv_kernel_wide(n as u32, k as u32, 4, m as u32, wide_ok);
-    let kernel_name = qmv_kernel_name(
+    let kernel_name = qmv_kernel(
         kernel,
         DequantDtype::Bf16,
         scale_dtype,
-        group_size,
-        4,
-        false,
-    );
+        PackedBits::new(4).unwrap(),
+        PackedGroupSize::new(group_size).unwrap(),
+    )
+    .function;
     let wide_m = matches!(kernel, QmvKernel::Wide { .. }).then(|| ConstantValue::int(7, m as i32));
     let constants: Vec<ConstantValue> = [
         ConstantValue::int(0, k as i32),
@@ -80,7 +81,7 @@ fn dispatch_qmv(
     .chain(codes.constant())
     .collect();
     let pipeline =
-        baked_pipeline(device, "quantized_qmv", &kernel_name, constants).expect("qmv pipeline");
+        baked_pipeline(device, "quantized_qmv", kernel_name, constants).expect("qmv pipeline");
     let (tg, tpg) = qmv_dispatch_shape(kernel, m as u32, n as u32, 1);
     common::dispatch_threadgroups(
         device,
@@ -1080,7 +1081,7 @@ fn affine_qmv_b4_offset8_codes_match_as_written() {
 #[test]
 fn a_narrow_projection_fast_matvec_row_is_the_one_row_bits() {
     use scratchy_target_metal::quantized::{
-        NaxDequant, QmmTKernel, narrow_matvec, qmm_t_dispatch_shape, qmm_t_kernel_name,
+        NaxDequant, QmmTKernel, narrow_matvec, qmm_t_dispatch_shape, qmm_t_kernel,
     };
     let Some(dev) = detect_device() else {
         eprintln!("skipping: no Metal 4 GPU");
@@ -1112,18 +1113,18 @@ fn a_narrow_projection_fast_matvec_row_is_the_one_row_bits() {
         height: t.1 as usize,
         depth: t.2 as usize,
     };
-    let fast_name = qmv_kernel_name(
+    let fast_name = qmv_kernel(
         QmvKernel::Fast,
         DequantDtype::Bf16,
         ScaleDtype::F16,
-        gs as u32,
-        4,
-        false,
-    );
+        PackedBits::new(4).unwrap(),
+        PackedGroupSize::new(gs as u32).unwrap(),
+    )
+    .function;
     let fast = baked_pipeline(
         &device,
         "quantized_qmv",
-        &fast_name,
+        fast_name,
         [
             ConstantValue::int(0, k as i32),
             ConstantValue::int(1, n as i32),
@@ -1162,14 +1163,15 @@ fn a_narrow_projection_fast_matvec_row_is_the_one_row_bits() {
         let nax_pso = baked_pipeline(
             &device,
             "quantized_qmm_nax",
-            &qmm_t_kernel_name(
+            qmm_t_kernel(
                 nax,
                 DequantDtype::Bf16,
                 ScaleDtype::F16,
-                gs as u32,
-                4,
+                PackedBits::new(4).unwrap(),
+                PackedGroupSize::new(gs as u32).unwrap(),
                 false,
-            ),
+            )
+            .function,
             [
                 ConstantValue::int(0, k as i32),
                 ConstantValue::int(1, n as i32),

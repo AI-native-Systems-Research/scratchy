@@ -89,3 +89,9 @@ INST_VISION_LAYERNORM(f16,  half,   bf16, bfloat)
 INST_VISION_LAYERNORM(bf16, bfloat, f16,  half)
 INST_VISION_LAYERNORM(bf16, bfloat, bf16, bfloat)
 INST_VISION_LAYERNORM(f32,  float,  f32,  float)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Vision LayerNorm.
+SCRATCHY_DECLARE(vision_layernorm, kernel(VisionLayerNorm), work(Computes), seq_scope(AllRows),
+                 symbol(vision_layernorm_{act}_s_{scale}), act: CastDtype, scale: CastDtype)

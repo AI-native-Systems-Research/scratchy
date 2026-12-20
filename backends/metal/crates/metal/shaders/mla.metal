@@ -712,3 +712,29 @@ SCRATCHY_KERNEL(mla_attend_tiles_f16, mla_attend_tiles<half>)
 SCRATCHY_KERNEL(mla_attend_tiles_bf16, mla_attend_tiles<bfloat>)
 SCRATCHY_KERNEL(mla_attend_merge_f16, mla_attend_merge<half>)
 SCRATCHY_KERNEL(mla_attend_merge_bf16, mla_attend_merge<bfloat>)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// MLA: `mla_append`.
+SCRATCHY_DECLARE(mla_append, kernel(MlaAppend), work(Computes), seq_scope(AllRows),
+                 symbol(mla_append_{act}), act: MetalDtype)
+
+// MLA: `mla_attend`.
+SCRATCHY_DECLARE(mla_attend, kernel(MlaAttend), work(Computes), seq_scope(AllRows),
+                 symbol(mla_attend_{act}), act: MetalDtype)
+
+// MLA: `mla_attend_merge`.
+SCRATCHY_DECLARE(mla_attend_merge, kernel(MlaAttendMerge), work(Computes), seq_scope(AllRows),
+                 symbol(mla_attend_merge_{act}), act: MetalDtype)
+
+// MLA: `mla_attend_tiles`.
+SCRATCHY_DECLARE(mla_attend_tiles, kernel(MlaAttend), work(Computes), seq_scope(AllRows),
+                 symbol(mla_attend_tiles_{act}), act: MetalDtype)
+
+// MLA: `mla_own_keys`.
+SCRATCHY_DECLARE(mla_own_keys, kernel(MlaOwnKeys), work(Moves), seq_scope(AllRows),
+                 symbol(mla_own_keys_{act}), act: MetalDtype)
+
+// MLA: `mla_rope_q`.
+SCRATCHY_DECLARE(mla_rope_q, kernel(MlaRopeQ), work(Computes), seq_scope(AllRows),
+                 symbol(mla_rope_q_{act}), act: MetalDtype)

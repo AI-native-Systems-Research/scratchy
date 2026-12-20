@@ -11,7 +11,6 @@ pub mod continuation_witness;
 pub mod ids;
 pub mod kernel_bindings;
 pub mod kernel_constants;
-pub mod kernel_identity;
 pub mod lowered;
 pub mod pipelines;
 

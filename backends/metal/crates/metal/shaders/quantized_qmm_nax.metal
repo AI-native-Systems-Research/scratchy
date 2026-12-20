@@ -2105,3 +2105,127 @@ INST_QMM_W4A8_GS(f16,  half,   f16,  half)
 INST_QMM_W4A8_GS(f16,  half,   bf16, bfloat)
 INST_QMM_W4A8_GS(bf16, bfloat, f16,  half)
 INST_QMM_W4A8_GS(bf16, bfloat, bf16, bfloat)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+SCRATCHY_DECLARE(affine_qmm_t_nax, kernel(PackedQmmTNax), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmm_t_nax_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_{batch}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), aligned: bool, batch: u32)
+
+SCRATCHY_DECLARE(affine_qmm_t_nax_producer, kernel(PackedQmmTNax), work(Computes),
+                 seq_scope(AllRows),
+                 symbol(affine_qmm_t_nax_producer_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_{batch}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), aligned: bool, batch: u32)
+
+SCRATCHY_DECLARE(affine_qmm_t_nax_dims, kernel(PackedQmmTNax), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmm_t_nax_dims_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_{batch}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), aligned: bool, batch: u32)
+
+// `<mode>_gather_qmm_t_nax`: every packed-code family's gathered qmm on NAX.
+SCRATCHY_DECLARE(gather_qmm_t_nax, kernel(PackedGatherQmmTNax), work(Computes), seq_scope(AllRows),
+                 symbol({mode}_gather_qmm_t_nax_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_{batch}),
+                 mode: CodesFormat, act: DequantDtype, scale: KernelScale,
+                 group: PackedGroupSize(u32), bits: PackedBits(u32), aligned: bool, batch: u32)
+
+// `<mode>_gather_qmm_t_nax_producer`: every packed-code family's gathered qmm on NAX.
+SCRATCHY_DECLARE(gather_qmm_t_nax_producer, kernel(PackedGatherQmmTNax), work(Computes),
+                 seq_scope(AllRows),
+                 symbol({mode}_gather_qmm_t_nax_producer_{act}_s_{scale}_gs_{group}_b_{bits}_alN_{aligned}_batch_{batch}),
+                 mode: CodesFormat, act: DequantDtype, scale: KernelScale,
+                 group: PackedGroupSize(u32), bits: PackedBits(u32), aligned: bool, batch: u32)
+
+// Affine qmm, untransposed weights, NAX.
+SCRATCHY_DECLARE(affine_qmm_n_nax, kernel(PackedQmmTNax), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmm_n_nax_{act}_s_{scale}_gs_{group}_b_{bits}_batch_{batch}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), batch: u32)
+
+// Affine qmm for a few rows.
+SCRATCHY_DECLARE(affine_qmm_small_m, kernel(PackedQmmSmallM), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmm_small_m_{act}_s_{scale}_gs_{group}_b_{bits}_tm_{tm}_tn_{tn}_nsg_{nsg}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32),
+                 bits: PackedBits(u32), tm: u32, tn: u32, nsg: u32)
+
+// W4A8 qmm.
+SCRATCHY_DECLARE(affine_qmm_w4a8, kernel(PackedQmmW4a8), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmm_w4a8_{act}_s_{scale}_gs_{group}_tn_{tn}_nsg_{nsg}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32), tn: u32,
+                 nsg: u32)
+
+// Gathered W4A8 qmm.
+SCRATCHY_DECLARE(affine_gather_qmm_w4a8, kernel(PackedGatherQmmW4a8), work(Computes),
+                 seq_scope(AllRows),
+                 symbol(affine_gather_qmm_w4a8_{act}_s_{scale}_gs_{group}_tn_{tn}_nsg_{nsg}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32), tn: u32,
+                 nsg: u32)
+
+// W4A8 qmm split over K, at a row tile.
+SCRATCHY_DECLARE(affine_qmm_w4a8_splitk_tm, kernel(PackedQmmW4a8), work(Computes),
+                 seq_scope(AllRows),
+                 symbol(affine_qmm_w4a8_splitk_{act}_s_{scale}_gs_{group}_tm_{tm}_tn_{tn}_ks_{ks}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32), tm: u32,
+                 tn: u32, ks: u32)
+
+// W4A8 qmm split over K.
+SCRATCHY_DECLARE(affine_qmm_w4a8_splitk, kernel(PackedQmmW4a8), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmm_w4a8_splitk_{act}_s_{scale}_gs_{group}_tn_{tn}_ks_{ks}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32), tn: u32,
+                 ks: u32)
+
+// W8A8 qmm split over K.
+SCRATCHY_DECLARE(affine_qmm_w8a8_splitk, kernel(PackedQmmW8a8), work(Computes), seq_scope(AllRows),
+                 symbol(affine_qmm_w8a8_splitk_{act}_s_{scale}_gs_{group}_tn_{tn}_ks_{ks}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32), tn: u32,
+                 ks: u32)
+
+// A pair of W4A8 qmms split over K, at a row tile.
+SCRATCHY_DECLARE(affine_qmm_w4a8_splitk_pair_tm, kernel(PackedQmmW4a8), work(Computes),
+                 seq_scope(AllRows),
+                 symbol(affine_qmm_w4a8_splitk_pair_{act}_s_{scale}_gs_{group}_tm_{tm}_tn_{tn}_ks_{ks}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32), tm: u32,
+                 tn: u32, ks: u32)
+
+// A pair of W4A8 qmms split over K.
+SCRATCHY_DECLARE(affine_qmm_w4a8_splitk_pair, kernel(PackedQmmW4a8), work(Computes),
+                 seq_scope(AllRows),
+                 symbol(affine_qmm_w4a8_splitk_pair_{act}_s_{scale}_gs_{group}_tn_{tn}_ks_{ks}),
+                 act: DequantDtype, scale: ScaleDtype, group: PackedGroupSize(u32), tn: u32,
+                 ks: u32)
+
+// MXFP4 gathered W4A8 qmm split over K.
+SCRATCHY_DECLARE(mxfp4_gather_qmm_w4a8_splitk, kernel(PackedGatherQmmW4a8), work(Computes),
+                 seq_scope(AllRows),
+                 symbol(mxfp4_gather_qmm_w4a8_splitk_{act}_s_e8m0_gs_{group}_tn_{tn}_ks_{ks}),
+                 act: DequantDtype, group: PackedGroupSize(u32), tn: u32, ks: u32)
+
+// Quantize activations for a W4A8 qmm.
+SCRATCHY_DECLARE(affine_w4a8_quant, kernel(PackedW4a8Quant), work(Computes), seq_scope(AllRows),
+                 symbol(affine_w4a8_quant_{act}), act: DequantDtype)
+
+// Quantize gathered activations for a W4A8 qmm.
+SCRATCHY_DECLARE(affine_gather_w4a8_quant, kernel(PackedGatherW4a8Quant), work(Computes),
+                 seq_scope(AllRows), symbol(affine_gather_w4a8_quant_{act}), act: DequantDtype)
+
+// Quantize gathered activations through `gelu` for a W4A8 qmm.
+SCRATCHY_DECLARE(affine_gather_w4a8_quant_gelu, kernel(PackedGatherW4a8ActQuant), work(Computes),
+                 seq_scope(AllRows), symbol(affine_gather_w4a8_quant_gelu_{act}), act: DequantDtype)
+
+// Quantize gathered activations through `relu2` for a W4A8 qmm.
+SCRATCHY_DECLARE(affine_gather_w4a8_quant_relu2, kernel(PackedGatherW4a8ActQuant), work(Computes),
+                 seq_scope(AllRows), symbol(affine_gather_w4a8_quant_relu2_{act}),
+                 act: DequantDtype)
+
+// Quantize gathered activations through `silu` for a W4A8 qmm.
+SCRATCHY_DECLARE(affine_gather_w4a8_quant_silu, kernel(PackedGatherW4a8ActQuant), work(Computes),
+                 seq_scope(AllRows), symbol(affine_gather_w4a8_quant_silu_{act}), act: DequantDtype)
+
+// Quantize gathered activations through `swiglu_oai` for a W4A8 qmm.
+SCRATCHY_DECLARE(affine_gather_w4a8_quant_swiglu_oai, kernel(PackedGatherW4a8ActQuant),
+                 work(Computes), seq_scope(AllRows),
+                 symbol(affine_gather_w4a8_quant_swiglu_oai_{act}), act: DequantDtype)
+
+// Dense GEMM on NAX.
+SCRATCHY_DECLARE(gemm_nax_bf16_dense, symbol(gemm_nax_bf16_dense))

@@ -1651,14 +1651,11 @@ impl MlaAttendTiles {
         crate::tape::ids::ThreadCount(32 * self.warps.get())
     }
 
-    /// The kernel's library and symbol at activation dtype `act`.
-    pub fn kernel(self, act: crate::tape::lowered::MetalDtype) -> (&'static str, &'static str) {
-        use crate::tape::lowered::MetalDtype::Bf16;
-        match (self.unit, act) {
-            (MlaTileUnit::Simdgroup, Bf16) => ("mla", "mla_attend_tiles_bf16"),
-            (MlaTileUnit::Simdgroup, _) => ("mla", "mla_attend_tiles_f16"),
-            (MlaTileUnit::Matrix, Bf16) => ("mla_nax", "mla_attend_tiles_nax_bf16"),
-            (MlaTileUnit::Matrix, _) => ("mla_nax", "mla_attend_tiles_nax_f16"),
+    /// The kernel at activation dtype `act`.
+    pub fn kernel(self, act: crate::tape::lowered::MetalDtype) -> crate::tape::kernels::Kernel {
+        match self.unit {
+            MlaTileUnit::Simdgroup => crate::tape::kernels::mla_attend_tiles(act),
+            MlaTileUnit::Matrix => crate::tape::kernels::mla_attend_tiles_nax(act),
         }
     }
 

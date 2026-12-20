@@ -509,3 +509,13 @@ template <typename T>
 INST_GDN_SCAN_VARLEN(f16,  half)
 INST_GDN_SCAN_VARLEN(bf16, bfloat)
 INST_GDN_SCAN_VARLEN(f32,  float)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Gated DeltaNet: `gdn_scan_simd`.
+SCRATCHY_DECLARE(gdn_scan_simd, kernel(GatedDeltaNet), work(Computes), seq_scope(AllRows),
+                 symbol(gdn_scan_simd_{act}), act: CastDtype)
+
+// Gated DeltaNet: `gdn_scan_varlen`.
+SCRATCHY_DECLARE(gdn_scan_varlen, kernel(GatedDeltaNet), work(Computes), seq_scope(AllRows),
+                 symbol(gdn_scan_varlen_{act}), act: CastDtype)

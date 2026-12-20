@@ -204,3 +204,14 @@ SCRATCHY_KERNEL(argmax_f16_dual_write, argmax_dual_write<half>)
 SCRATCHY_KERNEL(argmax_bf16_dual_write, argmax_dual_write<bfloat>)
 SCRATCHY_KERNEL(argmax_split_f16, argmax_split<half>)
 SCRATCHY_KERNEL(argmax_split_bf16, argmax_split<bfloat>)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Greedy argmax over a row of logits.
+SCRATCHY_DECLARE(argmax, symbol(argmax_{act}), act: MetalDtype)
+
+// Writing the token to both its outputs.
+SCRATCHY_DECLARE(argmax_dual_write, symbol(argmax_{act}_dual_write), act: MetalDtype)
+
+// Split over the vocabulary.
+SCRATCHY_DECLARE(argmax_split, symbol(argmax_split_{act}), act: MetalDtype)

@@ -829,3 +829,14 @@ kernel void fused_gate_up_silu_mul_gemm_steel_bf16_specialized(
 }
 #endif
 
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Fused gate/up SwiGLU, decode.
+SCRATCHY_DECLARE(fused_gate_up_silu_mul_decode, kernel(FusedGateUpSiluMul), work(Computes),
+                 seq_scope(AllRows), symbol(fused_gate_up_silu_mul_decode_{act}_specialized),
+                 act: MetalDtype)
+
+// Fused gate/up SwiGLU, steel GEMM.
+SCRATCHY_DECLARE(fused_gate_up_silu_mul_gemm_steel, kernel(FusedGateUpSiluMul), work(Computes),
+                 seq_scope(AllRows), symbol(fused_gate_up_silu_mul_gemm_steel_{act}_specialized),
+                 act: MetalDtype)

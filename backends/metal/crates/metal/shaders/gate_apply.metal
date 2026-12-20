@@ -41,3 +41,8 @@ template <typename T>
 
 INST_GATE_APPLY(f16,  half)
 INST_GATE_APPLY(bf16, bfloat)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+SCRATCHY_DECLARE(gate_apply, kernel(GateApply), work(Computes), seq_scope(AllRows),
+                 symbol(gate_apply_{act}), act: DequantDtype)

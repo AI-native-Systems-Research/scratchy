@@ -20,9 +20,7 @@ use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions, MTLSize};
 use scratchy_target_metal::aot::{BakedPipeline, baked_pipeline};
 use scratchy_target_metal::cpu_reference::affine_qmm_n_b4_bf16 as cpu_qmm_n_bf16;
 use scratchy_target_metal::device::detect_device;
-use scratchy_target_metal::quantized::{
-    DequantDtype, ScaleDtype, qmm_n_dispatch_shape, qmm_n_kernel_name,
-};
+use scratchy_target_metal::quantized::{DequantDtype, ScaleDtype, qmm_n_dispatch_shape};
 use scratchy_target_metal::specialized_pipeline_cache::ConstantValue;
 
 mod common;
@@ -32,7 +30,7 @@ type Device = Retained<ProtocolObject<dyn MTLDevice>>;
 
 /// Build the specialized `affine_qmm_n` pipeline exactly as
 /// `MetalAffineQmmN::execute` does: kernel name from
-/// `qmm_n_kernel_name`, K/N/M baked as function constants 0/1/2.
+/// `affine_qmm_n`, K/N/M baked as function constants 0/1/2.
 fn qmm_n_pipeline(
     device: &Device,
     dtype: DequantDtype,
@@ -42,13 +40,21 @@ fn qmm_n_pipeline(
     k: u32,
     group_size: u32,
 ) -> BakedPipeline {
-    let name = qmm_n_kernel_name(dtype, scale_dtype, group_size, 4);
+    let name = scratchy_target_metal::tape::kernels::affine_qmm_n(
+        dtype,
+        scale_dtype,
+        scratchy_target_metal::tape::ids::PackedGroupSize::of(group_size),
+        scratchy_target_metal::tape::ids::PackedBits::B4,
+        0,
+    )
+    .expect("a qmm_n at the group")
+    .function;
     let constants = vec![
         ConstantValue::int(0, k as i32),
         ConstantValue::int(1, n as i32),
         ConstantValue::int(2, m as i32),
     ];
-    baked_pipeline(device, "quantized_qmm", &name, constants).expect("qmm_n pipeline")
+    baked_pipeline(device, "quantized_qmm", name, constants).expect("qmm_n pipeline")
 }
 
 /// `(threadgroups, threads_per_threadgroup)` for qmm_n at B=1, from
@@ -148,19 +154,16 @@ fn make_inputs_bf16(
     (packed, scales, biases, x)
 }
 
-// CPU reference now lives in `scratchy_target_metal::cpu_reference`
+// The CPU reference is `scratchy_target_metal::cpu_reference`
 // (imported above as `cpu_qmm_n_bf16`). Shares the transpose=false
 // matmul with qvm.
 
-#[allow(clippy::too_many_arguments)]
 fn run_qmm_n_bf16(
     packed: &[u8],
     scales: &[half::f16],
     biases: &[half::f16],
     x: &[half::bf16],
-    m: usize,
-    n: usize,
-    k: usize,
+    (m, n, k): (usize, usize, usize),
     group_size: u32,
 ) -> Option<Vec<half::bf16>> {
     let device = detect_device()?.device;
@@ -245,7 +248,8 @@ fn affine_qmm_n_b4_bf16_aligned_matches_cpu_reference() {
         let (packed, scales, biases, x) =
             make_inputs_bf16(0xC1A1_u64 ^ group_size as u64, n, k, m, group_size);
         let expected = cpu_qmm_n_bf16(&packed, &scales, &biases, &x, m, n, k, group_size);
-        let Some(metal) = run_qmm_n_bf16(&packed, &scales, &biases, &x, m, n, k, group_size as u32)
+        let Some(metal) =
+            run_qmm_n_bf16(&packed, &scales, &biases, &x, (m, n, k), group_size as u32)
         else {
             return;
         };
@@ -276,7 +280,7 @@ fn affine_qmm_n_b4_bf16_m_tail_matches_cpu_reference() {
     let (packed, scales, biases, x) =
         make_inputs_bf16(0xC2A2_u64 ^ group_size as u64, n, k, m, group_size);
     let expected = cpu_qmm_n_bf16(&packed, &scales, &biases, &x, m, n, k, group_size);
-    let Some(metal) = run_qmm_n_bf16(&packed, &scales, &biases, &x, m, n, k, group_size as u32)
+    let Some(metal) = run_qmm_n_bf16(&packed, &scales, &biases, &x, (m, n, k), group_size as u32)
     else {
         return;
     };
@@ -313,7 +317,7 @@ fn affine_qmm_n_b4_bf16_k_tail_matches_cpu_reference() {
     let (packed, scales, biases, x) =
         make_inputs_bf16(0xC3A3_u64 ^ group_size as u64, n, k, m, group_size);
     let expected = cpu_qmm_n_bf16(&packed, &scales, &biases, &x, m, n, k, group_size);
-    let Some(metal) = run_qmm_n_bf16(&packed, &scales, &biases, &x, m, n, k, group_size as u32)
+    let Some(metal) = run_qmm_n_bf16(&packed, &scales, &biases, &x, (m, n, k), group_size as u32)
     else {
         return;
     };

@@ -182,3 +182,18 @@ INST_RMSNORM_W4A8Q(f16,  half,   f16, half)
 INST_RMSNORM_W4A8Q(bf16, bfloat, f16, half)
 INST_RMSNORM_W4A8Q(bf16, bfloat, bf16, bfloat)
 INST_RMSNORM_W4A8Q(f16,  half,   bf16, bfloat)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// RMSNorm.
+SCRATCHY_DECLARE(rmsnorm, kernel(RmsNorm), work(Computes), seq_scope(AllRows),
+                 symbol(rmsnorm_{act}_s_{scale}_specialized), act: MetalDtype, scale: ScaleDtype)
+
+// Unit-gain RMSNorm.
+SCRATCHY_DECLARE(rmsnorm_unit, kernel(RmsNormUnit), work(Computes), seq_scope(AllRows),
+                 symbol(rmsnorm_unit_{act}_specialized), act: MetalDtype)
+
+// RMSNorm, quantizing its output for a W4A8 reader.
+SCRATCHY_DECLARE(rmsnorm_w4a8q, kernel(RmsNorm), work(Computes), seq_scope(AllRows),
+                 symbol(rmsnorm_w4a8q_{act}_s_{scale}_specialized), act: MetalDtype,
+                 scale: ScaleDtype)

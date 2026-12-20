@@ -91,3 +91,14 @@ template <typename T, typename AccT = float, int N_READS = MLX_N_READS>
 
 SCRATCHY_KERNEL(topk_renorm_float16, topk_renorm_single_row<half, float, MLX_N_READS>)
 SCRATCHY_KERNEL(topk_renorm_bfloat16, topk_renorm_single_row<bfloat, float, MLX_N_READS>)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Softmax over a row, precise.
+SCRATCHY_DECLARE(block_softmax_precise, kernel(Softmax), work(Computes), seq_scope(AllRows),
+                 symbol(block_softmax_precise_{act}),
+                 act: MetalDtype[float16 = F16, bfloat16 = Bf16])
+
+// Renormalize a top-k.
+SCRATCHY_DECLARE(topk_renorm, kernel(Softmax), work(Computes), seq_scope(AllRows),
+                 symbol(topk_renorm_{act}), act: MetalDtype[float16 = F16, bfloat16 = Bf16])

@@ -61,3 +61,9 @@ template <typename T>
 
 INST_REDUCE(f16,  half)
 INST_REDUCE(bf16, bfloat)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Sum a split-K qmm's partials.
+SCRATCHY_DECLARE(splitk_reduce_sum, kernel(SplitKReduceSum), work(Computes), seq_scope(AllRows),
+                 symbol(splitk_reduce_sum_{act}), act: DequantDtype)

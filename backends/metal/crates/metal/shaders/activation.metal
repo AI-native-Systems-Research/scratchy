@@ -90,8 +90,7 @@ template <typename T>
     if (gid >= ACTIVATION_N) return;
 
     float x = float(input[gid]);
-    constexpr float INV_SQRT2 = 0.70710678118654752440f;
-    output[gid] = T(0.5f * x * (1.0f + scratchy_erf(x * INV_SQRT2)));
+    output[gid] = T(0.5f * x * (1.0f + scratchy_erf(x * M_SQRT1_2_F)));
 }
 
 SCRATCHY_KERNEL(gelu_erf_f16, gelu_erf<half>)
@@ -140,3 +139,21 @@ template <typename T>
 
 SCRATCHY_KERNEL(relu2_f16, relu2<half>)
 SCRATCHY_KERNEL(relu2_bf16, relu2<bfloat>)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// `gelu_erf` over a vision activation.
+SCRATCHY_DECLARE(gelu_erf, kernel(VisionGelu), work(Computes), seq_scope(AllRows),
+                 symbol(gelu_erf_{act}), act: MetalDtype)
+
+// `gelu_tanh` over a vision activation.
+SCRATCHY_DECLARE(gelu_tanh, kernel(VisionGelu), work(Computes), seq_scope(AllRows),
+                 symbol(gelu_tanh_{act}), act: MetalDtype)
+
+// `quick_gelu` over a vision activation.
+SCRATCHY_DECLARE(quick_gelu, kernel(VisionGelu), work(Computes), seq_scope(AllRows),
+                 symbol(quick_gelu_{act}), act: MetalDtype)
+
+// `relu2` over a vision activation.
+SCRATCHY_DECLARE(relu2, kernel(VisionGelu), work(Computes), seq_scope(AllRows), symbol(relu2_{act}),
+                 act: MetalDtype)

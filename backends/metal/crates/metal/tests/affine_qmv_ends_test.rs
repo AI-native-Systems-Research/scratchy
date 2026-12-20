@@ -31,7 +31,7 @@ use scratchy_target_metal::tape::kernel_constants::{
 };
 use scratchy_target_metal::tape::quantized::{
     DequantDtype, QmvKernel, ScaleDtype, gated_tile_rows, pick_qmv_kernel, qmv_dispatch_shape,
-    qmv_kernel_static_name,
+    qmv_kernel,
 };
 use scratchy_target_metal::tape::step::{Eps, GainOffset, GatedAct, QmvEnds, RowNorm, Scale};
 
@@ -225,13 +225,14 @@ fn ending(all: bool) -> QmvEnds {
 fn rig(c: &Case) -> Option<Rig> {
     let device = detect_device()?.device.clone();
     let cache = SpecializedPipelineCache::new(device.clone(), &[]).expect("shaders");
-    let name = qmv_kernel_static_name(
+    let name = qmv_kernel(
         c.kernel(),
         c.dtype.dequant(),
         c.dtype.scale(),
         PackedBits::new(4).unwrap(),
         PackedGroupSize::new(c.group_size as u32).unwrap(),
-    );
+    )
+    .function;
     let qmv = |e: QmvEnds| {
         let mut v: Vec<ConstantValue> = PackedQmvConstants {
             k: KDimI32(c.k as i32),
@@ -460,13 +461,14 @@ fn a_normalizing_wide_matvec_is_as_close_to_the_exact_normed_product_on_every_ro
                 continue;
             }
             let gs = c.group_size as u32;
-            let name = qmv_kernel_static_name(
+            let name = qmv_kernel(
                 kernel,
                 c.dtype.dequant(),
                 c.dtype.scale(),
                 PackedBits::new(4).unwrap(),
                 PackedGroupSize::new(gs).unwrap(),
-            );
+            )
+            .function;
             let pso = |e: QmvEnds| {
                 let mut v: Vec<ConstantValue> = PackedQmvWideConstants {
                     k: KDimI32(c.k as i32),
@@ -697,13 +699,14 @@ fn a_b3_normed_biased_matvec_matches_the_reference_at_glm_decode_shapes() {
         // The b3 pipeline: same constants path as the b4 rig, but the b3
         // kernel name. `pick_qmv_kernel` picks Fast for both shapes.
         let cache = SpecializedPipelineCache::new(r.device.clone(), &[]).expect("shaders");
-        let name = qmv_kernel_static_name(
+        let name = qmv_kernel(
             c.kernel(),
             c.dtype.dequant(),
             c.dtype.scale(),
             PackedBits::new(bits).unwrap(),
             PackedGroupSize::new(group_size as u32).unwrap(),
-        );
+        )
+        .function;
         assert!(
             name.contains("affine_qmv_fast") && name.contains("b_3"),
             "picked {name}"
@@ -825,13 +828,14 @@ fn a_b3_normed_residual_matvec_matches_the_reference_at_glm_o_proj_shape() {
     };
     let Some(r) = rig(&c) else { return };
     let cache = SpecializedPipelineCache::new(r.device.clone(), &[]).expect("shaders");
-    let name = qmv_kernel_static_name(
+    let name = qmv_kernel(
         c.kernel(),
         c.dtype.dequant(),
         c.dtype.scale(),
         PackedBits::new(bits).unwrap(),
         PackedGroupSize::new(group_size as u32).unwrap(),
-    );
+    )
+    .function;
     assert!(
         name.contains("affine_qmv_fast") && name.contains("b_3"),
         "picked {name}"

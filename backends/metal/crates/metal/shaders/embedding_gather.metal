@@ -40,3 +40,9 @@ template <typename T>
 
 SCRATCHY_KERNEL(embedding_gather_rows_f16, embedding_gather_rows<half>)
 SCRATCHY_KERNEL(embedding_gather_rows_bf16, embedding_gather_rows<bfloat>)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Gather embedding rows.
+SCRATCHY_DECLARE(embedding_gather_rows, kernel(EmbeddingGather), work(Moves), seq_scope(AllRows),
+                 symbol(embedding_gather_rows_{act}), act: MetalDtype)

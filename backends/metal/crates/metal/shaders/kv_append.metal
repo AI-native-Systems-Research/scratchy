@@ -79,3 +79,9 @@ template <typename T>
 
 SCRATCHY_KERNEL(kv_append_f16, kv_append<half>)
 SCRATCHY_KERNEL(kv_append_bf16, kv_append<bfloat>)
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Write K/V to the paged cache, unrotated.
+SCRATCHY_DECLARE(kv_append, kernel(KvAppend), work(Moves), seq_scope(AllRows),
+                 symbol(kv_append_{act}), act: MetalDtype)

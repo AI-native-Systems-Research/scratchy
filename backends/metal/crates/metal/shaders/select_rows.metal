@@ -41,3 +41,8 @@ kernel void select_rows(
     o.dst[i] = from[i];
   }
 }
+
+// ── What each family of this library's kernels is (`build_declare.rs`) ──
+
+// Select a speculative step's outcome rows.
+SCRATCHY_DECLARE(select_rows, symbol(select_rows))

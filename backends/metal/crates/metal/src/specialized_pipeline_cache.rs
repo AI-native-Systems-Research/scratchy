@@ -58,6 +58,11 @@ impl PipelineKey {
             constants,
         }
     }
+
+    /// The key of `symbol` at `constants`.
+    pub fn of(symbol: crate::tape::kernels::Symbol, constants: Vec<ConstantValue>) -> Self {
+        Self::new(symbol.library, symbol.function, constants)
+    }
 }
 
 /// The baked kernels a cache can build, by key, and each metallib a pipeline was built from,

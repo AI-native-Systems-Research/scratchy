@@ -1207,8 +1207,7 @@ fn mla_attend_tiles_matches_reference() {
             },
             max_blocks,
         );
-        let (library, function) = tile.kernel(MetalDtype::Bf16);
-        let key = PipelineKey::new(library, function, constants);
+        let key = PipelineKey::of(tile.kernel(MetalDtype::Bf16).symbol(), constants);
         let pso = baked_build(&cache, &key).expect("mla_attend_tiles pipeline");
         let out = common::shared_zeroed(&device, case.rows * g.heads * g.latent * 2);
         let lse = common::shared_zeroed(&device, case.rows * g.heads * 4);
@@ -1418,10 +1417,13 @@ fn steel_attention_continues_the_prefixs_softmax_over_own_rows() {
     };
     let (heads, hd, block_size) = (4usize, 256usize, 16usize);
     let case = SeededCase::new(heads, hd, [40, 37], 23, 51);
-    let symbol = scratchy_target_metal::steel_paged::steel_paged_symbol("bf16", hd as u32)
-        .expect("a steel attention at head dim 256");
+    let kernel = scratchy_target_metal::steel_paged::steel_paged_kernel(
+        scratchy_target_metal::tape::lowered::MetalDtype::Bf16,
+        scratchy_ir::model_facts::HeadDim::new(hd as u32),
+    )
+    .expect("a steel attention at head dim 256");
     let constants = dense_attention_constants(heads, hd, block_size);
-    let key = PipelineKey::new("attention_steel_paged", symbol, constants);
+    let key = PipelineKey::of(kernel.symbol(), constants);
     let pso = baked_build(&cache, &key).expect("steel pipeline");
     let out = bf16_buf(&device, &case.seed);
     let unused = common::shared_zeroed(&device, 16);
@@ -1473,7 +1475,11 @@ fn nax_attention_continues_the_prefixs_softmax_over_own_rows() {
             .expect("the dense mode's tile over 16-token pages");
         let mut constants = dense_attention_constants(heads, hd, block_size);
         constants.extend(tile.constants());
-        let key = PipelineKey::new("attention_steel_nax_paged", tile.symbol("bf16"), constants);
+        let key = PipelineKey::of(
+            tile.kernel(scratchy_target_metal::tape::lowered::MetalDtype::Bf16)
+                .symbol(),
+            constants,
+        );
         let pso = baked_build(&cache, &key).expect("NAX pipeline");
         let out = bf16_buf(&device, &case.seed);
         let unused = common::shared_zeroed(&device, 16);
