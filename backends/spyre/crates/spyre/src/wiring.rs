@@ -161,11 +161,12 @@ pub fn bank_box(
     share.staged(experts, stated, staged)
 }
 
-/// A one-rank tensor no frame of its bank reads, with its numbers ([`bank_frame`]).
+/// A one-rank tensor no frame of its bank reads, with its numbers ([`bank_frame`]). The bank's
+/// expert count rides the bank's own type ([`BankRows::experts`] — nonzero by construction).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnframedBank {
     pub form: BankForm,
-    pub experts: u32,
+    pub experts: std::num::NonZeroU32,
     pub tensor: (u32, u32),
     pub law: SourceShard,
 }
@@ -187,7 +188,7 @@ pub fn bank_frame(
     whole: (u32, u32),
     law: SourceShard,
 ) -> Result<((u32, u32), SourceShard), UnframedBank> {
-    let experts = rows.experts().get();
+    let experts = rows.experts();
     let refusal = UnframedBank {
         form: rows.form(),
         experts,
@@ -200,7 +201,7 @@ pub fn bank_frame(
             let (column, 1) = whole else {
                 return Err(refusal);
             };
-            if !column.is_multiple_of(experts) {
+            if !column.is_multiple_of(experts.get()) {
                 return Err(refusal);
             }
             let n = column / experts;
@@ -211,7 +212,7 @@ pub fn bank_frame(
                 }
                 _ => return Err(refusal),
             };
-            Ok(((experts, n), framed))
+            Ok(((experts.get(), n), framed))
         }
     }
 }

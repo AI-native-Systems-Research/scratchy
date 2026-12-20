@@ -5303,8 +5303,9 @@ pub fn assemble_convert_band<T: crate::collective::Tp>(
             arg.set_offset_elems(w.dev().into_raw_elems());
             arg.set_pitch::<MbAxis>(&plan, w.parent_rows())
                 .map_err(refused)?;
-            if w.width() < w.parent_cols() {
-                arg.set_device_extent(<OutAxis as WalkAxis>::NAME, w.parent_cols())
+            let parent_cols = w.parent_cols().get();
+            if w.width() < parent_cols {
+                arg.set_device_extent(<OutAxis as WalkAxis>::NAME, parent_cols)
                     .map_err(refused)?;
             }
         }

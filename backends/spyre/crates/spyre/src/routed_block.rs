@@ -536,22 +536,27 @@ impl RoutedBlocks {
     /// ⭐ EVERY BLOCK'S STATED OPERANDS AT THE FORMAT ITS KERNEL STATES THEM
     /// ([`scratchy_triton_splice::routed_parameter_df`]) — each operand, and each bank's scales
     /// where its weight type states them: the census every spliced kernel's operands are sized by,
-    /// so a bank is reserved at the bytes its allocation reads its elements at.
+    /// so a bank is reserved at the bytes its allocation reads its elements at. Each refusal is
+    /// the block's own, as facts ([`scratchy_triton_splice::RoutedBlockError`]); a deeper one
+    /// (an operand's step in the graph) is carried verbatim.
     pub fn operand_dfs<F: RopeForm>(
         &self,
         ir: &SubtileIR<F>,
-    ) -> Result<Vec<(u32, ktir_superdsc::superdsc_opspec::Df)>, String> {
+    ) -> Result<
+        Vec<(u32, ktir_superdsc::superdsc_opspec::Df)>,
+        scratchy_triton_splice::RoutedBlockError,
+    > {
         use scratchy_triton_splice::RoutedParameter;
         let mut dfs = Vec::new();
         for (&driver, block) in &self.by_driver {
             let g = block.geometry;
-            let tensors = Self::operands(ir, driver, &block.nodes)?;
+            let tensors = Self::operands(ir, driver, &block.nodes)
+                .map_err(scratchy_triton_splice::RoutedBlockError::Source)?;
             for op in scratchy_triton_splice::ROUTED_BLOCK_OPERANDS {
                 let scale = tensors.scales(op).map(|_| RoutedParameter::Scale(op));
                 for p in std::iter::once(RoutedParameter::Operand(op)).chain(scale) {
                     let tid = tensors.parameter(p)?.tensor.index() as u32;
-                    let df = scratchy_triton_splice::routed_parameter_df(g, p)
-                        .map_err(|e| format!("the routed block at {g:?}: {e}"))?;
+                    let df = scratchy_triton_splice::routed_parameter_df(g, p)?;
                     dfs.push((tid, df));
                 }
             }
@@ -670,7 +675,8 @@ pub fn compiler_buffer_consts(
             .map(|r| (r.v_rows.get(), r.v_cols.get()))
             .ok_or_else(|| format!("the routed block's parameter {param} states no region"))
     };
-    RoutedParameters::of(g)?
+    RoutedParameters::of(g)
+        .map_err(|e| e.to_string())?
         .iter()
         .enumerate()
         .filter_map(|(at, p)| match p {

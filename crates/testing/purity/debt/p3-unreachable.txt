@@ -18,7 +18,6 @@
 1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	emitted
 1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	numeric_gate_sharded
 1	backends/spyre/crates/triton/splice/src/lib.rs	lower_one
-1	backends/spyre/crates/triton/splice/src/lib.rs	operand_dfs
 1	backends/spyre/crates/triton/splice/src/lib.rs	program_stem
 1	backends/spyre/crates/triton/triton-frontend/src/codegen.rs	CodeGen::visit_call
 1	backends/spyre/crates/triton/triton-frontend/src/codegen.rs	CodeGen::visit_for

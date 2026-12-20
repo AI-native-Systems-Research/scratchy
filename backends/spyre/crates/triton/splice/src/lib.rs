@@ -3259,7 +3259,9 @@ impl RoutedBlockGeometry {
             let gathered = RoutedBlockGeometry { tokens: 1, ..*self };
             let k = routed_block_kernel_at(gathered, inter)?;
             let module = compile_kernel(k.src, &k.spec, &[1])?;
-            let at = RoutedParameters::compiled(&k)?.operand(RoutedOperand::Gate)?;
+            let at = RoutedParameters::compiled(&k)
+                .and_then(|params| params.operand(RoutedOperand::Gate))
+                .map_err(|e| e.to_string())?;
             gathered_rows(&module, at)
         };
         let (entries, word) = gate_rows(self.inter)?;
@@ -3504,6 +3506,127 @@ pub fn routed_block_kernel(g: RoutedBlockGeometry) -> Result<PagedKernel, String
     routed_block_kernel_at(g, g.bound_inter()?)
 }
 
+/// ⭐ THE ROUTED BLOCK'S OWN REFUSALS, AS FACTS — one variant per expansion-time refusal the
+/// block's parameter surface states ([`routed_operand_spec`], [`routed_parameter_df`],
+/// [`RoutedParameters`], [`RoutedBlockTensors::parameter`]), each carrying the facts its
+/// message names. A deeper refusal — the geometry's bound intermediate, the kernel's
+/// compilation and parse, a stated type's format — is carried verbatim by [`Self::Source`]:
+/// this surface never restates a deeper law.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RoutedBlockError {
+    /// A bank stored at a scheme moe.py's banks are not stated in.
+    BankScheme { op: RoutedOperand },
+    /// A bank whose codes fill not their own word.
+    PackedCodes { op: RoutedOperand },
+    /// A bank that binds an empty block at the geometry.
+    EmptyBlock {
+        g: Box<RoutedBlockGeometry>,
+        op: RoutedOperand,
+    },
+    /// A bank whose codes are stored at no Triton float type.
+    CodesNoFloat {
+        op: RoutedOperand,
+        elem: scratchy_subtile::lower::facts::Number,
+    },
+    /// A compiler buffer taken where a stated operand is asked for.
+    CompilerNoOperand {
+        g: Box<RoutedBlockGeometry>,
+        b: triton_ktir::ir::CompilerBuffer,
+    },
+    /// A parameter stated at a spec that lays out no elements.
+    NoLayout {
+        g: Box<RoutedBlockGeometry>,
+        op: RoutedOperand,
+        spec: ArgSpec,
+        p: RoutedParameter,
+    },
+    /// The kernel's file states no entry of the name.
+    NoFunction { file: String, kernel: String },
+    /// The kernel's signature states no parameter at the position.
+    NoKernelParameter {
+        kernel: String,
+        ix: triton_frontend::ttir::ParamIx,
+    },
+    /// A parameter of the kernel's signature that no stated operand is.
+    NoStatedOperand { name: String, kernel: String },
+    /// The compiled kernel states no such parameter.
+    NoParameter { p: RoutedParameter },
+    /// The kernel's node binds no tensor at the parameter.
+    NoBinding { func: String, p: RoutedParameter },
+    /// A bank the kernel reads group-scaled states no scales.
+    NoScales { op: RoutedOperand },
+    /// A compiler buffer is minted by the block's caller, never a graph tensor.
+    CompilerNoTensor { b: triton_ktir::ir::CompilerBuffer },
+    /// A deeper refusal, carried verbatim.
+    Source(String),
+}
+
+impl std::fmt::Display for RoutedBlockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RoutedBlockError::BankScheme { op } => write!(
+                f,
+                "the routed block's `{}` bank is stored at a scheme moe.py's banks are not \
+                 stated in",
+                op.name()
+            ),
+            RoutedBlockError::PackedCodes { op } => write!(
+                f,
+                "the routed block's `{}` bank packs its codes several to a word, which moe.py's \
+                 banks are not stated in",
+                op.name()
+            ),
+            RoutedBlockError::EmptyBlock { g, op } => {
+                write!(
+                    f,
+                    "the block at {g:?}: `{}` binds an empty block",
+                    op.name()
+                )
+            }
+            RoutedBlockError::CodesNoFloat { op, elem } => write!(
+                f,
+                "the routed block's `{}` bank stores its codes at {elem:?}, which no Triton \
+                 float type is",
+                op.name()
+            ),
+            RoutedBlockError::CompilerNoOperand { g, b } => write!(
+                f,
+                "the block at {g:?}: the compiler's buffer {b:?} is no stated operand"
+            ),
+            RoutedBlockError::NoLayout { g, op, spec, p } => write!(
+                f,
+                "the block at {g:?}: `{}` is stated {spec:?}, which lays out no {p:?}",
+                op.name()
+            ),
+            RoutedBlockError::NoFunction { file, kernel } => {
+                write!(f, "{file} states no `{kernel}`")
+            }
+            RoutedBlockError::NoKernelParameter { kernel, ix } => {
+                write!(f, "{kernel} states no parameter {}", ix.0)
+            }
+            RoutedBlockError::NoStatedOperand { name, kernel } => {
+                write!(f, "`{name}` of {kernel} is no stated operand")
+            }
+            RoutedBlockError::NoParameter { p } => {
+                write!(f, "the block's kernel states no parameter {p:?}")
+            }
+            RoutedBlockError::NoBinding { func, p } => {
+                write!(f, "{func}: no binding for {p:?}")
+            }
+            RoutedBlockError::NoScales { op } => write!(
+                f,
+                "the kernel reads `{}` group-scaled; its bank states no scales",
+                op.name()
+            ),
+            RoutedBlockError::CompilerNoTensor { b } => write!(
+                f,
+                "the compiler buffer {b:?} is minted by the block's caller, never a graph tensor"
+            ),
+            RoutedBlockError::Source(e) => write!(f, "{e}"),
+        }
+    }
+}
+
 /// ⭐ HOW THE BLOCK'S KERNEL TAKES `op` — at its storage type: an operand that is no bank, or a
 /// bank at the dense row ([`Row::DENSE`]), as `*fp16`; a bank whose scheme states one scale per
 /// output channel — a scale block of `[1, K]`, `K` the projection's contraction width, each
@@ -3515,15 +3638,15 @@ fn routed_operand_spec(
     g: RoutedBlockGeometry,
     inter: u32,
     op: RoutedOperand,
-) -> Result<ArgSpec, String> {
+) -> Result<ArgSpec, RoutedBlockError> {
     use scratchy_subtile::lower::facts::{Axis, Block, CodesElem, Extent, Scheme};
     let Some(b) = op.bank() else {
-        return fixed("*fp16");
+        return Ok(ArgSpec::Ptr(triton_frontend::ttir::Type::f16()));
     };
     let weight = g.banks.of(b);
     let scheme = weight.scheme();
     if Row::DENSE.accepts(scheme) {
-        return fixed("*fp16");
+        return Ok(ArgSpec::Ptr(triton_frontend::ttir::Type::f16()));
     }
     // ⭐ THE SCALE BLOCK THE KERNEL'S GROUP-SCALED READ TAKES — one scale per output channel, and
     // codes that fill their own word (the read is elementwise). The code element is the scheme's
@@ -3539,29 +3662,16 @@ fn routed_operand_spec(
         ..
     } = scheme
     else {
-        return Err(format!(
-            "the routed block's `{}` bank is stored at a scheme moe.py's banks are not stated in",
-            op.name()
-        ));
+        return Err(RoutedBlockError::BankScheme { op });
     };
     if elem.bits() != word.bits() {
-        return Err(format!(
-            "the routed block's `{}` bank packs its codes several to a word, which moe.py's \
-             banks are not stated in",
-            op.name()
-        ));
+        return Err(RoutedBlockError::PackedCodes { op });
     }
     let (k, _) = g
         .block_of(b, inter)
-        .ok_or_else(|| format!("the block at {g:?}: `{}` binds an empty block", op.name()))?;
+        .ok_or_else(|| RoutedBlockError::EmptyBlock { g: Box::new(g), op })?;
     Ok(ArgSpec::Scaled(triton_frontend::ttir::GroupScaled {
-        codes: stated_number(*elem).ok_or_else(|| {
-            format!(
-                "the routed block's `{}` bank stores its codes at {elem:?}, which no Triton \
-                 float type is",
-                op.name()
-            )
-        })?,
+        codes: stated_number(*elem).ok_or(RoutedBlockError::CodesNoFloat { op, elem: *elem })?,
         value: FloatKind::F16,
         group: k,
     }))
@@ -3572,26 +3682,35 @@ fn routed_operand_spec(
 /// element, a group-scaled bank's codes at their float and its scales at theirs. The format a
 /// stated operand's buffer is sized at, as every spliced kernel's operands are
 /// ([`operand_dfs`]). A buffer the kernel's compiler appends states no operand type.
-pub fn routed_parameter_df(g: RoutedBlockGeometry, p: RoutedParameter) -> Result<Df, String> {
+pub fn routed_parameter_df(
+    g: RoutedBlockGeometry,
+    p: RoutedParameter,
+) -> Result<Df, RoutedBlockError> {
     use triton_frontend::ttir::Type;
-    let inter = g.bound_inter()?;
+    let inter = g.bound_inter().map_err(RoutedBlockError::Source)?;
     let (op, scale) = match p {
         RoutedParameter::Operand(op) => (op, false),
         RoutedParameter::Scale(op) => (op, true),
         RoutedParameter::Compiler(b) => {
-            return Err(format!(
-                "the block at {g:?}: the compiler's buffer {b:?} is no stated operand"
-            ));
+            return Err(RoutedBlockError::CompilerNoOperand { g: Box::new(g), b });
         }
     };
     match (routed_operand_spec(g, inter, op)?, scale) {
-        (ArgSpec::Ptr(t) | ArgSpec::Scalar(t), false) => df_of_stated_type(op.name(), &t),
-        (ArgSpec::Scaled(s), false) => df_of_stated_type(op.name(), &Type::Float(s.codes)),
-        (ArgSpec::Scaled(s), true) => df_of_stated_type(op.name(), &Type::Float(s.value)),
-        (spec, _) => Err(format!(
-            "the block at {g:?}: `{}` is stated {spec:?}, which lays out no {p:?}",
-            op.name()
-        )),
+        (ArgSpec::Ptr(t) | ArgSpec::Scalar(t), false) => {
+            df_of_stated_type(op.name(), &t).map_err(RoutedBlockError::Source)
+        }
+        (ArgSpec::Scaled(s), false) => {
+            df_of_stated_type(op.name(), &Type::Float(s.codes)).map_err(RoutedBlockError::Source)
+        }
+        (ArgSpec::Scaled(s), true) => {
+            df_of_stated_type(op.name(), &Type::Float(s.value)).map_err(RoutedBlockError::Source)
+        }
+        (spec, _) => Err(RoutedBlockError::NoLayout {
+            g: Box::new(g),
+            op,
+            spec,
+            p,
+        }),
     }
 }
 
@@ -3609,7 +3728,10 @@ fn routed_block_kernel_at(g: RoutedBlockGeometry, inter: u32) -> Result<PagedKer
     };
     let mut pointers = Vec::new();
     for p in ROUTED_BLOCK_OPERANDS {
-        pointers.push((p.name(), routed_operand_spec(g, inter, p)?));
+        pointers.push((
+            p.name(),
+            routed_operand_spec(g, inter, p).map_err(|e| e.to_string())?,
+        ));
     }
     let mut constexprs = vec![
         ("TOKENS", int(g.tokens)),
@@ -3657,7 +3779,8 @@ fn allocate_routed_block_banks_at(
     layout: &ktir_superdsc::placement::BundleLayout,
 ) -> Result<(), String> {
     use triton_ktir_superdsc::layout::ParamRows;
-    let params = RoutedParameters::compiled(&routed_block_kernel_at(g, inter)?)?;
+    let params = RoutedParameters::compiled(&routed_block_kernel_at(g, inter)?)
+        .map_err(|e| e.to_string())?;
     for (at, p) in params.iter().enumerate() {
         let rows = match p {
             RoutedParameter::Operand(op) if ROUTED_BLOCK_ROW_GATHERED.contains(&op) => {
@@ -3703,7 +3826,7 @@ pub fn lower_routed_block_alone(
     let inter = g.bound_inter()?;
     let k = routed_block_kernel_at(g, inter)?;
     let node = k.program()?;
-    let params = RoutedParameters::compiled(&k)?;
+    let params = RoutedParameters::compiled(&k).map_err(|e| e.to_string())?;
     ktir_superdsc::emit::whole_function::staggered_sources::<ktir_core::ddl_binds::Baked>(&node)
         .map_err(|e| format!("arrangement: {}", e.message))?;
     let flat =
@@ -3712,7 +3835,13 @@ pub fn lower_routed_block_alone(
     let regions = lk::regions(at_trip0).map_err(|e| format!("regions: {e:?}"))?;
     let layout = triton_ktir_superdsc::layout::for_regions(&node, &regions)
         .map_err(|e| format!("layout: {e}"))?;
-    allocate_routed_block_banks_at(&node, g, inter, |p| params.bound(&node, p), &layout)?;
+    allocate_routed_block_banks_at(
+        &node,
+        g,
+        inter,
+        |p| params.bound(&node, p).map_err(|e| e.to_string()),
+        &layout,
+    )?;
     let mut sym = 0i64;
     let ops = ktir_superdsc::emit::whole_function::lower_planned(
         &node,
@@ -3745,29 +3874,41 @@ pub struct RoutedParameters(Vec<RoutedParameter>);
 
 impl RoutedParameters {
     /// The parameters of the block's kernel at `g` ([`routed_block_kernel`]).
-    pub fn of(g: RoutedBlockGeometry) -> Result<RoutedParameters, String> {
-        Self::compiled(&routed_block_kernel(g)?)
+    pub fn of(g: RoutedBlockGeometry) -> Result<RoutedParameters, RoutedBlockError> {
+        Self::compiled(&routed_block_kernel(g).map_err(RoutedBlockError::Source)?)
     }
 
     /// The parameters of the block's kernel `k`, as it compiles.
-    fn compiled(k: &PagedKernel) -> Result<RoutedParameters, String> {
+    fn compiled(k: &PagedKernel) -> Result<RoutedParameters, RoutedBlockError> {
         use triton_frontend::ttir::KernelArg;
         use triton_ktir::ir::Parameter;
-        let module = compile_kernel(k.src, &k.spec, &[1])?;
-        let parsed = parse_py(k.src).map_err(|e| format!("triton splice: {}: {e}", k.spec.file))?;
-        let kernel = parsed
-            .function(&k.spec.kernel)
-            .ok_or_else(|| format!("{} states no `{}`", k.spec.file, k.spec.kernel))?;
+        let module = compile_kernel(k.src, &k.spec, &[1]).map_err(RoutedBlockError::Source)?;
+        let parsed = parse_py(k.src).map_err(|e| {
+            RoutedBlockError::Source(format!("triton splice: {}: {e}", k.spec.file))
+        })?;
+        let kernel =
+            parsed
+                .function(&k.spec.kernel)
+                .ok_or_else(|| RoutedBlockError::NoFunction {
+                    file: k.spec.file.clone(),
+                    kernel: k.spec.kernel.clone(),
+                })?;
         let operand = |ix: triton_frontend::ttir::ParamIx| {
             let name = kernel
                 .params
                 .get(ix.0 as usize)
                 .map(|p| p.name.as_str())
-                .ok_or_else(|| format!("{} states no parameter {}", k.spec.kernel, ix.0))?;
+                .ok_or_else(|| RoutedBlockError::NoKernelParameter {
+                    kernel: k.spec.kernel.clone(),
+                    ix,
+                })?;
             ROUTED_BLOCK_OPERANDS
                 .into_iter()
                 .find(|o| o.name() == name)
-                .ok_or_else(|| format!("`{name}` of {} is no stated operand", k.spec.kernel))
+                .ok_or_else(|| RoutedBlockError::NoStatedOperand {
+                    name: name.to_string(),
+                    kernel: k.spec.kernel.clone(),
+                })
         };
         module
             .parameters()
@@ -3782,7 +3923,7 @@ impl RoutedParameters {
                     Parameter::Compiler(b) => RoutedParameter::Compiler(b),
                 })
             })
-            .collect::<Result<_, String>>()
+            .collect::<Result<_, RoutedBlockError>>()
             .map(RoutedParameters)
     }
 
@@ -3792,25 +3933,28 @@ impl RoutedParameters {
     }
 
     /// The position of the parameter `p`.
-    pub fn position(&self, p: RoutedParameter) -> Result<usize, String> {
+    pub fn position(&self, p: RoutedParameter) -> Result<usize, RoutedBlockError> {
         self.0
             .iter()
             .position(|&q| q == p)
-            .ok_or_else(|| format!("the block's kernel states no parameter {p:?}"))
+            .ok_or(RoutedBlockError::NoParameter { p })
     }
 
     /// The position of the stated operand `op`.
-    pub fn operand(&self, op: RoutedOperand) -> Result<usize, String> {
+    pub fn operand(&self, op: RoutedOperand) -> Result<usize, RoutedBlockError> {
         self.position(RoutedParameter::Operand(op))
     }
 
     /// The tensor `node` — the block's kernel, compiled — binds at the parameter `p`.
-    pub fn bound(&self, node: &KtirNode, p: RoutedParameter) -> Result<u32, String> {
+    pub fn bound(&self, node: &KtirNode, p: RoutedParameter) -> Result<u32, RoutedBlockError> {
         let at = self.position(p)?;
         node.bindings
             .get(at)
             .map(|b| b.get())
-            .ok_or_else(|| format!("{}: no binding for {p:?}", node.func.name))
+            .ok_or_else(|| RoutedBlockError::NoBinding {
+                func: node.func.name.to_string(),
+                p,
+            })
     }
 }
 
@@ -3882,18 +4026,11 @@ impl<'a> RoutedBlockTensors<'a> {
     pub fn parameter(
         &self,
         p: RoutedParameter,
-    ) -> Result<&'a scratchy_subtile::subtile_ir::TensorRegion, String> {
+    ) -> Result<&'a scratchy_subtile::subtile_ir::TensorRegion, RoutedBlockError> {
         match p {
             RoutedParameter::Operand(op) => Ok(self.get(op)),
-            RoutedParameter::Scale(op) => self.scales(op).ok_or_else(|| {
-                format!(
-                    "the kernel reads `{}` group-scaled; its bank states no scales",
-                    op.name()
-                )
-            }),
-            RoutedParameter::Compiler(b) => Err(format!(
-                "the compiler buffer {b:?} is minted by the block's caller, never a graph tensor"
-            )),
+            RoutedParameter::Scale(op) => self.scales(op).ok_or(RoutedBlockError::NoScales { op }),
+            RoutedParameter::Compiler(b) => Err(RoutedBlockError::CompilerNoTensor { b }),
         }
     }
 }
@@ -3911,7 +4048,8 @@ pub fn lower_routed_block<T: ktir_superdsc::collective::Tp>(
     let buffer =
         |t: &scratchy_subtile::subtile_ir::TensorRegion| BufferId::new(t.tensor.index() as u32);
     let mut minted = o.compiler_buffers.iter().copied();
-    let bindings = RoutedParameters::compiled(&k)?
+    let bindings = RoutedParameters::compiled(&k)
+        .map_err(|e| e.to_string())?
         .iter()
         .map(|p| match p {
             RoutedParameter::Operand(_) | RoutedParameter::Scale(_) => o
@@ -7339,8 +7477,13 @@ mod production_ktir_dump {
         if let Some(&(_, tokens)) = MOE_FORMS.iter().find(|(form, _)| *form == name) {
             // The block's banks at the kernel's own parameters, allocated as the bake does.
             let g = moe_geometry(tokens);
-            let params = RoutedParameters::of(g)?;
-            allocate_routed_block_banks(node, g, |p| params.bound(node, p), &layout)?;
+            let params = RoutedParameters::of(g).map_err(|e| e.to_string())?;
+            allocate_routed_block_banks(
+                node,
+                g,
+                |p| params.bound(node, p).map_err(|e| e.to_string()),
+                &layout,
+            )?;
         }
         let windowed = |ops: Result<
             Vec<ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>>,

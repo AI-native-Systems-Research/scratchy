@@ -58,6 +58,26 @@ counts! {
             it cannot name that one.",
 }
 
+/// A stick-major parent's FULL column extent — the width a row window is a window of, never
+/// the window's own (`RowWindow::parent_cols` in the parent module). Like the counts above it
+/// is a distinct type, so a window's own width cannot stand where its parent's is asked for;
+/// unlike them its exits are crate-visible, for the one door that declares a window's stick
+/// axis a window of the parent's allocation (`AnyTensorArg::set_device_extent`) — no pub API
+/// hands the bare count out.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Cols(u32);
+
+impl Cols {
+    pub(crate) const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// The one exit back to `u32`.
+    pub(crate) const fn get(self) -> u32 {
+        self.0
+    }
+}
+
 /// One model's attention geometry, as types. `HD` is head_dim, `NQH`/`NKVH` the query and key/value
 /// head counts, `CAP` the resident KV capacity.
 ///

@@ -347,10 +347,11 @@ impl KernelRow {
         self.held
     }
 
-    /// The row's whole-stick column blocks ([`StickLayout::column_block`]) held as the row is.
-    pub fn column_row(self, elems: u64) -> Option<Self> {
+    /// The row's whole-stick column blocks ([`StickLayout::column_block`]) held as the row is —
+    /// the block the gather's plane holds.
+    pub fn column_row(self, plane: crate::superdsc_opspec::PagePlane) -> Option<Self> {
         Some(KernelRow {
-            block: self.block.column_block(elems)?,
+            block: self.block.column_block(plane.elems())?,
             held: self.held,
         })
     }

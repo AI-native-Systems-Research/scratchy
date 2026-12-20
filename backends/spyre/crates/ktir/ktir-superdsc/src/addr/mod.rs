@@ -24,7 +24,7 @@
 //! semantic coordinate. A caller never writes a stride, so it cannot omit one.
 
 pub mod shape;
-pub use shape::{Gqa, PadRows, Rows, Shape, Slabs};
+pub use shape::{Cols, Gqa, PadRows, Rows, Shape, Slabs};
 
 mod window;
 pub use window::Win;
@@ -459,7 +459,7 @@ pub fn col_window_of(rows: u32, full: u32, c: u32, df: Df) -> Result<ColWindow, 
 pub struct RowWindow {
     corner: DevOff,
     parent_rows: u32,
-    parent_cols: u32,
+    parent_cols: Cols,
     width: u32,
 }
 
@@ -478,7 +478,7 @@ impl RowWindow {
 
     /// The parent's own width in elements — the allocation a window narrower than it is a column
     /// window of.
-    pub fn parent_cols(self) -> u32 {
+    pub fn parent_cols(self) -> Cols {
         self.parent_cols
     }
 
@@ -510,7 +510,7 @@ pub fn row_window_of(
     Ok(RowWindow {
         corner: rc_of(parent_rows, full, r, c, df),
         parent_rows,
-        parent_cols: full,
+        parent_cols: Cols::new(full),
         width,
     })
 }

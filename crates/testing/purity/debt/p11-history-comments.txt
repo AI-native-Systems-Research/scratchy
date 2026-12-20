@@ -33,7 +33,7 @@
 1	backends/spyre/crates/ktir/ktir-optimizer/src/matmul_tile.rs	use
 2	backends/spyre/crates/ktir/ktir-superdsc/src/emit/lower_ktir_to_superdsc.rs	Region
 1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/lower_ktir_to_superdsc.rs	chain_stage
-1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/lower_ktir_to_superdsc.rs	elementwise_tests::an_op_mixing_spray_orders_is_refused
+1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/lower_ktir_to_superdsc.rs	elementwise_tests::a_multi_stick_output_under_a_row_split_goes_one_stick_column_at_a_time
 1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/lower_ktir_to_superdsc.rs	scalarmul_bound
 1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/lower_ktir_to_superdsc.rs	windowed_rmsnorm
 1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/mod.rs	assemble_convert_band

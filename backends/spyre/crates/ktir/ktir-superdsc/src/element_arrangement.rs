@@ -52,12 +52,47 @@ pub const DL16TOFP32_PERMUTATION: [u8; 64] =
 pub const FP8TODL16_OCTILES: [u8; 16] =
     <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::FP8TODL16_OCTILES;
 
+/// The device positions one axis of a float8 stick's staged order spans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StagedExtent(u32);
+
+impl StagedExtent {
+    const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// The one exit back to `u32`: the staged order's own reader, the re-tile that replaces a
+    /// stick's lanes with the staging's axes
+    /// (`DeviceTileLayout::<Fp8>::disk_order_widen_staged` in `superdsc_opspec`).
+    pub(crate) const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// The logical lanes from one staged position to the one before — an axis's stride in lanes,
+/// the `Σ c·lanes` term of [`FP8TODL16_STAGING`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StagedLanes(u32);
+
+impl StagedLanes {
+    const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// The one exit back to `u32`: the staged order's own reader, the re-tile that replaces a
+    /// stick's lanes with the staging's axes
+    /// (`DeviceTileLayout::<Fp8>::disk_order_widen_staged` in `superdsc_opspec`).
+    pub(crate) const fn get(self) -> u32 {
+        self.0
+    }
+}
+
 /// One axis of a float8 stick's staged order: `extent` device positions, each `lanes` logical
 /// lanes past the one before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StickAxis {
-    pub extent: u32,
-    pub lanes: u32,
+    pub extent: StagedExtent,
+    pub lanes: StagedLanes,
 }
 
 /// ⭐ THE STAGING THAT UNDOES THE WIDEN — the order a float8 stick is staged in so `fp8todl16`
@@ -101,16 +136,16 @@ const fn fp8todl16_staging(widen: &[u8; OCTILES]) -> [StickAxis; 3] {
     }
     [
         StickAxis {
-            extent: OCTILES as u32 / 2,
-            lanes: pair * OCTILE_LANES,
+            extent: StagedExtent::new(OCTILES as u32 / 2),
+            lanes: StagedLanes::new(pair * OCTILE_LANES),
         },
         StickAxis {
-            extent: 2,
-            lanes: half * OCTILE_LANES,
+            extent: StagedExtent::new(2),
+            lanes: StagedLanes::new(half * OCTILE_LANES),
         },
         StickAxis {
-            extent: OCTILE_LANES,
-            lanes: 1,
+            extent: StagedExtent::new(OCTILE_LANES),
+            lanes: StagedLanes::new(1),
         },
     ]
 }
@@ -200,10 +235,10 @@ mod tests {
         // The logical lane each staged position holds, over the staging's axes.
         let mut staged = Vec::new();
         let [a, b, c] = FP8TODL16_STAGING;
-        for i in 0..a.extent {
-            for j in 0..b.extent {
-                for k in 0..c.extent {
-                    staged.push(i * a.lanes + j * b.lanes + k * c.lanes);
+        for i in 0..a.extent.get() {
+            for j in 0..b.extent.get() {
+                for k in 0..c.extent.get() {
+                    staged.push(i * a.lanes.get() + j * b.lanes.get() + k * c.lanes.get());
                 }
             }
         }

@@ -6859,7 +6859,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         layout.row_order(gathers[gi].value_tid)
                     {
                         let bank_block = bank_row.block();
-                        let Some(row) = bank_row.column_row(plane.elems()) else {
+                        let Some(row) = bank_row.column_row(plane) else {
                             return err(format!(
                                 "{}: a gather of {}-element rows of t{}'s `[{}, {}]` kernel \
                                  blocks — a gathered row of kernel blocks is a block's whole-stick \

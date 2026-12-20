@@ -596,7 +596,6 @@
 1	backends/spyre/crates/triton/splice/src/lib.rs	positive
 1	backends/spyre/crates/triton/splice/src/lib.rs	rebind
 1	backends/spyre/crates/triton/splice/src/lib.rs	rope_fwd
-1	backends/spyre/crates/triton/splice/src/lib.rs	routed_block_compiler_buffers
 1	backends/spyre/crates/triton/splice/src/lib.rs	routed_block_kernel
 1	backends/spyre/crates/triton/splice/src/lib.rs	routed_block_kernel_at
 1	backends/spyre/crates/triton/splice/src/lib.rs	whole

@@ -764,8 +764,8 @@ impl DeviceTileLayout<Fp8> {
     pub fn disk_order_widen_staged(&self) -> (Vec<u64>, Vec<u64>) {
         let (mut extents, mut strides, lane) = self.disk_order_outer();
         for a in crate::element_arrangement::FP8TODL16_STAGING {
-            extents.push(u64::from(a.extent));
-            strides.push(u64::from(a.lanes) * lane);
+            extents.push(u64::from(a.extent.get()));
+            strides.push(u64::from(a.lanes.get()) * lane);
         }
         (extents, strides)
     }
