@@ -102,21 +102,6 @@ pub(crate) fn shard_kind_for_last_segment(last: &str) -> ShardKind {
     }
 }
 
-/// Convenience for codegen: given a dotted prefix like
-/// `"model.embed_tokens"` or `"model.layers.0.self_attn.o_proj"`,
-/// return the shard kind based on the last `.`-separated segment.
-/// Returns `Replicate` on the empty string.
-///
-/// Consumed by `codegen::emit_unindexed_let` /
-/// `codegen::emit_layered_load_body` once task #5 wires shard-kind
-/// dispatch into the load helpers. Pinned by tests now; the
-/// `dead_code` allow is removed on its first non-test caller.
-#[allow(dead_code)]
-pub(crate) fn shard_kind_for_dotted_prefix(prefix: &str) -> ShardKind {
-    let last = prefix.rsplit('.').next().unwrap_or("");
-    shard_kind_for_last_segment(last)
-}
-
 /// Walk the FUF and inject `OpKind::AllReduce` nodes after every
 /// row-parallel gemm AND after every vocab-parallel `Embed`. At
 /// `tp_world_size = 1` returns immediately without touching `fuf`.
@@ -571,14 +556,12 @@ mod tests {
         );
     }
 
-    /// `shard_kind_for_dotted_prefix` is what codegen will call —
-    /// it has the layer-0 prefix string in hand (e.g.
-    /// `"model.layers.0.self_attn.o_proj"` or `"model.embed_tokens"`)
-    /// and needs the shard kind without first splitting into
-    /// segments. Pinning the dotted-prefix variant against the
-    /// load-bearing paths in every arch's `default_required_weights`.
+    /// A weight's layer-0 prefix string (e.g. `"model.layers.0.self_attn.o_proj"` or
+    /// `"model.embed_tokens"`) shards by its last segment: pinned against the load-bearing paths
+    /// in every arch's `default_required_weights`.
     #[test]
-    fn shard_kind_for_dotted_prefix_pins_runtime_paths() {
+    fn shard_kind_pins_runtime_paths() {
+        let dotted = |p: &str| p.split('.').map(String::from).collect::<Vec<_>>();
         // Layered (per-layer) weights: column-parallel.
         for p in [
             "model.layers.0.self_attn.q_proj",
@@ -588,7 +571,7 @@ mod tests {
             "model.layers.0.mlp.up_proj",
         ] {
             assert_eq!(
-                shard_kind_for_dotted_prefix(p),
+                shard_kind_for_weight_path(&dotted(p)),
                 ShardKind::ShardDim0,
                 "{p} must be column-parallel",
             );
@@ -599,7 +582,7 @@ mod tests {
             "model.layers.0.mlp.down_proj",
         ] {
             assert_eq!(
-                shard_kind_for_dotted_prefix(p),
+                shard_kind_for_weight_path(&dotted(p)),
                 ShardKind::ShardDim1,
                 "{p} must be row-parallel",
             );
@@ -608,7 +591,7 @@ mod tests {
         // VocabParallelEmbedding + ParallelLMHead.
         for p in ["model.embed_tokens", "lm_head"] {
             assert_eq!(
-                shard_kind_for_dotted_prefix(p),
+                shard_kind_for_weight_path(&dotted(p)),
                 ShardKind::ShardDim0,
                 "{p} must be vocab-parallel",
             );
@@ -620,14 +603,14 @@ mod tests {
             "model.layers.0.post_attention_layernorm",
         ] {
             assert_eq!(
-                shard_kind_for_dotted_prefix(p),
+                shard_kind_for_weight_path(&dotted(p)),
                 ShardKind::Replicate,
                 "{p} must be replicated",
             );
         }
         // Empty string → Replicate, not panic.
         assert_eq!(
-            shard_kind_for_dotted_prefix(""),
+            shard_kind_for_weight_path(&dotted("")),
             ShardKind::Replicate,
             "empty prefix must default to Replicate",
         );

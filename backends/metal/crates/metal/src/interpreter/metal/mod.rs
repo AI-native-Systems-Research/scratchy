@@ -44,7 +44,8 @@ pub use forward::{
 };
 pub use pool::{
     FoldBand, MetalBucketSpec, MetalRungs, MetalWorkerPool, Onto, PROMPT_SCORING_ROWS, PickedRung,
-    PoolBuildError, PooledWorker, RuntimeFactory, WorkerGuard, device_class, host_guest, pick_rung,
+    PoolBuildError, PoolSizing, PoolWorkers, PooledWorker, RuntimeFactory, WorkerGuard,
+    device_class, host_guest, pick_rung,
 };
 pub use runtime::{DraftRuntimeBuffers, RuntimeBindings};
 pub use worker::{

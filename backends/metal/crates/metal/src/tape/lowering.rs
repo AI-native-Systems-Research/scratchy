@@ -220,7 +220,7 @@ pub fn lower_with_rows(
     // One weight, one vote, stated once: the families whose codes some reader reads as the
     // device stores them (`MetalStepTape::as_stored_sources` — the head, the gathered tables),
     // resolved per model from the weights themselves, never from where a reader sits. Every
-    // command binding a family's codes reads the family's vote (`codes_for`), so two readers of
+    // command binding a family's codes reads the family's vote (`CodesReading::codes`), so two readers of
     // one weight cannot vote it two ways — and the load stores each weight's codes once, as its
     // vote says (`BindSources::store_codes`).
     let as_stored = AsStoredCodes {
@@ -228,13 +228,21 @@ pub fn lower_with_rows(
     };
     let half =
         |rows, barriers, sources, live| lower(p, rows, barriers, sources, live, &at, &as_stored);
-    let (bb, bb_logits, bb_rows) = half(
+    let LoweredHalf {
+        tape: bb,
+        logits_rows: bb_logits,
+        command_rows: bb_rows,
+    } = half(
         &steps.backbone,
         &steps.backbone_barriers,
         &steps.backbone_sources,
         &steps.backbone_live,
     )?;
-    let (lh, lh_logits, lh_rows) = half(
+    let LoweredHalf {
+        tape: lh,
+        logits_rows: lh_logits,
+        command_rows: lh_rows,
+    } = half(
         &steps.lm_head,
         &steps.lm_head_barriers,
         &steps.lm_head_sources,
@@ -344,9 +352,7 @@ fn sample_rows(
     plain: Vec<GatedCommand>,
     bucket_m: u32,
     w: RowSources<'_>,
-    profile: Option<&crate::tape::targets::MetalTargetProfile>,
-    class: crate::tape::lowered::GenClass,
-    as_stored: &AsStoredCodes<'_>,
+    reading: CodesReading<'_>,
 ) -> Result<(Vec<GatedCommand>, Option<LogitsRows>), LoweringError> {
     use crate::tape::lowered::RuntimeGate::{OnlyIfEveryRowSampled, UnlessEveryRowSampled};
     use SampleRowsStep as R;
@@ -377,24 +383,17 @@ fn sample_rows(
         (Some(a), R::Matmul) => {
             let x = Some(SetAxis::SampledRows(crate::tape::lowered::MScaleAxis::X));
             let ix = w.of(WeightKind::Linear, 0)?;
-            let codes = codes_for(
-                p,
-                profile,
-                class,
-                as_stored,
-                ix,
-                a.bits.get(),
-                a.k.get(),
-                a.group_size,
-            );
+            let codes = reading.codes(p, ix, a.bits.get(), a.k.get(), a.group_size);
             let qmv = affine_qmv_command(
                 p,
                 &a,
                 1,
                 x,
-                a.layer,
-                ix,
-                codes,
+                QmvWeight {
+                    layer: a.layer,
+                    ix,
+                    codes,
+                },
                 pick_qmv_kernel(a.n.get(), a.k.get(), a.bits.get()),
                 Vec::new(),
             );
@@ -465,41 +464,51 @@ fn writes_logits(tape: Option<LogitsRows>, step: Option<LogitsRows>) -> Option<L
     }
 }
 
-/// How a 4-bit MLX-affine weight's codes are stored for the model `p`, rows of `k` inputs: as the
-/// device stores them ([`CodesLayout::of`]), regrouped into planes ([`CodesLayout::planes`]) on
-/// the wide class's target models, where the W4A8 small-M GEMMs read them (Qwen3.8-27B's verify
-/// shapes, 16 rows, µs as written / planes: gate/up 149 / 139, down 144 / 137, gdn qkv 88 / 80,
-/// lm_head 1356 / 1256; the one-row matvec within ±4%).
-///
-/// Three laws keep one weight to one vote, stated once each:
-/// - a drafter's weights keep the device's storage — a DFlash2 drafter's projections bound
-///   planes miscompute (Qwen3.8-27B, replies 6-14 of 16 identical), its cause not found;
-/// - a family some reader reads as-stored (`as_stored.reads(ix)` — the head, a gathered table)
-///   never lowers as planes: an as-stored reader's vote is never planes, so every other reader
-///   of that weight consumes it, whichever half it sits in;
-/// - a weight of group size 32 has no W4A8 GEMM, so its small-M steps take the bf16 twin, which
-///   reads the codes as written: it stays offset-8.
-fn codes_for(
-    p: &ModelFacts,
-    profile: Option<&crate::tape::targets::MetalTargetProfile>,
+impl CodesReading<'_> {
+    /// How a 4-bit MLX-affine weight's codes are stored for the model `p`, rows of `k` inputs: as the
+    /// device stores them ([`CodesLayout::of`]), regrouped into planes ([`CodesLayout::planes`]) on
+    /// the wide class's target models, where the W4A8 small-M GEMMs read them (Qwen3.8-27B's verify
+    /// shapes, 16 rows, µs as written / planes: gate/up 149 / 139, down 144 / 137, gdn qkv 88 / 80,
+    /// lm_head 1356 / 1256; the one-row matvec within ±4%).
+    ///
+    /// Three laws keep one weight to one vote, stated once each:
+    /// - a drafter's weights keep the device's storage — a DFlash2 drafter's projections bound
+    ///   planes miscompute (Qwen3.8-27B, replies 6-14 of 16 identical), its cause not found;
+    /// - a family some reader reads as-stored (`as_stored.reads(ix)` — the head, a gathered table)
+    ///   never lowers as planes: an as-stored reader's vote is never planes, so every other reader
+    ///   of that weight consumes it, whichever half it sits in;
+    /// - a weight of group size 32 has no W4A8 GEMM, so its small-M steps take the bf16 twin, which
+    ///   reads the codes as written: it stays offset-8.
+    fn codes(
+        &self,
+        p: &ModelFacts,
+        ix: SourceIx,
+        bits: u32,
+        k: u32,
+        group: PackedGroupSize,
+    ) -> super::kernel_constants::CodesLayout {
+        let codes = super::kernel_constants::CodesLayout::of(self.profile, bits);
+        let planes = !self.as_stored.reads(ix)
+            && self.class == crate::tape::lowered::GenClass::M5Wide
+            && p.drafter().is_none()
+            && group.nax().is_some();
+        if planes { codes.planes(k) } else { codes }
+    }
+}
+
+/// How a tape reads its affine codes: the chip it serves (`profile`, `class`) and the families
+/// some reader reads as stored. Every command binding a weight's codes asks it
+/// ([`CodesReading::codes`]).
+#[derive(Clone, Copy)]
+struct CodesReading<'a> {
+    profile: Option<&'a crate::tape::targets::MetalTargetProfile>,
     class: crate::tape::lowered::GenClass,
-    as_stored: &AsStoredCodes<'_>,
-    ix: SourceIx,
-    bits: u32,
-    k: u32,
-    group: PackedGroupSize,
-) -> super::kernel_constants::CodesLayout {
-    let codes = super::kernel_constants::CodesLayout::of(profile, bits);
-    let planes = !as_stored.reads(ix)
-        && class == crate::tape::lowered::GenClass::M5Wide
-        && p.drafter().is_none()
-        && group.nax().is_some();
-    if planes { codes.planes(k) } else { codes }
+    as_stored: &'a AsStoredCodes<'a>,
 }
 
 /// The source families whose codes some reader reads as the device stores them, never planes —
 /// the tape's projection of the vote's as-stored law
-/// (`MetalStepTape::as_stored_sources`), stated once per model and consumed by [`codes_for`]
+/// (`MetalStepTape::as_stored_sources`), stated once per model and consumed by [`CodesReading::codes`]
 /// wherever a family's codes are bound.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct AsStoredCodes<'a> {
@@ -531,6 +540,14 @@ fn slices(plain: &[GatedCommand], bucket_m: u32) -> bool {
         )
 }
 
+/// The weight a matvec binds: `layer`'s source `ix`, its codes stored as `codes` says.
+#[derive(Clone, Copy)]
+struct QmvWeight {
+    layer: LayerId,
+    ix: SourceIx,
+    codes: super::kernel_constants::CodesLayout,
+}
+
 /// An MLX-affine matmul's matvec (qmv) command over `rows` rows, bound to `layer`'s weight `ix`.
 /// The kernel is MLX's `dispatch_qmv` pick for the shape (quad for K∈{64,128}, fast when N%8 = 0 ∧
 /// K%512 = 0, else generic; without the wide band — a pre-M5 target — the m≥2 buckets take the
@@ -543,12 +560,11 @@ fn affine_qmv_command(
     g: &PackedMatmul,
     rows: u32,
     set_axis: Option<SetAxis>,
-    layer: LayerId,
-    ix: SourceIx,
-    codes: super::kernel_constants::CodesLayout,
+    weight: QmvWeight,
     kernel: QmvKernel,
     end_weights: Vec<Binding>,
 ) -> LoweredCommand {
+    let QmvWeight { layer, ix, codes } = weight;
     let (n, k) = (g.n.get(), g.k.get());
     let (tg, tpg) = qmv_dispatch_shape(kernel, rows, n, /*B=*/ 1);
     let (kernel_id, constants) = match kernel {
@@ -896,15 +912,26 @@ fn roped_k_bytes(dims: [u32; 5], block_cap: u32) -> Result<u32, LoweringError> {
     })
 }
 
+/// The column window a [`slice_cols_command`] copies: `width` columns from `offset` of each
+/// `in_width`-wide row.
+#[derive(Clone, Copy)]
+struct ColWindow {
+    offset: crate::tape::step::ColOffset,
+    in_width: ActivationWidth,
+    width: ActivationWidth,
+}
+
 /// `input`'s `width` columns from `offset` of each `in_width`-wide row of its `eff_m` rows, into
 /// `out`.
 fn slice_cols_command(
     p: &ModelFacts,
     input: Slot,
     out: Slot,
-    offset: crate::tape::step::ColOffset,
-    in_width: ActivationWidth,
-    width: ActivationWidth,
+    ColWindow {
+        offset,
+        in_width,
+        width,
+    }: ColWindow,
     eff_m: u32,
     bucket_m: u32,
 ) -> LoweredCommand {
@@ -946,6 +973,15 @@ fn slice_cols_command(
 /// (`NaxTile::bq`).
 const BQ_STEEL: u32 = 32;
 
+/// The rows an MLA attention runs over: its bucket's, the `eff_m` of them it dispatches, and
+/// whether the bucket attends chunk by chunk.
+#[derive(Clone, Copy)]
+struct MlaRows {
+    chunked: bool,
+    bucket_m: u32,
+    eff_m: u32,
+}
+
 /// An MLA attention's commands (`mla.metal`, `mla_nax.metal`): the absorbed attention over the
 /// layer's cache into `out`, tiled in a prefill-shaped bucket, else row-parallel (partitioned,
 /// with its merge, where its keys split). With `lse` (a byte offset of the op scratch) it attends
@@ -953,11 +989,14 @@ const BQ_STEEL: u32 = 32;
 /// un-absorbed form's prefix half.
 fn mla_attend(
     p: &ModelFacts,
-    chunked: bool,
     profile: Option<&crate::tape::targets::MetalTargetProfile>,
     (q_latent, q, out): (u32, u32, u32),
     (mla, kv_layer): (&crate::tape::step::Mla, super::ids::LayerId),
-    (bucket_m, eff_m): (u32, u32),
+    MlaRows {
+        chunked,
+        bucket_m,
+        eff_m,
+    }: MlaRows,
     lse: Option<u32>,
     splitk_scratch_bytes: &mut u32,
 ) -> Result<Vec<LoweredCommand>, LoweringError> {
@@ -1121,6 +1160,16 @@ fn mla_attend(
     Ok(vec![attend, merge])
 }
 
+/// What [`mla_own_rows`] reads beside the bucket: the un-absorbed step, its cache's geometry, the
+/// two decompressions' weights and the op-scratch offset of the prefix's log-sum-exps.
+struct MlaOwnRows<'a> {
+    f: &'a crate::tape::step::MlaUnabsorbed,
+    cache: super::kernel_constants::MlaCacheConstants,
+    values: SourceIx,
+    keys: SourceIx,
+    lse_at: u32,
+}
+
 /// The own-rows half of an MLA attention's un-absorbed form
 /// ([`MlaUnabsorbed`](crate::tape::step::MlaUnabsorbed)): each row's rotated shared key into its
 /// heads' rope parts, the step's latents decompressed per head through the query embedding (the
@@ -1132,19 +1181,27 @@ fn mla_attend(
 fn mla_own_rows(
     p: &ModelFacts,
     profile: Option<&crate::tape::targets::MetalTargetProfile>,
-    f: &crate::tape::step::MlaUnabsorbed,
-    (latent_slot, k_pe, q, out): (u32, u32, u32, u32),
-    (mla, kv_layer, cache): (
-        crate::tape::step::Mla,
-        super::ids::LayerId,
-        super::kernel_constants::MlaCacheConstants,
-    ),
-    (values, keys): (SourceIx, SourceIx),
+    MlaOwnRows {
+        f,
+        cache,
+        values,
+        keys,
+        lse_at,
+    }: MlaOwnRows<'_>,
     (bucket_m, fewest_rows): (u32, std::num::NonZeroU32),
     layer_offset: u32,
-    lse_at: u32,
     moe_scratch_bytes: &mut u32,
 ) -> Result<Vec<LoweredCommand>, LoweringError> {
+    let (latent_slot, k_pe, q, out) = (
+        f.latent.get(),
+        f.k_pe.get(),
+        f.q.get(),
+        f.unembed.output.get(),
+    );
+    let (mla, kv_layer) = (
+        f.mla,
+        super::ids::LayerId::new(f.layer.get() + layer_offset),
+    );
     use super::ids::{KDimI32, MDimI32, NDimI32, NumQHeads};
     use super::kernel_constants::{CodesLayout, PackedHeadQmmTConstants, PackedQmmTConstants};
     let (heads, latent) = (mla.heads().get(), mla.latent().get());
@@ -1448,11 +1505,10 @@ fn route_small_m(
     cmds: Vec<GatedCommand>,
     bucket_m: u32,
     w: RowSources<'_>,
-    profile: Option<&crate::tape::targets::MetalTargetProfile>,
-    class: crate::tape::lowered::GenClass,
-    as_stored: &AsStoredCodes<'_>,
+    reading: CodesReading<'_>,
     splitk_scratch_bytes: &mut u32,
 ) -> Result<Vec<GatedCommand>, LoweringError> {
+    let class = reading.class;
     use crate::tape::lowered::RuntimeGate::{OnlyIfSmallMTokens, UnlessSmallMTokens};
     // A sample-rows step lowered its matmul, twin included.
     let (MetalStep::PackedQmm(g) | MetalStep::SampleRows(SampledMatmul::Packed(g), _)) = *step
@@ -1481,11 +1537,11 @@ fn route_small_m(
     };
     let (in_slot, out_slot, n, k) = (in_slot.get(), out_slot.get(), n.get(), k.get());
     let group_size = group.get();
-    // The weight this row's matmul binds — its vote is every reader's (`codes_for`).
+    // The weight this row's matmul binds — its vote is every reader's (`CodesReading::codes`).
     let ix = w.of(WeightKind::Linear, 0)?;
     // The small-M kernels read the codes as stored, signed (offset-8). The bf16 twin
     // (`PackedQmmSmallM`) reads them row-major only: planes codes take the W4A8 tile below.
-    let codes = codes_for(p, profile, class, as_stored, ix, 4, k, group);
+    let codes = reading.codes(p, ix, 4, k, group);
     let tile = match SmallMTile::for_bucket(bucket_m) {
         Some(tile) if codes.signed() && n.is_multiple_of(SMALL_M_TILE_COLS) => tile,
         _ => return Ok(cmds),
@@ -2297,7 +2353,7 @@ fn lower(
     live_rows: &[PlayLive],
     at: &BakePoint<'_>,
     as_stored: &AsStoredCodes<'_>,
-) -> Result<(LoweredMetalTape, Option<LogitsRows>, Vec<Vec<u32>>), LoweringError> {
+) -> Result<LoweredHalf, LoweringError> {
     let BakePoint {
         chunked,
         bucket_m,
@@ -2308,6 +2364,11 @@ fn lower(
         class,
         ..
     } = *at;
+    let reading = CodesReading {
+        profile,
+        class,
+        as_stored,
+    };
     let mut commands: Vec<PlacedCommand> = Vec::with_capacity(rows.len());
     let mut quantized_at: Option<usize> = None;
     // The layer loop, if this tape has one. Set by the `StepRow::Loop` arm below,
@@ -2315,10 +2376,8 @@ fn lower(
     let mut loops: Vec<super::lowered::TapeLoop> = Vec::new();
     // Loop spans still open at the current walk position, innermost last.
     let mut open_spans: Vec<OpenSpan> = Vec::new();
-    let mut splitk_scratch_bytes: u32 = 0;
-    let mut moe_scratch_bytes: u32 = 0;
+    let mut scratch = ScratchBytes::default();
     let mut decode_partials = DecodePartials::default();
-    let mut roped_k_scratch_bytes: u32 = 0;
     // What the sampled rows' steps write of the logits, and the slot they sit in; `None` until
     // one does.
     let mut logits_rows: Option<LogitsRows> = None;
@@ -2411,40 +2470,21 @@ fn lower(
             }
             StepRow::Step(step, gate) => {
                 let w = RowSources::of_row(sources, i, at);
-                let own = lower_one(
-                    p,
+                let step_at = StepAt {
                     chunked,
-                    step,
-                    w,
                     bucket_m,
                     fewest_rows,
-                    0,
-                    &mut splitk_scratch_bytes,
-                    &mut moe_scratch_bytes,
-                    &mut roped_k_scratch_bytes,
+                    layer_offset: 0,
                     block_cap,
-                    profile,
-                    class,
-                    as_stored,
                     m_divisor,
-                )?;
+                };
+                let own = lower_one(p, step, w, step_at, &mut scratch, reading)?;
                 let own = own.into_iter().map(GatedCommand::ungated).collect();
-                let cmds = route_small_m(
-                    p,
-                    step,
-                    own,
-                    bucket_m,
-                    w,
-                    profile,
-                    class,
-                    as_stored,
-                    &mut splitk_scratch_bytes,
-                )?;
+                let cmds = route_small_m(p, step, own, bucket_m, w, reading, &mut scratch.splitk)?;
                 let cmds = route_gdn(p, step, cmds, bucket_m)?;
                 let cmds = route_draft_commit(step, cmds);
                 record_decode_partials(p, step, &cmds, at, *gate, &mut decode_partials)?;
-                let (cmds, rows) =
-                    sample_rows(p, step, cmds, bucket_m, w, profile, class, as_stored)?;
+                let (cmds, rows) = sample_rows(p, step, cmds, bucket_m, w, reading)?;
                 logits_rows = writes_logits(logits_rows, rows);
                 // Past the sampled rows, a command over their logits other than the logit tail's
                 // (a fold the tail joined) runs over the step's every row: the buffer holds them.
@@ -2606,13 +2646,17 @@ fn lower(
         commands: baked_commands(gated).map_err(LoweringError::TooManyCommands)?,
         barrier_before: baked(barrier_before),
         loops: baked(loops),
-        splitk_scratch_bytes,
-        moe_scratch_bytes,
+        splitk_scratch_bytes: scratch.splitk,
+        moe_scratch_bytes: scratch.moe,
         decode_partials,
-        roped_k_scratch_bytes,
+        roped_k_scratch_bytes: scratch.roped_k,
         logits_rows: logits_rows.unwrap_or(LogitsRows::Bucket),
     };
-    Ok((tape, logits_rows, rows_cmds))
+    Ok(LoweredHalf {
+        tape,
+        logits_rows,
+        command_rows: rows_cmds,
+    })
 }
 
 /// Two consecutive split-K W4A8 GEMMs of one activation (the same pre-pass scratch, kernel, rows,
@@ -3034,6 +3078,48 @@ fn pair_lanes(pairing: RopeLanes, head_dim: u32) -> super::kernel_constants::Pai
     }
 }
 
+/// Where in a bake one step lowers: the bake point's addressing, bucket and KV cap, the layer its
+/// own layers are offset by, and the row-count divisor in force.
+#[derive(Clone, Copy)]
+struct StepAt {
+    chunked: bool,
+    bucket_m: u32,
+    /// The fewest rows a request this bucket runs holds ([`BakePoint::fewest_rows`]).
+    fewest_rows: std::num::NonZeroU32,
+    /// Added to each step's own layer at weight-binding time (a rolled body lowers at 0).
+    layer_offset: u32,
+    /// The rung's per-sequence block-table capacity (`KvCachePool::max_blocks_per_seq`): the
+    /// `MaxBlocksPerSeq` constant sites and the rope-once `roped_k_scratch`'s `num_pages`.
+    block_cap: u32,
+    /// 1, or `vision_merge_factor` past the merger reshape: post-merge ops dispatch over
+    /// `bucket_m / m_divisor` rows.
+    m_divisor: u32,
+}
+
+/// The shared scratch a tape's commands bind, each the running max over the commands that
+/// grow it: the split-K partials and W4A8 pre-pass, the MoE and GDN op scratch, the rope-once K.
+#[derive(Clone, Copy, Debug, Default)]
+struct ScratchBytes {
+    splitk: u32,
+    moe: u32,
+    roped_k: u32,
+}
+
+/// One half of a tape lowered: the tape, what its sampled rows' steps write of the logits
+/// (`None`: it has none), and per command the step rows it was lowered from.
+struct LoweredHalf {
+    tape: LoweredMetalTape,
+    logits_rows: Option<LogitsRows>,
+    command_rows: Vec<Vec<u32>>,
+}
+
+/// `commands`, each a [`TapeCommand::Dispatch`].
+fn dispatched(
+    commands: impl IntoIterator<Item = LoweredCommand>,
+) -> Result<Vec<TapeCommand>, LoweringError> {
+    Ok(commands.into_iter().map(TapeCommand::Dispatch).collect())
+}
+
 /// Lower one step to zero, one, or many `LoweredCommand`s. Most steps
 /// produce exactly one; the metadata-only `Reshape` produces zero;
 /// `MetalStep::PackedQmm` in the matmul branch produces two when the
@@ -3042,48 +3128,38 @@ fn pair_lanes(pairing: RopeLanes, head_dim: u32) -> super::kernel_constants::Pai
 /// buffer, then `splitk_reduce_sum` reduces it into the PackedQmm's
 /// arena slot).
 ///
-/// `layer_offset` is added to each step's own layer at weight-binding
+/// `at.layer_offset` is added to each step's own layer at weight-binding
 /// time (the cuda interpreter's `let layer = ctx.layer_offset + layer;`).
 /// A rolled loop's body is lowered once at offset 0; its later
 /// iterations advance the layer as they are played (`Binding::in_iteration`).
 ///
-/// `splitk_scratch_bytes` is the running max of `split_k * M * N *
+/// `scratch.splitk` is the running max of `split_k * M * N *
 /// elem_size_bytes(dtype)` across every `PackedQmm` in this tape that
 /// picked `SplitK`. The worker uses it to size the shared scratch
 /// buffer that `Binding::Scratch` resolves against.
-/// `commands`, each a [`TapeCommand::Dispatch`].
-fn dispatched(
-    commands: impl IntoIterator<Item = LoweredCommand>,
-) -> Result<Vec<TapeCommand>, LoweringError> {
-    Ok(commands.into_iter().map(TapeCommand::Dispatch).collect())
-}
-
 fn lower_one(
     p: &ModelFacts,
-    chunked: bool,
     inst: &MetalStep,
     w: RowSources<'_>,
-    bucket_m: u32,
-    fewest_rows: std::num::NonZeroU32,
-    layer_offset: u32,
-    splitk_scratch_bytes: &mut u32,
-    moe_scratch_bytes: &mut u32,
-    roped_k_scratch_bytes: &mut u32,
-    // Runtime per-sequence block-table capacity (`KvCachePool::max_blocks_per_seq`).
-    // Replaces `p.max_blocks_per_seq` at the `MaxBlocksPerSeq` function-constant
-    // sites (block-table row stride + scratch bound) and the rope-once
-    // `roped_k_scratch` `num_pages` so long context isn't truncated.
-    block_cap: u32,
-    profile: Option<&crate::tape::targets::MetalTargetProfile>,
-    // The chip class the tape serves: the W4A8 GEMM splits K on the wide class.
-    gen_class: crate::tape::lowered::GenClass,
-    // The as-stored weights, whose vote every reader consumes (`codes_for`).
-    as_stored: &AsStoredCodes<'_>,
-    // The row-count divisor in force, threaded by `lower()` (1 normally;
-    // `vision_merge_factor` after the merger reshape) so post-merge ops
-    // dispatch over `bucket_m / m_divisor` rows.
-    m_divisor: u32,
+    at: StepAt,
+    scratch: &mut ScratchBytes,
+    // The chip it serves and the as-stored weights, whose vote every reader consumes
+    // ([`CodesReading::codes`]).
+    reading: CodesReading<'_>,
 ) -> Result<Vec<TapeCommand>, LoweringError> {
+    let StepAt {
+        chunked,
+        bucket_m,
+        fewest_rows,
+        layer_offset,
+        block_cap,
+        m_divisor,
+    } = at;
+    let CodesReading {
+        profile,
+        class: gen_class,
+        ..
+    } = reading;
     // `eff_m` = the live row count this op operates on at the bucket
     // level. For everything before the merger reshape this is `bucket_m`;
     // for the merger's `[num_tokens / vision_merge_factor, ...]` ops it
@@ -3092,10 +3168,6 @@ fn lower_one(
     // whole bucket (correct for both partial-bucket prefill and the
     // num_tokens == bucket_m vision golden path).
     let eff_m = bucket_m / m_divisor.max(1);
-    // The variable is threaded so the MoE lowering pass can grow the
-    // bucket's scratch footprint as it stamps Binding::MoeScratch
-    // offsets; the read keeps it from reading as unused here.
-    let _ = &moe_scratch_bytes;
     use MetalStep as I;
 
     // A verify-sized bucket's paged attention is the decode kernel's, one query row per token: its
@@ -3110,23 +3182,7 @@ fn lower_one(
             _ => None,
         };
         if let Some(decode) = decode {
-            return lower_one(
-                p,
-                chunked,
-                &decode,
-                w,
-                bucket_m,
-                fewest_rows,
-                layer_offset,
-                splitk_scratch_bytes,
-                moe_scratch_bytes,
-                roped_k_scratch_bytes,
-                block_cap,
-                profile,
-                gen_class,
-                as_stored,
-                m_divisor,
-            );
+            return lower_one(p, &decode, w, at, scratch, reading);
         }
     }
 
@@ -3138,23 +3194,7 @@ fn lower_one(
             }
             let (writer_site, attention_site) = w.site.split_at(f.writer_sources.min(w.site.len()));
             let mut part = |step: &MetalStep, site| {
-                lower_one(
-                    p,
-                    chunked,
-                    step,
-                    RowSources { site, ..w },
-                    bucket_m,
-                    fewest_rows,
-                    layer_offset,
-                    splitk_scratch_bytes,
-                    moe_scratch_bytes,
-                    roped_k_scratch_bytes,
-                    block_cap,
-                    profile,
-                    gen_class,
-                    as_stored,
-                    m_divisor,
-                )
+                lower_one(p, step, RowSources { site, ..w }, at, scratch, reading)
             };
             let writer = part(&f.writer, writer_site)?;
             let attention = part(&f.attention, attention_site)?;
@@ -3783,7 +3823,7 @@ fn lower_one(
             let (group, width_bits) = (*group, *width_bits);
             let (bits_v, gs) = (width_bits.get(), group.get());
             let vl = *vector_limit;
-            // The weight this row's matmul binds — its vote is every reader's (`codes_for`).
+            // The weight this row's matmul binds — its vote is every reader's (`CodesReading::codes`).
             let ix = w.of(WeightKind::Linear, 0)?;
 
             // A narrow projection at a bucket of up to 64 rows on the matrix unit's chips runs the
@@ -3795,15 +3835,17 @@ fn lower_one(
                 profile.is_some_and(|p| crate::tape::targets::is_nax_capable(p.generation));
             if is_nax && narrow_matvec(n_v, k_v, bits_v, bucket_m) {
                 let layer = super::ids::LayerId::new(*layer + layer_offset);
-                let codes = codes_for(p, profile, gen_class, as_stored, ix, bits_v, k_v, group);
+                let codes = reading.codes(p, ix, bits_v, k_v, group);
                 affine_qmv_command(
                     p,
                     g,
                     bucket_m,
                     None,
-                    layer,
-                    w.of(WeightKind::Linear, 0)?,
-                    codes,
+                    QmvWeight {
+                        layer,
+                        ix: w.of(WeightKind::Linear, 0)?,
+                        codes,
+                    },
                     QmvKernel::Fast,
                     qmv_end_weights(g, w, layer_offset)?,
                 )
@@ -3815,16 +3857,7 @@ fn lower_one(
                 // single-stream M1 Max (the sweep's per-CB overhead
                 // biased it toward generic).
                 let layer = super::ids::LayerId::new(*layer + layer_offset);
-                let codes = codes_for(
-                    p,
-                    profile,
-                    gen_class,
-                    as_stored,
-                    ix,
-                    g.bits.get(),
-                    g.k.get(),
-                    g.group_size,
-                );
+                let codes = reading.codes(p, ix, g.bits.get(), g.k.get(), g.group_size);
                 // MLX gates affine qmv_wide on arch gen >= 15 (quantized.cpp:537-539) —
                 // M3 and later (M4 is gen 16, M5 is gen 17). `affine_qmv_wide_ok` mirrors
                 // that boundary; M1/M2 keep the fold twin.
@@ -3842,9 +3875,11 @@ fn lower_one(
                     g,
                     bucket_m,
                     None,
-                    layer,
-                    w.of(WeightKind::Linear, 0)?,
-                    codes,
+                    QmvWeight {
+                        layer,
+                        ix: w.of(WeightKind::Linear, 0)?,
+                        codes,
+                    },
                     pick_qmv_kernel_wide(n_v, k_v, bits_v, bucket_m, wide_ok),
                     qmv_end_weights(g, w, layer_offset)?,
                 )
@@ -3881,11 +3916,7 @@ fn lower_one(
                 // (`_b_2_`: 4 codes per byte, none straddling).
                 // SplitK stays b4-only: the picker takes it only for an int4 width.
                 let kernel = pick_qmm_t_kernel(
-                    bucket_m,
-                    fewest_rows,
-                    n_v,
-                    k_v,
-                    /*B=*/ 1,
+                    super::quantized::QmmTDims { m: bucket_m, fewest_rows, n: n_v, k: k_v, b: /*B=*/ 1 },
                     group,
                     width_bits,
                     is_nax,
@@ -3895,7 +3926,7 @@ fn lower_one(
                 // (row, 64-chunk) into the shared scratch, then the GEMM multiplies them against
                 // the codes — 4-bit offset-8 codes as stored (W4A8), or 8-bit codes as written,
                 // recentred to int8 as each chunk stages (W8A8, split over K).
-                let codes = codes_for(p, profile, gen_class, as_stored, ix, bits_v, k_v, group);
+                let codes = reading.codes(p, ix, bits_v, k_v, group);
                 let int8_lane = matches!(kernel, QmmTKernel::Nax(_))
                     && group.nax().is_some()
                     && k_v.is_multiple_of(64)
@@ -3941,8 +3972,7 @@ fn lower_one(
                     _ => None,
                 };
                 if let Some((gemm_kernel, gemm_function, cols, simdgroups)) = int8_gemm {
-                    *splitk_scratch_bytes =
-                        (*splitk_scratch_bytes).max(w4a8_scratch_bytes(bucket_m, k_v));
+                    scratch.splitk = (scratch.splitk).max(w4a8_scratch_bytes(bucket_m, k_v));
                     let rows = || {
                         Some(crate::tape::lowered::MScaling {
                             set_axis: None,
@@ -4028,9 +4058,7 @@ fn lower_one(
                                 k: super::ids::KDimI32::new(k_v as i32),
                                 n: super::ids::NDimI32::new(n_v as i32),
                                 m: super::ids::MDimI32::new(bucket_m as i32),
-                                codes: codes_for(
-                                    p, profile, gen_class, as_stored, ix, bits_v, k_v, group,
-                                ),
+                                codes: reading.codes(p, ix, bits_v, k_v, group),
                             }
                             .into_baked(),
                             dispatch: DispatchShape {
@@ -4068,7 +4096,7 @@ fn lower_one(
                             .saturating_mul(bucket_m)
                             .saturating_mul(n_v)
                             .saturating_mul(elem_bytes);
-                        *splitk_scratch_bytes = (*splitk_scratch_bytes).max(scratch_bytes);
+                        scratch.splitk = (scratch.splitk).max(scratch_bytes);
 
                         let (tg, tpg) = qmm_t_dispatch_shape(kernel, bucket_m, n_v, /*B=*/ 1);
                         let qmm_t_cmd = LoweredCommand {
@@ -4087,9 +4115,7 @@ fn lower_one(
                                 k_partition_size: super::ids::KPartitionSizeI32::new(
                                     k_partition_size as i32,
                                 ),
-                                codes: codes_for(
-                                    p, profile, gen_class, as_stored, ix, bits_v, k_v, group,
-                                ),
+                                codes: reading.codes(p, ix, bits_v, k_v, group),
                             }
                             .into_baked(),
                             dispatch: DispatchShape {
@@ -4373,7 +4399,7 @@ fn lower_one(
             let act = draft_act_bytes(p);
             let s =
                 crate::dflash2::AttentionScratch::at(g, super::ids::BucketM::new(bucket_m), act);
-            *moe_scratch_bytes = (*moe_scratch_bytes).max(s.total as u32);
+            scratch.moe = (scratch.moe).max(s.total as u32);
             let scratch = |at: u64, binding_index| Binding::MoeScratch {
                 binding_index,
                 byte_offset: at as u32,
@@ -4619,7 +4645,7 @@ fn lower_one(
             let dtype = dequant_dtype_for(p);
             let g = draft_geometry(p)?;
             let s = crate::dflash2::SelectScratch::at(g, super::ids::BucketM::new(bucket_m));
-            *moe_scratch_bytes = (*moe_scratch_bytes).max(s.total as u32);
+            scratch.moe = (scratch.moe).max(s.total as u32);
             let lanes = g.lanes(super::ids::BucketM::new(bucket_m)).max(1) as u32;
             let constants = draft_select_constants(p, lanes)?;
             let scratch = |at: u64, binding_index| Binding::MoeScratch {
@@ -4970,11 +4996,10 @@ fn lower_one(
                 p,
                 *in_slot,
                 *out_slot,
-                *layer,
+                super::ids::LayerId::new(*layer + layer_offset),
                 false,
                 bucket_m,
                 w.of(WeightKind::Linear, 0)?,
-                layer_offset,
             )?
         }
         I::PackedGatedQmv(g, act) => {
@@ -4982,16 +5007,7 @@ fn lower_one(
                 return Err(LoweringError::OneRowFold { bucket_m });
             }
             let (n, k, gs, bits) = (g.n.get(), g.k.get(), g.group_size.get(), g.bits.get());
-            let codes = codes_for(
-                p,
-                profile,
-                gen_class,
-                as_stored,
-                w.of(WeightKind::Linear, 0)?,
-                bits,
-                k,
-                g.group_size,
-            );
+            let codes = reading.codes(p, w.of(WeightKind::Linear, 0)?, bits, k, g.group_size);
             let constants = super::kernel_constants::PackedGatedQmvConstants {
                 qmv: super::kernel_constants::PackedQmvConstants {
                     k: super::ids::KDimI32::new(k as i32),
@@ -5060,11 +5076,10 @@ fn lower_one(
                 p,
                 *in_slot,
                 *out_slot,
-                *layer,
+                super::ids::LayerId::new(*layer + layer_offset),
                 true,
                 bucket_m,
                 w.of(WeightKind::Linear, 0)?,
-                layer_offset,
             )?
         }
 
@@ -5760,7 +5775,7 @@ fn lower_one(
                         [num_pages, num_kv_heads, block_size, head_dim, elem_bytes],
                         block_cap,
                     )?;
-                    *roped_k_scratch_bytes = (*roped_k_scratch_bytes).max(scratch_bytes);
+                    scratch.roped_k = (scratch.roped_k).max(scratch_bytes);
                     // Grid: x = num_kv_heads * BLOCK_SIZE * (rot_dim/2),
                     // y = one logical block per row (the bucket's, until the worker sets the step's).
                     let rot_half = ror_rd.map(|r| r.get() / 2).unwrap_or(0).max(1);
@@ -5801,7 +5816,7 @@ fn lower_one(
                                     bucket_m,
                                 },
                                 &plain,
-                                moe_scratch_bytes,
+                                &mut scratch.moe,
                             )
                         });
                     let mut cmds = vec![rope_cmd, attn_cmd, plain];
@@ -5862,7 +5877,7 @@ fn lower_one(
                         [num_pages, num_kv_heads, block_size, head_dim, elem_bytes],
                         block_cap,
                     )?;
-                    *roped_k_scratch_bytes = (*roped_k_scratch_bytes).max(scratch_bytes);
+                    scratch.roped_k = (scratch.roped_k).max(scratch_bytes);
                     // Grid: x = num_kv_heads * BLOCK_SIZE * (rot_dim/2),
                     // y = one logical block per row (the bucket's, until the worker sets the step's).
                     // Same decode as the rope_once_gqa_shared kernel's gid.x.
@@ -6191,13 +6206,22 @@ fn lower_one(
                 }),
                 codes: super::kernel_constants::CodesLayoutTarget::of(profile),
             };
-            return lower_moe_step(p, block, *step, w, at, moe_scratch_bytes);
+            return lower_moe_step(p, block, *step, w, at, &mut scratch.moe);
         }
 
         // ── Multi-head latent attention, its column window and its per-head matmul ──
-        I::SliceCols(input, out, offset, in_width, width) => {
-            slice_cols_command(p, *input, *out, *offset, *in_width, *width, eff_m, bucket_m)
-        }
+        I::SliceCols(input, out, offset, in_width, width) => slice_cols_command(
+            p,
+            *input,
+            *out,
+            ColWindow {
+                offset: *offset,
+                in_width: *in_width,
+                width: *width,
+            },
+            eff_m,
+            bucket_m,
+        ),
         I::HeadMatmul(hm) => lower_head_matmul(
             p,
             profile,
@@ -6316,33 +6340,39 @@ fn lower_one(
             let kv_layer = super::ids::LayerId::new(*layer + layer_offset);
             return dispatched(mla_attend(
                 p,
-                chunked,
                 profile,
                 (*q_latent, *q, *out),
                 (mla, kv_layer),
-                (bucket_m, eff_m),
+                MlaRows {
+                    chunked,
+                    bucket_m,
+                    eff_m,
+                },
                 None,
-                splitk_scratch_bytes,
+                &mut scratch.splitk,
             )?);
         }
         // ── MLA's un-absorbed form: the prefix's absorbed attention and its unembedding, then
         // the step's own rows' keys, values and dense attention ──
         I::MlaUnabsorbed(f) => {
             let (q_latent, q, attended) = (f.q_latent.get(), f.q.get(), f.attended.get());
-            let (latent, k_pe, mla) = (f.latent.get(), f.k_pe.get(), &f.mla);
+            let mla = &f.mla;
             let (values, keys) = (w.of(WeightKind::Linear, 0)?, w.of(WeightKind::Linear, 1)?);
             let kv_layer = super::ids::LayerId::new(f.layer.get() + layer_offset);
             // The prefix's log-sum-exps lead the op scratch.
             let lse_at = 0;
             let prefix = mla_attend(
                 p,
-                chunked,
                 profile,
                 (q_latent, q, attended),
                 (mla, kv_layer),
-                (bucket_m, eff_m),
+                MlaRows {
+                    chunked,
+                    bucket_m,
+                    eff_m,
+                },
                 Some(lse_at),
-                splitk_scratch_bytes,
+                &mut scratch.splitk,
             )?;
             let unembedding = f.unembedding();
             let unembed = lower_head_matmul(
@@ -6358,14 +6388,16 @@ fn lower_one(
             let own = mla_own_rows(
                 p,
                 profile,
-                f,
-                (latent, k_pe, q, f.unembed.output.get()),
-                (*mla, kv_layer, cache),
-                (values, keys),
+                MlaOwnRows {
+                    f,
+                    cache,
+                    values,
+                    keys,
+                    lse_at,
+                },
                 (bucket_m, fewest_rows),
                 layer_offset,
-                lse_at,
-                moe_scratch_bytes,
+                &mut scratch.moe,
             )?;
             return dispatched(
                 prefix
@@ -6559,7 +6591,7 @@ fn lower_one(
             };
 
             let layout = GdnScratchLayout::compute(bucket_m, conv_dim, nv, value_dim);
-            *moe_scratch_bytes = (*moe_scratch_bytes).max(layout.total);
+            scratch.moe = (scratch.moe).max(layout.total);
 
             let mut cmds = Vec::with_capacity(5);
             cmds.extend(decode);
@@ -6568,11 +6600,13 @@ fn lower_one(
             cmds.push(recurrent_conv(
                 p,
                 g,
-                arena(qkv_slot, 1),
-                weight(WeightTensor::GdnConv1d, 2),
+                ConvReads {
+                    input: arena(qkv_slot, 1),
+                    conv_w: weight(WeightTensor::GdnConv1d, 2),
+                    sliced: None,
+                },
                 layer_id,
                 layout.conv_out,
-                None,
                 bucket_m,
             )?);
 
@@ -6636,21 +6670,23 @@ fn lower_one(
                 binding_index,
             };
             let layout = GdnScratchLayout::compute(bucket_m, conv_dim, heads, d_inner);
-            *moe_scratch_bytes = (*moe_scratch_bytes).max(layout.total);
+            scratch.moe = (scratch.moe).max(layout.total);
             let mut cmds = vec![recurrent_conv(
                 p,
                 g,
-                zx(1),
-                weight(WeightTensor::GdnConv1d, 2),
+                ConvReads {
+                    input: zx(1),
+                    conv_w: weight(WeightTensor::GdnConv1d, 2),
+                    sliced: Some((
+                        ColumnSlice {
+                            stride: row,
+                            offset: d_inner,
+                        },
+                        weight(WeightTensor::GdnConvBias, 7),
+                    )),
+                },
                 layer_id,
                 layout.conv_out,
-                Some((
-                    ColumnSlice {
-                        stride: row,
-                        offset: d_inner,
-                    },
-                    weight(WeightTensor::GdnConvBias, 7),
-                )),
                 bucket_m,
             )?];
             cmds.extend(recurrent_scan(
@@ -7891,16 +7927,14 @@ fn gelu_constants(n: u32) -> &'static [ConstantValue] {
 /// Gemma3 text, `is_gelu = true`); the `IS_GELU` fn-const (slot 9
 /// decode / 10 prefill) flips the kernel epilogue. Dispatch / bindings
 /// are identical across activations.
-#[allow(clippy::too_many_arguments)]
 fn fused_gate_up_mul_cmd(
     p: &ModelFacts,
     in_slot: u32,
     out_slot: u32,
-    layer: u32,
+    layer: super::ids::LayerId,
     is_gelu: bool,
     bucket_m: u32,
     ix: SourceIx,
-    layer_offset: u32,
 ) -> Result<LoweredCommand, LoweringError> {
     let inter = intermediate(p)?.get() as u32;
     let (threadgroups, threads_per_threadgroup) = if bucket_m == 1 {
@@ -7976,12 +8010,7 @@ fn fused_gate_up_mul_cmd(
                 slot: in_slot,
                 binding_index: 1,
             },
-            source(
-                ix,
-                WeightTensor::Weight,
-                super::ids::LayerId::new(layer + layer_offset),
-                2,
-            ),
+            source(ix, WeightTensor::Weight, layer, 2),
         ]),
     })
 }
@@ -8283,6 +8312,14 @@ impl ColumnSlice {
     }
 }
 
+/// What a recurrent mixer's conv reads: its input rows, its conv weight, and — `sliced` — the
+/// column slice of a wider row it convolves with that slice's bias.
+struct ConvReads {
+    input: Binding,
+    conv_w: Binding,
+    sliced: Option<(ColumnSlice, Binding)>,
+}
+
 /// A recurrent mixer's causal depthwise conv1d (+SiLU), varlen + stateful (`gdn_conv1d_varlen`),
 /// into the f32 scratch `conv_out`: over GDN's qkv rows, or over the `xBC` column slice of
 /// Mamba-2's in-projection rows with its conv bias (`sliced`). One thread a (sequence, channel,
@@ -8291,13 +8328,16 @@ impl ColumnSlice {
 fn recurrent_conv(
     p: &ModelFacts,
     g: scratchy_state_decoder_gdn::geometry::Gdn,
-    input: Binding,
-    conv_w: Binding,
+    reads: ConvReads,
     layer: super::ids::LayerId,
     conv_out: u32,
-    sliced: Option<(ColumnSlice, Binding)>,
     bucket_m: u32,
 ) -> Result<LoweredCommand, LoweringError> {
+    let ConvReads {
+        input,
+        conv_w,
+        sliced,
+    } = reads;
     use crate::tape::ids::BucketM;
     use crate::tape::lowered::{MScaleAxis, MScaling};
     let runtime = |kind, binding_index| Binding::Runtime {
@@ -12701,7 +12741,7 @@ mod tests {
     /// One weight, one vote: the head's family — the weight a drafter borrows of its target
     /// (`LentWeight::LmHead`), which a tied head shares with the embedding table its gather
     /// reads row-whole — never lowers as planes, whichever half reads it. Every command binding
-    /// it reads the family's vote (`MetalStepTape::as_stored_sources` → `codes_for`), so the
+    /// it reads the family's vote (`MetalStepTape::as_stored_sources` → `CodesReading::codes`), so the
     /// wide class's W4A8 path stores its codes as the device does.
     #[test]
     fn the_head_family_never_lowers_as_planes_in_the_backbone() {
@@ -13962,25 +14002,25 @@ mod tests {
         let width = ActivationWidth::of_cols(VOCAB);
         let scalar_mul =
             MetalStep::ScalarMul(Slot::new(2), Slot::new(3), Scale::new(0.0625), width);
-        let mut scratch = 0u32;
-        let mut moe_scratch = 0u32;
-        let mut roped_k = 0u32;
+        let mut scratch = ScratchBytes::default();
         let cmds = lower_one(
             &tp(),
-            /*chunked=*/ false,
             &scalar_mul,
             row(),
-            BUCKET_M,
-            std::num::NonZeroU32::MIN,
-            0,
+            StepAt {
+                chunked: false,
+                bucket_m: BUCKET_M,
+                fewest_rows: std::num::NonZeroU32::MIN,
+                layer_offset: 0,
+                block_cap: 128,
+                m_divisor: 1,
+            },
             &mut scratch,
-            &mut moe_scratch,
-            &mut roped_k,
-            128,
-            None,
-            crate::tape::lowered::GenClass::M1,
-            &AsStoredCodes::default(),
-            1,
+            CodesReading {
+                profile: None,
+                class: crate::tape::lowered::GenClass::M1,
+                as_stored: &AsStoredCodes::default(),
+            },
         )
         .expect("lower scalar_mul");
         assert_eq!(cmds.len(), 1);
@@ -14009,23 +14049,25 @@ mod tests {
 
     /// `step` lowered alone at `bucket_m` for a model of `p`. Pure-CPU.
     fn lower_alone(p: &ModelFacts, step: &MetalStep, bucket_m: u32) -> Vec<TapeCommand> {
-        let (mut scratch, mut moe, mut roped_k) = (0u32, 0u32, 0u32);
+        let mut scratch = ScratchBytes::default();
         lower_one(
             p,
-            false,
             step,
             row(),
-            bucket_m,
-            std::num::NonZeroU32::MIN,
-            0,
+            StepAt {
+                chunked: false,
+                bucket_m,
+                fewest_rows: std::num::NonZeroU32::MIN,
+                layer_offset: 0,
+                block_cap: 128,
+                m_divisor: 1,
+            },
             &mut scratch,
-            &mut moe,
-            &mut roped_k,
-            128,
-            None,
-            crate::tape::lowered::GenClass::M1,
-            &AsStoredCodes::default(),
-            1,
+            CodesReading {
+                profile: None,
+                class: crate::tape::lowered::GenClass::M1,
+                as_stored: &AsStoredCodes::default(),
+            },
         )
         .expect("lower")
     }
@@ -14053,29 +14095,32 @@ mod tests {
     #[test]
     fn affine_qmm_lowers_to_qmv_fast_at_decode_bucket() {
         let inst = MetalStep::PackedQmm(q_proj());
-        let mut scratch = 0u32;
-        let mut moe_scratch = 0u32;
-        let mut roped_k = 0u32;
+        let mut scratch = ScratchBytes::default();
         let cmds = lower_one(
             &tp(),
-            /*chunked=*/ false,
             &inst,
             row(),
-            /*bucket_m=*/ 1,
-            std::num::NonZeroU32::MIN,
-            /*layer_offset=*/ 5,
+            StepAt {
+                chunked: false,
+                bucket_m: 1,
+                fewest_rows: std::num::NonZeroU32::MIN,
+                layer_offset: 5,
+                block_cap: 128,
+                m_divisor: 1,
+            },
             &mut scratch,
-            &mut moe_scratch,
-            &mut roped_k,
-            /*block_cap=*/ 128,
-            /*profile=*/ None,
-            crate::tape::lowered::GenClass::M1,
-            &AsStoredCodes::default(),
-            /*m_divisor=*/ 1,
+            CodesReading {
+                profile: None,
+                class: crate::tape::lowered::GenClass::M1,
+                as_stored: &AsStoredCodes::default(),
+            },
         )
         .expect("lower");
         assert_eq!(cmds.len(), 1, "qmv branch emits exactly one command");
-        assert_eq!(scratch, 0, "qmv branch never allocates splitk scratch");
+        assert_eq!(
+            scratch.splitk, 0,
+            "qmv branch never allocates splitk scratch"
+        );
         let cmd = &cmds[0];
         assert_eq!(cmd.lowered().kernel, KernelId::PackedQmvFast);
         assert_eq!(cmd.lowered().library, "quantized_qmv");
@@ -14148,29 +14193,32 @@ mod tests {
     #[test]
     fn affine_qmm_lowers_to_qmm_t_standard_when_grid_full() {
         let inst = MetalStep::PackedQmm(q_proj());
-        let mut scratch = 0u32;
-        let mut moe_scratch = 0u32;
-        let mut roped_k = 0u32;
+        let mut scratch = ScratchBytes::default();
         let cmds = lower_one(
             &tp(),
-            /*chunked=*/ false,
             &inst,
             row(),
-            /*bucket_m=*/ 512,
-            std::num::NonZeroU32::MIN,
-            /*layer_offset=*/ 0,
+            StepAt {
+                chunked: false,
+                bucket_m: 512,
+                fewest_rows: std::num::NonZeroU32::MIN,
+                layer_offset: 0,
+                block_cap: 128,
+                m_divisor: 1,
+            },
             &mut scratch,
-            &mut moe_scratch,
-            &mut roped_k,
-            /*block_cap=*/ 128,
-            /*profile=*/ None,
-            crate::tape::lowered::GenClass::M1,
-            &AsStoredCodes::default(),
-            /*m_divisor=*/ 1,
+            CodesReading {
+                profile: None,
+                class: crate::tape::lowered::GenClass::M1,
+                as_stored: &AsStoredCodes::default(),
+            },
         )
         .expect("lower");
         assert_eq!(cmds.len(), 1, "Standard path emits exactly one command");
-        assert_eq!(scratch, 0, "Standard path never allocates splitk scratch");
+        assert_eq!(
+            scratch.splitk, 0,
+            "Standard path never allocates splitk scratch"
+        );
         let cmd = &cmds[0];
         assert_eq!(cmd.lowered().kernel, KernelId::PackedQmmT);
         assert_eq!(cmd.lowered().library, "quantized_qmm");
@@ -14205,31 +14253,31 @@ mod tests {
     #[test]
     fn affine_qmm_lowers_to_qmm_t_splitk_pair_at_sparse_prefill() {
         let inst = MetalStep::PackedQmm(q_proj());
-        let mut scratch = 0u32;
-        let mut moe_scratch = 0u32;
-        let mut roped_k = 0u32;
+        let mut scratch = ScratchBytes::default();
         let cmds = lower_one(
             &tp(),
-            /*chunked=*/ false,
             &inst,
             row(),
-            /*bucket_m=*/ 64,
-            std::num::NonZeroU32::MIN,
-            /*layer_offset=*/ 0,
+            StepAt {
+                chunked: false,
+                bucket_m: 64,
+                fewest_rows: std::num::NonZeroU32::MIN,
+                layer_offset: 0,
+                block_cap: 128,
+                m_divisor: 1,
+            },
             &mut scratch,
-            &mut moe_scratch,
-            &mut roped_k,
-            /*block_cap=*/ 128,
-            /*profile=*/ None,
-            crate::tape::lowered::GenClass::M1,
-            &AsStoredCodes::default(),
-            /*m_divisor=*/ 1,
+            CodesReading {
+                profile: None,
+                class: crate::tape::lowered::GenClass::M1,
+                as_stored: &AsStoredCodes::default(),
+            },
         )
         .expect("lower");
         assert_eq!(cmds.len(), 2, "SplitK pair emits two commands");
         // Scratch sized to split_k * M * N * 2 bytes (bf16 = 2):
         // 4 * 64 * 2048 * 2 = 1_048_576.
-        assert_eq!(scratch, 4 * 64 * 2048 * 2);
+        assert_eq!(scratch.splitk, 4 * 64 * 2048 * 2);
 
         let qmm_t = &cmds[0];
         assert_eq!(qmm_t.lowered().kernel, KernelId::PackedQmmTSplitK);
@@ -14292,25 +14340,25 @@ mod tests {
             /*out=*/ Slot::new(7),
             /*width=*/ IntermediateSize::new(11008),
         );
-        let mut scratch = 0u32;
-        let mut moe_scratch = 0u32;
-        let mut roped_k = 0u32;
+        let mut scratch = ScratchBytes::default();
         let cmds = lower_one(
             &tp(),
-            /*chunked=*/ false,
             &inst,
             row(),
-            /*bucket_m=*/ 64,
-            std::num::NonZeroU32::MIN,
-            /*layer_offset=*/ 0,
+            StepAt {
+                chunked: false,
+                bucket_m: 64,
+                fewest_rows: std::num::NonZeroU32::MIN,
+                layer_offset: 0,
+                block_cap: 128,
+                m_divisor: 1,
+            },
             &mut scratch,
-            &mut moe_scratch,
-            &mut roped_k,
-            /*block_cap=*/ 128,
-            /*profile=*/ None,
-            crate::tape::lowered::GenClass::M1,
-            &AsStoredCodes::default(),
-            /*m_divisor=*/ 1,
+            CodesReading {
+                profile: None,
+                class: crate::tape::lowered::GenClass::M1,
+                as_stored: &AsStoredCodes::default(),
+            },
         )
         .expect("lower");
         assert_eq!(cmds.len(), 1, "SiluMul emits exactly one command");
@@ -14371,25 +14419,25 @@ mod tests {
             n: NDim::new(2050),
             ..q_proj()
         });
-        let mut scratch = 0u32;
-        let mut moe_scratch = 0u32;
-        let mut roped_k = 0u32;
+        let mut scratch = ScratchBytes::default();
         let cmds = lower_one(
             &tp(),
-            /*chunked=*/ false,
             &inst,
             row(),
-            /*bucket_m=*/ 512,
-            std::num::NonZeroU32::MIN,
-            /*layer_offset=*/ 0,
+            StepAt {
+                chunked: false,
+                bucket_m: 512,
+                fewest_rows: std::num::NonZeroU32::MIN,
+                layer_offset: 0,
+                block_cap: 128,
+                m_divisor: 1,
+            },
             &mut scratch,
-            &mut moe_scratch,
-            &mut roped_k,
-            /*block_cap=*/ 128,
-            /*profile=*/ None,
-            crate::tape::lowered::GenClass::M1,
-            &AsStoredCodes::default(),
-            /*m_divisor=*/ 1,
+            CodesReading {
+                profile: None,
+                class: crate::tape::lowered::GenClass::M1,
+                as_stored: &AsStoredCodes::default(),
+            },
         )
         .expect("lower");
         assert_eq!(cmds.len(), 1);
@@ -14415,29 +14463,32 @@ mod tests {
             crate::tape::lowered::ActivationWidth::of_cols(2048),
         );
         let bucket_m = 32u32;
-        let mut scratch = 0u32;
-        let mut moe_scratch = 0u32;
-        let mut roped_k = 0u32;
+        let mut scratch = ScratchBytes::default();
         let cmds = lower_one(
             &tp(),
-            /*chunked=*/ false,
             &inst,
             row(),
-            bucket_m,
-            std::num::NonZeroU32::MIN,
-            /*layer_offset=*/ 5,
+            StepAt {
+                chunked: false,
+                bucket_m,
+                fewest_rows: std::num::NonZeroU32::MIN,
+                layer_offset: 5,
+                block_cap: 128,
+                m_divisor: 1,
+            },
             &mut scratch,
-            &mut moe_scratch,
-            &mut roped_k,
-            /*block_cap=*/ 128,
-            /*profile=*/ None,
-            crate::tape::lowered::GenClass::M1,
-            &AsStoredCodes::default(),
-            /*m_divisor=*/ 1,
+            CodesReading {
+                profile: None,
+                class: crate::tape::lowered::GenClass::M1,
+                as_stored: &AsStoredCodes::default(),
+            },
         )
         .expect("lower");
         assert_eq!(cmds.len(), 1, "PackedEmbed always emits a single command");
-        assert_eq!(scratch, 0, "PackedEmbed never allocates splitk scratch");
+        assert_eq!(
+            scratch.splitk, 0,
+            "PackedEmbed never allocates splitk scratch"
+        );
 
         let cmd = &cmds[0];
         assert_eq!(cmd.lowered().kernel, KernelId::PackedEmbed);

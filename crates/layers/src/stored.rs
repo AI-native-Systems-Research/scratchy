@@ -721,14 +721,16 @@ mod tests {
             let t =
                 take_dequant(&mut gw, c, s, Some(o), AsStored, [rows, cols]).expect("dequantizes");
             let mlx = scratchy_quantizations::affine::affine_dequant_b4_to_dtype(
-                &codes,
-                &scales,
-                &biases,
-                rows,
-                cols,
-                group as u32,
-                u32::from(bits),
-                DType::BF16,
+                scratchy_quantizations::affine::AffineWeight {
+                    weight_bytes: &codes,
+                    scales_bytes: &scales,
+                    biases_bytes: &biases,
+                    n: rows,
+                    k: cols,
+                    group_size: group as u32,
+                    bits: u32::from(bits),
+                    scale_dtype: DType::BF16,
+                },
                 DType::BF16,
             )
             .expect("mlx dequantizes");

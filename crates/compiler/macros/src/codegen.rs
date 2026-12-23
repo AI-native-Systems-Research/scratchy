@@ -1405,14 +1405,14 @@ fn emit_fingerprint_check(
                         if shape.last() != Some(&#cols) {
                             return false;
                         }
-                        __EXPERT_INPUT_SEEN = true;
+                        __expert_input_seen = true;
                     }
                 }
             });
             quote! {
-                let mut __EXPERT_INPUT_SEEN = false;
+                let mut __expert_input_seen = false;
                 #(#probes)*
-                if !__EXPERT_INPUT_SEEN {
+                if !__expert_input_seen {
                     return false;
                 }
             }
@@ -1526,28 +1526,43 @@ fn effective_fingerprint_rows<'a>(
     }
 }
 
+/// The model an emission is for and the target it compiles to: what every
+/// per-model emitter below reads.
+#[derive(Clone, Copy)]
+pub struct ModelEmitCx<'a> {
+    pub program: &'a Program,
+    pub fuf: &'a Fuf,
+    pub model: &'a ModelParams,
+    pub manifest: &'a crate::weights_manifest::WeightsManifest,
+    pub tp_world_size: u8,
+    pub emitter: &'a dyn crate::target::TargetEmitter,
+}
+
 /// Emit the `Weights` struct definition (or alias) + its `load` +
 /// `fingerprint_matches` free fns. Returns the tokens alongside the
 /// packed rows its fingerprint gate actually carries (the canonical's,
 /// for a rowless shim) so the caller can hand them to that variant's
 /// future shims.
-#[allow(clippy::too_many_arguments)]
 fn emit_weights_struct(
-    program: &Program,
-    fuf: &Fuf,
+    cx: ModelEmitCx<'_>,
     // The accessor set, from the SHARED TAPE. `None` (no tape lowered
     // for this variant — a shim, or a target's first pass before the
     // front-end swap) emits a `Weights` with no accessor fields.
     tape_accessors: Option<&[WeightAccessor]>,
     // The fields' typed handles (none for a shim, whose `Weights` is its canonical's).
     dims: &ModelDims,
-    model: &ModelParams,
-    manifest: &crate::weights_manifest::WeightsManifest,
     mode: WeightsEmitMode<'_>,
     emit_fingerprint: bool,
     canonical_packed_rows: Option<&[PackedRow]>,
-    emitter: &dyn crate::target::TargetEmitter,
 ) -> (TokenStream, Vec<PackedRow>) {
+    let ModelEmitCx {
+        program,
+        fuf,
+        model,
+        manifest,
+        emitter,
+        ..
+    } = cx;
     let accessors: Vec<WeightAccessor> = tape_accessors.map(<[_]>::to_vec).unwrap_or_default();
 
     // Group accessors by base for the Vec<T> compression. Layered
@@ -2946,6 +2961,22 @@ pub fn group_accessors_by_base(accessors: &[WeightAccessor]) -> Vec<AccessorGrou
         .collect()
 }
 
+/// Each of `n_layers` layers loaded by `expr`, into a `Vec`: the closure names `layer` when `expr`
+/// reads it, and `_` when every layer loads alike.
+fn each_layer(n_layers: u32, expr: &TokenStream) -> TokenStream {
+    let n = proc_macro2::Literal::u32_unsuffixed(n_layers);
+    let [reads] = crate::target::named(expr, ["layer"]);
+    let layer = syn::Ident::new(
+        if reads { "layer" } else { "_" },
+        proc_macro2::Span::call_site(),
+    );
+    quote! {
+        (0u32..#n)
+            .map(|#layer: u32| -> ::anyhow::Result<_> { #expr })
+            .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
+    }
+}
+
 /// The checkpoint name of the tensor whose layer-0 name is `layer0`, at each of `layers` layers:
 /// `<root>.<layer>.<tail>`, its root the decoder's (`model.layers`), the vision tower's or an
 /// MM decoder's.
@@ -3153,7 +3184,6 @@ fn emit_layered_load_body(
     // mixed/dynamic quant, OptiQ); the held arms then load each layer at its own. `None` = uniform.
     per_layer: Option<&[&FieldLoad]>,
 ) -> TokenStream {
-    let n_lit = proc_macro2::Literal::u32_unsuffixed(n_layers);
     // Build the `<root>.0.` form for `layer_names`. `None` for decoder bodies.
     let vision_zero_prefix: Option<String> = vision_layered_root.map(|r| format!("{r}.0."));
     let vision_zero_prefix_ref: Option<&str> = vision_zero_prefix.as_deref();
@@ -3178,11 +3208,7 @@ fn emit_layered_load_body(
                 )
             };
             let expr = crate::stored::norm_load_expr(load, &names);
-            quote! {
-                (0u32..#n_lit)
-                    .map(|layer: u32| -> ::anyhow::Result<_> { #expr })
-                    .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
-            }
+            each_layer(n_layers, &expr)
         }
         FieldLoad::Stored(load) => {
             assert!(
@@ -3198,11 +3224,7 @@ fn emit_layered_load_body(
                 )
             };
             let expr = crate::stored::load_expr(load, &names);
-            quote! {
-                (0u32..#n_lit)
-                    .map(|layer: u32| -> ::anyhow::Result<_> { #expr })
-                    .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
-            }
+            each_layer(n_layers, &expr)
         }
         FieldLoad::Tensor(load) => {
             let names = |path: &str| {
@@ -3214,11 +3236,7 @@ fn emit_layered_load_body(
                 )
             };
             let expr = crate::stored::tensor_load_expr(load, &names);
-            quote! {
-                (0u32..#n_lit)
-                    .map(|layer: u32| -> ::anyhow::Result<_> { #expr })
-                    .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
-            }
+            each_layer(n_layers, &expr)
         }
         FieldLoad::Bundle(load) => {
             let path = |path: &str| {
@@ -3258,11 +3276,7 @@ fn emit_layered_load_body(
                     quote!(match layer { #(#arms)* })
                 }
             };
-            quote! {
-                (0u32..#n_lit)
-                    .map(|layer: u32| -> ::anyhow::Result<_> { #expr })
-                    .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
-            }
+            each_layer(n_layers, &expr)
         }
     }
 }
@@ -3286,12 +3300,10 @@ fn emit_weights_accessor_methods(accessors: &[WeightAccessor], dims: &ModelDims)
     if groups.is_empty() {
         return TokenStream::new();
     }
-    // Per-method `#[cfg]` / `#[inline]` / `#[allow(dead_code)]` are
-    // redundant — the impl block carries the cfg, the methods are
-    // trivial enough that LLVM inlines them in release without the
-    // hint, and the unused-warning is suppressed at the impl level.
-    // Dropping per-method attrs collapses each accessor from ~7
-    // lines to ~3.
+    // Per-method `#[cfg]` / `#[inline]` are redundant — the impl block
+    // carries the cfg, and the methods are trivial enough that LLVM
+    // inlines them in release without the hint. Dropping per-method
+    // attrs collapses each accessor from ~7 lines to ~3.
     let methods: Vec<TokenStream> = groups
         .iter()
         .map(|g| {
@@ -3336,7 +3348,6 @@ fn emit_weights_accessor_methods(accessors: &[WeightAccessor], dims: &ModelDims)
         })
         .collect();
     quote! {
-        #[allow(dead_code)]
         impl Weights {
             #(#methods)*
         }
@@ -4696,26 +4707,27 @@ pub(crate) fn mla_of(fuf: &Fuf, model: &ModelParams) -> Option<scratchy_ir::mode
 /// asserted equal where both are in scope (`scratchy_forward_compiler::DFLASH2_BLOCK_LANES`).
 pub const DFLASH2_BLOCK_LANES: u64 = scratchy_forward_compiler::DFLASH2_BLOCK_LANES as u64;
 
-#[allow(clippy::too_many_arguments)]
 pub fn emit_model(
-    program: &Program,
-    model: &ModelParams,
-    fuf: &Fuf,
+    cx: ModelEmitCx<'_>,
     workloads: &WorkloadPoints,
-    manifest: &crate::weights_manifest::WeightsManifest,
     // The arch's traced shapes, which a target's lowering resolves weight shapes by.
     inferred: &crate::shape::Inferred,
     canonical_override: Option<&Ident>,
-    tp_world_size: u8,
     emit_fingerprint: bool,
     // The canonical's packed rows, for a shim whose own accessor set
     // yields none (a shim lowers no tape, so it has no accessors) — its
     // delegated load reads the canonical's widths, so its fingerprint
     // gate must too. `None` for canonicals themselves.
     canonical_packed_rows: Option<&[PackedRow]>,
-    // The target this build compiles for: what it bakes per model is its own.
-    emitter: &dyn crate::target::TargetEmitter,
 ) -> (TokenStream, Vec<PackedRow>) {
+    let ModelEmitCx {
+        program,
+        fuf,
+        model,
+        manifest,
+        tp_world_size,
+        emitter,
+    } = cx;
     // Vision encoders have no terminal `gemm(<tile>, lm_head)`; the
     // entire FUF is the backbone. The `BackboneLayout::Encoder` arm
     // (which already covers text-side encoders like ModernBERT)
@@ -4724,32 +4736,19 @@ pub fn emit_model(
     // separate vision flag needed.
 
     if let Some(canonical) = canonical_override {
-        return emit_shim_model(
-            program,
-            fuf,
-            model,
-            manifest,
-            canonical,
-            emit_fingerprint,
-            canonical_packed_rows,
-            emitter,
-        );
+        return emit_shim_model(cx, canonical, emit_fingerprint, canonical_packed_rows);
     }
     // The struct emitter. A target may call it more than once — with no accessors, then with its
     // tape's once it has lowered one. Returns the emitted tokens alongside the packed rows its
     // fingerprint gate carries.
     let emit_struct = |tape_accs: Option<&[WeightAccessor]>, dims: &ModelDims| {
         emit_weights_struct(
-            program,
-            fuf,
+            cx,
             tape_accs,
             dims,
-            model,
-            manifest,
             WeightsEmitMode::Canonical,
             emit_fingerprint,
             None,
-            emitter,
         )
     };
     // The fields' typed handles, from the tape's accessor set: the struct holds them, and a
@@ -4827,12 +4826,6 @@ pub fn emit_model(
     (tokens, weights_packed_rows)
 }
 
-/// Unused — consumers used to reach this by name from tests.
-/// Retained as a no-op type anchor while the trait-based shim is
-/// being deleted from downstream call sites.
-#[allow(dead_code)]
-fn _unused(_: OpKind) {}
-
 /// Emit a shim variant module: one whose forward-fn bodies are
 /// byte-identical to a canonical sibling's. Instead of re-emitting
 /// the bodies (which rustc would LLVM-optimize independently per
@@ -4857,31 +4850,23 @@ fn _unused(_: OpKind) {}
 ///   re-emit. rustc doesn't re-monomorphize `pub use` paths, so
 ///   the canonical's release-optimized forward is called directly
 ///   through this module without additional LLVM work.
-#[allow(clippy::too_many_arguments)]
 fn emit_shim_model(
-    program: &Program,
-    fuf: &Fuf,
-    model: &ModelParams,
-    manifest: &crate::weights_manifest::WeightsManifest,
+    cx: ModelEmitCx<'_>,
     canonical: &Ident,
     emit_fingerprint: bool,
     // The canonical's packed rows — the fallback for this shim's
     // fingerprint gate when its own accessor set yields none.
     canonical_packed_rows: Option<&[PackedRow]>,
-    emitter: &dyn crate::target::TargetEmitter,
 ) -> (TokenStream, Vec<PackedRow>) {
     let (weights, shim_packed_rows) = emit_weights_struct(
-        program,
-        fuf,
+        cx,
         None,
         &ModelDims::default(),
-        model,
-        manifest,
         WeightsEmitMode::Shim { canonical },
         emit_fingerprint,
         canonical_packed_rows,
-        emitter,
     );
+    let emitter = cx.emitter;
 
     // The shim's forward is its canonical's: the target re-exports whatever of the canonical's
     // emission its loaded-model surface names — variant-specific differences (quant format,
@@ -6465,7 +6450,7 @@ mod fingerprint_tests {
         );
         assert!(
             squash.contains("\"backbone.layers.87.mixer.experts.0.up_proj.weight\"")
-                && squash.contains("__EXPERT_INPUT_SEEN"),
+                && squash.contains("__expert_input_seen"),
             "the width gate falls through to the per-expert spellings (Nemotron-3 Super's MTP \
              sidecar ships `experts.<e>.up_proj`, no pre-stacked `switch_mlp`): {ts}"
         );

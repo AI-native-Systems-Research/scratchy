@@ -102,23 +102,21 @@ impl TargetEmitter for Spyre {
             rope_context_init,
             ..
         } = cx;
+        let body = quote! {
+            #packed_splits_prelude
+            #(#lets)*
+            Ok(#weights_ctor {
+                #(#field_shorthand,)*
+                #rope_context_init
+            })
+        };
+        let params = scratchy_forward_compiler_macro::target::load_params(&body);
         quote! {
             /// It builds the real `Weights` by the generated loads, over `SpyreAllocator`.
-            /// `stream` is `()` (`LoadStream`). Spyre's RoPE values are its wiring's, so it builds
-            /// no RoPE table.
-            #[allow(clippy::too_many_lines, unused_variables)]
-            pub fn load(
-                gw: &mut crate::__gpu::weights::GpuWeights,
-                stream: crate::__gpu::LoadStream,
-                max_model_len: usize,
-                tp_rank: u8,
-            ) -> ::anyhow::Result<Weights> {
-                #packed_splits_prelude
-                #(#lets)*
-                Ok(#weights_ctor {
-                    #(#field_shorthand,)*
-                    #rope_context_init
-                })
+            /// `stream` is `()` (`LoadStream`), and it takes only the parameters it reads.
+            /// Spyre's RoPE values are its wiring's, so it builds no RoPE table.
+            pub fn load(#params) -> ::anyhow::Result<Weights> {
+                #body
             }
         }
     }
@@ -253,16 +251,9 @@ impl TargetEmitter for Spyre {
             tape.facts(&cx.model.name, dims.to_string(), dim_speller(cx.model));
         }
         match cx.decode_bounds {
-            Some(decode_bounds) => bake::dump_wavefront_mega(
-                cx.program,
-                cx.model,
-                cx.facts,
-                cx.fuf,
-                cx.inferred,
-                decode_bounds,
-                &mut out,
-                self.dump_dir.as_deref(),
-            ),
+            Some(decode_bounds) => {
+                bake::dump_wavefront_mega(cx, decode_bounds, &mut out, self.dump_dir.as_deref())
+            }
             None => eprintln!(
                 "[wavefront] {}: no decode (num_tokens=1) workload point",
                 cx.model.source_stem

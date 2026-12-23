@@ -647,18 +647,18 @@ impl InputBatch {
             .collect();
         self.step_rows = rows;
 
-        let attn_meta = AttentionMetadata::new(
+        let attn_meta = AttentionMetadata {
             num_reqs,
-            offset,
+            total_tokens: offset,
             query_start_loc,
             q_lens,
             seq_lens,
-            batch_block_ids,
-            batch_tokens_before,
-            is_prefill_vec,
-            batch_req_ids,
-        )
-        .with_sliding_groups(sliding_groups);
+            block_ids: batch_block_ids,
+            sliding_groups,
+            tokens_before: batch_tokens_before,
+            is_prefill: is_prefill_vec,
+            req_ids: batch_req_ids,
+        };
 
         PreparedInputs {
             req_inputs,
@@ -1001,16 +1001,17 @@ mod tests {
         num_computed: u32,
         num_scheduled: usize,
     ) -> SchedulerOutput {
-        s.scheduled_new_reqs.push(NewRequestData::new(
+        s.scheduled_new_reqs.push(NewRequestData {
             req_id,
-            Some(prompt.to_vec()),
-            vec![blocks],
-            num_computed,
-            None,
-            None,
-            None,
-            window.bound(prompt.len(), None, false),
-        ));
+            prompt_token_ids: Some(prompt.to_vec()),
+            block_ids: vec![blocks],
+            num_computed_tokens: num_computed,
+            sampling_params: None,
+            mm_data: None,
+            block_annotations: None,
+            reused_block_idxs: None,
+            token_bound: window.bound(prompt.len(), None, false),
+        });
         s.num_scheduled_tokens.insert(req_id, num_scheduled);
         s.total_num_scheduled_tokens += num_scheduled;
         s
@@ -1848,16 +1849,17 @@ mod tests {
             (0..tokens.div_ceil(block.get())).collect()
         };
         let mut s = SchedulerOutput::make_empty();
-        s.scheduled_new_reqs.push(NewRequestData::new(
-            id,
-            Some(prompt.clone()),
-            vec![table(PROMPT, full), table(PROMPT, sliding)],
-            0,
-            None,
-            None,
-            None,
-            TokenWindow::new(CONTEXT, 0, sliding).bound(PROMPT, None, false),
-        ));
+        s.scheduled_new_reqs.push(NewRequestData {
+            req_id: id,
+            prompt_token_ids: Some(prompt.clone()),
+            block_ids: vec![table(PROMPT, full), table(PROMPT, sliding)],
+            num_computed_tokens: 0,
+            sampling_params: None,
+            mm_data: None,
+            block_annotations: None,
+            reused_block_idxs: None,
+            token_bound: TokenWindow::new(CONTEXT, 0, sliding).bound(PROMPT, None, false),
+        });
         s.num_scheduled_tokens.insert(id, PROMPT);
         s.total_num_scheduled_tokens += PROMPT;
         batch.update_states(&s);

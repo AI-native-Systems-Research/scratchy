@@ -14,6 +14,10 @@
 use emit::In;
 use ktir_superdsc::addr::OutCorner;
 use ktir_superdsc::emit;
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::MatmulCounts;
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::MatmulDims;
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::MatmulHandles;
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::MatmulNames;
 use ktir_superdsc::sdsc_abstract::{
     BlockCols, KernelTag, RowBlockedTag, RowCount, SpyreTensorLayout, Staged, StickKind,
     StickLayout, Stk, stage_2d,
@@ -178,13 +182,17 @@ fn matmul_31x2048x2048_matches_torchspyre() {
     let mut sid = 0i64;
     let mm = superdsc::assemble_matmul_split(
         "mm",
-        31,
-        2048,
-        2048,
-        1,
-        "a",
-        "w",
-        "o",
+        MatmulCounts {
+            m: 31,
+            n: 2048,
+            k: 2048,
+            batch: 1,
+        },
+        MatmulNames {
+            a_name: "a",
+            w_name: "w",
+            o_name: "o",
+        },
         &mut sid,
         None,
         |_dims, _max_cores| {
@@ -590,13 +598,17 @@ fn decode_matmul_mb1_also_minus_one() {
     let mut sid = 0i64;
     let mm = superdsc::assemble_matmul_seeded(
         "dm",
-        ktir_superdsc::sdsc_abstract::MatM::of_token_rows(1),
-        ktir_superdsc::sdsc_abstract::MatN::of_out_features(2048),
-        ktir_superdsc::sdsc_abstract::MatK::of_in_features(2048),
+        MatmulDims {
+            m: ktir_superdsc::sdsc_abstract::MatM::of_token_rows(1),
+            n: ktir_superdsc::sdsc_abstract::MatN::of_out_features(2048),
+            k: ktir_superdsc::sdsc_abstract::MatK::of_in_features(2048),
+        },
         1,
-        &mm_a("a", 1, 2048),
-        &mm_w("w", 2048, 2048),
-        &mm_a("o", 1, 2048),
+        MatmulHandles {
+            a: &mm_a("a", 1, 2048),
+            w: &mm_w("w", 2048, 2048),
+            o: &mm_a("o", 1, 2048),
+        },
         &mut sid,
         None,
     )

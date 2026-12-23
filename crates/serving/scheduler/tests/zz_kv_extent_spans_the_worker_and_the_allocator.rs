@@ -51,9 +51,11 @@ fn request_of(id: &str, tokens: usize, extent: Option<KvExtent>) -> Request {
             max_tokens: Some(8),
             ..Default::default()
         },
-        1.0,
-        0,
-        0,
+        scratchy_core_common::Arrival {
+            arrival_time: 1.0,
+            client_index: 0,
+            priority: 0,
+        },
         None,
         // An extent past a request's tokens is what a shared write slot reports, so these
         // requests' bounds are a shared slot's.

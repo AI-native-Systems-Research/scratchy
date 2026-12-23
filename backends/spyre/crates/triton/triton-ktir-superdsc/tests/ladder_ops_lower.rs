@@ -75,9 +75,9 @@ fn funcs(ops: &[Op]) -> Vec<String> {
             o.dsc()
                 .dscs_
                 .dsc()
-                .computeOp_
+                .compute_op
                 .iter()
-                .map(|c| c.opFuncName.to_string())
+                .map(|c| c.op_func_name.to_string())
                 .collect::<Vec<_>>()
         })
         .collect()

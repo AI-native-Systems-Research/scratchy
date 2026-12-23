@@ -419,8 +419,6 @@
 1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/matmul/opspec.rs	batched_output_arg
 1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/matmul/opspec.rs	batched_walk_args
 1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/matmul/opspec.rs	matmul_opspec
-1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/matmul/opspec.rs	matmul_opspec_batched
-1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/matmul/opspec.rs	matmul_opspec_batched_off
 1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/matmul/opspec.rs	matmul_opspec_off
 1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/matmul/opspec.rs	matmul_opspec_off_operands
 1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/matmul/opspec.rs	matmul_opspec_off_operands_phys

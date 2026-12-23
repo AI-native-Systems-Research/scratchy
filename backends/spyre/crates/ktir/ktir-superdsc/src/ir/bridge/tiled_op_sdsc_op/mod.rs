@@ -33,16 +33,16 @@ pub mod reduce;
 pub mod rmsnorm;
 
 pub use matmul::{
-    RowsOperand, RowsShape, SharedKernelBmmForm, assemble_matmul, assemble_matmul_batched_off,
-    assemble_matmul_batched_seeded, assemble_matmul_off, assemble_matmul_off_phys_m,
-    assemble_matmul_placed, assemble_matmul_rows, assemble_matmul_seeded, assemble_matmul_split,
-    assemble_matmul_windowed, matmul_opspec, matmul_opspec_batched, matmul_opspec_batched_off,
+    MatmulCounts, MatmulDims, MatmulExtents, MatmulHandles, MatmulNames, MatmulOperands,
+    NamedOperands, RowsOperand, RowsShape, SharedKernelBmmForm, assemble_matmul,
+    assemble_matmul_off, assemble_matmul_off_phys_m, assemble_matmul_placed, assemble_matmul_rows,
+    assemble_matmul_seeded, assemble_matmul_split, assemble_matmul_windowed, matmul_opspec,
     matmul_opspec_off, matmul_opspec_off_operands, matmul_opspec_split, try_assemble_matmul_seeded,
 };
 pub use pointwise::{
-    BandAt, GatheredWords, IndexSelectPage, LandingOp, PageGatherRows, ScatterCopySpec, StickBands,
-    StickPermute, StickPermuteSpec, StickRuns, Widens, assemble_gather_copy, assemble_index_select,
-    assemble_page_gather_copy, assemble_pointwise_broadcast_off_from_tile,
+    BandAt, EwOutput, GatheredWords, IndexSelectPage, LandingOp, PageGatherRows, ScatterCopySpec,
+    StickBands, StickPermute, StickPermuteSpec, StickRuns, TiledRows, Widens, assemble_gather_copy,
+    assemble_index_select, assemble_page_gather_copy, assemble_pointwise_broadcast_off_from_tile,
     assemble_pointwise_seeded_from_tile, assemble_scatter_copy, assemble_stick_bands,
     assemble_stick_permute, assemble_stick_runs_copy, gather_copy_opspec, index_select_opspec,
     page_gather_copy_opspec, pointwise_broadcast_opspec_from_tile, pointwise_opspec_from_tile,
@@ -54,4 +54,21 @@ pub use reduce::{
     assemble_reduce_split, reduce_opspec, reduce_opspec_df, reduce_opspec_off,
     reduce_opspec_off_divided, win_reduce_accum, win_reduce_data,
 };
-pub use rmsnorm::{assemble_rmsnorm, assemble_rmsnorm_unit, assemble_tanhsoftcap};
+pub use rmsnorm::{RowIsland, assemble_rmsnorm, assemble_rmsnorm_unit, assemble_tanhsoftcap};
+
+/// The rows by cols an op sweeps, each in the type its builder takes it as.
+#[derive(Clone, Copy, Debug)]
+pub struct RowsCols<R = u32, C = u32> {
+    pub rows: R,
+    pub cols: C,
+}
+
+/// One op as its assembler declares it: the op's name, its `opFuncName`, and the rows by cols it
+/// sweeps (each in the type its assembler takes it as).
+#[derive(Clone, Copy, Debug)]
+pub struct OpDecl<'a, R = u32, C = u32> {
+    pub op_name: &'a str,
+    pub op_func: &'static str,
+    pub rows: R,
+    pub cols: C,
+}

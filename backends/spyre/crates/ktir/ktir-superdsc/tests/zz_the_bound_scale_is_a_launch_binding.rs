@@ -227,7 +227,7 @@ fn operand_addresses(op: &ktir_superdsc::wire::SdscOp) -> Vec<u64> {
     d.labeled()
         .filter_map(|(idx, _)| {
             op.placed()
-                .find(|n| n.nodeType_ == "allocate" && n.ldsIdx_ == idx)
+                .find(|n| n.node_type == "allocate" && n.lds_idx == idx)
                 .map(|n| n.base())
         })
         .collect()
@@ -325,9 +325,9 @@ fn the_bound_scale_operand_is_the_parameters_own_placement() {
     let d = dsc(op);
     // The op is a `multiply`.
     assert!(
-        d.computeOp_
+        d.compute_op
             .iter()
-            .any(|c| c.opFuncName.to_string() == "mul"),
+            .any(|c| c.op_func_name.to_string() == "mul"),
         "a scalarmul is a `mul` opFunc (`multiply` is the OpFunc KEY, `mul` its dxp spelling): {}",
         op.op_name
     );

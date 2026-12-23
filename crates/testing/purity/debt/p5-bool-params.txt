@@ -17,8 +17,6 @@
 1	backends/metal/crates/metal/src/tape/lowering.rs	fused_gate_up_mul_cmd
 1	backends/metal/crates/metal/src/tape/lowering.rs	gather_qmm_t_symbol
 1	backends/metal/crates/metal/src/tape/lowering.rs	int8_decode_commands
-1	backends/metal/crates/metal/src/tape/lowering.rs	lower_one
-1	backends/metal/crates/metal/src/tape/lowering.rs	mla_attend
 1	backends/metal/crates/metal/src/tape/lowering.rs	rope_lanes
 1	backends/metal/crates/metal/src/tape/lowering.rs	rope_on_read_params
 1	backends/metal/crates/metal/src/tape/lowering.rs	vision_rope_2d_static_name
@@ -73,7 +71,6 @@
 1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/lower_ktir_to_superdsc.rs	Region::whole
 1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/lower_ktir_to_superdsc.rs	proofs::reg
 1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/mod.rs	convert_opspec
-1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/mod.rs	pointwise_broadcast_opspec_df
 1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/mod.rs	pointwise_opspec
 1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/mod.rs	resolve_seg_base
 1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/whole_function.rs	FrameLaw::of
@@ -82,18 +79,10 @@
 1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/whole_function.rs	heads_inner_relayout
 1	backends/spyre/crates/ktir/ktir-superdsc/src/emit/whole_function.rs	transposed_b_is_placeable
 1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/span_overflow.rs	split_candidates_for_dim
-1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/matmul/assemble.rs	assemble_from_opspec_maybe_epilogue
-1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/matmul/assemble.rs	assemble_from_opspec_with_epilogue
-1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/matmul/assemble.rs	assemble_matmul_off_maybe_epilogue
-1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/matmul/assemble.rs	assemble_matmul_off_phys_m_maybe_epilogue
-1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/matmul/assemble.rs	assemble_matmul_off_phys_m_with_epilogue
-1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/matmul/assemble.rs	assemble_matmul_off_phys_m_with_epilogue_gathered
-1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/matmul/assemble.rs	assemble_matmul_off_with_epilogue
 1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/matmul/walk.rs	SharedKernelBmmForm::of_attn_rows
 1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/matmul/walk.rs	SharedKernelBmmForm::of_score_leg
 1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/pointwise.rs	FramedTile::of
 1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/pointwise.rs	landing_arg
-1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/pointwise.rs	pointwise_broadcast_opspec_from_tile
 1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/pointwise.rs	pointwise_opspec_from_tile
 1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/pointwise.rs	pointwise_opspec_from_tile_split
 1	backends/spyre/crates/ktir/ktir-superdsc/src/ir/bridge/tiled_op_sdsc_op/pointwise.rs	trip_batches_arg
@@ -108,7 +97,6 @@
 1	backends/spyre/crates/ktir/ktir-superdsc/src/sdsc_abstract.rs	StickLayout::group_stride
 1	backends/spyre/crates/ktir/ktir-superdsc/src/superdsc_opspec.rs	AnyTensorArg::set_is_input
 1	backends/spyre/crates/ktir/ktir-superdsc/src/superdsc_opspec.rs	AnyTensorArg::set_row_blocked
-1	backends/spyre/crates/ktir/ktir-superdsc/src/superdsc_opspec.rs	TensorArg::new
 1	backends/spyre/crates/ktir/ktir-superdsc/src/superdsc_opspec.rs	TensorArg::with_row_blocked
 2	backends/spyre/crates/ktir/ktir-superdsc/src/wire.rs	MemOrg::baked
 2	backends/spyre/crates/ktir/ktir-superdsc/src/wire.rs	build_coordinates
