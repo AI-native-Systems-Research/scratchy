@@ -1505,8 +1505,8 @@ fn lower_one<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::
         // operand, per the splice's own positional law. (Four word tables,
         // not one `[rows, 4]` table: the Col operand mode addresses the stick
         // head alone — the int-bcast leg's measured law — so each word rides
-        // its own corner-free table, the auditor's wall-4 ruling (a); the row
-        // word is GONE from the key — the P3 localization ruling, 2026-10-27,
+        // its own corner-free table, the auditor's wall-4 ruling (a); the key
+        // carries NO row word — the P3 localization ruling, 2026-10-27,
         // request-owned noise alone.)
         SubOp::Sample { .. } => scratchy_subtile::subtile_ir::SAMPLE_ARITY,
         SubOp::TanhSoftCap { .. }
@@ -5121,7 +5121,7 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             // greedy_gate), each loaded corner-free at `[pid, 0]` (the Col
             // operand mode reads the stick head alone — the int-bcast leg's
             // measured law — so no word rides a windowed column; the
-            // auditor's wall-4 ruling (a); the row word is gone from the key
+            // auditor's wall-4 ruling (a); the key carries no row word
             // — the P3 localization ruling, request-owned noise alone); the
             // noise is computed on the card, no f32 noise staging rides —
             // then the per-row temperature reciprocals in f32, every staged
