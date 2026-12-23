@@ -113,7 +113,7 @@ rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # The KTIR emulator (RFC 0682) — Spyre's hardware-free execution path, only pulled by `spyre-emu`.
-# (Repo is still named `ktir-cpu`; the crate it publishes was renamed `ktir-cpu` -> `ktir-emulator`.)
+# (The upstream repo is named `ktir-cpu`; the crate it publishes is `ktir-emulator`.)
 # VENDORED IN-TREE, not fetched: the lowering constructs ktir-core's `Operation`/`IRFunction` and
 # `#[forward]` bakes them as const data, so the IR types must be a path dependency. `ktir-core` is
 # dependency-free and unconditional; the emulator is a DEVICE, and only its own build links it.

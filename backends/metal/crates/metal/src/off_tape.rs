@@ -3,7 +3,7 @@
 //! the logits its forward leaves, the spec-decode chain advance, and a multi-token-prediction
 //! head's chain between its passes — baked like the tape's kernels ([`crate::aot::bake`]) with the
 //! model's logits width, dtype, KV block size and hidden width compiled in. The `#[forward]` macro emits one [`OffTapeKernels`] per model
-//! (`ScratchyWeights::metal_off_tape`); the worker builds
+//! (`MetalWeights::metal_off_tape`); the worker builds
 //! [`ArgmaxKernels`](crate::argmax::ArgmaxKernels),
 //! [`GrammarMaskKernels`](crate::grammar_mask::GrammarMaskKernels),
 //! [`SamplerKernels`](crate::sampling::SamplerKernels),
@@ -22,9 +22,9 @@ use crate::tape::ids::{
     BitsetWords, BlockSize, KDimI32, LogitsWidth, MDimI32, NDimI32, PackedBits, PackedGroupSize,
 };
 use crate::tape::kernel_constants::{
-    ArgmaxConstants, ChainAdvanceConstants, CodesLayout, DraftAcceptConstants,
-    GrammarMaskConstants, LogprobsConstants, MtpChainConstants, PackedQmvConstants,
-    PackedQmvWideConstants, TargetSamplingConstants,
+    ArgmaxConstants, ArgmaxSplitConstants, ChainAdvanceConstants, CodesLayout,
+    DraftAcceptConstants, GrammarMaskConstants, LogprobsConstants, MtpChainConstants,
+    PackedQmvConstants, PackedQmvWideConstants, SelectRowsConstants, TargetSamplingConstants,
 };
 use crate::tape::lowered::{BakedKernel, MetalDtype};
 use crate::tape::quantized::{
@@ -87,10 +87,11 @@ impl VocabSuffix {
             argmax: PipelineKey::new(
                 "argmax",
                 argmax_split,
-                vec![
-                    ConstantValue::uint(0, self.prefix),
-                    ConstantValue::uint(1, self.rows),
-                ],
+                ArgmaxSplitConstants {
+                    prefix: LogitsWidth(self.prefix),
+                    suffix: LogitsWidth(self.rows),
+                }
+                .into(),
             ),
         }
     }
@@ -268,7 +269,9 @@ impl OffTape<PipelineKey, Vec<PipelineKey>> {
                 ChainAdvanceConstants { block_size }.into(),
             ),
             mtp_chain: head.map(|c| PipelineKey::new("mtp_chain", "mtp_chain", c.into())),
-            select_rows: drafts.then(|| PipelineKey::new("select_rows", "select_rows", Vec::new())),
+            select_rows: drafts.then(|| {
+                PipelineKey::new("select_rows", "select_rows", SelectRowsConstants.into())
+            }),
             vocab_suffix,
             dflash2_accept: accept
                 .map(|c| PipelineKey::new("dflash2_accept", "dflash2_accept", c.into())),
@@ -319,16 +322,6 @@ impl<K> OffTape<K, Vec<K>> {
 }
 
 impl OffTapeKernels {
-    /// The off-tape kernels `ScratchyWeights::metal_off_tape` hands out (typed there as `Any`:
-    /// the trait cannot name this crate).
-    pub fn of(
-        baked: &'static (dyn std::any::Any + Send + Sync),
-    ) -> Result<&'static Self, MetalStreamError> {
-        baked
-            .downcast_ref()
-            .ok_or(MetalStreamError::NotOffTapeKernels)
-    }
-
     /// The sampler stages this build dispatches: with the telemetry spill under
     /// `sampler-telemetry`.
     pub fn sampler(&self) -> &[BakedKernel; SamplerStage::COUNT] {
