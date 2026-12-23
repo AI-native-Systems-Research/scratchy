@@ -41,13 +41,11 @@
 1	crates/core/hf-hub-downloader/src/fetch.rs	ResumeLog::set
 1	crates/layers/src/layers.rs	RmsNorm::new
 2	crates/models/vision/src/lib.rs	VisionConfig::bicubic_pos_embed_interpolate
-3	crates/models/vision/src/lib.rs	VisionConfig::build_rope_cos_sin_bf16
 3	crates/models/vision/src/lib.rs	VisionConfig::build_rope_freqs_f32
 2	crates/models/vision/src/lib.rs	VisionConfig::fast_pos_embed_interpolate
 1	crates/models/vision/src/lib.rs	VisionConfig::patches_from_normalized_chw
 1	crates/models/vision/src/lib.rs	build_qwen2_5_window_dispatch
-3	crates/models/vision/src/lib.rs	permute_rows_block_grouped_bf16
-3	crates/models/vision/src/lib.rs	permute_rows_block_grouped_f32
+3	crates/models/vision/src/lib.rs	permute_rows_block_grouped
 1	crates/serving/engine/src/spec_decode/draft_context.rs	DraftContextPlan::dispatch
 1	crates/serving/scheduler/src/scheduler/core.rs	<SimpleBlockTracker as KVCacheManagerOps>::allocate_slots
 1	crates/serving/scheduler/src/scheduler/core.rs	<SimpleBlockTracker as KVCacheManagerOps>::commit_written

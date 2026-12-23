@@ -71,7 +71,7 @@
 1	backends/metal/crates/metal/shaders/gemm.metal	CHUNK
 1	backends/metal/crates/metal/shaders/gemm.metal	MAX_ROWS
 1	backends/metal/crates/metal/shaders/gemm.metal	SN
-4	backends/metal/crates/metal/shaders/gemm.metal	TILE
+1	backends/metal/crates/metal/shaders/gemm.metal	TILE
 3	backends/metal/crates/metal/shaders/gemm.metal	TM
 1	backends/metal/crates/metal/shaders/gemm.metal	TN
 1	backends/metal/crates/metal/shaders/gguf_tile.h	kTileColumns

@@ -2041,8 +2041,7 @@
 1	crates/models/vision/src/lib.rs	WindowDispatch
 1	crates/models/vision/src/lib.rs	build_qwen2_5_window_dispatch
 2	crates/models/vision/src/lib.rs	f32_to_bf16
-3	crates/models/vision/src/lib.rs	permute_rows_block_grouped_bf16
-3	crates/models/vision/src/lib.rs	permute_rows_block_grouped_f32
+3	crates/models/vision/src/lib.rs	permute_rows_block_grouped
 2	crates/models/vision/src/mm_meta.rs	MmMetadata
 1	crates/models/vision/src/preprocess.rs	expand_image_placeholders_per_image
 1	crates/models/vision/src/preprocess.rs	expand_placeholders_by_policy

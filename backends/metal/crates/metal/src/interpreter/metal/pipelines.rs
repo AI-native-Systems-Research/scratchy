@@ -61,8 +61,8 @@ use crate::specialized_pipeline_cache::{ConstantValue, PipelineKey, SpecializedP
 use crate::stream::MetalStreamError;
 use scratchy_ir::CanonicalParams;
 
-use super::lowered::{DispatchShape, GemmDims, KernelId, LoweredCommand, MetalDtype};
 use crate::tape::constants::TapeVariant;
+use crate::tape::lowered::{DispatchShape, GemmDims, KernelId, LoweredCommand, MetalDtype};
 
 /// Outputs one threadgroup of the dense GEMV computes (MLX's `blockM`): the fewest a GEMV
 /// dispatch covers, its last threadgroup moving back to the last `GEMV_ROWS` rows.
@@ -157,7 +157,7 @@ impl SpecializedPipelines {
     /// Wrap an already-constructed cache, every baked kernel `variant`'s tapes name registered.
     pub fn new(cache: Arc<SpecializedPipelineCache>, variant: TapeVariant) -> Self {
         let has_nax = crate::device::known_profile(cache.device())
-            .is_some_and(|p| crate::targets::is_nax_capable(p.generation));
+            .is_some_and(|p| crate::tape::targets::is_nax_capable(p.generation));
         Self {
             cache,
             variant,

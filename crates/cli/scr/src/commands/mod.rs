@@ -5,8 +5,6 @@
 
 #[cfg(any(feature = "chat", feature = "serve"))]
 pub mod batch;
-#[cfg(feature = "bench")]
-pub mod bench;
 pub mod cache;
 #[cfg(any(feature = "chat", feature = "fetch"))]
 pub mod chat;

@@ -47,7 +47,7 @@ use ktir_core::dtypes::DType;
 use ktir_core::ir::{Attr, IRFunction, Operation, Ssa};
 use ktir_core::opkind::{FrameStatement, OpKind};
 
-use super::lower_ktir_to_superdsc::{Error, Gather, Region, err, gathers_of, regions};
+use super::lower_ktir_to_superdsc::{Error, Gather, Region, err, gathers_of, regions, splat_value};
 use crate::ktir_node::{Elementwise, KtirNode, Program, ReduceKind, Scratch};
 // The broadcast AXIS is the emission door's own vocabulary — `elementwise` selects the `In` builder
 // from it — so it lives beside that door and this recogniser names the same type rather than a
@@ -434,20 +434,6 @@ fn rmsnorm_chain_from(
     root: &ktir_core::ir::Operation<'static>,
 ) -> Result<Option<RmsNormChain>, Error> {
     let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(k, v)| match (k, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
     // `rsqrt(add)`. A root whose operand is not an `arith.addf` is not this shape and is not an
     // attempt at it — a plain `Elementwise(Rsqrt)`, so `Ok(None)`.
     let Some(add) = root.operands.first().copied().and_then(def_of) else {
@@ -461,7 +447,7 @@ fn rmsnorm_chain_from(
         let mut e = None;
         let mut m = None;
         for &s in add.operands.iter() {
-            match splat_value(s) {
+            match splat_value(f, s) {
                 Some(v) => e = Some(v),
                 None => m = Some(s),
             }
@@ -481,7 +467,7 @@ fn rmsnorm_chain_from(
         let mut d = None;
         let mut r = None;
         for &s in scale.operands.iter() {
-            match splat_value(s) {
+            match splat_value(f, s) {
                 Some(v) => d = Some(v),
                 None => r = Some(s),
             }
@@ -649,7 +635,7 @@ fn rmsnorm_chain_from(
             let mut splat = None;
             let mut row = None;
             for &s in d.operands.iter() {
-                match splat_value(s) {
+                match splat_value(f, s) {
                     Some(v) => splat = Some(v),
                     None => row = Some(s),
                 }
@@ -979,20 +965,6 @@ fn gelu_chain_from(
     neg: &ktir_core::ir::Operation<'static>,
 ) -> Result<Option<GeluChain>, Error> {
     let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(k, v)| match (k, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
     // `ops_deep`, NOT `f.operations`, for the same correctness reason the silu proof states: the
     // fold DESTROYS every interior, so a reader inside a region is a reader of a value nothing
     // would write. Free for a straight-line producer, where the two lists are the same.
@@ -1038,7 +1010,7 @@ fn gelu_chain_from(
     let Some(&one_ssa) = add.operands.iter().find(|&&s| s != e) else {
         return Ok(None);
     };
-    let Some(one) = splat_value(one_ssa) else {
+    let Some(one) = splat_value(f, one_ssa) else {
         return Ok(None);
     };
     if one != 1.0 {
@@ -1071,8 +1043,8 @@ fn gelu_chain_from(
         return Ok(None);
     }
     let (k_ssa, s) = match v_op.operands {
-        [a, b] if splat_value(*a).is_some() => (*a, *b),
-        [a, b] if splat_value(*b).is_some() => (*b, *a),
+        [a, b] if splat_value(f, *a).is_some() => (*a, *b),
+        [a, b] if splat_value(f, *b).is_some() => (*b, *a),
         _ => return Ok(None),
     };
     let Some(s_op) = def_of(s) else {
@@ -1115,12 +1087,12 @@ fn gelu_chain_from(
             _ => leaves.push(cur),
         }
     }
-    let splats: Vec<f64> = leaves.iter().filter_map(|&l| splat_value(l)).collect();
+    let splats: Vec<f64> = leaves.iter().filter_map(|&l| splat_value(f, l)).collect();
     if leaves.len() != 4 || splats.len() != 1 || leaves.iter().filter(|&&l| l == x).count() != 3 {
         return Ok(None);
     }
     let c_val = splats[0];
-    let Some(k_val) = splat_value(k_ssa) else {
+    let Some(k_val) = splat_value(f, k_ssa) else {
         return Ok(None);
     };
     // The sum, the scale multiply and the head negate each have exactly one reader — proven by
@@ -1892,21 +1864,6 @@ fn silu_mul_chain_from(
     f: &IRFunction<'static>,
     neg: &ktir_core::ir::Operation<'static>,
 ) -> Result<SiluMulChain, Error> {
-    let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(k, v)| match (k, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
     // Every op that reads `v`, so a link's exclusivity can be PROVEN rather than assumed.
     //
     // ⛔⛔⛔ `ops_deep`, NOT `f.operations`, AND THAT IS A CORRECTNESS MATTER RATHER THAN A STYLE
@@ -1983,7 +1940,7 @@ fn silu_mul_chain_from(
         .operands
         .iter()
         .filter(|&&s| s != exp_v)
-        .filter_map(|&s| splat_value(s))
+        .filter_map(|&s| splat_value(f, s))
         .next();
     match one {
         // Spelled as an inequality rather than `Some(v) if v == 1.0 => {}` plus a catch-all: a
@@ -2294,25 +2251,10 @@ pub fn splat_scale_of(
     f: &IRFunction<'static>,
     op: &ktir_core::ir::Operation<'static>,
 ) -> Option<(f32, Ssa)> {
-    let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    // A splatted compile-time FLOAT. `arith.constant` → `tensor.splat` is the only spelling this
-    // crate's producers use, and it is the one `program_scalarmul_scale` already reads.
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(k, v)| match (k, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
+    // A splatted compile-time FLOAT, read by [`splat_value`] — the reading
+    // `program_scalarmul_scale` shares.
     let [a, b] = op.operands[..] else { return None };
-    match (splat_value(a), splat_value(b)) {
+    match (splat_value(f, a), splat_value(f, b)) {
         (Some(v), None) => Some((v as f32, b)),
         (None, Some(v)) => Some((v as f32, a)),
         // Both or neither: not a scalar multiply. See the doc above.
@@ -10171,15 +10113,7 @@ fn spray_operand_axis(
 /// contraction's or reduction's init is the op's own seed; neither is materialized.
 pub fn splat_fill_values(f: &IRFunction<'static>) -> Result<Vec<f32>, Error> {
     let (bcasts, _) = program_broadcast_chains(f)?;
-    let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f32> {
-        let sp = def_of(s).filter(|o| o.op_type == OpKind::TensorSplat)?;
-        let c = def_of(*sp.operands.first()?).filter(|o| o.op_type == OpKind::ArithConstant)?;
-        c.attributes.iter().find_map(|(k, v)| match (k, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x as f32),
-            _ => None,
-        })
-    };
+    let splat_f32 = |s: Ssa| splat_value(f, s).map(|v| v as f32);
     let mut out: Vec<f32> = Vec::new();
     for op in f.operations.iter() {
         let scalar_side = matches!(
@@ -10189,14 +10123,14 @@ pub fn splat_fill_values(f: &IRFunction<'static>) -> Result<Vec<f32>, Error> {
         // The operands the walk reads as dense splats — [`dense_splat_operands`], the one
         // statement of which ops those are.
         for x in dense_splat_operands(f, op) {
-            let Some(v) = splat_value(x) else { continue };
+            let Some(v) = splat_f32(x) else { continue };
             // A multiply/min/max's splat beside a dense, unbroadcast tensor is that op's SCALAR
             // operand (`ScalarMul`, `ScalarBinary`), never materialized.
             let absorbed = scalar_side
                 && match op.operands[..] {
                     [a, b] => {
                         let other = if a == x { b } else { a };
-                        splat_value(other).is_none() && !bcasts.contains_key(&other)
+                        splat_f32(other).is_none() && !bcasts.contains_key(&other)
                     }
                     _ => false,
                 };
@@ -10228,25 +10162,10 @@ fn dense_splat_operands(f: &IRFunction<'static>, o: &Operation<'static>) -> Vec<
     ) {
         return Vec::new();
     }
-    let def_of = |s: Ssa| f.operations.iter().find(|x| x.result == Some(s));
     o.operands
         .iter()
         .copied()
-        .filter(|v| {
-            def_of(*v).is_some_and(|sp| {
-                sp.op_type == OpKind::TensorSplat
-                    && sp
-                        .operands
-                        .first()
-                        .and_then(|c| def_of(*c))
-                        .is_some_and(|c| {
-                            c.op_type == OpKind::ArithConstant
-                                && c.attributes.iter().any(|(k, a)| {
-                                    *k == AttrKey::Value && matches!(a, Attr::Float(_))
-                                })
-                        })
-            })
-        })
+        .filter(|&v| splat_value(f, v).is_some())
         .collect()
 }
 
@@ -10265,17 +10184,7 @@ fn splat_buffer(
     let Some(splat) = def_of(v).filter(|o| o.op_type == OpKind::TensorSplat) else {
         return Ok(None);
     };
-    let value = splat
-        .operands
-        .first()
-        .and_then(|c| def_of(*c))
-        .filter(|o| o.op_type == OpKind::ArithConstant)
-        .and_then(|o| {
-            o.attributes.iter().find_map(|(k, a)| match (k, a) {
-                (AttrKey::Value, Attr::Float(x)) => Some(*x as f32),
-                _ => None,
-            })
-        });
+    let value = splat_value(f, v).map(|x| x as f32);
     let (Some(value), Some(dims)) = (value, splat.result_type.and_then(|t| t.dims())) else {
         return Ok(None);
     };
