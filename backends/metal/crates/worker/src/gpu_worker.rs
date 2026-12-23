@@ -7067,7 +7067,6 @@ impl Worker for MetalWorker {
             let next = std::cell::Cell::new(0usize);
             let gdn_pool = unsafe {
                 GdnStatePool::new(
-                    num_layers,
                     &gdn_cfg.linear_layers,
                     num_slots,
                     lanes,
