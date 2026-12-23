@@ -132,23 +132,25 @@ impl std::fmt::Display for BridgeError {
                 write!(
                     f,
                     "tile {} op {op:?} is outside the coarse decode set",
-                    tile.0
+                    tile.get()
                 )
             }
             Self::UnresolvedShape { tile, what } => {
                 write!(
                     f,
                     "tile {} {what} did not close to a concrete shape",
-                    tile.0
+                    tile.get()
                 )
             }
             Self::DanglingInput { tile, dep, slot } => write!(
                 f,
                 "tile {} reads ({}, slot {}) which was not produced yet",
-                tile.0, dep.0, slot
+                tile.get(),
+                dep.get(),
+                slot
             ),
             Self::MalformedOp { tile, op, detail } => {
-                write!(f, "tile {} op {op:?}: {detail}", tile.0)
+                write!(f, "tile {} op {op:?}: {detail}", tile.get())
             }
             Self::MissingScalar { key } => write!(f, "model scalar `{key}` missing"),
             Self::MissingBound { key } => write!(f, "config bound `{key}` missing"),
@@ -160,7 +162,7 @@ impl std::fmt::Display for BridgeError {
                 f,
                 "tile {}: a multi-head latent attention op, but the model facts state no latent \
                  KV rows",
-                tile.0
+                tile.get()
             ),
             Self::NoResult => write!(f, "FUF produced no result op"),
             Self::TwoEmbedRows(e) => write!(f, "{e}"),
@@ -168,28 +170,28 @@ impl std::fmt::Display for BridgeError {
                 f,
                 "tile {} rmsnorm gain offset {offset} is neither the w nor the (1+w) convention, \
                  and no kernel implements a third",
-                tile.0
+                tile.get()
             ),
             Self::NoKernel { tile, detail } => {
-                write!(f, "tile {}: {detail}", tile.0)
+                write!(f, "tile {}: {detail}", tile.get())
             }
             Self::UnrealizedExpertActivation { tile, act } => write!(
                 f,
                 "tile {} moe_block: the config declares expert activation `{act}`, which no \
                  expert body realizes (a gated `silu` bank or an ungated `relu2` one)",
-                tile.0
+                tile.get()
             ),
             Self::UnsupportedWeight { tile, detail } => {
-                write!(f, "tile {} gemm weight: {detail}", tile.0)
+                write!(f, "tile {} gemm weight: {detail}", tile.get())
             }
             Self::BlockLaw { tile, scheme, law } => {
-                write!(f, "tile {} weight stored at {scheme:?}: {law}", tile.0)
+                write!(f, "tile {} weight stored at {scheme:?}: {law}", tile.get())
             }
             Self::UnboundScale { tile, scheme } => write!(
                 f,
                 "tile {} weight stored at {scheme:?}: its scale is no one element per weight row, \
                  the one scale operand the bridge binds",
-                tile.0
+                tile.get()
             ),
         }
     }
@@ -349,7 +351,7 @@ impl<'a> Builder<'a> {
 
     /// Open the next construct's expansion: every op pushed until it closes shares its id.
     fn expand(&mut self) {
-        self.expanding = Some(ExpansionId(self.expansions));
+        self.expanding = Some(ExpansionId::new(self.expansions));
         self.expansions += 1;
     }
 
@@ -498,7 +500,7 @@ impl<'a> Builder<'a> {
     /// scalars are op-specific and must be handled by the caller.
     fn resolve(&mut self, tile: TileId, inp: &FufInput) -> Result<InputRef, BridgeError> {
         match inp {
-            FufInput::Tile { id, slot } => match self.produced.get(&(id.0, *slot)) {
+            FufInput::Tile { id, slot } => match self.produced.get(&(id.get(), *slot)) {
                 Some(p) => Ok(p.as_input_ref()),
                 None => Err(BridgeError::DanglingInput {
                     tile,
@@ -507,7 +509,7 @@ impl<'a> Builder<'a> {
                 }),
             },
             FufInput::Weight { id, index, .. } => {
-                let e = self.weight_source(tile, id.0, *index)?;
+                let e = self.weight_source(tile, id.get(), *index)?;
                 Ok(InputRef::Ext(e))
             }
             FufInput::Extern { .. } => Err(BridgeError::MalformedOp {
@@ -536,7 +538,7 @@ impl<'a> Builder<'a> {
         let shape = self
             .inferred
             .weights
-            .get(&crate::classified::WeightId(id))
+            .get(&crate::classified::WeightId::new(id))
             .ok_or(BridgeError::UnresolvedShape {
                 tile,
                 what: "weight (no inferred shape)",
@@ -556,7 +558,7 @@ impl<'a> Builder<'a> {
                 self.extent(c),
             ),
             other => {
-                eprintln!("[to-wavefront] tile {} weight dims = {other:?}", tile.0);
+                eprintln!("[to-wavefront] tile {} weight dims = {other:?}", tile.get());
                 return Err(BridgeError::UnresolvedShape {
                     tile,
                     what: "weight rank not 1, 2 or 3",
@@ -688,7 +690,10 @@ fn head_blocks(
             detail: "head_matmul's second input is not a weight",
         });
     };
-    let shape = (inferred.weights.get(&crate::classified::WeightId(id.0))).ok_or(unresolved)?;
+    let shape = (inferred
+        .weights
+        .get(&crate::classified::WeightId::new(id.get())))
+    .ok_or(unresolved)?;
     match eval_shape_with(shape, bounds).as_deref() {
         Some(&[heads, k, _]) => Ok((heads as u32, k as u32)),
         _ => Err(BridgeError::UnresolvedShape {
@@ -736,7 +741,7 @@ fn kv_cache_index(node: &FufNode) -> Option<u64> {
         FufInput::Extern {
             kind: ExternKind::KvCache,
             index,
-        } => index.map(|i| i.0),
+        } => index.map(|i| i.get()),
         _ => None,
     })
 }
@@ -997,12 +1002,12 @@ pub fn lower_decode_to_wavefront(
         let mut indeg: Vec<u32> = vec![0; n];
         let mut succs: Vec<Vec<u32>> = vec![Vec::new(); n];
         for node in &fuf.nodes {
-            let me = node.id.0 as usize;
+            let me = node.id.get() as usize;
             for inp in &node.inputs {
                 if let FufInput::Tile { id, .. } = inp {
-                    let dep = id.0 as usize;
+                    let dep = id.get() as usize;
                     indeg[me] += 1;
-                    succs[dep].push(node.id.0);
+                    succs[dep].push(node.id.get());
                 }
             }
         }
@@ -1010,7 +1015,7 @@ pub fn lower_decode_to_wavefront(
             (0..n as u32).filter(|&i| indeg[i as usize] == 0).collect();
         let mut out: Vec<TileId> = Vec::with_capacity(n);
         while let Some(t) = queue.pop_front() {
-            out.push(TileId(t));
+            out.push(TileId::new(t));
             for &s in &succs[t as usize] {
                 indeg[s as usize] -= 1;
                 if indeg[s as usize] == 0 {
@@ -1023,7 +1028,7 @@ pub fn lower_decode_to_wavefront(
             // (the FUF is a DAG built from straight-line DSL +
             // unrolled `for`), so surface it loudly.
             return Err(BridgeError::MalformedOp {
-                tile: TileId(0),
+                tile: TileId::new(0),
                 op: fuf.nodes[0].op,
                 detail: "FUF has a cycle; cannot topologically order",
             });
@@ -1042,7 +1047,7 @@ pub fn lower_decode_to_wavefront(
             OpKind::Embed => {
                 let cols = bx.out_cols(tile, 0, "embed output")?;
                 let e = bx.push_source(bx.tokens, cols, SourceBinding::EmbeddedHidden);
-                bx.produced.insert((tile.0, 0), Producer::Ext(e));
+                bx.produced.insert((tile.get(), 0), Producer::Ext(e));
             }
             // MmEmbedSplice is the multimodal placeholder splice the
             // tp-lowering pass inserts after every Embed to overwrite
@@ -1059,14 +1064,14 @@ pub fn lower_decode_to_wavefront(
                     InputRef::Op(j) => Producer::Op(j),
                     InputRef::Ext(e) => Producer::Ext(e),
                 };
-                bx.produced.insert((tile.0, 0), producer);
+                bx.produced.insert((tile.get(), 0), producer);
             }
             OpKind::RmsNorm => {
                 let x = bx.input_at(tile, 0)?;
                 // The gain input may route through a folded `w + scalar`
                 // (Gemma's (1+w)); the fold recorded the offset per tile.
                 let gain_tile = match node.inputs.get(1) {
-                    Some(crate::fuf::FufInput::Tile { id, .. }) => Some(id.0),
+                    Some(crate::fuf::FufInput::Tile { id, .. }) => Some(id.get()),
                     _ => None,
                 };
                 // Plus the model's declared zero-centred offset (`rms_norm_zero_centered` on a
@@ -1094,7 +1099,7 @@ pub fn lower_decode_to_wavefront(
                 {
                     bx.norm_gain_add_tiles.insert(idx, t);
                 }
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::Reshape => {
@@ -1135,14 +1140,14 @@ pub fn lower_decode_to_wavefront(
                 })?;
                 let width = bx.out_cols(tile, 0, "reshape target cols")?;
                 let idx = bx.push_own(SubOp::Reshape { rows, cols }, vec![x], width.dim());
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::BiasAdd => {
                 let x = bx.input_at(tile, 0)?;
                 let b = bx.input_at(tile, 1)?;
                 let idx = bx.push_op(SubOp::Elementwise(EwKind::BiasAdd), vec![x, b]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::Gemm => {
@@ -1185,7 +1190,7 @@ pub fn lower_decode_to_wavefront(
                     }
                 };
                 let idx = bx.push_own(SubOp::MatmulTile { n, weight }, inputs, n_extent.dim());
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             // rope_append(q, k, v, positions, rotary, kv_cache[layer]) →
@@ -1273,10 +1278,10 @@ pub fn lower_decode_to_wavefront(
                         InputRef::Ext(pv),
                     ],
                 );
-                bx.produced.insert((tile.0, 0), Producer::Op(qi));
-                bx.produced.insert((tile.0, 1), Producer::Op(ki));
+                bx.produced.insert((tile.get(), 0), Producer::Op(qi));
+                bx.produced.insert((tile.get(), 1), Producer::Op(ki));
                 bx.produced.insert(
-                    (tile.0, 2),
+                    (tile.get(), 2),
                     match v {
                         InputRef::Op(j) => Producer::Op(j),
                         InputRef::Ext(e) => Producer::Ext(e),
@@ -1309,9 +1314,9 @@ pub fn lower_decode_to_wavefront(
                     SubOp::kv_append(attention, head_dim, layer, AttnMask::Causal),
                     vec![k, v, InputRef::Ext(pk), InputRef::Ext(pv)],
                 );
-                bx.produced.insert((tile.0, 0), Producer::Op(ki));
+                bx.produced.insert((tile.get(), 0), Producer::Op(ki));
                 bx.produced.insert(
-                    (tile.0, 1),
+                    (tile.get(), 1),
                     match v {
                         InputRef::Op(j) => Producer::Op(j),
                         InputRef::Ext(e) => Producer::Ext(e),
@@ -1365,7 +1370,7 @@ pub fn lower_decode_to_wavefront(
                     let width = bx.out_cols(tile, 0, "encoder attention cols")?;
                     let op = SubOp::EncoderAttn { attention };
                     let idx = bx.push_own(op, vec![q, k, v], width.dim());
-                    bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                    bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                     result = Some(idx);
                     continue;
                 };
@@ -1415,7 +1420,7 @@ pub fn lower_decode_to_wavefront(
                 let width = bx.out_cols(tile, 0, "attention cols")?;
                 let op = SubOp::attn_decode(attention, valid_len, mask);
                 let idx = bx.push_own(op, attn_inputs, width.dim());
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             // rope_query(q, positions, rotary): the query's rotation alone — no K, no cache write.
@@ -1438,7 +1443,7 @@ pub fn lower_decode_to_wavefront(
                     SubOp::rope_rotate(head_dim),
                     vec![q, InputRef::Ext(cos_q), InputRef::Ext(sin_q)],
                 );
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             // shared_attention(q, kv_cache[layer], block_table): AttnDecode over the cache's
@@ -1478,7 +1483,7 @@ pub fn lower_decode_to_wavefront(
                     vec![q, InputRef::Ext(pk), InputRef::Ext(pv)],
                     width.dim(),
                 );
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             // export_hidden(x): x itself, named the forward's exported hidden state.
@@ -1491,7 +1496,7 @@ pub fn lower_decode_to_wavefront(
                         detail: "export_hidden of a source, not an op's output",
                     });
                 };
-                bx.produced.insert((tile.0, 0), Producer::Op(j));
+                bx.produced.insert((tile.get(), 0), Producer::Op(j));
                 exported = Some(j);
             }
             // capture_hidden(x): x's rows into its layer's block of the rows a drafter reads.
@@ -1517,10 +1522,10 @@ pub fn lower_decode_to_wavefront(
                                  draft_capture_layers'",
                     });
                 }
-                let slot = captures.iter().filter(|&&c| c.0 < tile.0).count() as u32;
+                let slot = captures.iter().filter(|&&c| c.get() < tile.get()).count() as u32;
                 let slots = captures.len() as u32;
                 let idx = bx.push_op(SubOp::CaptureHidden { slot, slots }, vec![x]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             // draft_conv(x, dynamic, base[, residual]): one stage of Splash's dynamic convolution.
@@ -1533,7 +1538,7 @@ pub fn lower_decode_to_wavefront(
                     .map(|i| bx.input_at(tile, i))
                     .collect::<Result<Vec<_>, _>>()?;
                 let idx = bx.push_op(SubOp::DraftConv { stage }, inputs);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             // draft_attention(qkv, q_norm, k_norm, positions, rotary) and
@@ -1546,10 +1551,7 @@ pub fn lower_decode_to_wavefront(
                     .inputs
                     .iter()
                     .find_map(|inp| match inp {
-                        FufInput::Weight {
-                            index: Some(UnrollIndex(l)),
-                            ..
-                        } => Some(*l as u32),
+                        FufInput::Weight { index: Some(l), .. } => Some(l.get() as u32),
                         _ => None,
                     })
                     .ok_or(BridgeError::MalformedOp {
@@ -1580,7 +1582,7 @@ pub fn lower_decode_to_wavefront(
                     }
                     _ => bx.push_op(SubOp::DraftContextKv { attention, layer }, inputs),
                 };
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             // draft_window_store(context, positions) and draft_window_load(context, positions):
@@ -1592,7 +1594,7 @@ pub fn lower_decode_to_wavefront(
                     _ => SubOp::DraftWindowLoad,
                 };
                 let idx = bx.push_op(op, vec![context]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             // draft_select(logits, selector, predecessor_codebook, successor_codebook).
@@ -1601,25 +1603,25 @@ pub fn lower_decode_to_wavefront(
                     .map(|i| bx.input_at(tile, i))
                     .collect::<Result<Vec<_>, _>>()?;
                 let idx = bx.push_op(SubOp::DraftSelect, inputs);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::Silu => {
                 let x = bx.input_at(tile, 0)?;
                 let idx = bx.push_op(SubOp::Elementwise(EwKind::Silu), vec![x]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::Gelu => {
                 let x = bx.input_at(tile, 0)?;
                 let idx = bx.push_op(SubOp::Elementwise(EwKind::Gelu), vec![x]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::RmsNormUnit => {
                 let x = bx.input_at(tile, 0)?;
                 let idx = bx.push_op(SubOp::RmsNormUnit { eps }, vec![x]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::ScalarWeightMul => {
@@ -1637,7 +1639,7 @@ pub fn lower_decode_to_wavefront(
                         detail: "scalar_weight_mul without a weight input",
                     })??;
                 let idx = bx.push_op(SubOp::ScalarWeightMul, vec![x, w]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::Moe => {
@@ -1660,7 +1662,7 @@ pub fn lower_decode_to_wavefront(
                     .inputs
                     .iter()
                     .find_map(|inp| match inp {
-                        FufInput::Weight { id, index, .. } => Some((id.0, *index)),
+                        FufInput::Weight { id, index, .. } => Some((id.get(), *index)),
                         _ => None,
                     })
                     .map(|(id, index)| {
@@ -1773,14 +1775,14 @@ pub fn lower_decode_to_wavefront(
                     scheme,
                     bundle,
                     body,
-                    shared: SharedExpertBound(shared),
+                    shared: SharedExpertBound::new(shared),
                 };
                 // The fused MoE bundle is ONE source (its affine or fp8 scales resolve by
                 // tensor role at the target, not as separate operands), so both of a
                 // projection's weight operands bind it.
                 let bank = &|_proj: ExpertProj| (w, w);
                 let idx = bx.experts(tile, expert_x, indices, scores, bank, experts)?;
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::GateSplit => {
@@ -1791,15 +1793,15 @@ pub fn lower_decode_to_wavefront(
                 };
                 let idx = bx.push_own(op, vec![x], cols.dim());
                 // TWO outputs: slot 0 = q, slot 1 = gate.
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
-                bx.produced.insert((tile.0, 1), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 1), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::GateApply => {
                 let attn = bx.input_at(tile, 0)?;
                 let gate = bx.input_at(tile, 1)?;
                 let idx = bx.push_op(SubOp::GateApply, vec![attn, gate]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::Concat => {
@@ -1822,7 +1824,7 @@ pub fn lower_decode_to_wavefront(
                     right: right?,
                 };
                 let idx = bx.push_own(op, vec![a, b], cols.dim());
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::GateScale => {
@@ -1830,7 +1832,7 @@ pub fn lower_decode_to_wavefront(
                 let shared = bx.input_at(tile, 1)?;
                 let g = bx.input_at(tile, 2)?;
                 let idx = bx.push_op(SubOp::GateScale, vec![routed, shared, g]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             // (a, b) = split(x, [wa, wb]): two column windows of `x`, its first `wa` columns then
@@ -1855,8 +1857,8 @@ pub fn lower_decode_to_wavefront(
                     vec![x],
                     rope.dim(),
                 );
-                bx.produced.insert((tile.0, 0), Producer::Op(a));
-                bx.produced.insert((tile.0, 1), Producer::Op(b));
+                bx.produced.insert((tile.get(), 0), Producer::Op(a));
+                bx.produced.insert((tile.get(), 1), Producer::Op(b));
             }
             // mla_append(q, kv_latent, k_pe, positions, rotary, kv_cache[layer]) →
             // (q', kv_latent, k_pe'): the query's rotation, and the cache writer that rotates the
@@ -1879,15 +1881,15 @@ pub fn lower_decode_to_wavefront(
                 })? as u32;
                 let qi = bx.push_op(SubOp::MlaRopeQ { mla }, vec![q]);
                 let ki = bx.push_op(SubOp::MlaAppend { mla, layer }, vec![latent, k_pe]);
-                bx.produced.insert((tile.0, 0), Producer::Op(qi));
+                bx.produced.insert((tile.get(), 0), Producer::Op(qi));
                 bx.produced.insert(
-                    (tile.0, 1),
+                    (tile.get(), 1),
                     match latent {
                         InputRef::Op(j) => Producer::Op(j),
                         InputRef::Ext(e) => Producer::Ext(e),
                     },
                 );
-                bx.produced.insert((tile.0, 2), Producer::Op(ki));
+                bx.produced.insert((tile.get(), 2), Producer::Op(ki));
             }
             // mla_attention(q_latent, q', k_pe', kv_cache[layer], block_table): the attention over
             // the layer's cached latent rows; the block table reaches it through that layer's
@@ -1903,7 +1905,7 @@ pub fn lower_decode_to_wavefront(
                     detail: "mla_attention missing kv_cache extern index",
                 })? as u32;
                 let idx = bx.push_op(SubOp::MlaAttend { mla, layer }, vec![q_latent, q, k_pe]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             // head_matmul(x, w): a matmul per head, each of the weight's `[heads, k, n_head]`
@@ -1921,7 +1923,7 @@ pub fn lower_decode_to_wavefront(
                     weight,
                 };
                 let idx = bx.push_own(op, vec![x, w], n.dim());
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::GatedDeltaNet | OpKind::Mamba2 => {
@@ -1938,7 +1940,7 @@ pub fn lower_decode_to_wavefront(
                     .inputs
                     .iter()
                     .find_map(|inp| match inp {
-                        FufInput::Weight { id, index, .. } => Some((id.0, *index)),
+                        FufInput::Weight { id, index, .. } => Some((id.get(), *index)),
                         _ => None,
                     })
                     .map(|(id, index)| {
@@ -1952,7 +1954,7 @@ pub fn lower_decode_to_wavefront(
                     })?;
                 inputs.push(w);
                 let idx = bx.push_desc(op, inputs, cols);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::GemmaMoe => {
@@ -1963,7 +1965,7 @@ pub fn lower_decode_to_wavefront(
                 let mut bundles = node.inputs.iter().filter_map(|inp| match inp {
                     FufInput::Weight {
                         id, index, storage, ..
-                    } => Some((id.0, *index, storage.clone())),
+                    } => Some((id.get(), *index, storage.clone())),
                     _ => None,
                 });
                 let (rw, ew) = match (bundles.next(), bundles.next()) {
@@ -2109,7 +2111,7 @@ pub fn lower_decode_to_wavefront(
                     scheme,
                     bundle: ExpertBundle::SwitchGlu,
                     body: ExpertBody::Gated(GatedAct::Gelu),
-                    shared: SharedExpertBound(None),
+                    shared: SharedExpertBound::new(None),
                 };
                 let bank = &|proj: ExpertProj| {
                     let (w, s) = match proj {
@@ -2120,7 +2122,7 @@ pub fn lower_decode_to_wavefront(
                     (InputRef::Ext(w), InputRef::Ext(s))
                 };
                 let idx = bx.experts(tile, expert_in, indices, scores, bank, experts)?;
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::GptOssMoe => {
@@ -2132,7 +2134,7 @@ pub fn lower_decode_to_wavefront(
                     .inputs
                     .iter()
                     .find_map(|inp| match inp {
-                        FufInput::Weight { id, index, .. } => Some((id.0, *index)),
+                        FufInput::Weight { id, index, .. } => Some((id.get(), *index)),
                         _ => None,
                     })
                     .map(|(id, index)| {
@@ -2222,14 +2224,14 @@ pub fn lower_decode_to_wavefront(
                     scheme,
                     bundle: ExpertBundle::GptOss,
                     body: ExpertBody::Gated(GatedAct::SwigluOai),
-                    shared: SharedExpertBound(None),
+                    shared: SharedExpertBound::new(None),
                 };
                 // The fused MoE bundle is ONE source (its affine scales resolve by tensor
                 // role at the target, not as separate operands), so both of a projection's
                 // weight operands bind it — the `moe_block` arm's own law.
                 let bank = &|_proj: ExpertProj| (w, w);
                 let idx = bx.experts(tile, x, indices, scores, bank, experts)?;
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::TanhSoftCap => {
@@ -2250,7 +2252,7 @@ pub fn lower_decode_to_wavefront(
                         key: "final_logit_softcapping",
                     })? as f32;
                 let idx = bx.push_op(SubOp::TanhSoftCap { cap }, vec![x]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::Mul => {
@@ -2285,14 +2287,14 @@ pub fn lower_decode_to_wavefront(
                         })?;
                         let x = bx.input_at(tile, tensor_idx)?;
                         let idx = bx.push_op(SubOp::ScalarMul { scale }, vec![x]);
-                        bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                        bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                         result = Some(idx);
                     }
                     None => {
                         let a = bx.input_at(tile, 0)?;
                         let b2 = bx.input_at(tile, 1)?;
                         let idx = bx.push_op(SubOp::Elementwise(EwKind::Mul), vec![a, b2]);
-                        bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                        bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                         result = Some(idx);
                     }
                 }
@@ -2305,33 +2307,33 @@ pub fn lower_decode_to_wavefront(
                     width: width.len(),
                 };
                 let idx = bx.push_own(op, vec![], width.dim());
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::VisionRope => {
                 let q = bx.input_at(tile, 0)?;
                 let k = bx.input_at(tile, 1)?;
                 let idx = bx.push_op(SubOp::VisionRope, vec![q, k]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
-                bx.produced.insert((tile.0, 1), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 1), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::QuickGelu => {
                 let x = bx.input_at(tile, 0)?;
                 let idx = bx.push_op(SubOp::Elementwise(EwKind::QuickGelu), vec![x]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::GeluErf => {
                 let x = bx.input_at(tile, 0)?;
                 let idx = bx.push_op(SubOp::Elementwise(EwKind::GeluErf), vec![x]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::Relu2 => {
                 let x = bx.input_at(tile, 0)?;
                 let idx = bx.push_op(SubOp::Elementwise(EwKind::Relu2), vec![x]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::EmbeddingGather => {
@@ -2356,7 +2358,7 @@ pub fn lower_decode_to_wavefront(
                         detail: "embedding_gather without a window/reverse index extern",
                     })?;
                 let idx = bx.push_op(SubOp::EmbeddingGather { indices_kind }, vec![x]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::VarlenAttention => {
@@ -2381,20 +2383,20 @@ pub fn lower_decode_to_wavefront(
                         detail: "varlen attention without a cu_seqlens extern",
                     })?;
                 let idx = bx.push_op(SubOp::VarlenAttention { cu_kind }, vec![q, k, v]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::Mean => {
                 let x = bx.input_at(tile, 0)?;
                 let idx = bx.push_op(SubOp::Mean, vec![x]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::Sub => {
                 let a = bx.input_at(tile, 0)?;
                 let b2 = bx.input_at(tile, 1)?;
                 let idx = bx.push_op(SubOp::Elementwise(EwKind::Sub), vec![a, b2]);
-                bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::Add => {
@@ -2418,7 +2420,7 @@ pub fn lower_decode_to_wavefront(
                     } else {
                         v as f32
                     };
-                    bx.gain_offsets.insert(tile.0, tape_offset);
+                    bx.gain_offsets.insert(tile.get(), tape_offset);
                     let w = node
                         .inputs
                         .iter()
@@ -2433,12 +2435,12 @@ pub fn lower_decode_to_wavefront(
                         InputRef::Op(i) => Producer::Op(i),
                         InputRef::Ext(e) => Producer::Ext(e),
                     };
-                    bx.produced.insert((tile.0, 0), producer);
+                    bx.produced.insert((tile.get(), 0), producer);
                 } else {
                     let a = bx.input_at(tile, 0)?;
                     let b2 = bx.input_at(tile, 1)?;
                     let idx = bx.push_op(SubOp::Elementwise(EwKind::Add), vec![a, b2]);
-                    bx.produced.insert((tile.0, 0), Producer::Op(idx));
+                    bx.produced.insert((tile.get(), 0), Producer::Op(idx));
                     result = Some(idx);
                 }
             }
@@ -2494,7 +2496,7 @@ fn affine_gs_bits(fuf: &Fuf, id: u32, index: Option<UnrollIndex>) -> Option<(u32
                 index: widx,
                 storage,
             } = inp
-                && wid.0 == id
+                && wid.get() == id
                 && *widx == index
             {
                 return storage.affine();

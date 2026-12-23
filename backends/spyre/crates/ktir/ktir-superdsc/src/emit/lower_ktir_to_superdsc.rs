@@ -70,7 +70,19 @@ use ktir_core::opkind::OpKind;
 
 #[derive(Debug)]
 pub struct Error {
-    pub message: String,
+    message: String,
+}
+
+impl Error {
+    /// The error that says `message`.
+    pub fn new(message: String) -> Self {
+        Self { message }
+    }
+
+    /// What it says.
+    pub fn get(&self) -> &str {
+        &self.message
+    }
 }
 
 pub fn err<T>(message: String) -> Result<T, Error> {
@@ -79,7 +91,9 @@ pub fn err<T>(message: String) -> Result<T, Error> {
 
 impl From<crate::superdsc_error::SuperDscError> for Error {
     fn from(e: crate::superdsc_error::SuperDscError) -> Self {
-        Error { message: e.0 }
+        Error {
+            message: e.get().to_owned(),
+        }
     }
 }
 
@@ -6105,7 +6119,19 @@ pub enum OperandOrigin {
 #[derive(Clone, Copy)]
 pub struct HeadmajorOproj {
     /// The o matmul's weight tid, as the bundle's canonical (layer-0) o_proj.
-    pub oproj_wtid: u32,
+    oproj_wtid: u32,
+}
+
+impl HeadmajorOproj {
+    /// The handoff of the o matmul with weight tid `oproj_wtid`.
+    pub const fn new(oproj_wtid: u32) -> Self {
+        Self { oproj_wtid }
+    }
+
+    /// The o matmul weight tid.
+    pub const fn get(self) -> u32 {
+        self.oproj_wtid
+    }
 }
 
 /// THE CALLER-PROVEN FACTS a matmul emission keys on — everything the door knows that the
@@ -6929,7 +6955,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
                 layout,
             )
             .map_err(|e| Error {
-                message: format!("{name}: {}", e.0),
+                message: format!("{name}: {}", e.get()),
             })?,
         );
     }
@@ -10885,8 +10911,15 @@ mod elementwise_tests {
             op.with_attr(a, AttrKey::Shape, Attr::IntList(a.ints(dims)))
                 .with_attr(a, AttrKey::Dtype, Attr::Dtype(dt))
         };
-        let (p_t, p_i, zero, v_t, v_i, tile, load) =
-            (Ssa(0), Ssa(1), Ssa(2), Ssa(3), Ssa(4), Ssa(5), Ssa(6));
+        let (p_t, p_i, zero, v_t, v_i, tile, load) = (
+            Ssa::new(0),
+            Ssa::new(1),
+            Ssa::new(2),
+            Ssa::new(3),
+            Ssa::new(4),
+            Ssa::new(5),
+            Ssa::new(6),
+        );
         let sub = a.expr(AffineExpr::Add(
             a.expr(AffineExpr::Sym(1)),
             a.expr(AffineExpr::Dim(0)),
@@ -12502,7 +12535,7 @@ pub fn reduce<T: crate::collective::Tp>(
                 layout,
             )
             .map_err(|e| Error {
-                message: format!("{name}: {}", e.0),
+                message: format!("{name}: {}", e.get()),
             })?;
             if let Some(ops) = split {
                 return Ok(ops);
@@ -12569,7 +12602,7 @@ pub fn reduce<T: crate::collective::Tp>(
                 layout,
             )
             .map_err(|e| Error {
-                message: format!("{name}: {}", e.0),
+                message: format!("{name}: {}", e.get()),
             })?;
             if let Some(ops) = split {
                 return Ok(ops);
@@ -12686,7 +12719,7 @@ pub fn reduce_df<T: crate::collective::Tp>(
         layout,
     )
     .map_err(|e| Error {
-        message: format!("{name}: {}", e.0),
+        message: format!("{name}: {}", e.get()),
     })?;
     if let Some(ops) = split {
         return Ok(ops);

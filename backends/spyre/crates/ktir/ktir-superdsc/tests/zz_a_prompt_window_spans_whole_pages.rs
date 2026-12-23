@@ -379,7 +379,7 @@ fn partition() -> PoolPartition {
 }
 
 fn phys(t: &BlockTable) -> Vec<u32> {
-    t.pages().iter().map(|p| p.0).collect()
+    t.pages().iter().map(|p| p.get()).collect()
 }
 
 /// ⭐ EVERY PAGE A CHUNK WRITES IS A HOST BLOCK. A chunk at 512 of a request holding `[0, 512)` writes

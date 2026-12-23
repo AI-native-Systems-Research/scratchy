@@ -3790,7 +3790,7 @@ mod tests {
             storage_for_weight(&program, &fuf, id, layer, &head).affine()
         };
         let affine = |bits| Some((64, bits));
-        let layer = Some(crate::classified::UnrollIndex(0));
+        let layer = Some(crate::classified::UnrollIndex::new(0));
         assert_eq!(stored(&["self_attn", "q_a_proj"], layer), affine(4));
         assert_eq!(stored(&["self_attn", "embed_q"], layer), affine(4));
         assert_eq!(stored(&["eh_proj"], None), affine(4));

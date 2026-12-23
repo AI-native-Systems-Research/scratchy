@@ -251,7 +251,7 @@ fn the_batch_invariant_matmul_form_is_refused_at_build_time() {
     .expect("the DECLARATION is still well formed — it is the SCHEDULING that is impossible");
     let folds = SdscFoldSet::new(op.iter.cores_used());
     let err = match superdsc::emit_sdsc("MatMul_0", &op, &folds, None) {
-        Err(e) => e.0,
+        Err(e) => e.get().to_owned(),
         Ok(_) => panic!(
             "the batch-invariant gathered MATMUL emitted. This paged-KV shape was never \
              probe-validated — the token-plane form is the one proven to schedule — so this must \

@@ -1,0 +1,51 @@
+error: P5: `A` exposes its inner value; a newtype's checking constructor is the only way in and get() the only exit
+  --> $DIR/p5_pub_newtype_field.rs:2:12
+   |
+LL | pub struct A(pub u32);
+   |            ^
+   |
+   = help: make the field private, add a checking constructor (new / of) and get()
+   = note: `#[forbid(p5_pub_newtype_field)]` on by default
+
+error: P5: `B` exposes its inner value; a newtype's checking constructor is the only way in and get() the only exit
+  --> $DIR/p5_pub_newtype_field.rs:3:12
+   |
+LL | pub struct B(pub(crate) usize);
+   |            ^
+   |
+   = help: make the field private, add a checking constructor (new / of) and get()
+
+error: P5: `C` exposes its inner value; a newtype's checking constructor is the only way in and get() the only exit
+  --> $DIR/p5_pub_newtype_field.rs:4:12
+   |
+LL | pub struct C {
+   |            ^
+   |
+   = help: make the field private, add a checking constructor (new / of) and get()
+
+error: P5: `Hidden` exposes its inner value; a newtype's checking constructor is the only way in and get() the only exit
+  --> $DIR/p5_pub_newtype_field.rs:11:16
+   |
+LL |     pub struct Hidden(pub u32);
+   |                ^^^^^^
+   |
+   = help: make the field private, add a checking constructor (new / of) and get()
+
+error: P5: `Spelled` exposes its inner value; a newtype's checking constructor is the only way in and get() the only exit
+  --> $DIR/p5_pub_newtype_field.rs:24:20
+   |
+LL |         pub struct Spelled(pub u8);
+   |                    ^^^^^^^
+   |
+   = help: make the field private, add a checking constructor (new / of) and get()
+
+error: P5: `Rows` exposes its inner value; a newtype's checking constructor is the only way in and get() the only exit
+  --> $DIR/p5_pub_newtype_field.rs:19:10
+   |
+LL | exposed!(Rows);
+   |          ^^^^
+   |
+   = help: make the field private, add a checking constructor (new / of) and get()
+
+error: aborting due to 6 previous errors
+

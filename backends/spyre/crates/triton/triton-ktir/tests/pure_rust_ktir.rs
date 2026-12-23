@@ -1285,7 +1285,7 @@ fn the_recorded_divergence_does_not_absorb_a_real_regression() {
 /// Three negative cases and one positive, all built by hand so the shapes are exact.
 #[test]
 fn the_transpose_fold_only_folds_a_dead_dot_weight() {
-    let ssa = Ssa;
+    let ssa = Ssa::new;
     let ty = || IrType::Tensor {
         dims: vec![64, 64].into(),
         elem: DType::F16,
@@ -1608,10 +1608,10 @@ fn the_ssa_arena_crosses_intact() {
     for op in k.ops_deep() {
         for v in &op.operands {
             assert!(
-                (v.0 as usize) < m.values.len(),
+                (v.get() as usize) < m.values.len(),
                 "`{}` reads %{} which is outside the arena bridge one built",
                 op.kind.spelling(),
-                v.0
+                v.get()
             );
         }
     }

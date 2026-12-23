@@ -1595,7 +1595,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         shape: &[usize],
         first: Option<DType>,
     ) -> Result<Part> {
-        let cpu_ref = self.door::<E>(name, Shape(shape))?;
+        let cpu_ref = self.door::<E>(name, Shape::new(shape))?;
         self.tensors.remove(name);
         self.part(name, cpu_ref, elem, first)
     }
@@ -1609,7 +1609,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         row: &[usize],
         first: Option<DType>,
     ) -> Result<(Part, usize)> {
-        let cpu_ref = self.door::<E>(name, RowsOf(row))?;
+        let cpu_ref = self.door::<E>(name, RowsOf::new(row))?;
         let rows = cpu_ref.shape[0];
         Ok((self.part(name, cpu_ref, elem, first)?, rows))
     }

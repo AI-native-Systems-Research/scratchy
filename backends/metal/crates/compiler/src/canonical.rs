@@ -104,7 +104,7 @@ impl SourceManifest {
             self.families.push(family.clone());
             self.families.len() - 1
         });
-        SourceIx(at as u32)
+        SourceIx::new(at as u32)
     }
 
     /// `family`'s index when a row has already interned it, `None` when no row of any canonical
@@ -113,7 +113,7 @@ impl SourceManifest {
         self.families
             .iter()
             .position(|f| f == family)
-            .map(|at| SourceIx(at as u32))
+            .map(|at| SourceIx::new(at as u32))
     }
 
     /// A row's reads, each with the family of the site it reads through. A read through no site
@@ -122,7 +122,7 @@ impl SourceManifest {
         (reads.iter())
             .filter_map(|(site, id)| {
                 let at = self.families.iter().position(|f| f == site)?;
-                Some((SourceIx(at as u32), *id))
+                Some((SourceIx::new(at as u32), *id))
             })
             .collect()
     }
@@ -171,15 +171,15 @@ impl SourceManifest {
                 continue;
             };
             let (ix, base) = (Literal::u32_unsuffixed(n), format_ident!("{}", f.base));
-            let s = slot(SourceIx(n));
-            typed.insert(SourceIx(n));
+            let s = slot(SourceIx::new(n));
+            typed.insert(SourceIx::new(n));
             slots.push(quote! {
                 pub enum #s {}
                 impl ::scratchy_target_metal::tape::typed::Source for #s {
                     type Model = Weights;
                     type Handle = #ty;
                     type Weights = #weights;
-                    const IX: #ids::SourceIx = #ids::SourceIx(#ix);
+                    const IX: #ids::SourceIx = #ids::SourceIx::new(#ix);
                     fn at(w: &Weights, layer: #ids::LayerId) -> &#ty {
                         w.#base(layer.get())
                     }
@@ -222,7 +222,7 @@ impl SourceManifest {
                 .map(|l| Literal::u32_suffixed(l.get()))
                 .collect();
             // A rotary table is one tensor of no layer: each slot of its block binds it.
-            let rope = self.families[block.ix.0 as usize].kind == WeightKind::CosSin;
+            let rope = self.families[block.ix.get() as usize].kind == WeightKind::CosSin;
             binds.push(match (&layers[..], rope) {
                 (_, true) => {
                     let n = Literal::usize_unsuffixed(layers.len());
@@ -245,9 +245,9 @@ impl SourceManifest {
                 if !packed {
                     continue;
                 }
-                let f = &self.families[b.ix.0 as usize];
+                let f = &self.families[b.ix.get() as usize];
                 let what = format!("family `{}` ({:?}) {:?}", f.base, f.kind, b.which);
-                let codes = b.codes(&what).map_err(|e| e.0)?;
+                let codes = b.codes(&what).map_err(|e| e.to_string())?;
                 let base = &f.base;
                 match lent {
                     Lent::Borrows(borrowed) if borrowed.contains(base) => {
@@ -348,7 +348,7 @@ impl SourceManifest {
                     "{what}: no linear or embedding family reads its field"
                 ));
             };
-            let (layer, value) = self.layer_value(SourceIx(n as u32), typed);
+            let (layer, value) = self.layer_value(SourceIx::new(n as u32), typed);
             let held = held_tensor(dims, base, &what, (layer, value), |held, under| {
                 held.tensor(None, StoredRole::Codes, under)
             })?;
@@ -386,10 +386,10 @@ impl SourceManifest {
         typed: &std::collections::HashSet<SourceIx>,
     ) -> (TokenStream, TokenStream) {
         let ids = quote!(::scratchy_target_metal::tape::ids);
-        let base = format_ident!("{}", self.families[ix.0 as usize].base);
+        let base = format_ident!("{}", self.families[ix.get() as usize].base);
         if typed.contains(&ix) {
             let s = slot(ix);
-            let at = quote!(<#s as ::scratchy_target_metal::tape::typed::Source>::at(self, #ids::LayerId(l)));
+            let at = quote!(<#s as ::scratchy_target_metal::tape::typed::Source>::at(self, #ids::LayerId::new(l)));
             (at.clone(), quote!(**#at))
         } else {
             (quote!(self.#base(l)), quote!(*self.#base(l)))
@@ -405,7 +405,7 @@ impl SourceManifest {
         typed: &std::collections::HashSet<SourceIx>,
         dims: &ModelDims,
     ) -> Result<HeldTensor, String> {
-        let f = &self.families[ix.0 as usize];
+        let f = &self.families[ix.get() as usize];
         let (name, base) = (f.base.as_str(), format_ident!("{}", f.base));
         let what = format!("family `{name}` ({:?}) {which:?}", f.kind);
         let (layer, value) = self.layer_value(ix, typed);
@@ -642,7 +642,7 @@ pub struct Resolver {
 
 /// The source slot marker of family `ix`, beside the model's `Weights`.
 pub fn slot(ix: SourceIx) -> proc_macro2::Ident {
-    format_ident!("__Source{}", ix.0)
+    format_ident!("__Source{}", ix.get())
 }
 
 /// How a preset binds a gated MLP's gate and up projections.
@@ -798,7 +798,7 @@ fn decode_barriers(t: &Assembled, flags: &[Fence], m: u64) -> usize {
         num_tokens: rows,
         num_seqs: rows,
         // A decode step samples its every row.
-        sampled_rows: scratchy_target_metal::tape::ids::SampledRowCount(rows),
+        sampled_rows: scratchy_target_metal::tape::ids::SampledRowCount::new(rows),
         unrotated_blocks: false,
         gdn_plain: true,
         // A decode step's sequences are one row each.
@@ -922,7 +922,7 @@ pub fn lower_canonical(
         colours: &colours,
         folds: &folds,
         facts,
-        hidden: HiddenSize(consts.hidden().get() as u32),
+        hidden: HiddenSize::new(consts.hidden().get() as u32),
         bucket_m: m as u32,
         named: Default::default(),
         read: Default::default(),
@@ -1054,7 +1054,7 @@ pub fn lower_canonical(
     let head = facts.head_weight.and_then(|head| {
         (backbone_weights.iter().chain(&rolled.lm_weights))
             .flat_map(|r| r.iter())
-            .find(|(_, id)| *id == head.0)
+            .find(|(_, id)| *id == head.get())
             .and_then(|(slot, _)| sources.family(slot))
     });
     let mut as_stored_sources = head.into_iter().collect::<Vec<SourceIx>>();

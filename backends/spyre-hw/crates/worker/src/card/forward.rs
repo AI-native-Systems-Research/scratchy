@@ -880,7 +880,7 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
             w as &dyn scratchy_target_spyre::forward_tape::WordTable,
         )
     }));
-    if flags().phase_time {
+    if flags().get() {
         eprintln!(
             "[sdsc-host] card_stage={:.2} ms  ({} tables, {} int32 binds)",
             t_stage.elapsed().as_secs_f64() * 1e3,

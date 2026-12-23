@@ -95,7 +95,7 @@ fn band_add(p: u32, r: u32, c: u32) -> (Vec<serde_json::Value>, u64, u64) {
         &mut sym,
         Some(&l),
     )
-    .unwrap_or_else(|e| panic!("[{r}, {c}] of [{p}, {c}]: {}", e.message));
+    .unwrap_or_else(|e| panic!("[{r}, {c}] of [{p}, {c}]: {}", e.get()));
     assert_eq!(ops.len(), 1, "one descriptor");
     let v = serde_json::to_value(&ops[0].op).expect("the op serializes");
     let d = v["dscs_"][0]

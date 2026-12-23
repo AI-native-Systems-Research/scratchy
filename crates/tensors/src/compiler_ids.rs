@@ -8,12 +8,36 @@
 /// A weight tensor's identity in the model's weight table. The same id spans every layer;
 /// [`UnrollIndex`] picks which one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct WeightId(pub u32);
+pub struct WeightId(u32);
+
+impl WeightId {
+    /// The weight table entry `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its index in the weight table.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// The unrolled (former loop-variable) position of a weight reference. `Some(UnrollIndex(n))`
 /// names the `n`th per-layer instance of a layered weight; `None` a global tensor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct UnrollIndex(pub u64);
+pub struct UnrollIndex(u64);
+
+impl UnrollIndex {
+    /// The `v`th per-layer instance.
+    pub const fn new(v: u64) -> Self {
+        Self(v)
+    }
+
+    /// Which per-layer instance it names.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
 
 impl std::fmt::Display for UnrollIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

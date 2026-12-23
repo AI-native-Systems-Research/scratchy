@@ -82,7 +82,7 @@ fn run(rows: &[Vec<f32>], prefix: Option<usize>) -> Option<Vec<u32>> {
                 "argmax",
                 "argmax_bf16",
                 ArgmaxConstants {
-                    vocab: LogitsWidth(width as u32),
+                    vocab: LogitsWidth::new(width as u32),
                 }
                 .into(),
             ),
@@ -93,8 +93,8 @@ fn run(rows: &[Vec<f32>], prefix: Option<usize>) -> Option<Vec<u32>> {
                 "argmax",
                 "argmax_split_bf16",
                 ArgmaxSplitConstants {
-                    prefix: LogitsWidth(p as u32),
-                    suffix: LogitsWidth((width - p) as u32),
+                    prefix: LogitsWidth::new(p as u32),
+                    suffix: LogitsWidth::new((width - p) as u32),
                 }
                 .into(),
             ),

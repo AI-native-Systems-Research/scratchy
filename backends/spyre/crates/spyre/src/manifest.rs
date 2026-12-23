@@ -269,7 +269,19 @@ impl Manifest {
 /// round trip are gone — the programs are values, and the IO contract they need is the generated
 /// `wiring::Wiring`, not a re-parsed manifest.
 pub struct KtirBundleData {
-    pub fp: &'static str,
+    fp: &'static str,
+}
+
+impl KtirBundleData {
+    /// The bundle data of fingerprint `fp`.
+    pub const fn new(fp: &'static str) -> Self {
+        Self { fp }
+    }
+
+    /// The fingerprint.
+    pub const fn get(&self) -> &'static str {
+        self.fp
+    }
 }
 
 /// The per-model embedded bundles: one m=1 decode bundle PER static cap bucket

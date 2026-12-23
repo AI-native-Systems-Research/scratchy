@@ -44,7 +44,7 @@ fn run(rows: usize, left: usize, right: usize, symbol: &str) {
     );
 
     let constants = ConcatRowsConstants {
-        elements: ElementCount(n as u32),
+        elements: ElementCount::new(n as u32),
         left: ActivationWidth::of_cols(left as u32),
         right: ActivationWidth::of_cols(right as u32),
     };

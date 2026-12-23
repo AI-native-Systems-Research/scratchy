@@ -22,7 +22,19 @@ use crate::tile::Tile;
 /// Mirrors the frozen `RecvRequest` dataclass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecvRequest {
-    pub src: usize,
+    src: usize,
+}
+
+impl RecvRequest {
+    /// The receive from core `src`.
+    pub const fn new(src: usize) -> Self {
+        Self { src }
+    }
+
+    /// The core it receives from.
+    pub const fn get(self) -> usize {
+        self.src
+    }
 }
 
 /// One step of a comm op's state machine. Replaces the Python generator's

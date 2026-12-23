@@ -59,13 +59,13 @@ fn qmv_key(n: u32, m: u32) -> (PipelineKey, QmvKernel) {
         PackedBits::new(4).unwrap(),
         PackedGroupSize::new(64).unwrap(),
     );
-    let (k, n_dim) = (KDimI32(H as i32), NDimI32(n as i32));
+    let (k, n_dim) = (KDimI32::new(H as i32), NDimI32::new(n as i32));
     let codes = CodesLayout::AsWritten;
     let constants: Vec<ConstantValue> = match kernel {
         QmvKernel::Wide { .. } => PackedQmvWideConstants {
             k,
             n: n_dim,
-            m: MDimI32(m as i32),
+            m: MDimI32::new(m as i32),
             codes,
         }
         .into(),
@@ -122,7 +122,7 @@ fn a_wide_pass_whole_vocabulary_vs_prefix_and_suffix() {
             "argmax",
             "argmax_bf16",
             ArgmaxConstants {
-                vocab: LogitsWidth(V),
+                vocab: LogitsWidth::new(V),
             }
             .into(),
         ));

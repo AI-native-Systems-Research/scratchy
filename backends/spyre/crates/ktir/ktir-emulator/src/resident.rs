@@ -2178,7 +2178,7 @@ fn rewrite_last_token_func<'a>(
     // ⭐ THE ROW CONSTANT IS MINTED, NOT SPELLED. An invented NAME like
     // `%lt_last_row_<m-1>` is unique only because nothing else happens to spell it.
     // A fresh id above every id the function already binds cannot collide.
-    let row_const = Ssa(max_ssa(ops) + 1);
+    let row_const = Ssa::new(max_ssa(ops) + 1);
 
     // Pass 2: rewrite. Shrink activation views to [1, k]; pin the row index to m-1
     // on every access tile over a result OR activation view. The op stream is
@@ -2268,15 +2268,15 @@ fn max_ssa(ops: &[Operation]) -> u32 {
     let mut hi = 0u32;
     for op in ops {
         if let Some(r) = op.result {
-            hi = hi.max(r.0);
+            hi = hi.max(r.get());
         }
         for o in op.operands {
-            hi = hi.max(o.0);
+            hi = hi.max(o.get());
         }
         for (_, attr) in op.attributes {
             if let Attr::Ssas(xs) = attr {
                 for x in *xs {
-                    hi = hi.max(x.0);
+                    hi = hi.max(x.get());
                 }
             }
         }

@@ -3487,7 +3487,7 @@ pub fn lower_routed_block_alone(
     let inter = g.bound_inter()?;
     let node = routed_block_kernel_at(g, inter)?.program()?;
     ktir_superdsc::emit::whole_function::staggered_sources::<ktir_core::ddl_binds::Baked>(&node)
-        .map_err(|e| format!("arrangement: {}", e.message))?;
+        .map_err(|e| format!("arrangement: {}", e.get()))?;
     let flat =
         ktir_superdsc::emit::loop_fold::flatten(&node).map_err(|e| format!("flatten: {e:?}"))?;
     let at_trip0 = flat.as_ref().map_or(&node, |f| &f.node);
@@ -3510,7 +3510,7 @@ pub fn lower_routed_block_alone(
         &mut sym,
         &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
     )
-    .map_err(|e| format!("door: {}", e.message))?;
+    .map_err(|e| format!("door: {}", e.get()))?;
     Ok((ops, layout))
 }
 
@@ -7262,7 +7262,7 @@ mod walk_on_the_card {
                 &mut sym,
                 &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
             )
-            .unwrap_or_else(|e| panic!("kv={kv}: the walk lowers: {}", e.message));
+            .unwrap_or_else(|e| panic!("kv={kv}: the walk lowers: {}", e.get()));
             let body: Vec<&str> = ops
                 .iter()
                 .filter(|e| e.walk.is_some())
@@ -7315,7 +7315,7 @@ mod walk_on_the_card {
                 &mut sym,
                 &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
             )
-            .unwrap_or_else(|e| panic!("mq={mq}: the one-trip walk lowers: {}", e.message));
+            .unwrap_or_else(|e| panic!("mq={mq}: the one-trip walk lowers: {}", e.get()));
             assert!(
                 ops.iter().all(|e| e.walk.is_none()),
                 "mq={mq}: one trip relaunches nothing"
@@ -7349,7 +7349,7 @@ mod walk_on_the_card {
                 &mut sym,
                 &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
             )
-            .unwrap_or_else(|e| panic!("mq={mq} blocks={blocks} hd={hd}: {}", e.message));
+            .unwrap_or_else(|e| panic!("mq={mq} blocks={blocks} hd={hd}: {}", e.get()));
             let out = ktir_superdsc::place::act_name((node.bindings.len() - 1) as u32);
             assert!(
                 ops.iter().any(|e| e
@@ -7383,7 +7383,7 @@ mod walk_on_the_card {
             &mut sym,
             &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
         )
-        .unwrap_or_else(|e| panic!("the walk lowers: {}", e.message));
+        .unwrap_or_else(|e| panic!("the walk lowers: {}", e.get()));
         let named = |prefix: &str| -> Vec<
             &ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>,
         > {
@@ -7469,7 +7469,7 @@ mod walk_on_the_card {
                 &mut sym,
                 &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
             )
-            .unwrap_or_else(|e| panic!("hd {hd}: the walk lowers: {}", e.message));
+            .unwrap_or_else(|e| panic!("hd {hd}: the walk lowers: {}", e.get()));
             let lx = |name: &str| layout.lx_core_local(name);
             let div = ops
                 .iter()
@@ -7586,7 +7586,7 @@ mod walk_on_the_card {
             &mut sym,
             &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
         )
-        .unwrap_or_else(|e| panic!("the batched walk lowers: {}", e.message));
+        .unwrap_or_else(|e| panic!("the batched walk lowers: {}", e.get()));
         let marked: Vec<usize> = (0..ops.len()).filter(|&i| ops[i].walk.is_some()).collect();
         let (first, last) = (marked[0], *marked.last().expect("a body"));
         assert_eq!(
@@ -7639,7 +7639,7 @@ mod walk_on_the_card {
                     &mut sym,
                     &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
                 )
-                .unwrap_or_else(|e| panic!("{at}: {}", e.message));
+                .unwrap_or_else(|e| panic!("{at}: {}", e.get()));
                 assert_eq!(
                     ops.iter().any(|e| e.walk.is_some()),
                     c.num_chunks > 1,
@@ -7674,7 +7674,7 @@ mod walk_on_the_card {
                         &mut sym,
                         &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
                     )
-                    .unwrap_or_else(|e| panic!("{at}: {}", e.message));
+                    .unwrap_or_else(|e| panic!("{at}: {}", e.get()));
                 }
             }
         }
@@ -7782,7 +7782,7 @@ mod walk_on_the_card {
                 &mut sym,
                 &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
             )
-            .unwrap_or_else(|e| panic!("the batch lowers: {}", e.message));
+            .unwrap_or_else(|e| panic!("the batch lowers: {}", e.get()));
             let at = format!("B={seqs} hd={hd}");
             assert!(
                 ops.iter()
@@ -7838,7 +7838,7 @@ mod walk_on_the_card {
                     &mut sym,
                     &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
                 )
-                .unwrap_or_else(|e| panic!("{at}: {}", e.message));
+                .unwrap_or_else(|e| panic!("{at}: {}", e.get()));
                 let body: Vec<_> = ops.iter().filter(|e| e.walk.is_some()).collect();
                 assert_eq!(body.len(), 22, "{at}: the chunk's ops");
                 let named = |prefix: &str| -> Vec<
@@ -7901,7 +7901,7 @@ mod walk_on_the_card {
                 &mut sym,
                 &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
             )
-            .unwrap_or_else(|e| panic!("the batch lowers: {}", e.message));
+            .unwrap_or_else(|e| panic!("the batch lowers: {}", e.get()));
             let at = format!("B={seqs} walk={walk} hd={hd}");
             // The walk's carried buffers: what a trip writes that a seed before the walk filled.
             let filled: Vec<String> = ops
@@ -7967,7 +7967,7 @@ mod walk_on_the_card {
                 &mut sym,
                 &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
             )
-            .unwrap_or_else(|e| panic!("{at}: the batch lowers: {}", e.message));
+            .unwrap_or_else(|e| panic!("{at}: the batch lowers: {}", e.get()));
             let merged: Vec<&str> = ops
                 .iter()
                 .filter(|e| e.walk.is_none() && e.op_name.starts_with("add"))
@@ -8019,7 +8019,7 @@ mod walk_on_the_card {
                         &mut sym,
                         &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
                     )
-                    .unwrap_or_else(|e| panic!("B={seqs} walk={walk} hd={hd}: {}", e.message));
+                    .unwrap_or_else(|e| panic!("B={seqs} walk={walk} hd={hd}: {}", e.get()));
                     ops.iter().filter(|e| e.op_name.starts_with(prefix)).count() as u32
                 };
                 // `J = 1`: no fold at all, so this is the kernel's own non-fold maximums.
@@ -8098,7 +8098,7 @@ mod walk_on_the_card {
                 &mut sym,
                 &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
             )
-            .unwrap_or_else(|e| panic!("the batch lowers: {}", e.message));
+            .unwrap_or_else(|e| panic!("the batch lowers: {}", e.get()));
             let at = format!("B={seqs} walk={walk} hd={hd}");
             // `out` is the kernel's last parameter.
             let out = ktir_superdsc::place::act_name((node.bindings.len() - 1) as u32);
@@ -8146,7 +8146,7 @@ mod walk_on_the_card {
                 &mut sym,
                 &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
             )
-            .unwrap_or_else(|e| panic!("the batch lowers: {}", e.message));
+            .unwrap_or_else(|e| panic!("the batch lowers: {}", e.get()));
             let at = format!("B={seqs} walk={walk} hd={hd} rows/page={}", c.rows_per_page);
             let reads_query =
                 |e: &&ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>| {
@@ -8194,7 +8194,7 @@ mod walk_on_the_card {
                 &mut sym,
                 &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
             )
-            .unwrap_or_else(|e| panic!("the batch lowers: {}", e.message));
+            .unwrap_or_else(|e| panic!("the batch lowers: {}", e.get()));
             let at = format!("B={seqs} walk={walk} hd={hd}");
             let copies: Vec<_> = ops
                 .iter()
@@ -8253,7 +8253,7 @@ mod walk_on_the_card {
             &mut sym,
             &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
         )
-        .unwrap_or_else(|e| panic!("the one-chunk batch lowers: {}", e.message));
+        .unwrap_or_else(|e| panic!("the one-chunk batch lowers: {}", e.get()));
         assert!(ops.iter().all(|e| e.walk.is_none()));
     }
 
@@ -8285,7 +8285,7 @@ mod walk_on_the_card {
                 &mut sym,
                 &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
             )
-            .unwrap_or_else(|e| panic!("mq={mq}: the walk lowers: {}", e.message));
+            .unwrap_or_else(|e| panic!("mq={mq}: the walk lowers: {}", e.get()));
             let marked: Vec<usize> = (0..ops.len()).filter(|&i| ops[i].walk.is_some()).collect();
             let (first, last) = (marked[0], *marked.last().expect("a body"));
             assert_eq!(
@@ -8386,7 +8386,7 @@ mod walk_on_the_card {
             &mut sym,
             &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
         )
-        .unwrap_or_else(|e| panic!("the hd128 walk lowers: {}", e.message));
+        .unwrap_or_else(|e| panic!("the hd128 walk lowers: {}", e.get()));
         let pages: Vec<&ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>> =
             ops.iter()
                 .filter(|e| e.op_name.starts_with("gather_o"))
@@ -8473,7 +8473,7 @@ mod walk_on_the_card {
                 &mut sym,
                 &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
             )
-            .unwrap_or_else(|e| panic!("mq={mq} hd={hd}: the walk lowers: {}", e.message));
+            .unwrap_or_else(|e| panic!("mq={mq} hd={hd}: the walk lowers: {}", e.get()));
             // The ONE gather's in-body ops — `gather_o{tid}` / `gather{chunk}_o{tid}` with the
             // trip's walk flag — not the head-major staging path's `gather{c}_{i}_o{tid}` copies
             // and not the query row's gather before the body, both separate fronts.
@@ -8553,7 +8553,7 @@ mod walk_on_the_card {
                 &mut sym,
                 &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
             )
-            .unwrap_or_else(|e| panic!("mq={mq}: the prompt walk lowers: {}", e.message));
+            .unwrap_or_else(|e| panic!("mq={mq}: the prompt walk lowers: {}", e.get()));
             let outside = |prefix: &str| {
                 ops.iter()
                     .filter(|e| e.walk.is_none() && e.op_name.starts_with(prefix))
@@ -8583,7 +8583,7 @@ mod walk_on_the_card {
                     &mut sym,
                     &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
                 )
-                .unwrap_or_else(|e| panic!("mq={mq} hd={hd}: the walk lowers: {}", e.message))
+                .unwrap_or_else(|e| panic!("mq={mq} hd={hd}: the walk lowers: {}", e.get()))
             };
             let shape = |ops: &[ktir_superdsc::emit::EmittedOp<
                 ktir_superdsc::collective::TpWorld<1>,
@@ -8658,7 +8658,7 @@ mod walk_on_the_card {
                 &mut sym,
                 &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
             )
-            .unwrap_or_else(|e| panic!("mq={mq}: the walk lowers: {}", e.message));
+            .unwrap_or_else(|e| panic!("mq={mq}: the walk lowers: {}", e.get()));
             let body: Vec<_> = ops.iter().filter(|e| e.walk.is_some()).cloned().collect();
             let walk = body[0].walk.expect("a walk");
             assert_eq!(walk.trips, 4, "mq={mq}: four pages, four trips");
@@ -8729,7 +8729,7 @@ mod walk_on_the_card {
                 &mut sym,
                 &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
             )
-            .unwrap_or_else(|e| panic!("mq={mq} hd={hd}: the walk lowers: {}", e.message));
+            .unwrap_or_else(|e| panic!("mq={mq} hd={hd}: the walk lowers: {}", e.get()));
             let lx = |name: &str| layout.lx_core_local(name);
             let body: Vec<_> = ops.iter().filter(|e| e.walk.is_some()).collect();
             assert_eq!(body.len(), trip, "mq={mq} hd={hd}: the trip's ops");
@@ -8862,7 +8862,7 @@ mod walk_on_the_card {
             &mut sym,
             &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
         )
-        .unwrap_or_else(|e| panic!("the hd128 prompt walk lowers: {}", e.message));
+        .unwrap_or_else(|e| panic!("the hd128 prompt walk lowers: {}", e.get()));
         let first_body = ops.iter().position(|e| e.walk.is_some()).expect("a body");
         let last_body = ops.iter().rposition(|e| e.walk.is_some()).expect("a body");
         let named = |prefix: &str| -> Vec<usize> {
@@ -9031,7 +9031,8 @@ def two_pages(k_index, v_index, k_pages, v_pages, out, NUM_PAGES: tl.constexpr):
         ) else {
             panic!("{stored}: an add over two pages in blocks lowered");
         };
-        assert!(e.message.contains(says), "{stored}: {}", e.message);
+        let e = e.get();
+        assert!(e.contains(says), "{stored}: {e}");
     }
 
     /// A one-block walk states no loop — the front end promotes a one-trip `scf.for` to its body —
@@ -9051,7 +9052,7 @@ def two_pages(k_index, v_index, k_pages, v_pages, out, NUM_PAGES: tl.constexpr):
             &mut sym,
             &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
         )
-        .unwrap_or_else(|e| panic!("the one-block walk lowers: {}", e.message));
+        .unwrap_or_else(|e| panic!("the one-block walk lowers: {}", e.get()));
         assert!(!ops.is_empty() && ops.iter().all(|e| e.walk.is_none()));
     }
 
@@ -9086,7 +9087,7 @@ def two_pages(k_index, v_index, k_pages, v_pages, out, NUM_PAGES: tl.constexpr):
             &mut sym,
             &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
         )
-        .map_err(|e| e.message)
+        .map_err(|e| e.get().to_owned())
     }
 
     /// The write kernel's own source.
@@ -9187,7 +9188,7 @@ def two_pages(k_index, v_index, k_pages, v_pages, out, NUM_PAGES: tl.constexpr):
             &mut sym,
             &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
         )
-        .map_err(|e| e.message)?;
+        .map_err(|e| e.get().to_owned())?;
         Ok(ops
             .iter()
             .map(|e| {
@@ -9333,7 +9334,7 @@ mod kv_pool_formats {
             &mut sym,
             &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
         )
-        .unwrap_or_else(|e| panic!("{}: the walk lowers: {}", node.func.name, e.message));
+        .unwrap_or_else(|e| panic!("{}: the walk lowers: {}", node.func.name, e.get()));
         let kinds = ops
             .iter()
             .map(|e| {
