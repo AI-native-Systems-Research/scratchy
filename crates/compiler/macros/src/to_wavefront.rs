@@ -238,6 +238,12 @@ impl Producer {
     }
 }
 
+/// One wavefront `Source`: its shape, and the real tensor it is bound to.
+struct BoundSource {
+    shape: SourceShape,
+    binding: SourceBinding,
+}
+
 /// Mutable bridge state threaded through the FUF walk.
 struct Builder<'a> {
     fuf: &'a Fuf,
@@ -250,12 +256,11 @@ struct Builder<'a> {
     /// Per rmsnorm OP index: the folded gain-Add's tile id.
     norm_gain_add_tiles: HashMap<usize, u32>,
     bounds: BTreeMap<String, u64>, // model bounds + num_tokens=1
-    sources: Vec<SourceShape>,
+    sources: Vec<BoundSource>,
     /// The dims every source's and op's extents name.
     dims: Dims,
     /// The token count `m`, of its bound `num_tokens`.
     tokens: Extent,
-    bindings: Vec<SourceBinding>,
     ops: Vec<OpDesc>,
     /// FUF `(tile_id, slot)` → its producer in the wavefront graph.
     produced: HashMap<(u32, u8), Producer>,
@@ -461,7 +466,7 @@ impl<'a> Builder<'a> {
     /// pushed at, else the fact's own.
     fn kv_width(&mut self, layer: u64, n: u32) -> Extent {
         match self.prefix.get(&(layer, n)) {
-            Some(&(pk, _)) => self.sources[pk].cols,
+            Some(&(pk, _)) => self.sources[pk].shape.cols,
             None => self.fact(&["kv_dim", "k_global_dim"], n),
         }
     }
@@ -482,8 +487,10 @@ impl<'a> Builder<'a> {
 
     fn push_source(&mut self, rows: Extent, cols: Extent, binding: SourceBinding) -> usize {
         let e = self.sources.len();
-        self.sources.push(SourceShape { rows, cols });
-        self.bindings.push(binding);
+        self.sources.push(BoundSource {
+            shape: SourceShape { rows, cols },
+            binding,
+        });
         e
     }
 
@@ -955,7 +962,6 @@ pub fn lower_decode_to_wavefront(
         inferred,
         bounds: b,
         sources: Vec::new(),
-        bindings: Vec::new(),
         ops: Vec::new(),
         produced: HashMap::new(),
         weight_src: HashMap::new(),
@@ -1164,7 +1170,7 @@ pub fn lower_decode_to_wavefront(
                                 detail: "a scaled weight's input is not an external Weight source",
                             });
                         };
-                        let SourceBinding::Weight { id, index } = bx.bindings[we] else {
+                        let SourceBinding::Weight { id, index } = bx.sources[we].binding else {
                             return Err(BridgeError::UnsupportedWeight {
                                 tile,
                                 detail: "a scaled weight's source is not a Weight binding",
@@ -2441,7 +2447,6 @@ pub fn lower_decode_to_wavefront(
     }
 
     let result = result.ok_or(BridgeError::NoResult)?;
-    debug_assert_eq!(bx.sources.len(), bx.bindings.len());
     // Invert the producer map into per-op tile provenance. An op can
     // appear under several (tile, slot) keys — its own tile AND alias
     // slots on downstream tiles (the rope's un-roped V aliases the
@@ -2458,15 +2463,18 @@ pub fn lower_decode_to_wavefront(
             }
         }
     }
+    let (sources, bindings): (Vec<SourceShape>, Vec<SourceBinding>) = (bx.sources.into_iter())
+        .map(|BoundSource { shape, binding }| (shape, binding))
+        .unzip();
     LoweredDecode::new(
         LoweringInput {
-            sources: bx.sources,
+            sources,
             dims: bx.dims,
             ops: bx.ops,
             result,
             exported,
         },
-        bx.bindings,
+        bindings,
         op_tiles,
         bx.norm_gain_add_tiles,
         bx.op_expansion,

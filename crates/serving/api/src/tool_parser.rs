@@ -397,8 +397,8 @@ fn try_parse_json_object(text: &str) -> Option<(serde_json::Value, usize)> {
 fn json_value_to_tool_call(val: &serde_json::Value) -> Option<protocol::ToolCall> {
     let name = val.get("name")?.as_str()?.to_string();
     // Accept "parameters" as an alias when "arguments" is absent or null:
-    // Llama 3.x tool calls use `{"name", "parameters"}` with no "arguments" key.
-    // (Previously `val.get("arguments")?` bailed here, making the fallback dead.)
+    // Llama 3.x tool calls use `{"name", "parameters"}` with no "arguments" key,
+    // so a missing "arguments" must not bail before the fallback.
     let arguments = match val.get("arguments") {
         Some(v) if !v.is_null() => v,
         _ => val.get("parameters")?,

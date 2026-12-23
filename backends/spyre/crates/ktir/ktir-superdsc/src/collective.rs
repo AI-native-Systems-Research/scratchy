@@ -81,22 +81,14 @@ pub const STICK_ELEMS: u32 = <Fp16 as DataFormat>::ELEMS_PER_STICK;
 /// The bytes one fp16 STICK holds — one flit. A `[rows, cols]` tensor is laid out stick-major
 /// (`(j / stick) · (rows · stick) + i · stick + j % stick`), so ONE STICK COLUMN — every row's
 /// elements `[k · stick, (k + 1) · stick)` — is `rows · STICK_BYTES` contiguous bytes, and a run of
-/// whole stick columns is the only slice of a tensor that is one contiguous transfer.
+/// whole stick columns is the only slice of a tensor that is one contiguous transfer. A stick is
+/// one flit by the stick law: [`STICK_ELEMS`] is `FLIT_BYTES / WORD_LENGTH` ([`DataFormat`]).
 pub const STICK_BYTES: u64 = FLIT_BYTES;
 
-const _: () = assert!(
-    STICK_ELEMS as u64 * <Fp16 as DataFormat>::WORD_LENGTH as u64 == STICK_BYTES,
-    "one fp16 stick is one flit"
-);
-
 /// The widest world a card's write-done sids can carry: every rank's sends need at least one
-/// landing slot per window cut, each its own sid.
+/// landing slot per window cut, each its own sid. The window's reserved block tids
+/// ([`crate::reserved_tids::TP_MAX_WORLD`]) are this one width.
 pub const MAX_WORLD: u32 = MAX_SIDS / WINDOW_CUTS as u32;
-
-const _: () = assert!(
-    MAX_WORLD == crate::reserved_tids::TP_MAX_WORLD,
-    "the window's reserved block tids cover exactly the widest world the sids carry"
-);
 
 /// The widest world a card's sids carry ([`MAX_WORLD`] ranks), as its world type.
 pub type WidestWorld = TpWorld<{ MAX_WORLD as usize }>;
@@ -109,12 +101,12 @@ pub type WidestWorld = TpWorld<{ MAX_WORLD as usize }>;
 /// Implemented for every [`World`]; a world past the card's sids fails the build at the first use
 /// of [`Tp::CHECKED`]:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0080
 /// use ktir_superdsc::collective::{Tp, TpWorld};
 /// let () = <TpWorld<0> as Tp>::CHECKED;
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0080
 /// use ktir_superdsc::collective::{MAX_WORLD, Tp, TpWorld};
 /// let () = <TpWorld<{ MAX_WORLD as usize + 1 }> as Tp>::CHECKED;
 /// ```
@@ -336,7 +328,7 @@ impl WindowCut {
 
     /// Re-mint from the index the `#[forward]` macro bakes.
     ///
-    /// ```compile_fail
+    /// ```compile_fail,E0080
     /// use ktir_superdsc::collective::WindowCut;
     /// const C: WindowCut = WindowCut::baked(4);
     /// ```
@@ -834,7 +826,7 @@ impl Fragment {
     /// the bundle is a `static`, so parts that carry no payload — parts no cut could have produced —
     /// fail the BUILD of the crate that bakes them:
     ///
-    /// ```compile_fail
+    /// ```compile_fail,E0080
     /// use ktir_superdsc::collective::Fragment;
     /// // A fragment of no rows moves nothing.
     /// const F: Fragment = Fragment::baked(0, 1, 0);

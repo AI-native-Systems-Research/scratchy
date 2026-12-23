@@ -1,8 +1,6 @@
 1	backends/metal/crates/metal/src/device_metal.rs	GpuDevice::alloc_gpu_tensor_from_host
-4	backends/metal/crates/metal/src/interpreter/metal/mtl4.rs	bake_mtl4_steps
 1	backends/metal/crates/metal/src/metal_allocator.rs	<MetalAllocator as DeviceAllocator>::alloc_and_copy_host_aligned
 1	backends/metal/crates/metal/src/metal_allocator.rs	MetalAllocator::alloc_uninit_in
-3	backends/metal/crates/metal/src/tape/lowering.rs	lower
 5	backends/metal/crates/metal/src/vision_arch.rs	<VisionWrapper as MultimodalForward>::vision_forward
 2	backends/metal/crates/worker/src/gpu_worker.rs	<MetalWorker as Worker>::execute_model
 1	backends/spyre-hw/crates/worker/src/card/forward.rs	run_card_launch
@@ -27,7 +25,6 @@
 1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	per_layer_external_tids
 1	backends/spyre/crates/triton/triton-numeric/src/bounds.rs	fold_depth
 1	backends/spyre/crates/triton/triton-numeric/src/bounds.rs	gamma_f32
-1	crates/compiler/macros/src/to_wavefront.rs	lower_decode_to_wavefront
 1	crates/compiler/subtile/src/lower.rs	fuse_silu_mul
 1	crates/compiler/subtile/src/ops.rs	__derive_registry!
 1	crates/compiler/subtile/src/paged_kv_layout.rs	PagedKvLayout::chunk_decompose

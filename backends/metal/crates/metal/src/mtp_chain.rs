@@ -12,6 +12,10 @@ use crate::off_tape::{OffTapeKernels, OffTapePipeline};
 use crate::shader_cache::Device;
 use crate::stream::MetalStreamError;
 
+/// The threads of a drafting sequence's threadgroup: thread 0 picks, every thread copies the rows.
+/// The kernel takes them compiled in ([`MtpChainConstants`](crate::tape::kernel_constants::MtpChainConstants)).
+pub const MTP_CHAIN_THREADS: u32 = 256;
+
 pub struct MtpChainKernel {
     pub pipeline: OffTapePipeline,
 }
@@ -56,7 +60,7 @@ pub fn encode_mtp_chain_into_mtl4(
         depth: 1,
     };
     let threads = MTLSize {
-        width: 256,
+        width: MTP_CHAIN_THREADS as usize,
         height: 1,
         depth: 1,
     };

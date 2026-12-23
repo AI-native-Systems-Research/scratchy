@@ -151,8 +151,7 @@ pub fn bake_keys<L: crate::tape::lowered::SourceLayer>(
     let mut keys = match cmd {
         TapeCommand::Gemm(Gemm { dims, .. }) => GemmBody::ALL
             .into_iter()
-            .filter_map(|body| gemm_pipeline(dtype, *dims, body).ok())
-            .map(|(key, _)| key)
+            .map(|body| gemm_pipeline(dtype, *dims, body).0)
             .collect(),
         TapeCommand::Dispatch(cmd) => {
             let constants = cmd.constants.iter().map(|c| c.resolve(variant)).collect();
