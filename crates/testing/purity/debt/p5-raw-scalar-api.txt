@@ -16,7 +16,6 @@
 1	backends/metal/crates/e2e/src/server.rs	TestServerBuilder::with_port
 1	backends/metal/crates/e2e/src/server.rs	TestServerBuilder::with_tensor_parallel_size
 1	backends/metal/crates/metal/src/allocator.rs	PooledBuffer::size
-1	backends/metal/crates/metal/src/allocator.rs	PooledBufferAllocator::allocate
 2	backends/metal/crates/metal/src/allocator.rs	PooledBufferAllocator::with_limits
 1	backends/metal/crates/metal/src/aot.rs	Bake
 1	backends/metal/crates/metal/src/argmax.rs	encode_argmax_dual_write_into_mtl4
@@ -106,9 +105,8 @@
 1	backends/metal/crates/metal/src/interpreter/metal/pool.rs	MetalRungs::pick
 1	backends/metal/crates/metal/src/interpreter/metal/pool.rs	MetalWorkerPool::available
 1	backends/metal/crates/metal/src/interpreter/metal/pool.rs	MetalWorkerPool::current_size
-2	backends/metal/crates/metal/src/interpreter/metal/pool.rs	MetalWorkerPool::for_buckets
+1	backends/metal/crates/metal/src/interpreter/metal/pool.rs	MetalWorkerPool::for_buckets
 1	backends/metal/crates/metal/src/interpreter/metal/pool.rs	MetalWorkerPool::max_workers
-1	backends/metal/crates/metal/src/interpreter/metal/pool.rs	MetalWorkerPool::new
 1	backends/metal/crates/metal/src/interpreter/metal/pool.rs	PickedRung::hosting_arena_bytes
 1	backends/metal/crates/metal/src/interpreter/metal/pool.rs	PickedRung::hosting_scratch_bytes
 1	backends/metal/crates/metal/src/interpreter/metal/pool.rs	PickedRung::scratch_bytes
@@ -1391,7 +1389,6 @@
 1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	GateRung
 1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	GateRung::decode_context
 1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	GroupInput
-1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	GroupSize::trips
 2	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	LxSlotRow
 2	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	PrefillGate
 8	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	RestartVerdict
@@ -2044,8 +2041,7 @@
 1	crates/models/vision/src/lib.rs	WindowDispatch
 1	crates/models/vision/src/lib.rs	build_qwen2_5_window_dispatch
 2	crates/models/vision/src/lib.rs	f32_to_bf16
-3	crates/models/vision/src/lib.rs	permute_rows_block_grouped_bf16
-3	crates/models/vision/src/lib.rs	permute_rows_block_grouped_f32
+3	crates/models/vision/src/lib.rs	permute_rows_block_grouped
 2	crates/models/vision/src/mm_meta.rs	MmMetadata
 1	crates/models/vision/src/preprocess.rs	expand_image_placeholders_per_image
 1	crates/models/vision/src/preprocess.rs	expand_placeholders_by_policy
@@ -2265,7 +2261,7 @@
 1	crates/state/decoder/gdn/src/layout.rs	GdnStateLayout::conv_elems_per_slot
 2	crates/state/decoder/gdn/src/layout.rs	GdnStateLayout::conv_slot_offset
 1	crates/state/decoder/gdn/src/layout.rs	GdnStateLayout::conv_state_len
-6	crates/state/decoder/gdn/src/layout.rs	GdnStateLayout::new
+4	crates/state/decoder/gdn/src/layout.rs	GdnStateLayout::new
 1	crates/state/decoder/gdn/src/layout.rs	GdnStateLayout::ssm_buffer_elems
 1	crates/state/decoder/gdn/src/layout.rs	GdnStateLayout::ssm_elems_per_slot
 2	crates/state/decoder/gdn/src/layout.rs	GdnStateLayout::ssm_slot_offset
@@ -2286,7 +2282,7 @@
 1	crates/state/decoder/gdn/src/pool.rs	GdnStatePool::conv_layer_mem
 1	crates/state/decoder/gdn/src/pool.rs	GdnStatePool::conv_state
 1	crates/state/decoder/gdn/src/pool.rs	GdnStatePool::is_linear
-2	crates/state/decoder/gdn/src/pool.rs	GdnStatePool::new
+1	crates/state/decoder/gdn/src/pool.rs	GdnStatePool::new
 3	crates/state/decoder/gdn/src/pool.rs	GdnStatePool::reserve_bytes
 1	crates/state/decoder/gdn/src/pool.rs	GdnStatePool::ssm_lanes_mem
 1	crates/state/decoder/gdn/src/pool.rs	GdnStatePool::ssm_layer_mem

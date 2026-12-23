@@ -165,8 +165,8 @@ fn spilled_weight_spans(
 use crate::card::pool::*;
 use crate::spyre_types::*;
 use crate::spyre_worker::*;
-use scratchy_serving_worker::error::ExecutorResult;
-use scratchy_serving_worker::worker_factory::resolve_model_path;
+use scratchy_serving_engine::error::ExecutorResult;
+use scratchy_serving_engine::worker_factory::resolve_model_path;
 
 /// Parsed per-program metadata + the owned manifest (kept alive for the shared
 /// session) + model-level dims. No weights, no session — the caller builds those
@@ -798,12 +798,10 @@ impl SpyreWorker {
         // MUST be matched to the loaded checkpoint, not picked by arch name alone.
         // ⭐ ONE MATCHED VARIANT ANSWERS EVERYTHING.
         //
-        // This used to be TWO independent registry walks — `resolve_*_bundle`
-        // for the bundle, then a hand-rolled disk load for the weights — with
-        // a comment claiming it ran "AFTER try_load" while nothing called
-        // `try_load` at all. An arch registers many base models, so two walks
-        // means two variant matches with nothing checking they agree: the
-        // bundle could come from one and the weights from another.
+        // One registry walk, not two (one for the bundle, one for the weights):
+        // an arch registers many base models, so two walks would mean two
+        // variant matches with nothing checking they agree, and the bundle
+        // could come from one and the weights from another.
         //
         // `try_load` runs the GENERATED `Weights::load` — the same loader
         // every target uses — and the bundle, the weight binding and the embed
@@ -1341,16 +1339,16 @@ impl SpyreWorker {
                 };
                 //
                 // ── THE BATCHED-PREFILL ANCHOR BUNDLE, resolved here because the census below
-                // reads its layout — the anchor session's residency is a budget input now, and
+                // reads its layout — the anchor session's residency is a budget input, and
                 // whether it RESERVES or BORROWS is a capacity decision the budget itself makes. ──
                 // Did the prefill reroll bake at all? (fp == the decode fp ⇒ C4 fell back.)
                 // ── PLACEMENT ANCHOR = the NARROWEST rung, not the widest ────────────────────────
                 // This is the one session built BEFORE the decode session, so its footprint is what
-                // positions decode's weight region (see the ownership note below). It used to be the
-                // WIDEST rung, which made that footprint track the ladder CEILING: every segment that
+                // positions decode's weight region (see the ownership note below). Anchoring on the
+                // WIDEST rung would make that footprint track the ladder CEILING: every segment that
                 // scales with `mq` roughly doubles when `mq_pad` goes 64→128, measured on the baked
                 // layouts as 2798.9 MiB at a 47-row ceiling vs 2993.7 MiB at 96 — with seg1 (weights,
-                // 2522.1 MiB) and seg2 (KV) identical in both. So raising the ceiling silently shifted
+                // 2522.1 MiB) and seg2 (KV) identical in both. So a rising ceiling would silently shift
                 // decode's weights ~195 MiB and cost a few percent of BOTH TTFT and decode, on a
                 // bundle a short prompt never even runs. Anchoring on the narrowest rung pins the
                 // pre-decode footprint at the `mq_pad=64` value for every ceiling — the configuration
@@ -2381,16 +2379,16 @@ impl SpyreWorker {
                 // seg2 (the KV pool) showed NO correlation — region 0x14 appears in both modes. Decode is
                 // bandwidth-bound on the weights, so where they land is the whole difference.
                 //
-                // The ladder's rungs used to be WHOLE builds spawned first, so this session's ~2.6 GB
-                // seg1 raced twenty rung allocations across ~18 threads for whichever region the
-                // allocator hands out first — and the session that serves EVERY TOKEN lost that race
-                // 9 times in 16. Allocating it first makes the fast placement the deterministic one.
+                // Were the ladder's rungs WHOLE builds spawned first, this session's ~2.6 GB seg1 would
+                // race twenty rung allocations across ~18 threads for whichever region the allocator
+                // hands out first — and the session that serves EVERY TOKEN lost that race 9 times in
+                // 16 when measured. Allocating it first makes the fast placement the deterministic one.
                 // The rungs ALIAS seg1 from it anyway (`alias_seg_from`, after this wave), so they
                 // never wanted a region of their own.
                 //
-                // ⛔ THE LADDER STILL BUILDS IN PARALLEL — and now BEFORE the owner, because its
-                // host half allocates nothing. This wave reorders WHO ALLOCATES FIRST; it does not
-                // serialize startup, and the aliasing after it is unchanged.
+                // ⛔ THE LADDER BUILDS IN PARALLEL — BEFORE the owner, because its host half
+                // allocates nothing. This wave orders only WHO ALLOCATES FIRST; it does not
+                // serialize startup, and the aliasing follows it.
                 let _t_wave = std::time::Instant::now();
                 let ladder_built = match ladder_join.join() {
                     Ok(v) => v,

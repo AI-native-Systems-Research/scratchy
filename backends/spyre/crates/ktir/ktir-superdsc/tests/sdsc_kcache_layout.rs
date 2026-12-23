@@ -400,7 +400,7 @@ fn natural_store_plus_restick_produces_v_hdstick_layout() {
 }
 
 // head_dim == 128 (granite-3.3-8b, llama-3.2-3b): 2 fp16 sticks per head. head_dim > stick is the case
-// the SLAB-MAJOR store + stick-last K restickify enable (previously a build Err in restickify_kt_opspec_2d).
+// the SLAB-MAJOR store + stick-last K restickify enable.
 const HD128: usize = 128;
 
 /// The keystone identity that makes hd>stick work WITHOUT a V restickify and with the DEPLOYED stick-last

@@ -3274,10 +3274,10 @@ fn emit_layered_load_body(
 /// Non-layered bases get the same signature for caller uniformity;
 /// the body returns `&self.<base>` and ignores the layer arg.
 ///
-/// Compresses what used to be a 40-arm `match layer` per accessor
-/// into a single slice index — the 578-line `impl Weights { … }`
-/// block on commandr collapses to ~50 lines, and llama's 28k-line
-/// equivalent collapses by the same proportion.
+/// A single slice index per accessor, not a 40-arm `match layer`:
+/// the `impl Weights { … }` block on commandr is ~50 lines rather
+/// than 578, and llama's (28k lines as a `match`) shrinks by the
+/// same proportion.
 ///
 /// Returns an `impl Weights { ... }` block. Empty (zero accessors)
 /// is fine — the impl block is then elided entirely.
@@ -4713,9 +4713,6 @@ pub fn emit_model(
     // delegated load reads the canonical's widths, so its fingerprint
     // gate must too. `None` for canonicals themselves.
     canonical_packed_rows: Option<&[PackedRow]>,
-    // The build's own output directory for a `superdsc-dump` build (`compile_carrier`'s caller passes
-    // it); `None` writes no dump.
-    dump_dir: Option<&std::path::Path>,
     // The target this build compiles for: what it bakes per model is its own.
     emitter: &dyn crate::target::TargetEmitter,
 ) -> (TokenStream, Vec<PackedRow>) {
@@ -4817,7 +4814,6 @@ pub fn emit_model(
         workloads,
         inferred,
         tp_world_size,
-        dump_dir,
         canonical_params_impl: &canonical_params_impl,
         struct_with: &emit_struct,
         dims_of: &model_dims,
