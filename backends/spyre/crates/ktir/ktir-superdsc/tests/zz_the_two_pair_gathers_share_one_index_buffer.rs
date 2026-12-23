@@ -47,16 +47,28 @@ fn two_pair_program() -> KtirNode {
     };
 
     // Parameters: %0 = P, %1 = Kᵀ table, %2 = V table, %3 = ids, %4 = out.
-    let (p_p, p_kt, p_v, p_ids, p_out) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3), Ssa(4));
-    let zero = Ssa(5);
+    let (p_p, p_kt, p_v, p_ids, p_out) = (
+        Ssa::new(0),
+        Ssa::new(1),
+        Ssa::new(2),
+        Ssa::new(3),
+        Ssa::new(4),
+    );
+    let zero = Ssa::new(5);
     // The A chain (P's plain load), both tables' views, the ids view.
-    let (v_a, t_a, val_a) = (Ssa(6), Ssa(7), Ssa(8));
-    let (v_kt, v_v, v_i) = (Ssa(9), Ssa(10), Ssa(11));
+    let (v_a, t_a, val_a) = (Ssa::new(6), Ssa::new(7), Ssa::new(8));
+    let (v_kt, v_v, v_i) = (Ssa::new(9), Ssa::new(10), Ssa::new(11));
     // Each table's indirect tile and its load.
-    let (ind_kt, load_kt, ind_v, load_v) = (Ssa(12), Ssa(13), Ssa(14), Ssa(15));
+    let (ind_kt, load_kt, ind_v, load_v) = (Ssa::new(12), Ssa::new(13), Ssa::new(14), Ssa::new(15));
     // The output view/tile, the zero outs, the two matmuls and their addf.
-    let (v_o, t_o, outs, mm_kt, mm_v, addf) =
-        (Ssa(16), Ssa(17), Ssa(18), Ssa(19), Ssa(20), Ssa(21));
+    let (v_o, t_o, outs, mm_kt, mm_v, addf) = (
+        Ssa::new(16),
+        Ssa::new(17),
+        Ssa::new(18),
+        Ssa::new(19),
+        Ssa::new(20),
+        Ssa::new(21),
+    );
 
     // The `Sym(1) + Dim(0)` subscript `gather_subscripts` builds. Both tiles
     // anchor at entry 0 (`intermediate_vars[1]` is the shared `zero`), which is
@@ -301,7 +313,7 @@ fn emitted(
         None,
         &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
     )
-    .map_err(|e| e.message)
+    .map_err(|e| e.get().to_owned())
 }
 
 /// The `index_tensor` alloc's run-base word of an emitted gathered op — `None`
@@ -310,7 +322,7 @@ fn index_run_base(
     op: &ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>,
 ) -> Option<u64> {
     let node = op.dsc().placed().find(|n| {
-        n.nodeType_ == "allocate"
+        n.node_type == "allocate"
             && matches!(
                 n.indirection,
                 ktir_superdsc::wire::Indirection::Index { .. }
@@ -325,7 +337,7 @@ fn value_tensor_address(
     op: &ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>,
 ) -> Option<u64> {
     let node = op.dsc().placed().find(|n| {
-        n.nodeType_ == "allocate"
+        n.node_type == "allocate"
             && matches!(
                 n.indirection,
                 ktir_superdsc::wire::Indirection::Value { .. }
@@ -342,11 +354,11 @@ fn alloc_address(
 ) -> Option<u64> {
     let dsc = op.dsc();
     let dsc = dsc.dscs_.dsc();
-    let (idx, _) = dsc.labeled().find(|(_, ds)| ds.dsType_.ds_type() == tag)?;
+    let (idx, _) = dsc.labeled().find(|(_, ds)| ds.ds_type.ds_type() == tag)?;
     let node = op
         .dsc()
         .placed()
-        .find(|n| n.ldsIdx_ == idx && n.nodeType_ == "allocate")?;
+        .find(|n| n.lds_idx == idx && n.node_type == "allocate")?;
     Some(node.base())
 }
 
@@ -417,9 +429,9 @@ fn two_tables_through_one_ids_each_matmul_gathers_its_own() {
             o.dsc()
                 .dscs_
                 .dsc()
-                .computeOp_
+                .compute_op
                 .iter()
-                .any(|c| c.opFuncName.to_string() == "batchmatmul")
+                .any(|c| c.op_func_name.to_string() == "batchmatmul")
         })
         .collect();
     assert_eq!(

@@ -34,7 +34,7 @@ fn detect_nax_device() -> Option<scratchy_target_metal::MetalDevice> {
         eprintln!("skipping: no Metal 4 device");
         return None;
     };
-    if !scratchy_target_metal::targets::is_nax_capable(di.profile.generation) {
+    if !scratchy_target_metal::tape::targets::is_nax_capable(di.profile.generation) {
         eprintln!("skipping: non-NAX GPU ({:?})", di.profile.generation);
         return None;
     }
@@ -348,8 +348,6 @@ struct AttnCase {
 /// CPU reference: causal (+ optional window) softmax attention over a
 /// contiguous K/V laid out `[block, kv_head, tok_in_block, head_dim]`
 /// (the paged layout with an identity block table).
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::needless_range_loop)]
 fn attn_ref(
     q: &[f32], // [num_q, num_q_heads, head_dim] (one row per query token)
     k: &[f32], // paged layout, f16-rounded
@@ -395,8 +393,8 @@ fn attn_ref(
                     continue;
                 }
                 let mut s = 0f32;
-                for d in 0..head_dim {
-                    s += qrow[d] * kv_at(t, kvh, d);
+                for (d, &qd) in qrow.iter().enumerate() {
+                    s += qd * kv_at(t, kvh, d);
                 }
                 scores.push(s * scale);
             }
@@ -404,13 +402,13 @@ fn attn_ref(
             let exps: Vec<f32> = scores.iter().map(|&s| (s - m).exp()).collect();
             let denom: f32 = exps.iter().sum();
             let orow = &mut out[(qi * num_q_heads + h) * head_dim..][..head_dim];
-            for t in 0..kv_len {
-                if exps[t] == 0.0 {
+            for (t, &e) in exps.iter().enumerate() {
+                if e == 0.0 {
                     continue;
                 }
-                let w = exps[t] / denom;
-                for d in 0..head_dim {
-                    orow[d] += w * vv_at(t, kvh, d);
+                let w = e / denom;
+                for (d, o) in orow.iter_mut().enumerate() {
+                    *o += w * vv_at(t, kvh, d);
                 }
             }
         }
@@ -629,6 +627,7 @@ fn steel_paged_bk32_bd128_matches_ref() {
     // BPC >= num_blocks keeps every block in chunk 0 (chunk_table has one entry).
     consts[6] = ConstantValue::uint(6, 128);
     consts.push(ConstantValue::uint(99, 0)); // DEBUG_MODE
+    consts.push(scratchy_target_metal::tape::kernel_constants::AttentionPrefillPagedConstants::threadgroup_bytes());
 
     let key = PipelineKey::new(
         "attention_steel_paged",
@@ -738,6 +737,7 @@ fn steel_nax_paged_bd128_matches_ref() {
     let mut consts = attn_constants(&case, block_size, num_blocks);
     consts[6] = ConstantValue::uint(6, 128); // BLOCKS_PER_CHUNK >= num_blocks
     consts.push(ConstantValue::uint(99, 0)); // (unused by nax kernel)
+    consts.push(scratchy_target_metal::tape::kernel_constants::AttentionPrefillPagedConstants::threadgroup_bytes());
 
     let tile = scratchy_target_metal::steel_paged::NaxTile::of(128, 16).expect("NAX bd128");
     let key = PipelineKey::new(
@@ -841,6 +841,7 @@ fn steel_nax_paged_limiter_bench() {
     let mut consts = attn_constants(&case, block_size, num_blocks);
     consts[6] = ConstantValue::uint(6, 128);
     consts.push(ConstantValue::uint(99, 0));
+    consts.push(scratchy_target_metal::tape::kernel_constants::AttentionPrefillPagedConstants::threadgroup_bytes());
     let tile = scratchy_target_metal::steel_paged::NaxTile::of(128, 16).expect("NAX bd128");
     let key = PipelineKey::new(
         "attention_steel_nax_paged",
@@ -1002,6 +1003,7 @@ fn run_rope_on_read_nax_case(case: NaxRopeCase) {
         ConstantValue::uint(15, pairs.step as u32), // ATTN_PAIR_STEP
         ConstantValue::uint(10, 1),
         ConstantValue::uint(99, 0),
+        scratchy_target_metal::tape::kernel_constants::AttentionPrefillPagedConstants::threadgroup_bytes(),
     ];
     // Rope-once kernel reads constants 1,2,5,6,8,9 + the cache; instantiated
     // per (dtype, head_dim) like the attention kernel.
@@ -1259,6 +1261,7 @@ fn steel_wide_paged_bd512_case(block_size: usize) {
     let mut consts = attn_constants(&case, block_size, num_blocks);
     consts[6] = ConstantValue::uint(6, 128); // BPC: keep every block in chunk 0
     consts.push(ConstantValue::uint(99, 0)); // DEBUG_MODE (classic header's slot)
+    consts.push(scratchy_target_metal::tape::kernel_constants::AttentionPrefillPagedConstants::threadgroup_bytes());
 
     let ror_consts = {
         let mut c = consts.clone();
@@ -1396,6 +1399,7 @@ fn steel_wide_paged_limiter_bench() {
     let mut consts = attn_constants(&case, block_size, num_blocks);
     consts[6] = ConstantValue::uint(6, 128);
     consts.push(ConstantValue::uint(99, 0));
+    consts.push(scratchy_target_metal::tape::kernel_constants::AttentionPrefillPagedConstants::threadgroup_bytes());
     let tile = scratchy_target_metal::steel_paged::SteelWideTile::of(512, 32).expect("wide bd512");
     let key = PipelineKey::new(
         "attention_steel_wide_paged",
@@ -1508,6 +1512,7 @@ fn steel_paged_limiter_bench() {
     let mut consts = attn_constants(&case, block_size, num_blocks);
     consts[6] = ConstantValue::uint(6, 128);
     consts.push(ConstantValue::uint(99, 0));
+    consts.push(scratchy_target_metal::tape::kernel_constants::AttentionPrefillPagedConstants::threadgroup_bytes());
     let key = PipelineKey::new(
         "attention_steel_paged",
         "attention_steel_paged_f16_bq32_bk32_bd128_wm4_wn1_bs16",
@@ -1641,6 +1646,7 @@ fn steel_prefill_rope_on_read_fold_bench() {
             ConstantValue::uint(6, 128),
             ConstantValue::int(7, 0),
             ConstantValue::uint(99, 0),
+            scratchy_target_metal::tape::kernel_constants::AttentionPrefillPagedConstants::threadgroup_bytes(),
         ]
     };
     let ror_consts = || {
@@ -1808,9 +1814,9 @@ fn rmsnorm_unit_f16_matches_cpu() {
     let x = pseudo(31, rows * width, 2.0);
 
     let constants = RmsNormConstants {
-        bucket_m: BucketM(rows as u32),
-        q_size: QSize(width as u32),
-        rms_norm_eps: RmsNormEps(eps),
+        bucket_m: BucketM::new(rows as u32),
+        q_size: QSize::new(width as u32),
+        rms_norm_eps: RmsNormEps::new(eps),
         weight_offset: 0.0,
     };
     let pipeline = baked_pipeline(
@@ -1833,8 +1839,9 @@ fn rmsnorm_unit_f16_matches_cpu() {
             depth: 1,
         },
         MTLSize {
-            width: scratchy_target_metal::tape::kernel_constants::norm_threads(QSize(width as u32))
-                as usize,
+            width: scratchy_target_metal::tape::kernel_constants::norm_threads(QSize::new(
+                width as u32,
+            )) as usize,
             height: 1,
             depth: 1,
         },
@@ -1912,9 +1919,9 @@ fn rmsnorm_narrow_rows_sum_alike_at_every_covering_threadgroup() {
             let (in_buf, gain_buf) = (raw(&x), raw(&gain));
             let run = |symbol: &str, threads: u32| {
                 let constants = RmsNormConstants {
-                    bucket_m: BucketM(rows as u32),
-                    q_size: QSize(width as u32),
-                    rms_norm_eps: RmsNormEps(1e-6),
+                    bucket_m: BucketM::new(rows as u32),
+                    q_size: QSize::new(width as u32),
+                    rms_norm_eps: RmsNormEps::new(1e-6),
                     weight_offset: 1.0,
                 };
                 let mut constants: Vec<ConstantValue> = constants.into();
@@ -1942,7 +1949,7 @@ fn rmsnorm_narrow_rows_sum_alike_at_every_covering_threadgroup() {
                 let Some(want) = run(symbol, NORM_THREADS) else {
                     return;
                 };
-                let covering = norm_threads(QSize(width as u32));
+                let covering = norm_threads(QSize::new(width as u32));
                 for threads in [covering, 2 * covering, 512] {
                     let got = run(symbol, threads).expect("ran");
                     assert_eq!(got, want, "{symbol} width {width} at {threads} threads");
@@ -2057,7 +2064,7 @@ fn elementwise_f16_kernels_match_cpu() {
     let (elements, scale) = (1000usize, 0.0625f32);
     let constants = ScalarMulConstants {
         scale,
-        elements: ElementCount(elements as u32),
+        elements: ElementCount::new(elements as u32),
     };
     let scalar_mul = baked_pipeline(
         &device,
@@ -2940,6 +2947,7 @@ fn run_rope_on_read_steel_case(case: SteelRopeCase) {
         ConstantValue::uint(15, pairs.step as u32), // ATTN_PAIR_STEP
         ConstantValue::uint(10, 1),
         ConstantValue::uint(99, 0), // DEBUG_MODE
+        scratchy_target_metal::tape::kernel_constants::AttentionPrefillPagedConstants::threadgroup_bytes(),
     ];
     let symbol: &'static str = match (head_dim, bk) {
         (64, 16) => "attention_steel_paged_f16_bq32_bk16_bd64_wm4_wn1_bs16",
@@ -3208,6 +3216,7 @@ fn run_rope_on_read_steel_gqa_case(case: SteelGqaRopeCase) {
         ConstantValue::uint(15, pairs.step as u32), // ATTN_PAIR_STEP
         ConstantValue::uint(10, 1),
         ConstantValue::uint(99, 0), // DEBUG_MODE
+        scratchy_target_metal::tape::kernel_constants::AttentionPrefillPagedConstants::threadgroup_bytes(),
     ];
     let symbol: &'static str = match (head_dim, bk) {
         (64, 16) => "attention_steel_paged_f16_bq32_bk16_bd64_wm4_wn1_bs16",

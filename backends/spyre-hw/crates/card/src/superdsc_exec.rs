@@ -289,22 +289,94 @@ fn is_resident_seg(i: usize) -> bool {
 
 /// Logits column count.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct Vocab(pub usize);
+pub struct Vocab(usize);
+
+impl Vocab {
+    /// The `Vocab` `v`.
+    pub const fn new(v: usize) -> Self {
+        Self(v)
+    }
+
+    /// The value it holds.
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
 /// One resident K/V row width (= kv_heads·head_dim), in fp16 elements.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct KvDim(pub usize);
+pub struct KvDim(usize);
+
+impl KvDim {
+    /// The `KvDim` `v`.
+    pub const fn new(v: usize) -> Self {
+        Self(v)
+    }
+
+    /// The value it holds.
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
 /// Physical pages in the resident pool.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct PoolPages(pub i64);
+pub struct PoolPages(i64);
+
+impl PoolPages {
+    /// The `PoolPages` `v`.
+    pub const fn new(v: i64) -> Self {
+        Self(v)
+    }
+
+    /// The value it holds.
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
 /// An ABSOLUTE sequence position — how many positions are already resident for this forward.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
-pub struct SeqPos(pub i64);
+pub struct SeqPos(i64);
+
+impl SeqPos {
+    /// The `SeqPos` `v`.
+    pub const fn new(v: i64) -> Self {
+        Self(v)
+    }
+
+    /// The value it holds.
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
 /// How many NEW positions one forward appends.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct NewTokens(pub i64);
+pub struct NewTokens(i64);
+
+impl NewTokens {
+    /// The `NewTokens` `v`.
+    pub const fn new(v: i64) -> Self {
+        Self(v)
+    }
+
+    /// The value it holds.
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
 /// A layer index within the rolled body loop.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct LayerIdx(pub i64);
+pub struct LayerIdx(i64);
+
+impl LayerIdx {
+    /// The `LayerIdx` `v`.
+    pub const fn new(v: i64) -> Self {
+        Self(v)
+    }
+
+    /// The value it holds.
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════
 //  Diagnostics — every env-gated instrument the C++ carried, read ONCE (a per-launch getenv is a
@@ -2673,12 +2745,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
 
     /// ⛔⛔⛔ WHO FILLED THIS SOURCE — ONE ANSWER, FROM ONE PLACE.
     ///
-    /// This used to be an open-coded chain of negations inside `require_sources_filled`:
-    /// `places.contains && !weight_ids.contains && !bound.contains && !resident_sources.contains`.
-    /// The bug that shape produced: adding a FIFTH way to fill a source needs a fifth `&& !`, and
-    /// forgetting it does not fail to compile — it silently reads as "nobody filled this", so the
-    /// executor refuses a launch that was perfectly well fed. That is exactly what happened to the
-    /// prefill ladder, which fills its weights by ALIAS and was refused for 642 of them.
+    /// Not an open-coded chain of negations (`places.contains && !weight_ids.contains && !bound.contains
+    /// && !resident_sources.contains`): there, adding a FIFTH way to fill a source needs a fifth `&& !`,
+    /// and forgetting it does not fail to compile — it silently reads as "nobody filled this", so the
+    /// executor refuses a launch that was perfectly well fed (the prefill ladder, which fills its
+    /// weights by ALIAS, is exactly such a launch).
     ///
     /// A total function into [`SourceFiller`] fixes the shape, not just the instance: the mechanisms
     /// are enumerated once, `Nobody` is one named case among them rather than the absence of all the
@@ -4529,7 +4600,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                         let bits = u16::from_le_bytes(*c);
                         if bits != 0 {
                             nz += 1;
-                            let v = sen_convert::sen_to_f32(sen_convert::SenF16(bits)).abs();
+                            let v = sen_convert::sen_to_f32(sen_convert::SenF16::new(bits)).abs();
                             if v > mx {
                                 mx = v;
                             }
@@ -4693,7 +4764,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 }
             } else {
                 for c in cur.as_chunks::<2>().0 {
-                    vals.push(sen_convert::sen_to_f32(sen_convert::SenF16(
+                    vals.push(sen_convert::sen_to_f32(sen_convert::SenF16::new(
                         u16::from_le_bytes(*c),
                     )));
                 }

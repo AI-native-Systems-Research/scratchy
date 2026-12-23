@@ -69,8 +69,9 @@ pub(crate) async fn execute_query(
     // Read and typed by `ApiJson`, like every other JSON endpoint: the body is buffered under
     // the router's limit (413 past it), must be `application/json`, and is deserialized by the
     // extractor into the query's concrete types before the handler runs.
-    ApiJson(body): ApiJson<QueryBody>,
+    body: ApiJson<QueryBody>,
 ) -> Response {
+    let body = body.get();
     let stream = params.stream.unwrap_or(false);
     info!("POST /v1/query/execute (stream={})", stream);
 
@@ -104,7 +105,7 @@ async fn execute_query_inner(
         .map(|c| c.block_size)
         .unwrap_or(16);
 
-    let cfg = SpanConfig::from_tokenizer(block_size, tokenizer);
+    let cfg = SpanConfig::unpadded(block_size);
 
     let query = match body {
         QueryBody::Spnl(query) => query,
@@ -318,7 +319,7 @@ pub(crate) async fn anthropic_spans_completion(
         .as_ref()
         .map(|c| c.block_size)
         .unwrap_or(16);
-    let cfg = SpanConfig::from_tokenizer(block_size, tokenizer);
+    let cfg = SpanConfig::unpadded(block_size);
 
     let query: SpnlQuery = serde_json::from_str(spnl_json)
         .map_err(|e| ServeError::Validation(format!("anthropic spans query: {e}")))?;

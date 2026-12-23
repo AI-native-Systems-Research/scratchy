@@ -17,7 +17,7 @@ use half::{bf16, f16};
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions, MTLSize};
 use scratchy_target_metal::aot::baked_build;
 use scratchy_target_metal::detect_device;
-use scratchy_target_metal::mtl4_dispatch::Mtl4DispatchBatch;
+use scratchy_target_metal::mtl4_dispatch::{Mtl4DispatchBatch, ThreadgroupGrid};
 use scratchy_target_metal::specialized_pipeline_cache::{
     ComputePipelineState, PipelineKey, SpecializedPipelineCache,
 };
@@ -133,8 +133,8 @@ fn program(c: &Case) -> RowProgram {
         dst,
         a,
         gain,
-        eps: Eps(EPS),
-        offset: GainOffset(c.offset),
+        eps: Eps::new(EPS),
+        offset: GainOffset::new(c.offset),
     };
     let steps = [
         RowInstr::Load { dst: 0, input: 0 },
@@ -153,7 +153,7 @@ fn program(c: &Case) -> RowProgram {
         RowInstr::Scale {
             dst: 9,
             a: 8,
-            scale: Scale(SCALE),
+            scale: Scale::new(SCALE),
         },
         RowInstr::Store { output: 0, a: 9 },
         RowInstr::Store { output: 1, a: 7 },
@@ -163,23 +163,23 @@ fn program(c: &Case) -> RowProgram {
     for (i, s) in instrs.iter_mut().zip(steps) {
         *i = Some(s);
     }
-    let slot = |s| Some(scratchy_target_metal::tape::step::ArenaSlotIdx(s));
+    let slot = |s| Some(scratchy_target_metal::tape::step::ArenaSlotIdx::new(s));
     RowProgram {
         instrs,
         inputs: [slot(0), slot(1), slot(2), None],
         outputs: [slot(3), slot(4), slot(5)],
         gains: [
-            Some(LayerId(0)),
-            Some(LayerId(0)),
-            Some(LayerId(0)),
+            Some(LayerId::new(0)),
+            Some(LayerId::new(0)),
+            Some(LayerId::new(0)),
             None,
             None,
             None,
             None,
             None,
         ],
-        scalars: [Some(LayerId(0)), None],
-        width: HiddenSize(c.width as u32),
+        scalars: [Some(LayerId::new(0)), None],
+        width: HiddenSize::new(c.width as u32),
     }
 }
 
@@ -206,9 +206,9 @@ fn rig(c: &Case) -> Option<Rig> {
         (&program(c)).into(),
     );
     let norm = RmsNormConstants {
-        bucket_m: BucketM(c.rows as u32),
-        q_size: QSize(c.width as u32),
-        rms_norm_eps: RmsNormEps(EPS),
+        bucket_m: BucketM::new(c.rows as u32),
+        q_size: QSize::new(c.width as u32),
+        rms_norm_eps: RmsNormEps::new(EPS),
         weight_offset: c.offset,
     };
     let norm = build(
@@ -228,7 +228,7 @@ fn rig(c: &Case) -> Option<Rig> {
     );
     let scale = ScalarMulConstants {
         scale: SCALE,
-        elements: ElementCount((c.rows * c.width) as u32),
+        elements: ElementCount::new((c.rows * c.width) as u32),
     };
     let scale = build(
         "elementwise",
@@ -296,14 +296,34 @@ fn run(r: &Rig, c: &Case, i: &Inputs, fused: bool) -> [Vec<u16>; 3] {
             (&g[2], 9),
             (&s, 15),
         ];
-        batch.encode(&r.program, &binds, &[], &[], &[], rows, threads);
+        batch.encode(
+            &r.program,
+            &binds,
+            &[],
+            &[],
+            &[],
+            ThreadgroupGrid {
+                threadgroups: rows,
+                threads_per_threadgroup: threads,
+            },
+        );
         out
     } else {
         // The residual adds into its own row, as the unfused tape's does.
         let (y, res, sum) = (buf(&zeros), buf(&i.x[2]), buf(&zeros));
         let (normed, weighted) = (buf(&zeros), buf(&zeros));
         let mut step = |pso, binds: &[(&Buffer, usize)], grid, t| {
-            batch.encode(pso, binds, &[], &[], &[], grid, t);
+            batch.encode(
+                pso,
+                binds,
+                &[],
+                &[],
+                &[],
+                ThreadgroupGrid {
+                    threadgroups: grid,
+                    threads_per_threadgroup: t,
+                },
+            );
             batch.barrier();
         };
         let (each, per) = (size((n / 256, 1, 1)), size((256, 1, 1)));

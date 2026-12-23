@@ -99,8 +99,6 @@ pub struct ModelsBuild<'a> {
     pub metadata: &'a ScopeMetadata,
     pub out_dir: &'a Path,
     pub emitter: &'a dyn TargetEmitter,
-    /// Where a bake writes its device inputs when the build asked for them; `None` writes none.
-    pub dump_dir: Option<&'a Path>,
     /// Read off each arch's emitted tokens (before rendering) — what a target's own build
     /// tables need of them.
     pub inspect: &'a (dyn Fn(&TokenStream) -> Vec<String> + Sync),
@@ -141,8 +139,8 @@ pub fn declare_cfgs() {
     println!("cargo::rustc-check-cfg=cfg(selected_model, values(any()))");
 }
 
-/// The emitted code roots its own items at `crate::` (each arch used to be its
-/// own crate, so `crate::__gpu` / `crate::<Model>` meant "this arch's root").
+/// The emitted code roots its own items at `crate::` (it is written as if each
+/// arch were its own crate, so `crate::__gpu` / `crate::<Model>` means "this arch's root").
 /// In the consolidated crate every arch lives under `pub mod <mod>`, so rewrite
 /// every path-root `crate ::` → `crate :: <mod> ::`. Leaves `pub(crate)` (a
 /// `crate` not followed by `::`), absolute `::foo` paths and the crate-root modules every arch
@@ -274,8 +272,8 @@ fn emit_arch(
         parse_python_file(&dsl).unwrap_or_else(|e| panic!("carrier {}: {e}", dsl_path.display()));
     // The stem arrives as a FIELD of the typed error (compile_carrier is called once per
     // arch, so the per-config stem can only enter there) — printed, never parsed.
-    let tokens = compile_carrier(carrier, configs_dir, build.dump_dir, scope, build.emitter)
-        .unwrap_or_else(|e| match e {
+    let tokens =
+        compile_carrier(carrier, configs_dir, scope, build.emitter).unwrap_or_else(|e| match e {
             CarrierError::Config { stem, source } => {
                 panic!("forward pipeline ({mod_name}/{stem}): {source}")
             }
@@ -471,7 +469,7 @@ fn bake_tokenizers(out_dir: &Path) {
             write_if_changed_bytes(&out_dir.join(format!("tokenizer-{digest}.bin")), &bake.tables);
             code += &format!(
                 "static {owner}: ::scratchy_core_model::baked_tokenizer::Aligned<[u8; {len}]> = \
-                 ::scratchy_core_model::baked_tokenizer::Aligned(*include_bytes!(concat!(env!(\"OUT_DIR\"), \"/tokenizer-{digest}.bin\")));\n",
+                 ::scratchy_core_model::baked_tokenizer::Aligned::new(*include_bytes!(concat!(env!(\"OUT_DIR\"), \"/tokenizer-{digest}.bin\")));\n",
                 len = bake.tables.len(),
             );
             owner

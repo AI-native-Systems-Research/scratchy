@@ -8,6 +8,7 @@
 //! there; a missing one is a macro-time error naming it.
 
 use proc_macro2::TokenStream;
+pub(crate) use scratchy_const_tokens::uses_named;
 use scratchy_const_tokens::{ModuleRow, ModuleTable};
 use serde::ser::Serialize;
 
@@ -125,9 +126,10 @@ pub const METAL_MODULES: ModuleTable = ModuleTable {
     held_by_reference: &["CommandTable"],
 };
 
-/// The `use … as __tl;` lines the emitted metal tape names its types through.
-pub(crate) fn alias_preamble() -> TokenStream {
-    METAL_MODULES.preamble()
+/// The `use … as __tl;` lines the emitted metal tape names its types through: only the aliases
+/// `body` (the block's other items) names.
+pub(crate) fn alias_preamble(body: &TokenStream) -> TokenStream {
+    METAL_MODULES.preamble_named(body)
 }
 
 /// Emit the const-constructor tokens for a metal tape `value`.
@@ -170,9 +172,9 @@ mod tests {
                         binding_index: 0,
                     },
                     Binding::Source {
-                        ix: SourceIx(7),
+                        ix: SourceIx::new(7),
                         which: WeightTensor::Scale,
-                        layer: LayerId(3),
+                        layer: LayerId::new(3),
                         binding_index: 1,
                     },
                 ]),
@@ -192,8 +194,8 @@ mod tests {
         for needle in [
             "kernel : __tl :: KernelId :: Embed",
             "Binding :: ArenaSlot { slot : 2u32 , binding_index : 0u8 }",
-            "Binding :: Source { ix : __ti :: SourceIx (7u32) , which : __tl :: WeightTensor :: \
-             Scale , layer : __ti :: LayerId (3u32) , binding_index : 1u8 }",
+            "Binding :: Source { ix : __ti :: SourceIx :: new (7u32) , which : __tl :: WeightTensor \
+             :: Scale , layer : __ti :: LayerId :: new (3u32) , binding_index : 1u8 }",
             "index : 3u16",
             "RuntimeGate :: OnlyIfDecodeStep",
             "\"metal_embed_f16\"",

@@ -152,24 +152,25 @@ mod tests {
     use scratchy_serving_transport::tcp_store::CONTROL_CHANNEL_PORT_OFFSET;
 
     fn new_request(req_id: &str, guided_grammar: Option<GuidedGrammar>) -> NewRequestData {
-        NewRequestData::new(
-            req_id.into(),
-            Some(vec![1, 2, 3]),
-            vec![vec![0]],
-            0,
-            Some(SamplingParams {
+        NewRequestData {
+            req_id: req_id.into(),
+            prompt_token_ids: Some(vec![1, 2, 3]),
+            block_ids: vec![vec![0]],
+            num_computed_tokens: 0,
+            sampling_params: Some(SamplingParams {
                 guided_grammar,
                 ..SamplingParams::default()
             }),
-            None,
-            None,
-            scratchy_core_common::TokenWindow::new(
+            mm_data: None,
+            block_annotations: None,
+            reused_block_idxs: None,
+            token_bound: scratchy_core_common::TokenWindow::new(
                 4096,
                 0,
                 scratchy_core_common::KvBlockTokens::new(16).expect("16 > 0"),
             )
             .bound(3, None, false),
-        )
+        }
     }
 
     /// A step scheduling two new requests — `None` span fields (skipped on

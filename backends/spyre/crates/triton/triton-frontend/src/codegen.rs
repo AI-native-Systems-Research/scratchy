@@ -251,6 +251,12 @@ struct StdReduction<'a> {
     pos: Pos,
 }
 
+/// A call's visited arguments: its positionals, then its keywords, each in source order.
+struct CallArgs {
+    positional: Vec<Val>,
+    keywords: Vec<(String, Val)>,
+}
+
 impl<'a> CodeGen<'a> {
     fn loc_of(&self, pos: Pos) -> Loc {
         // MLIR columns are 1-based; `col_offset` is 0-based. See the module docs.
@@ -318,7 +324,7 @@ impl<'a> CodeGen<'a> {
                     let v = match v {
                         Val::Int(n) => i64::try_from(*n).map_or_else(
                             |_| v.clone(),
-                            |n| Val::Ext(Ext::param(n, ParamIx(ix as u32))),
+                            |n| Val::Ext(Ext::param(n, ParamIx::new(ix as u32))),
                         ),
                         other => other.clone(),
                     };
@@ -1074,7 +1080,7 @@ impl<'a> CodeGen<'a> {
                 }
                 Ok(Val::Seq(out))
             }
-            // A slice. ONLY THE UNBOUNDED `:` EXISTS, and this used to be a silent hole.
+            // A slice. ONLY THE UNBOUNDED `:` EXISTS, and a bounded one must not be a silent hole.
             //
             // Triton's `tensor.__getitem__` (`python/triton/language/core.py`) accepts exactly
             // two subscript items: `None`, which is an `expand_dims`, and a FULL `:`, which is
@@ -1085,10 +1091,10 @@ impl<'a> CodeGen<'a> {
             // MEASURED, on `x[:, :HALF]` -- the obvious transcription of Hugging Face's
             // `rotate_half`, which is why `rope.py` exists in the form it does.
             //
-            // This arm returned `Val::Slice` for ANY slice, and `subscript` treats `Val::Slice`
-            // as a no-op, so `x[:, :64]` COMPILED HERE and yielded the whole 128-wide tile:
+            // Returning `Val::Slice` for ANY slice is wrong: `subscript` treats `Val::Slice`
+            // as a no-op, so `x[:, :64]` would COMPILE HERE and yield the whole 128-wide tile:
             // a wrong answer with no diagnostic, from a kernel the oracle refuses outright.
-            // Now the bounds are checked and the refusal names the construct.
+            // So the bounds are checked and the refusal names the construct.
             // `tests/slicing.rs` is the control.
             Expr::Slice {
                 lower,
@@ -1444,39 +1450,52 @@ impl<'a> CodeGen<'a> {
         let target = census::classify_call(func, self.py)
             .map_err(|why| Error::new(why, pos.line, pos.col))?;
 
-        // Method calls need the receiver, which is an expression to visit.
-        if let CallTarget::Method { method, .. } = &target {
-            let recv_expr = match func {
-                Expr::Attribute { value, .. } => value.as_ref(),
-                _ => {
-                    return Err(Error::new(
-                        "a method call must have a receiver",
-                        pos.line,
-                        pos.col,
-                    ));
-                }
-            };
-            let recv = self.visit_expr(recv_expr)?;
-            let mut avals = Vec::with_capacity(args.len());
-            for a in args {
-                avals.push(self.visit_expr(a)?);
-            }
-            let kw = self.visit_keywords(keywords)?;
-            return self.call_method(method, recv, &avals, &kw, pos);
-        }
-
-        let mut avals = Vec::with_capacity(args.len());
-        for a in args {
-            avals.push(self.visit_expr(a)?);
-        }
-        let kw = self.visit_keywords(keywords)?;
-
         match target {
-            CallTarget::TlFunction(name) => self.call_tl(&name, &avals, &kw, pos),
-            CallTarget::Builtin(name) => self.call_builtin(&name, &avals, pos),
-            CallTarget::UserJit(name) => self.call_user_jit(&name, &avals, &kw, pos),
-            CallTarget::Method { .. } => unreachable!("handled above"),
+            // Method calls need the receiver, which is an expression to visit before the
+            // arguments.
+            CallTarget::Method { method, .. } => {
+                let recv_expr = match func {
+                    Expr::Attribute { value, .. } => value.as_ref(),
+                    _ => {
+                        return Err(Error::new(
+                            "a method call must have a receiver",
+                            pos.line,
+                            pos.col,
+                        ));
+                    }
+                };
+                let recv = self.visit_expr(recv_expr)?;
+                let a = self.visit_call_args(args, keywords)?;
+                self.call_method(&method, recv, &a.positional, &a.keywords, pos)
+            }
+            CallTarget::TlFunction(name) => {
+                let a = self.visit_call_args(args, keywords)?;
+                self.call_tl(&name, &a.positional, &a.keywords, pos)
+            }
+            CallTarget::Builtin(name) => {
+                // A builtin reads no keywords; they are visited in source order like every
+                // call's.
+                let a = self.visit_call_args(args, keywords)?;
+                self.call_builtin(&name, &a.positional, pos)
+            }
+            CallTarget::UserJit(name) => {
+                let a = self.visit_call_args(args, keywords)?;
+                self.call_user_jit(&name, &a.positional, &a.keywords, pos)
+            }
         }
+    }
+
+    /// A call's positional arguments, then its keywords, each visited in source order.
+    fn visit_call_args(&mut self, args: &[Expr], keywords: &[(String, Expr)]) -> Result<CallArgs> {
+        let mut positional = Vec::with_capacity(args.len());
+        for a in args {
+            positional.push(self.visit_expr(a)?);
+        }
+        let keywords = self.visit_keywords(keywords)?;
+        Ok(CallArgs {
+            positional,
+            keywords,
+        })
     }
 
     fn visit_keywords(&mut self, keywords: &[(String, Expr)]) -> Result<Vec<(String, Val)>> {

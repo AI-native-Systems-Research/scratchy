@@ -3,6 +3,7 @@
 //! reduces (sum/mean/max). See `super`'s module doc for why this is its own small file rather
 //! than folded into a bigger one.
 
+use super::{EwOutput, OpDecl, RowsCols};
 use crate::addr::{DevOff, Win};
 use crate::emit::{EmittedOp, op_func_from_str, sen169_bits};
 use crate::ir::island::tile_op::{TileOp, TileOpKind};
@@ -10,7 +11,7 @@ use crate::placement::BundleLayout;
 use crate::sdsc_abstract::{BlockCols, KindTag, RowCount, StickKind, Stk};
 use crate::superdsc_opspec::{
     Allocation, AnyTensorArg, DataFormat, Df, Fp16, OpFunc, OpInfo, OpSpec, Role,
-    SamvCoordinateMask, Scale, SdscFoldSet, TensorArg,
+    SamvCoordinateMask, Scale, SdscFoldSet, TensorArg, TensorArgDecl,
 };
 use crate::work::distribute_cores;
 
@@ -352,7 +353,7 @@ pub fn reduce_opspec_df_divided(
             ));
         }
     }
-    .map_err(|e| e.0)?;
+    .map_err(|e| e.get().to_owned())?;
     let (plan, time_tile) = (tiled.plan, tiled.time_tile);
     let device_dims = plan.iter_syms(["mb", "out", "y"]);
     // ── STICK-MAJOR RESIDUAL ── flip ONLY the DATA input to rank-2
@@ -370,36 +371,36 @@ pub fn reduce_opspec_df_divided(
 
     let data = if stickmajor {
         AnyTensorArg::R2(
-            TensorArg::<2>::new(
-                true,
-                data_name.to_string(),
-                Role::Output,
-                [Scale::Active, Scale::Active],
-                device_dims_r2,
-                ["mb", "out"],
-                "out",
-                Allocation::Hbm,
-            )
-            .map_err(|e| e.0)?
+            TensorArg::<2>::new(TensorArgDecl {
+                is_input: true,
+                name: data_name.to_string(),
+                role: Role::Output,
+                scale: [Scale::Active, Scale::Active],
+                device_dims: device_dims_r2,
+                layout: ["mb", "out"],
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
+            .map_err(|e| e.get().to_owned())?
             .with_df(df)
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_row_blocked(matches!(df, Df::Fp32)),
         )
     } else {
         AnyTensorArg::R3(
-            TensorArg::<3>::new(
-                true,
-                data_name.to_string(),
-                Role::Output,
-                [Scale::Active, Scale::Active, Scale::Active],
+            TensorArg::<3>::new(TensorArgDecl {
+                is_input: true,
+                name: data_name.to_string(),
+                role: Role::Output,
+                scale: [Scale::Active, Scale::Active, Scale::Active],
                 device_dims,
-                ["mb", "out", "y"],
-                "out",
-                Allocation::Hbm,
-            )
-            .map_err(|e| e.0)?
+                layout: ["mb", "out", "y"],
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
+            .map_err(|e| e.get().to_owned())?
             .with_df(df)
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_row_blocked(matches!(df, Df::Fp32)),
         )
     };
@@ -411,36 +412,36 @@ pub fn reduce_opspec_df_divided(
     // stick); the rank-3 `[mb,out,y]` form stays only for the head-major (per-head attn) reduce.
     let accum = if stickmajor {
         AnyTensorArg::R2(
-            TensorArg::<2>::new(
-                false,
-                accum_name.to_string(),
-                Role::Output,
-                [Scale::Active, Scale::RedStick],
-                device_dims_r2,
-                ["mb", "out"],
-                "out",
-                Allocation::Hbm,
-            )
-            .map_err(|e| e.0)?
+            TensorArg::<2>::new(TensorArgDecl {
+                is_input: false,
+                name: accum_name.to_string(),
+                role: Role::Output,
+                scale: [Scale::Active, Scale::RedStick],
+                device_dims: device_dims_r2,
+                layout: ["mb", "out"],
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
+            .map_err(|e| e.get().to_owned())?
             .with_df(df)
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_row_blocked(matches!(df, Df::Fp32)),
         )
     } else {
         AnyTensorArg::R3(
-            TensorArg::<3>::new(
-                false,
-                accum_name.to_string(),
-                Role::Output,
-                [Scale::Active, Scale::RedStick, Scale::Active],
+            TensorArg::<3>::new(TensorArgDecl {
+                is_input: false,
+                name: accum_name.to_string(),
+                role: Role::Output,
+                scale: [Scale::Active, Scale::RedStick, Scale::Active],
                 device_dims,
-                ["mb", "out", "y"],
-                "out",
-                Allocation::Hbm,
-            )
-            .map_err(|e| e.0)?
+                layout: ["mb", "out", "y"],
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
+            .map_err(|e| e.get().to_owned())?
             .with_df(df)
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_row_blocked(matches!(df, Df::Fp32)),
         )
     };
@@ -464,7 +465,7 @@ pub fn reduce_opspec_df_divided(
     }
     let op_info = reduce_op_info(op, cols, df, accum_name)?;
     Ok(OpSpec::new(op, plan, vec![data], accum)
-        .map_err(|e| e.0)?
+        .map_err(|e| e.get().to_owned())?
         .with_op_info(op_info)
         .with_time_tile(time_tile)
         .with_coordinate_mask(coordinate_mask))
@@ -472,12 +473,13 @@ pub fn reduce_opspec_df_divided(
 
 /// fp32 REDUCE (the torch-spyre RMSNorm `mean(x²)`): native fp32 SFP reduce over `cols`, keeping all
 /// `rows` (NOT matmul — PSUM is fp16-only). `data` must be an fp32 tensor from a `dl16tofp32` convert.
-#[allow(clippy::too_many_arguments)]
 pub fn assemble_reduce_df<T: crate::collective::Tp>(
-    op_name: &str,
-    op_func: &'static str,
-    rows: u32,
-    cols: u32,
+    super::OpDecl {
+        op_name,
+        op_func,
+        rows,
+        cols,
+    }: super::OpDecl<'_>,
     data_name: &str,
     accum_name: &str,
     df: Df,
@@ -495,11 +497,11 @@ pub fn assemble_reduce_df<T: crate::collective::Tp>(
         df,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_reduce_df {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_reduce_df {op_name}: {e}"))
     })?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_reduce_df {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_reduce_df {op_name}: {e}"))
     })
 }
 
@@ -517,10 +519,12 @@ pub fn assemble_reduce<T: crate::collective::Tp, D: KindTag, A: KindTag>(
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
     let mut sym_id_base: i64 = 0;
     assemble_reduce_seeded(
-        op_name,
-        op_func,
-        crate::extent::Extent::lit(rows),
-        crate::extent::Extent::lit(cols),
+        OpDecl {
+            op_name,
+            op_func,
+            rows: crate::extent::Extent::lit(rows),
+            cols: crate::extent::Extent::lit(cols),
+        },
         data,
         accum,
         &mut sym_id_base,
@@ -529,13 +533,14 @@ pub fn assemble_reduce<T: crate::collective::Tp, D: KindTag, A: KindTag>(
 }
 
 /// [`assemble_reduce`] with an explicit running symbol-id counter (risk #1).
-#[allow(clippy::too_many_arguments)]
 pub fn assemble_reduce_seeded<T: crate::collective::Tp, D: KindTag, A: KindTag>(
-    op_name: &str,
-    op_func: &'static str,
     // The reduce's rows and its reduced width, each with the dim it is the value of.
-    rows: crate::extent::Extent,
-    cols: crate::extent::Extent,
+    super::OpDecl {
+        op_name,
+        op_func,
+        rows,
+        cols,
+    }: super::OpDecl<'_, crate::extent::Extent, crate::extent::Extent>,
     data: &Stk<D>,
     accum: &Stk<A>,
     sym_id_base: &mut i64,
@@ -568,10 +573,12 @@ pub fn assemble_reduce_seeded<T: crate::collective::Tp, D: KindTag, A: KindTag>(
         Df::Fp16,
         division,
     )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_reduce {op_name}: {e}")))?;
+    .map_err(|e| {
+        crate::superdsc_error::SuperDscError::new(format!("assemble_reduce {op_name}: {e}"))
+    })?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_reduce {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_reduce {op_name}: {e}"))
     })
 }
 
@@ -792,7 +799,7 @@ pub fn reduce_opspec_off_divided<D: KindTag, A: KindTag>(
             )
         }
     }
-    .map_err(|e| e.0)?;
+    .map_err(|e| e.get().to_owned())?;
     let (plan, time_tile) = (tiled.plan, tiled.time_tile);
     let device_dims = plan.iter_syms(["mb", "out", "y"]);
     // ── STICK-MAJOR RESIDUAL ── flip ONLY the DATA input to rank-2
@@ -822,37 +829,37 @@ pub fn reduce_opspec_off_divided<D: KindTag, A: KindTag>(
     let device_dims_r2 = plan.iter_syms(["mb", "out"]);
     let data = if stickmajor {
         AnyTensorArg::R2(
-            TensorArg::<2>::new(
-                true,
-                data_name.to_string(),
-                Role::Output,
-                [Scale::Active, Scale::Active],
-                device_dims_r2,
-                ["mb", "out"],
-                "out",
-                Allocation::Hbm,
-            )
-            .map_err(|e| e.0)?
+            TensorArg::<2>::new(TensorArgDecl {
+                is_input: true,
+                name: data_name.to_string(),
+                role: Role::Output,
+                scale: [Scale::Active, Scale::Active],
+                device_dims: device_dims_r2,
+                layout: ["mb", "out"],
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
+            .map_err(|e| e.get().to_owned())?
             .with_df(df)
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_row_blocked(matches!(df, Df::Fp32))
             .with_offset(data_off),
         )
     } else {
         AnyTensorArg::R3(
-            TensorArg::<3>::new(
-                true,
-                data_name.to_string(),
-                Role::Output,
-                [Scale::Active, Scale::Active, Scale::Active],
+            TensorArg::<3>::new(TensorArgDecl {
+                is_input: true,
+                name: data_name.to_string(),
+                role: Role::Output,
+                scale: [Scale::Active, Scale::Active, Scale::Active],
                 device_dims,
-                ["mb", "out", "y"],
-                "out",
-                Allocation::Hbm,
-            )
-            .map_err(|e| e.0)?
+                layout: ["mb", "out", "y"],
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
+            .map_err(|e| e.get().to_owned())?
             .with_df(df)
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_row_blocked(matches!(df, Df::Fp32))
             .with_offset(data_off),
         )
@@ -867,37 +874,37 @@ pub fn reduce_opspec_off_divided<D: KindTag, A: KindTag>(
     // trigger for a real active_cap/mq_pad width) while `reduce_opspec_df` never did.
     let accum = if stickmajor {
         AnyTensorArg::R2(
-            TensorArg::<2>::new(
-                false,
-                accum_name.to_string(),
-                Role::Output,
-                [Scale::Active, Scale::RedStick],
-                device_dims_r2,
-                ["mb", "out"],
-                "out",
-                Allocation::Hbm,
-            )
-            .map_err(|e| e.0)?
+            TensorArg::<2>::new(TensorArgDecl {
+                is_input: false,
+                name: accum_name.to_string(),
+                role: Role::Output,
+                scale: [Scale::Active, Scale::RedStick],
+                device_dims: device_dims_r2,
+                layout: ["mb", "out"],
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
+            .map_err(|e| e.get().to_owned())?
             .with_df(df)
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_row_blocked(matches!(df, Df::Fp32))
             .with_offset(accum_off),
         )
     } else {
         AnyTensorArg::R3(
-            TensorArg::<3>::new(
-                false,
-                accum_name.to_string(),
-                Role::Output,
-                [Scale::Active, Scale::RedStick, Scale::Active],
+            TensorArg::<3>::new(TensorArgDecl {
+                is_input: false,
+                name: accum_name.to_string(),
+                role: Role::Output,
+                scale: [Scale::Active, Scale::RedStick, Scale::Active],
                 device_dims,
-                ["mb", "out", "y"],
-                "out",
-                Allocation::Hbm,
-            )
-            .map_err(|e| e.0)?
+                layout: ["mb", "out", "y"],
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
+            .map_err(|e| e.get().to_owned())?
             .with_df(df)
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_row_blocked(matches!(df, Df::Fp32))
             .with_offset(accum_off),
         )
@@ -918,13 +925,12 @@ pub fn reduce_opspec_off_divided<D: KindTag, A: KindTag>(
     // this emission's slice geometry — see `ReduceOffSpec::scaling`.
     let op_info = reduce_op_info(op, scaling.get(), df, accum_name)?;
     Ok(OpSpec::new(op, plan, vec![data], accum)
-        .map_err(|e| e.0)?
+        .map_err(|e| e.get().to_owned())?
         .with_op_info(op_info)
         .with_time_tile(time_tile)
         .with_coordinate_mask(coordinate_mask))
 }
 
-#[allow(clippy::too_many_arguments)]
 // The row/width slots are TYPED: `rows` arrives only through `RowCount`'s named doors (the
 // whole-batch `nqh*mq` shared-buffer extent or the per-request `nqh` — a head count, `mq_pad` or a
 // lane count no longer type-checks there), and `cols` names which of the numerically-coincident
@@ -932,10 +938,12 @@ pub fn reduce_opspec_off_divided<D: KindTag, A: KindTag>(
 // [`win_reduce_data`]/[`win_reduce_accum`] — checked where their offsets are BORN — in place of
 // the `(Stk, DevOff)` pairs whose name and offset could come from different laws (the #717 class).
 pub fn assemble_reduce_off<T: crate::collective::Tp, D: KindTag, A: KindTag>(
-    op_name: &str,
-    op_func: &'static str,
-    rows: crate::sdsc_abstract::RowCount,
-    cols: crate::sdsc_abstract::BlockCols,
+    super::OpDecl {
+        op_name,
+        op_func,
+        rows,
+        cols,
+    }: super::OpDecl<'_, crate::sdsc_abstract::RowCount, crate::sdsc_abstract::BlockCols>,
     data: Win<'_, D>,
     accum: Win<'_, A>,
     df: Df,
@@ -951,11 +959,11 @@ pub fn assemble_reduce_off<T: crate::collective::Tp, D: KindTag, A: KindTag>(
         df,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_reduce_off {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_reduce_off {op_name}: {e}"))
     })?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_reduce_off {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_reduce_off {op_name}: {e}"))
     })
 }
 
@@ -1001,11 +1009,15 @@ pub fn assemble_reduce_off_divided<T: crate::collective::Tp, D: KindTag, A: Kind
         scaling: ScalingExtent::whole(cols.get()),
     })
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_reduce_off_divided {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!(
+            "assemble_reduce_off_divided {op_name}: {e}"
+        ))
     })?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_reduce_off_divided {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!(
+            "assemble_reduce_off_divided {op_name}: {e}"
+        ))
     })
 }
 
@@ -1282,7 +1294,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
         s.df,
         &format!("{}: the long-reduce probe's data window", s.op_name),
     )
-    .map_err(crate::superdsc_error::SuperDscError)?;
+    .map_err(crate::superdsc_error::SuperDscError::new)?;
     let probe_accum = win_reduce_accum(
         layout,
         s.accum,
@@ -1291,7 +1303,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
         s.df,
         &format!("{}: the long-reduce probe's accum window", s.op_name),
     )
-    .map_err(crate::superdsc_error::SuperDscError)?;
+    .map_err(crate::superdsc_error::SuperDscError::new)?;
     let probe = reduce_opspec_off_divided(ReduceOffSpec {
         op: s.op,
         rows,
@@ -1302,7 +1314,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
         division: s.division,
         scaling: ScalingExtent::whole(s.cols),
     })
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("{}: {e}", s.op_name)))?;
+    .map_err(|e| crate::superdsc_error::SuperDscError::new(format!("{}: {e}", s.op_name)))?;
     if probe.iter.split_of(crate::wire::Dim::Out) > 1 {
         return Ok(None);
     }
@@ -1333,7 +1345,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
         .iter()
         .map(|n| partial_accum_handle(n, rows, stick, s.df))
         .collect::<Result<_, _>>()
-        .map_err(crate::superdsc_error::SuperDscError)?;
+        .map_err(crate::superdsc_error::SuperDscError::new)?;
     let mut ops: Vec<EmittedOp<T>> = Vec::new();
     for j in 0..time {
         let slice_cols = slices.cols_of(j);
@@ -1355,7 +1367,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
             s.df,
             &format!("{op_name}: the slice's data window"),
         )
-        .map_err(crate::superdsc_error::SuperDscError)?;
+        .map_err(crate::superdsc_error::SuperDscError::new)?;
         let accum_win = if j == 0 {
             win_reduce_accum(
                 layout,
@@ -1365,7 +1377,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
                 s.df,
                 &format!("{op_name}: the slice's accum window (the caller's own)"),
             )
-            .map_err(crate::superdsc_error::SuperDscError)?
+            .map_err(crate::superdsc_error::SuperDscError::new)?
         } else {
             let p = &partials[(j - 1) as usize];
             win_reduce_accum(
@@ -1376,7 +1388,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
                 s.df,
                 &format!("{op_name}: the slice's accum window (its own partial)"),
             )
-            .map_err(crate::superdsc_error::SuperDscError)?
+            .map_err(crate::superdsc_error::SuperDscError::new)?
         };
         // The slice's own geometry (`cols` = the slice's width, its pad lanes masked) with the
         // WHOLE reduce's scaling extent — the partials must add to the single-shot result.
@@ -1390,7 +1402,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
             division: ReduceDivision::Rows,
             scaling: slices.scaling_of(j),
         })
-        .map_err(crate::superdsc_error::SuperDscError)?;
+        .map_err(crate::superdsc_error::SuperDscError::new)?;
         let folds = SdscFoldSet::new(spec.iter.cores_used());
         ops.push(crate::emit::emit_sdsc_tiled(
             &op_name,
@@ -1415,10 +1427,12 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
         let op_name = format!("{}_c{}_op", s.op_name, i + 1);
         if matches!(s.df, Df::Fp16) {
             ops.push(crate::emit::assemble_pointwise_broadcast_off(
-                &op_name,
-                combine,
-                rows_t,
-                combine_cols,
+                OpDecl {
+                    op_name: &op_name,
+                    op_func: combine,
+                    rows: rows_t,
+                    cols: combine_cols,
+                },
                 &[
                     crate::emit::In::sliced(s.accum, s.accum_off).ew(),
                     crate::emit::In::full(p).ew(),
@@ -1431,20 +1445,24 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
         } else {
             let mut op = crate::emit::pointwise_broadcast_opspec_df(
                 op_func_from_str(combine),
-                crate::extent::Extent::lit(rows),
-                crate::extent::Extent::lit(stick),
+                RowsCols {
+                    rows: crate::extent::Extent::lit(rows),
+                    cols: crate::extent::Extent::lit(stick),
+                },
                 &[
                     crate::emit::In::sliced(s.accum, s.accum_off).ew(),
                     crate::emit::In::full(p).ew(),
                 ],
-                s.accum.name(),
-                crate::addr::OutCorner::At(s.accum_off),
-                A::kind() == StickKind::Flat,
+                EwOutput {
+                    o_name: s.accum.name(),
+                    out_offset: crate::addr::OutCorner::At(s.accum_off),
+                    head_major: A::kind() == StickKind::Flat,
+                },
                 s.df,
                 layout,
                 crate::work::EwDivision::Law,
             )
-            .map_err(|e| crate::superdsc_error::SuperDscError(format!("{op_name}: {e}")))?;
+            .map_err(|e| crate::superdsc_error::SuperDscError::new(format!("{op_name}: {e}")))?;
             crate::emit::apply_lx_residency(&mut op, layout)?;
             let folds = SdscFoldSet::new(op.iter.cores_used());
             ops.push(crate::emit::emit_sdsc_tiled(
@@ -1755,7 +1773,7 @@ mod long_reduce_split {
 mod the_arity_is_checked_where_the_op_is_built {
     use crate::superdsc_opspec::{
         Allocation, AnyTensorArg, CoreBudget, ItDim, OpFunc, OpSpec, Role, Scale, SdscFoldSet,
-        TensorArg, WorkPlan,
+        TensorArg, TensorArgDecl, WorkPlan,
     };
 
     fn plan() -> WorkPlan {
@@ -1783,16 +1801,16 @@ mod the_arity_is_checked_where_the_op_is_built {
 
     fn arg(p: &WorkPlan, is_input: bool, name: &str, out: Scale) -> AnyTensorArg {
         AnyTensorArg::R2(
-            TensorArg::<2>::new(
+            TensorArg::<2>::new(TensorArgDecl {
                 is_input,
-                name.to_string(),
-                Role::Output,
-                [Scale::Active, out],
-                p.iter_syms(["mb", "out"]),
-                ["mb", "out"],
-                "out",
-                Allocation::Hbm,
-            )
+                name: name.to_string(),
+                role: Role::Output,
+                scale: [Scale::Active, out],
+                device_dims: p.iter_syms(["mb", "out"]),
+                layout: ["mb", "out"],
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
             .expect("a [mb, out] arg"),
         )
     }
@@ -1840,14 +1858,22 @@ mod the_arity_is_checked_where_the_op_is_built {
     fn one_operand_too_many_refuses_at_construction() {
         let e =
             build(OpFunc::QuantScalePerTokenFp8, 2).expect_err("two operands, a one-input bind");
-        assert!(e.0.contains("binds exactly 1"), "names the bind: {}", e.0);
+        assert!(
+            e.get().contains("binds exactly 1"),
+            "names the bind: {}",
+            e.get()
+        );
     }
 
     /// Near-miss: the same table row refuses an operand list with no input at all.
     #[test]
     fn no_operand_refuses_at_construction() {
         let e = build(OpFunc::QuantScalePerTokenFp8, 0).expect_err("no input, a one-input bind");
-        assert!(e.0.contains("binds exactly 1"), "names the bind: {}", e.0);
+        assert!(
+            e.get().contains("binds exactly 1"),
+            "names the bind: {}",
+            e.get()
+        );
     }
 
     /// Near-miss: a seeded `sum` with a SECOND data operand — the count rule this replaced decided
@@ -1857,11 +1883,15 @@ mod the_arity_is_checked_where_the_op_is_built {
     #[test]
     fn a_seeded_reduce_with_two_data_operands_refuses_at_construction() {
         let e = build(OpFunc::Sum, 2).expect_err("two data operands, a two-input bind");
-        assert!(e.0.contains("binds exactly 2"), "names the bind: {}", e.0);
         assert!(
-            e.0.contains("+ the accumulator"),
+            e.get().contains("binds exactly 2"),
+            "names the bind: {}",
+            e.get()
+        );
+        assert!(
+            e.get().contains("+ the accumulator"),
             "counts the accumulator: {}",
-            e.0
+            e.get()
         );
     }
 
@@ -1940,6 +1970,10 @@ mod the_arity_is_checked_where_the_op_is_built {
         ];
         let out = arg(&p, false, "o", Scale::Active);
         let e = OpSpec::new(OpFunc::Clip, p, ins, out).expect_err("clip binds one");
-        assert!(e.0.contains("binds exactly 1"), "names the bind: {}", e.0);
+        assert!(
+            e.get().contains("binds exactly 1"),
+            "names the bind: {}",
+            e.get()
+        );
     }
 }

@@ -60,6 +60,8 @@ SCRATCHY_CONSTANT(float, SELECT_SEED_3_0, 28);
 SCRATCHY_CONSTANT(float, SELECT_SEED_3_1, 29);
 SCRATCHY_CONSTANT(float, SELECT_SEED_3_2, 30);
 SCRATCHY_CONSTANT(float, SELECT_SEED_3_3, 31);
+// `draft_select_edges`' threads a row (`EDGE_THREADS`, its dispatch's).
+SCRATCHY_CONSTANT(uint, SELECT_EDGE_THREADS, 32);
 
 constant constexpr uint K = SELECT_CANDIDATES;
 
@@ -302,7 +304,6 @@ template <typename T>
                                    device const uint *input_ids [[buffer(7)]],
                                    device const uint *num_tokens [[buffer(8)]],
                                    uint row [[threadgroup_position_in_grid]],
-                                   uint threads [[threads_per_threadgroup]],
                                    uint lane [[thread_index_in_simdgroup]],
                                    uint simd_group [[simdgroup_index_in_threadgroup]]) {
   constexpr uint Rows = SELECT_ROWS, Positions = SELECT_POSITIONS, Shards = SELECT_SHARDS;
@@ -339,7 +340,7 @@ template <typename T>
   device float *table =
       partial_values + ulong(lanes) * Positions * Shards * K + ulong(row) * K * K;
   device const T *row_hidden = hidden + (ulong(batch) * Rows + position + 1) * Rank;
-  for (uint task = simd_group; task < tasks; task += threads / 32) {
+  for (uint task = simd_group; task < tasks; task += SELECT_EDGE_THREADS / 32) {
     uint predecessor_index = task / (K / TaskCandidates);
     uint first_candidate = task % (K / TaskCandidates) * TaskCandidates;
     // Ids are produced by the top-k selection and are always in range; the clamp only keeps a

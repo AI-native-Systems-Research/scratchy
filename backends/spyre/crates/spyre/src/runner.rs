@@ -191,7 +191,6 @@ impl SpyreSession {
     /// fusion, resident weights, and the GPU offloads. The per-node interpreter — which
     /// `program.rs:12-14` calls "the slow parity-oracle path", where "the GPU offloads, gated on a
     /// single-core grid, never fire" — is not reachable from outside the emulator crate.
-    #[allow(clippy::type_complexity)]
     pub fn new_multi<T: ktir_superdsc::collective::Tp>(
         programs: &[(&[bundle::LaunchGroup<'static, T>], &[u64])],
         weights: Vec<(usize, crate::allocator::HostBytes, SDType, Vec<usize>)>,
@@ -427,7 +426,7 @@ mod tests {
         use ktir_core::opkind::OpKind;
         let dims = vec![1i64, 4];
         let mut fresh = || {
-            let v = Ssa(*next);
+            let v = Ssa::new(*next);
             *next += 1;
             v
         };
@@ -477,9 +476,9 @@ mod tests {
         let a = ktir_core::arena::Arena::global();
         let mut ops: Vec<Operation<'static>> = Vec::new();
         let mut next = 3u32; // %0..%2 are the parameters
-        let (scores_p, mask_p, out_p) = (Ssa(0), Ssa(1), Ssa(2));
+        let (scores_p, mask_p, out_p) = (Ssa::new(0), Ssa::new(1), Ssa::new(2));
 
-        let c0 = Ssa(next);
+        let c0 = Ssa::new(next);
         next += 1;
         let mut zero = Operation::new(a, Some(c0), OpKind::ArithConstant, &[]).with_attr(
             a,
@@ -492,7 +491,7 @@ mod tests {
         let sc = view_load(a, &mut ops, scores_p, c0, &mut next);
         let m = view_load(a, &mut ops, mask_p, c0, &mut next);
         let dims = vec![1i64, 4];
-        let masked = Ssa(next);
+        let masked = Ssa::new(next);
         next += 1;
         let mut add = Operation::new(a, Some(masked), OpKind::ArithAddf, &[sc, m]);
         add.result_type = Some(IrType::Tensor {
@@ -503,7 +502,7 @@ mod tests {
 
         // The store's own view + window over the output parameter. (`next` stops here: the
         // two SSAs minted below are the program's last.)
-        let (oview, oacc) = (Ssa(next), Ssa(next + 1));
+        let (oview, oacc) = (Ssa::new(next), Ssa::new(next + 1));
         let mut vop = Operation::new(a, Some(oview), OpKind::KtdpConstructMemoryView, &[out_p])
             .with_attr(a, AttrKey::Shape, Attr::IntList(a.ints(dims.clone())))
             .with_attr(a, AttrKey::Strides, Attr::IntList(a.ints(vec![4, 1])))

@@ -29,7 +29,7 @@ use scratchy_serving_engine::worker_factory::VerifySeqs;
 use scratchy_state_decoder_gdn::pool::{DraftLanes, GdnSave, GdnSlot, GdnStatePool};
 use scratchy_state_decoder_gdn::slots::{GdnRow, GdnSlotAllocator};
 use scratchy_target_metal::dtype::DType as GpuDType;
-use scratchy_target_metal::kv_cache::KvCachePool;
+use scratchy_target_metal::kv_cache::{ChunkedKvLayout, KvCachePool};
 
 use scratchy_target_metal::OwnedTensor;
 use scratchy_target_metal::interpreter::metal::{
@@ -45,12 +45,12 @@ use scratchy_target_metal::MetalWeightsExt;
 use scratchy_target_metal::weights::GpuWeights;
 use scratchy_target_metal::{GpuDevice, GpuTensor, MetalAllocator, MetalMem, TensorView};
 
-use scratchy_serving_worker::error::{ExecutorError, ExecutorResult};
-use scratchy_serving_worker::input_batch::InputBatch;
+use scratchy_serving_engine::error::{ExecutorError, ExecutorResult};
+use scratchy_serving_engine::input_batch::InputBatch;
 #[cfg(feature = "vision")]
-use scratchy_serving_worker::input_batch::PreparedInputs;
-use scratchy_serving_worker::worker::{SequenceState, Worker};
-use scratchy_serving_worker::worker_factory::Draft;
+use scratchy_serving_engine::input_batch::PreparedInputs;
+use scratchy_serving_engine::worker::{SequenceState, Worker};
+use scratchy_serving_engine::worker_factory::Draft;
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -59,7 +59,7 @@ use scratchy_serving_worker::worker_factory::Draft;
 // `WorkerCreateConfig` lives in the neutral `worker_factory` module so the
 // dispatch path compiles without a backend feature; re-exported here for the
 // gated worker code that constructs it.
-pub use scratchy_serving_worker::worker_factory::WorkerCreateConfig;
+pub use scratchy_serving_engine::worker_factory::WorkerCreateConfig;
 
 /// Per-image MRoPE metadata in seq space, used by
 /// `build_mrope_positions_2d` to walk the entire seq for
@@ -158,7 +158,6 @@ pub struct MetalWorker {
     /// Second KV cache pool, sized for the draft model. Lives on the
     /// same `MetalAllocator` / residency set as the target's pool —
     /// one allocator covers all weights + both pools.
-    #[allow(dead_code)]
     draft_kv_cache: Option<KvCachePool>,
     model_dtype: GpuDType,
     resolved_architecture: Option<String>,
@@ -177,9 +176,6 @@ pub struct MetalWorker {
     preloaded_tokenizer: Option<tokenizers::Tokenizer>,
     /// Per-request seeded RNGs for deterministic sampling.
     seeded_rngs: HashMap<RequestId, rand::rngs::StdRng>,
-    /// Optional progress callback for startup initialization.
-    #[allow(clippy::type_complexity)]
-    progress_callback: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
 
     // ---------------------------------------------------------------
     // Metal-only state (Phase F: cfg-mutex extension).
@@ -410,6 +406,13 @@ pub struct MetalWorker {
     draft_kv_stores: Option<scratchy_target_metal::sparse_kv::SparseStores>,
 }
 
+/// The handle this backend gives its draft model, the one model it loads past the target.
+const DRAFT_MODEL: ::scratchy_serving_engine::spec_decode::ModelHandle =
+    ::scratchy_serving_engine::spec_decode::ModelHandle::new(1);
+/// The handle this backend gives its draft model's KV pool.
+const DRAFT_KV_POOL: ::scratchy_serving_engine::spec_decode::KvPoolHandle =
+    ::scratchy_serving_engine::spec_decode::KvPoolHandle::new(1);
+
 // Safety: MetalWorker contains raw GPU pointers (via GpuDevice, model weights,
 // KV cache) and raw pointer fields in OwnedTensor. All GPU resources are
 // allocated on a single device and accessed exclusively from the worker
@@ -420,7 +423,7 @@ unsafe impl Send for MetalWorker {}
 // `resolve_model_path` is backend-agnostic HF-hub plumbing; it lives in the
 // neutral `worker_factory` module and is re-exported here for the gated
 // worker load paths.
-pub use scratchy_serving_worker::worker_factory::resolve_model_path;
+pub use scratchy_serving_engine::worker_factory::resolve_model_path;
 
 /// MRoPE position builders — `build_mrope_positions_2d` is pure index math over
 /// `PreparedInputs` + per-req patch grids, and `build_per_req_mm_seq_info_metal`
@@ -618,7 +621,7 @@ fn decode_rows(
         VerifySeqs::Head(budget) => max_num_seqs + budget.draft_rows(max_num_seqs),
         VerifySeqs::Every { drafts } => max_num_seqs.saturating_mul(1 + drafts),
     };
-    scratchy_target_metal::tape::ids::DecodeRows(u32::try_from(rows).unwrap_or(u32::MAX))
+    scratchy_target_metal::tape::ids::DecodeRows::new(u32::try_from(rows).unwrap_or(u32::MAX))
 }
 
 // A block drafter's step drafts the lanes the device's verify budget prices: the engine's lane cap
@@ -630,6 +633,19 @@ const _: () = assert!(
             == scratchy_forward_compiler::DFLASH2_BLOCK_LANES,
     "a block drafter drafts the lanes its verify budget prices and its buckets bake"
 );
+
+/// The checkpoint facts that pick its compiled variant. `max_position_embeddings` is not one of
+/// them (see `HfFingerprint`).
+fn hf_fingerprint(config: &HfModelConfig) -> scratchy_forward_compiler::HfFingerprint<'_> {
+    let rope_scaling = config.extra.get("rope_scaling");
+    scratchy_forward_compiler::HfFingerprint {
+        rope_scaling_type: rope_scaling
+            .and_then(|rs| rs.get("rope_type").or_else(|| rs.get("type")))
+            .and_then(|v| v.as_str()),
+        rope_scaling_hash: rope_scaling.map(scratchy_forward_compiler::hash_json_value),
+        rope_theta: config.rope_theta,
+    }
+}
 
 /// The drafts a compiled head makes a step's sequences ([`DraftBudget`]): its registration's
 /// counts.
@@ -944,7 +960,6 @@ impl MetalWorker {
             input_batch,
             preloaded_tokenizer: None,
             seeded_rngs: HashMap::new(),
-            progress_callback: None,
             metal_device: None,
             gpu_device: None,
             metal_prefill_bucket_max_m: None,
@@ -1007,11 +1022,6 @@ impl MetalWorker {
             kv_is_hybrid: false,
             draft_kv_stores: None,
         }
-    }
-
-    /// Set the progress callback for startup loading.
-    pub fn set_progress_callback(&mut self, cb: std::sync::Arc<dyn Fn(&str) + Send + Sync>) {
-        self.progress_callback = Some(cb);
     }
 
     /// Expose the HF config after load_model. scratchy-serving-api reads this to drive `compute_num_blocks`
@@ -1342,18 +1352,14 @@ impl MetalWorker {
         let layout = |m: Model<'_>, bucket_m: u32, rows| {
             ExecutorResult::Ok(Self::metal_pick(m, dev, Some(bucket_m), 1)?.arena_layout(rows))
         };
-        let buckets = |m: Model<'_>| -> ExecutorResult<Vec<u32>> {
-            let rungs = scratchy_target_metal::interpreter::metal::MetalRungs::of(m.metal_rungs())
-                .map_err(|e| ExecutorError::WorkerInit(format!("bucket costs: {e}")))?;
-            Ok(rungs.bucket_ms())
-        };
+        let buckets = |m: Model<'_>| m.metal_rungs().bucket_ms();
         let rows = dev.max_decode_rows;
         let draft = self.draft_model.as_deref();
         let draft_buckets = match draft {
-            Some(d) if !d.reads_target_hidden() => buckets(d)?,
+            Some(d) if !d.reads_target_hidden() => buckets(d),
             _ => Vec::new(),
         };
-        (buckets(target)?.into_iter())
+        (buckets(target).into_iter())
             .map(|bucket_m| {
                 let own = layout(target, bucket_m, rows)?;
                 let draft = match draft {
@@ -1465,12 +1471,8 @@ impl MetalWorker {
         max_m: Option<u32>,
         block_cap: usize,
     ) -> ExecutorResult<scratchy_target_metal::interpreter::metal::PickedRung<'static>> {
-        let rungs = scratchy_target_metal::interpreter::metal::MetalRungs::of(model.metal_rungs());
-        let pick = |r: &scratchy_target_metal::interpreter::metal::MetalRungs| {
-            r.pick(&dev.device, max_m, block_cap, dev.kv_addressing)
-        };
-        rungs
-            .and_then(pick)
+        (model.metal_rungs())
+            .pick(&dev.device, max_m, block_cap, dev.kv_addressing)
             .map_err(|e| ExecutorError::WorkerInit(format!("KV cap rung: {e}")))
     }
 
@@ -1512,9 +1514,7 @@ impl MetalWorker {
         // The weight bytes of a model's forward at the bucket that holds a cycle's verify rows.
         let rows = budget.verify_rows as u32;
         let weight_bytes = |m: &dyn scratchy_target_metal::MetalWeights| {
-            let rungs = scratchy_target_metal::interpreter::metal::MetalRungs::of(m.metal_rungs())
-                .map_err(|e| init(&format!("its buckets: {e}")))?;
-            (rungs.bucket_row(rows))
+            (m.metal_rungs().bucket_row(rows))
                 .map(|b| b.weight_bytes)
                 .map_err(|e| init(&format!("{rows} verify rows: {e}")))
         };
@@ -1570,9 +1570,7 @@ impl MetalWorker {
             window.window,
             (2 * layers * slots * slot_bytes + slots * window_bytes) >> 20
         );
-        let target_kernels =
-            scratchy_target_metal::off_tape::OffTapeKernels::of(target.metal_off_tape())
-                .map_err(|e| init(&format!("its target's off-tape kernels: {e}")))?;
+        let target_kernels = target.metal_off_tape();
         let sampling = scratchy_target_metal::dflash2::TargetSamplingKernels::new(
             &gpu_device.device,
             target_kernels,
@@ -1826,6 +1824,60 @@ impl MetalWorker {
         )))
     }
 
+    /// `arch`'s compiled forward over `weights`, for the target and its draft alike: the
+    /// checkpoint's [`hf_fingerprint`] picks the variant, at the configured context length or else
+    /// the checkpoint's own (4096 when it declares none). `role` prefixes the load's log line and
+    /// error (`""` for the target, `"draft "` for its draft). Returns the forward and that length.
+    fn try_load_forward(
+        &self,
+        weights: &mut GpuWeights,
+        arch: &str,
+        hf_config: &HfModelConfig,
+        role: &str,
+    ) -> ExecutorResult<(Box<dyn scratchy_target_metal::MetalWeights>, usize)> {
+        let max_model_len = self
+            .config
+            .max_model_len
+            .or(hf_config.max_position_embeddings())
+            .unwrap_or(4096);
+
+        // The load stream is `()` (`LoadStream`); the per-canonical
+        // `Weights::load` body ignores the stream parameter (uploads go
+        // through the allocator inside `GpuWeights`).
+        let t_try_load = std::time::Instant::now();
+        let model = scratchy_target_metal::try_load(
+            weights,
+            (),
+            arch,
+            1, // tp_world_size — metal is tp=1 only
+            0, // tp_rank
+            max_model_len,
+            hf_fingerprint(hf_config),
+        )
+        .map_err(|e| ExecutorError::WorkerInit(format!("{role}try_load: {e}")))?;
+        // "No compiled variant matches this checkpoint" is a different problem
+        // from "this backend has no such arch", and pointed at a different fix
+        // (build scope vs a missing backend) — see `ArchLoad`. #202 was the
+        // second reported as the first.
+        let model = match model {
+            scratchy_forward_compiler::ArchLoad::Loaded(m) => m,
+            scratchy_forward_compiler::ArchLoad::NoVariantMatched => {
+                return Err(ExecutorError::NoVariantMatched(arch.to_string()));
+            }
+            scratchy_forward_compiler::ArchLoad::ArchNotCompiled => {
+                return Err(ExecutorError::ArchNotSupported(arch.to_string()));
+            }
+        };
+
+        info!(
+            "ScratchyWorker(metal): {role}try_load in {:?} ({} via scratchy-forward-compiler, {})",
+            t_try_load.elapsed(),
+            arch,
+            model.arch_name()
+        );
+        Ok((model, max_model_len))
+    }
+
     /// Load the speculative draft model, from its weight store ([`Self::draft_store`]), onto the
     /// same Metal device + allocator + command queue as the target. Called from `load_model` after
     /// the target is fully loaded.
@@ -1893,55 +1945,10 @@ impl MetalWorker {
             }
         }
 
-        let hf_fp = scratchy_forward_compiler::HfFingerprint {
-            rope_scaling_type: draft_hf_config
-                .extra
-                .get("rope_scaling")
-                .and_then(|rs| rs.get("rope_type").or_else(|| rs.get("type")))
-                .and_then(|v| v.as_str()),
-            rope_scaling_hash: draft_hf_config
-                .extra
-                .get("rope_scaling")
-                .map(scratchy_forward_compiler::hash_json_value),
-            rope_theta: draft_hf_config.rope_theta,
-        };
-        let max_model_len = self
-            .config
-            .max_model_len
-            .or(draft_hf_config.max_position_embeddings())
-            .unwrap_or(4096);
+        let (draft_model, _) =
+            self.try_load_forward(&mut draft_weights, &draft_arch, &draft_hf_config, "draft ")?;
 
-        let t_try_load = std::time::Instant::now();
-        let draft_model = scratchy_target_metal::try_load(
-            &mut draft_weights,
-            (),
-            draft_arch.as_str(),
-            1,
-            0,
-            max_model_len,
-            hf_fp,
-        )
-        .map_err(|e| ExecutorError::WorkerInit(format!("draft try_load: {e}")))?;
-        let draft_model = match draft_model {
-            scratchy_forward_compiler::ArchLoad::Loaded(m) => m,
-            scratchy_forward_compiler::ArchLoad::NoVariantMatched => {
-                return Err(ExecutorError::NoVariantMatched(draft_arch.clone()));
-            }
-            scratchy_forward_compiler::ArchLoad::ArchNotCompiled => {
-                return Err(ExecutorError::ArchNotSupported(draft_arch.clone()));
-            }
-        };
-
-        info!(
-            "ScratchyWorker(metal): draft try_load in {:?} ({} via scratchy-forward-compiler, {})",
-            t_try_load.elapsed(),
-            draft_arch,
-            draft_model.arch_name()
-        );
-
-        let draft_off_tape =
-            scratchy_target_metal::off_tape::OffTapeKernels::of(draft_model.metal_off_tape())
-                .map_err(|e| ExecutorError::WorkerInit(format!("draft off-tape kernels: {e}")))?;
+        let draft_off_tape = draft_model.metal_off_tape();
         self.draft_argmax_kernels = Some(
             scratchy_target_metal::argmax::ArgmaxKernels::new(&gpu_device.device, draft_off_tape)
                 .map_err(|e| ExecutorError::WorkerInit(format!("draft argmax compile: {e:?}")))?,
@@ -2684,7 +2691,7 @@ impl MetalWorker {
     fn gdn_step(
         &mut self,
         scheduler_output: &SchedulerOutput,
-        prepared: &scratchy_serving_worker::input_batch::PreparedInputs,
+        prepared: &scratchy_serving_engine::input_batch::PreparedInputs,
     ) -> ExecutorResult<(Vec<i32>, Vec<u32>)> {
         let ops = &scheduler_output.recurrent_state;
         let attn = &prepared.attn_meta;
@@ -3168,20 +3175,22 @@ impl MetalWorker {
             let alloc_chunk_counter = std::cell::Cell::new(0usize);
             let chunks_per_layer = draft_chunks;
             KvCachePool::new_chunked(
-                num_layers_draft,
-                draft_blocks,
-                self.config.block_size.get(),
-                kv_block_elems(model.as_ref(), self.config.block_size.get()),
-                draft_block_cap,
-                // Draft pool stays uniform (matching the uniform
-                // store sizing above): spec-decode is not
-                // enabled for hybrid-attention-geometry arches (Gemma4).
-                None,
-                // One physical tensor per KV layer (no group sharing on draft).
-                layer_to_tensor_draft,
-                cache_dtype,
-                blocks_per_chunk,
-                draft_chunks,
+                ChunkedKvLayout {
+                    num_layers: num_layers_draft,
+                    num_blocks: draft_blocks,
+                    block_size: self.config.block_size.get(),
+                    block: kv_block_elems(model.as_ref(), self.config.block_size.get()),
+                    max_blocks_per_seq: draft_block_cap,
+                    // Draft pool stays uniform (matching the uniform
+                    // store sizing above): spec-decode is not
+                    // enabled for hybrid-attention-geometry arches (Gemma4).
+                    per_layer_block_elems: None,
+                    // One physical tensor per KV layer (no group sharing on draft).
+                    layer_to_tensor: layer_to_tensor_draft,
+                    dtype: cache_dtype,
+                    blocks_per_chunk,
+                    initial_chunks: draft_chunks,
+                },
                 |bytes| {
                     let c = alloc_chunk_counter.get();
                     alloc_chunk_counter.set(c + 1);
@@ -3522,7 +3531,7 @@ fn metal_chain_dispatch(
 
             for iter in 0..k_usize {
                 // A K-step decode samples each sequence's one row.
-                let sampled = ::scratchy_target_metal::model::SampledRowCount(num_reqs_u32);
+                let sampled = ::scratchy_target_metal::model::SampledRowCount::new(num_reqs_u32);
                 handle.run_forward_step(enc, num_reqs_u32, sampled)?;
 
                 let table = &argmax_arg_tables_for_closure[iter];
@@ -3575,6 +3584,45 @@ fn metal_chain_dispatch(
     Ok(out)
 }
 
+/// The model a spec-decode handle names: `TARGET` the target, `1` its draft.
+fn model_by_handle<'a>(
+    target: &'a Option<Box<dyn scratchy_target_metal::MetalWeights>>,
+    draft: &'a Option<Box<dyn scratchy_target_metal::MetalWeights>>,
+    handle: ::scratchy_serving_engine::spec_decode::ModelHandle,
+) -> Result<
+    &'a dyn scratchy_target_metal::MetalWeights,
+    ::scratchy_serving_engine::spec_decode::BackendError,
+> {
+    use ::scratchy_serving_engine::spec_decode::{BackendError, ModelHandle};
+    match handle {
+        ModelHandle::TARGET => target
+            .as_deref()
+            .ok_or_else(|| BackendError::Backend("target model not loaded".into())),
+        DRAFT_MODEL => draft
+            .as_deref()
+            .ok_or_else(|| BackendError::Backend("draft model not loaded".into())),
+        _ => Err(BackendError::UnknownHandle("ModelHandle")),
+    }
+}
+
+/// The KV pool a spec-decode handle names: `TARGET` the target's, `1` its draft's.
+fn kv_pool_by_handle<'a>(
+    target: &'a Option<KvCachePool>,
+    draft: &'a Option<KvCachePool>,
+    handle: ::scratchy_serving_engine::spec_decode::KvPoolHandle,
+) -> Result<&'a KvCachePool, ::scratchy_serving_engine::spec_decode::BackendError> {
+    use ::scratchy_serving_engine::spec_decode::{BackendError, KvPoolHandle};
+    match handle {
+        KvPoolHandle::TARGET => target
+            .as_ref()
+            .ok_or_else(|| BackendError::Backend("target kv_cache not initialized".into())),
+        DRAFT_KV_POOL => draft
+            .as_ref()
+            .ok_or_else(|| BackendError::Backend("draft kv_cache not initialized".into())),
+        _ => Err(BackendError::UnknownHandle("KvPoolHandle")),
+    }
+}
+
 impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
     fn forward_argmax_blocking(
         &mut self,
@@ -3617,34 +3665,15 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
         _block_size: ::scratchy_core_common::KvBlockTokens,
         k: usize,
     ) -> Result<Vec<Vec<u32>>, ::scratchy_serving_engine::spec_decode::BackendError> {
-        use ::scratchy_serving_engine::spec_decode::{BackendError, KvPoolHandle, ModelHandle};
+        use ::scratchy_serving_engine::spec_decode::{BackendError, ModelHandle};
 
         if k == 0 {
             return Ok(Vec::new());
         }
 
         // Resolve target model + KV pool (handle 1 = draft, 0 = target).
-        let model_ref: &dyn scratchy_target_metal::MetalWeights = match model {
-            ModelHandle::TARGET => self
-                .model
-                .as_deref()
-                .ok_or_else(|| BackendError::Backend("target model not loaded".into()))?,
-            ModelHandle(1) => self
-                .draft_model
-                .as_deref()
-                .ok_or_else(|| BackendError::Backend("draft model not loaded".into()))?,
-            _ => return Err(BackendError::UnknownHandle("ModelHandle")),
-        };
-        let kv_cache_ref: &KvCachePool =
-            match kv_pool {
-                KvPoolHandle::TARGET => self.kv_cache.as_ref().ok_or_else(|| {
-                    BackendError::Backend("target kv_cache not initialized".into())
-                })?,
-                KvPoolHandle(1) => self.draft_kv_cache.as_ref().ok_or_else(|| {
-                    BackendError::Backend("draft kv_cache not initialized".into())
-                })?,
-                _ => return Err(BackendError::UnknownHandle("KvPoolHandle")),
-            };
+        let model_ref = model_by_handle(&self.model, &self.draft_model, model)?;
+        let kv_cache_ref = kv_pool_by_handle(&self.kv_cache, &self.draft_kv_cache, kv_pool)?;
 
         let argmax_kernels = match model {
             ModelHandle::TARGET => &self.argmax_kernels,
@@ -3663,7 +3692,7 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
         // device (`draft_device`), so target verify and draft chain stay
         // disjoint when there is a draft queue.
         let mut shadow_draft_device: Option<GpuDevice> = match model {
-            ModelHandle(1) => Some(self.draft_device()?),
+            DRAFT_MODEL => Some(self.draft_device()?),
             _ => None,
         };
         let device_mut: &mut GpuDevice = if let Some(ref mut shadow) = shadow_draft_device {
@@ -3685,8 +3714,6 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
         )
         .map_err(BackendError::Backend)
     }
-
-    // (legacy body folded into the free fn `metal_chain_dispatch` below)
 
     fn load_secondary_model(
         &mut self,
@@ -3717,7 +3744,7 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
         let store = (self.draft_store(arch, target_config, (*gpu_device.allocator).clone()))
             .map_err(backend)?;
         self.load_draft_model_metal(store).map_err(backend)?;
-        Ok(::scratchy_serving_engine::spec_decode::ModelHandle(1))
+        Ok(DRAFT_MODEL)
     }
 
     fn allocate_kv_pool(
@@ -3728,7 +3755,7 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
         ::scratchy_serving_engine::spec_decode::KvPoolHandle,
         ::scratchy_serving_engine::spec_decode::BackendError,
     > {
-        if model != ::scratchy_serving_engine::spec_decode::ModelHandle(1) {
+        if model != DRAFT_MODEL {
             return Err(
                 ::scratchy_serving_engine::spec_decode::BackendError::UnknownHandle(
                     "ModelHandle (only the draft handle 1 supports allocate_kv_pool today)",
@@ -3738,36 +3765,14 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
         self.initialize_draft_cache_metal(num_blocks).map_err(|e| {
             ::scratchy_serving_engine::spec_decode::BackendError::Backend(e.to_string())
         })?;
-        Ok(::scratchy_serving_engine::spec_decode::KvPoolHandle(1))
+        Ok(DRAFT_KV_POOL)
     }
 
     fn kv_per_block_bytes(
         &self,
         model: ::scratchy_serving_engine::spec_decode::ModelHandle,
     ) -> Result<usize, ::scratchy_serving_engine::spec_decode::BackendError> {
-        let model_ref: &dyn scratchy_target_metal::MetalWeights = match model {
-            ::scratchy_serving_engine::spec_decode::ModelHandle::TARGET => {
-                self.model.as_deref().ok_or_else(|| {
-                    ::scratchy_serving_engine::spec_decode::BackendError::Backend(
-                        "target model not loaded".into(),
-                    )
-                })?
-            }
-            ::scratchy_serving_engine::spec_decode::ModelHandle(1) => {
-                self.draft_model.as_deref().ok_or_else(|| {
-                    ::scratchy_serving_engine::spec_decode::BackendError::Backend(
-                        "draft model not loaded".into(),
-                    )
-                })?
-            }
-            _ => {
-                return Err(
-                    ::scratchy_serving_engine::spec_decode::BackendError::UnknownHandle(
-                        "ModelHandle",
-                    ),
-                );
-            }
-        };
+        let model_ref = model_by_handle(&self.model, &self.draft_model, model)?;
         Ok(kv_per_block_bytes(model_ref, self.config.block_size.get()))
     }
 }
@@ -3785,31 +3790,12 @@ impl MetalWorker {
         hidden_rows: &[u32],
         then: Option<Then<'_>>,
     ) -> Result<Forwarded, ::scratchy_serving_engine::spec_decode::BackendError> {
-        use ::scratchy_serving_engine::spec_decode::{BackendError, KvPoolHandle, ModelHandle};
+        use ::scratchy_serving_engine::spec_decode::{BackendError, ModelHandle};
 
         // Resolve handles. 0 → target, 1 → draft; everything else is
         // an unknown handle.
-        let model_ref: &dyn scratchy_target_metal::MetalWeights = match model {
-            ModelHandle::TARGET => self
-                .model
-                .as_deref()
-                .ok_or_else(|| BackendError::Backend("target model not loaded".into()))?,
-            ModelHandle(1) => self
-                .draft_model
-                .as_deref()
-                .ok_or_else(|| BackendError::Backend("draft model not loaded".into()))?,
-            _ => return Err(BackendError::UnknownHandle("ModelHandle")),
-        };
-        let kv_cache_ref: &KvCachePool =
-            match kv_pool {
-                KvPoolHandle::TARGET => self.kv_cache.as_ref().ok_or_else(|| {
-                    BackendError::Backend("target kv_cache not initialized".into())
-                })?,
-                KvPoolHandle(1) => self.draft_kv_cache.as_ref().ok_or_else(|| {
-                    BackendError::Backend("draft kv_cache not initialized".into())
-                })?,
-                _ => return Err(BackendError::UnknownHandle("KvPoolHandle")),
-            };
+        let model_ref = model_by_handle(&self.model, &self.draft_model, model)?;
+        let kv_cache_ref = kv_pool_by_handle(&self.kv_cache, &self.draft_kv_cache, kv_pool)?;
 
         // GDN recurrent state for hybrid arches — TARGET model only (the
         // speculative draft is a separate, non-GDN model). The pool's
@@ -3936,7 +3922,7 @@ impl MetalWorker {
         // are immutable references into `self`; `device_mut` is a
         // mutable borrow of `self.gpu_device`. NLL accepts the split.
         //
-        // Phase 8 routing: a draft forward (ModelHandle(1)) runs on a
+        // Phase 8 routing: a draft forward (DRAFT_MODEL) runs on a
         // shadow `GpuDevice` (`draft_device`): the same `MTLDevice` +
         // allocator, on the draft queue when one exists — so a draft
         // model's pool attaches its residency set to that queue and its
@@ -3945,7 +3931,7 @@ impl MetalWorker {
         // device is local to this call; the worker's `gpu_device` is
         // untouched.
         let mut shadow_draft_device: Option<GpuDevice> = match model {
-            ModelHandle(1) => Some(self.draft_device()?),
+            DRAFT_MODEL => Some(self.draft_device()?),
             _ => None,
         };
         // An MTP head's passes, on a device of their own like any head forward — taken while the
@@ -4449,7 +4435,7 @@ impl MetalWorker {
                 Some(followup),
             )
         }
-        .map_err(|e| BackendError::Backend(e.0))?;
+        .map_err(|e| BackendError::Backend(e.get().clone()))?;
         let _ = logits; // argmax_out is what we read
         // A blocking forward's time (its encoding and the GPU's run), and the host's since the last
         // one returned, which the GPU spent waiting.
@@ -4465,7 +4451,7 @@ impl MetalWorker {
                 "forward of {} rows: {:.2} ms, gpu {:.3} ms, host {:.2} ms since the last",
                 req.num_tokens,
                 ms(end - forward_start),
-                ms(gpu.0),
+                ms(gpu.get()),
                 host.unwrap_or(f64::NAN),
             );
         }
@@ -6314,7 +6300,7 @@ impl Worker for MetalWorker {
         // A prompt's rows are scored a tile at a time by the lm_head play of the prompt-scoring
         // bucket (`PROMPT_SCORING_ROWS`) over its prefill's final hidden states, with the logprobs
         // kernels: the bucket is one the model compiles, and one the device keeps.
-        use scratchy_target_metal::interpreter::metal::{MetalRungs, PROMPT_SCORING_ROWS};
+        use scratchy_target_metal::interpreter::metal::PROMPT_SCORING_ROWS;
         let (Some(model), Some(dev)) = (self.model.as_deref(), self.gpu_device.as_ref()) else {
             return false;
         };
@@ -6322,8 +6308,7 @@ impl Worker for MetalWorker {
             && dev
                 .metal_bucket_max_m
                 .is_none_or(|m| m >= PROMPT_SCORING_ROWS)
-            && MetalRungs::of(model.metal_rungs())
-                .is_ok_and(|r| r.bucket_ms().contains(&PROMPT_SCORING_ROWS))
+            && (model.metal_rungs().bucket_ms()).contains(&PROMPT_SCORING_ROWS)
     }
 
     fn max_num_seqs_override(&self) -> Option<usize> {
@@ -6457,62 +6442,7 @@ impl Worker for MetalWorker {
         );
         self.regions_resident_pending = true;
 
-        // Build HF fingerprint.
-        // `max_position_embeddings` is intentionally omitted (see
-        // `HfFingerprint`'s doc-comment).
-        let hf_fp = scratchy_forward_compiler::HfFingerprint {
-            rope_scaling_type: hf_config
-                .extra
-                .get("rope_scaling")
-                .and_then(|rs| rs.get("rope_type").or_else(|| rs.get("type")))
-                .and_then(|v| v.as_str()),
-            rope_scaling_hash: hf_config
-                .extra
-                .get("rope_scaling")
-                .map(scratchy_forward_compiler::hash_json_value),
-            rope_theta: hf_config.rope_theta,
-        };
-
-        let max_model_len = self
-            .config
-            .max_model_len
-            .or(hf_config.max_position_embeddings())
-            .unwrap_or(4096);
-
-        // The load stream is `()` (`LoadStream`); the per-canonical
-        // `Weights::load` body ignores the stream parameter (uploads go
-        // through the allocator inside `GpuWeights`).
-        let t_try_load = std::time::Instant::now();
-        let model = scratchy_target_metal::try_load(
-            &mut weights,
-            (),
-            arch.as_str(),
-            1, // tp_world_size — metal is tp=1 only
-            0, // tp_rank
-            max_model_len,
-            hf_fp,
-        )
-        .map_err(|e| ExecutorError::WorkerInit(format!("scratchy-forward-compiler load: {e}")))?;
-        // "No compiled variant matches this checkpoint" is a different problem
-        // from "this backend has no such arch", and pointed at a different fix
-        // (build scope vs a missing backend) — see `ArchLoad`. #202 was the
-        // second reported as the first.
-        let model = match model {
-            scratchy_forward_compiler::ArchLoad::Loaded(m) => m,
-            scratchy_forward_compiler::ArchLoad::NoVariantMatched => {
-                return Err(ExecutorError::NoVariantMatched(arch.clone()));
-            }
-            scratchy_forward_compiler::ArchLoad::ArchNotCompiled => {
-                return Err(ExecutorError::ArchNotSupported(arch.clone()));
-            }
-        };
-
-        info!(
-            "ScratchyWorker(metal): try_load in {:?} ({} via scratchy-forward-compiler, {})",
-            t_try_load.elapsed(),
-            arch,
-            model.arch_name()
-        );
+        let (model, max_model_len) = self.try_load_forward(&mut weights, &arch, &hf_config, "")?;
 
         // Resolve `max_num_seqs` NOW — after the model's GDN config is
         // answerable and weights are resident, before every consumer of the
@@ -6531,7 +6461,7 @@ impl Worker for MetalWorker {
             1, // tp_world_size — metal is tp=1 only
             0, // tp_rank
             max_model_len,
-            hf_fp,
+            hf_fingerprint(&hf_config),
         )
         .map_err(|e| {
             ExecutorError::WorkerInit(format!("scratchy-forward-compiler MM load: {e}"))
@@ -6609,8 +6539,7 @@ impl Worker for MetalWorker {
         // here on the worker rather than living in the per-canonical
         // `MetalWorkerPool`.
         let t_argmax = std::time::Instant::now();
-        let off_tape = scratchy_target_metal::off_tape::OffTapeKernels::of(model.metal_off_tape())
-            .map_err(|e| ExecutorError::WorkerInit(format!("off-tape kernels: {e}")))?;
+        let off_tape = model.metal_off_tape();
         let argmax =
             scratchy_target_metal::argmax::ArgmaxKernels::new(&gpu_device.device, off_tape)
                 .map_err(|e| ExecutorError::WorkerInit(format!("argmax kernel compile: {e:?}")))?;
@@ -6650,7 +6579,7 @@ impl Worker for MetalWorker {
         let sampler_arena = scratchy_target_metal::sampling::SamplerArena::new(
             &gpu_device.device,
             gpu_device.allocator.residency(),
-            decode_rows(self.config.verify_seqs, self.max_num_seqs_resolved()).0,
+            decode_rows(self.config.verify_seqs, self.max_num_seqs_resolved()).get(),
             &sampler,
             max_model_len.max(1) as u32,
         );
@@ -6925,28 +6854,29 @@ impl Worker for MetalWorker {
             let alloc_chunk_counter = std::cell::Cell::new(0usize);
             let n_slots = num_tensors_for_pool * 2;
             KvCachePool::new_chunked(
-                num_layers_for_pool,
-                num_gpu_blocks,
-                self.config.block_size.get(),
-                kv_block_elems(model.as_ref(), self.config.block_size.get()),
-                pool_block_cap,
-                // Hybrid: all tensors page-unified → uniform per_block_elems
-                // (None falls back to num_kv_heads·block_size·head_dim, which
-                // equals the unified size for gemma4). Uniform path unchanged.
-                if hybrid_layout.is_some() {
-                    None
-                } else {
-                    per_layer_block_elems.clone()
+                ChunkedKvLayout {
+                    num_layers: num_layers_for_pool,
+                    num_blocks: num_gpu_blocks,
+                    block_size: self.config.block_size.get(),
+                    block: kv_block_elems(model.as_ref(), self.config.block_size.get()),
+                    max_blocks_per_seq: pool_block_cap,
+                    // Hybrid: all tensors page-unified → uniform `block` (None falls back to it,
+                    // which equals the unified size for gemma4). Uniform path unchanged.
+                    per_layer_block_elems: if hybrid_layout.is_some() {
+                        None
+                    } else {
+                        per_layer_block_elems.clone()
+                    },
+                    // Layer → physical tensor: vLLM's group-shared position, or a
+                    // recurrent hybrid's KV layer.
+                    layer_to_tensor,
+                    dtype: cache_dtype,
+                    blocks_per_chunk,
+                    // Reactive: 1 chunk up front; the rest grow on demand via
+                    // `grow_metal_kv_to_cover` (called from execute_model each
+                    // step before the forward).
+                    initial_chunks: 1,
                 },
-                // Layer → physical tensor: vLLM's group-shared position, or a
-                // recurrent hybrid's KV layer.
-                layer_to_tensor,
-                cache_dtype,
-                blocks_per_chunk,
-                // Reactive: 1 chunk up front; the rest grow on demand via
-                // `grow_metal_kv_to_cover` (called from execute_model each
-                // step before the forward).
-                1,
                 |bytes| {
                     let c = alloc_chunk_counter.get();
                     alloc_chunk_counter.set(c + 1);
@@ -7067,7 +6997,6 @@ impl Worker for MetalWorker {
             let next = std::cell::Cell::new(0usize);
             let gdn_pool = unsafe {
                 GdnStatePool::new(
-                    num_layers,
                     &gdn_cfg.linear_layers,
                     num_slots,
                     lanes,
@@ -7963,12 +7892,11 @@ impl Worker for MetalWorker {
             Vec::with_capacity(attn.sliding_groups.len());
         for sliding in &attn.sliding_groups {
             let mut sm = StepSlotMapping::with_capacity(num_tokens);
-            // `i` indexes tokens_before / q_lens / sliding in lockstep.
-            #[allow(clippy::needless_range_loop)]
-            for i in 0..num_reqs {
-                let tokens_before = attn.tokens_before[i];
-                let q_len = attn.q_lens[i];
-                let block_ids = &sliding[i];
+            // tokens_before / q_lens / sliding walk the requests in lockstep.
+            let requests = (attn.tokens_before[..num_reqs].iter())
+                .zip(&attn.q_lens[..num_reqs])
+                .zip(&sliding[..num_reqs]);
+            for ((&tokens_before, &q_len), block_ids) in requests {
                 for t in 0..q_len {
                     let abs_pos = tokens_before + t;
                     let block_idx = abs_pos / block_size.get();
@@ -8843,7 +8771,7 @@ impl Worker for MetalWorker {
                                 None,
                             )
                         }
-                        .map_err(|e| e.0)?;
+                        .map_err(|e| e.get().clone())?;
 
                         // Phase-9: argmax of the last verify position
                         // per req IS draft's prediction of what target
@@ -9602,7 +9530,7 @@ impl Worker for MetalWorker {
 /// fallback is a hard error pointing at exactly what to add.
 pub struct MetalWorkerFactory;
 
-impl scratchy_serving_worker::worker_factory::WorkerFactory for MetalWorkerFactory {
+impl scratchy_serving_engine::worker_factory::WorkerFactory for MetalWorkerFactory {
     fn name(&self) -> &'static str {
         "metal"
     }
@@ -9610,10 +9538,10 @@ impl scratchy_serving_worker::worker_factory::WorkerFactory for MetalWorkerFacto
     fn create(
         &self,
         worker_config: WorkerCreateConfig,
-    ) -> anyhow::Result<scratchy_serving_worker::worker_factory::WorkerCreationResult> {
+    ) -> anyhow::Result<scratchy_serving_engine::worker_factory::WorkerCreationResult> {
         use anyhow::Context as _;
 
-        use scratchy_serving_worker::error::ExecutorError;
+        use scratchy_serving_engine::error::ExecutorError;
 
         let mut worker = MetalWorker::new(worker_config);
         worker
@@ -9643,7 +9571,7 @@ impl scratchy_serving_worker::worker_factory::WorkerFactory for MetalWorkerFacto
 }
 
 inventory::submit!(
-    &MetalWorkerFactory as &dyn scratchy_serving_worker::worker_factory::WorkerFactory
+    &MetalWorkerFactory as &dyn scratchy_serving_engine::worker_factory::WorkerFactory
 );
 
 #[cfg(test)]

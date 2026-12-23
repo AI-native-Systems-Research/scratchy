@@ -3,8 +3,8 @@
 //! Qwen3.8-27B's dense projections (and a 2048-hidden model's), in the 32-row verify bucket and
 //! the 64-row one: the tiled GEMM at both tiles, each split, and which of them the wide class's
 //! lowering picks (`W4a8Gemm::for_shape`, marked `*`). This is the sweep
-//! `W4A8_SPLIT_K_MIN_SIMDGROUPS` was set on (40-core M5 Max); rerun it on a new chip before moving
-//! it. Each cell is µs a dispatch over one command buffer streaming `BYTES_PER_BATCH` of weights,
+//! `MetalTarget::W4A8_SPLIT_K_MIN_SIMDGROUPS` was set on (40-core M5 Max); rerun it on a new chip
+//! before moving it. Each cell is µs a dispatch over one command buffer streaming `BYTES_PER_BATCH` of weights,
 //! the dispatches a barrier apart and the weights rotated over copies past the system cache, the
 //! cells in alternating rounds, best of `ROUNDS`; GB/s is the codes + scales + biases a dispatch
 //! streams.
@@ -12,13 +12,13 @@
 //! Run: cargo test -p scratchy-target-metal --release --test w4a8_splitk_probe_test -- \
 //!     --ignored --nocapture
 
-mod common;
-
 use half::bf16;
 use objc2_metal::MTLSize;
 use scratchy_target_metal::aot::baked_build;
 use scratchy_target_metal::detect_device;
-use scratchy_target_metal::mtl4_dispatch::{Mtl4DispatchBatch, shared_slice, shared_zeroed};
+use scratchy_target_metal::mtl4_dispatch::{
+    Mtl4DispatchBatch, ThreadgroupGrid, shared_slice, shared_zeroed,
+};
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
@@ -78,7 +78,7 @@ fn w4a8_against_split_k_at_qwen38_27b_shapes() {
         eprintln!("skipping: no Metal device");
         return;
     };
-    if !scratchy_target_metal::targets::is_nax_capable(di.profile.generation) {
+    if !scratchy_target_metal::tape::targets::is_nax_capable(di.profile.generation) {
         eprintln!("skipping: no NAX matrix unit");
         return;
     }
@@ -159,8 +159,10 @@ fn w4a8_against_split_k_at_qwen38_27b_shapes() {
                         &[],
                         &[],
                         &[],
-                        size(n / tn, m.div_ceil(W4A8_TILE_ROWS)),
-                        size(32 * sgs, 1),
+                        ThreadgroupGrid {
+                            threadgroups: size(n / tn, m.div_ceil(W4A8_TILE_ROWS)),
+                            threads_per_threadgroup: size(32 * sgs, 1),
+                        },
                     );
                     batch.barrier();
                 }

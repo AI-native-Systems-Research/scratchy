@@ -51,9 +51,11 @@ fn request_of(id: &str, tokens: usize, extent: Option<KvExtent>) -> Request {
             max_tokens: Some(8),
             ..Default::default()
         },
-        1.0,
-        0,
-        0,
+        scratchy_core_common::Arrival {
+            arrival_time: 1.0,
+            client_index: 0,
+            priority: 0,
+        },
         None,
         // An extent past a request's tokens is what a shared write slot reports, so these
         // requests' bounds are a shared slot's.
@@ -165,9 +167,9 @@ fn no_block_past_the_cacheable_prefix_can_ever_be_hit() {
 /// → the worker's `host` slice) — which is where to look next, instead of at the arithmetic again.
 #[test]
 fn a_shallow_request_under_a_deep_step_reach_holds_blocks_for_the_reach() {
-    // ⛔ `sharing_one_write_slot()` IS THE POINT: the tracker used to infer this from `set_kv_pool_reach`
-    // having been called, and this very test reproduced the card's failure on the host when that inference
-    // was removed — `[step-reach] asked=798 applied=0`. The capability is DECLARED now.
+    // ⛔ `sharing_one_write_slot()` IS THE POINT: the tracker does not infer this from `set_kv_pool_reach`
+    // having been called, and without the declaration this very test reproduces the card's failure on the
+    // host — `[step-reach] asked=798 applied=0`. The capability is DECLARED.
     let mut t = caching_tracker().sharing_one_write_slot();
     t.set_kv_pool_reach(KvSlotSpan::new(697));
     t.set_step_reach(KvSlotSpan::new(798));

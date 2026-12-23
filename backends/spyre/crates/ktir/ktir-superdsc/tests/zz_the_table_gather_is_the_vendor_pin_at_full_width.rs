@@ -32,6 +32,8 @@
 
 use ktir_superdsc::emit as superdsc;
 use ktir_superdsc::emit::{In, PointwiseGather, assemble_pointwise_broadcast_gather};
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::EwOutput;
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::TiledRows;
 use ktir_superdsc::ir::island::tile_op::{TileOp, TileOpKind};
 use ktir_superdsc::sdsc_abstract::{CopyDims, RowBlockedTag, StickLayout, Stk};
 use ktir_superdsc::superdsc_opspec::{Df, ItDim};
@@ -106,7 +108,7 @@ fn emit_legs_at(
         &mut sym,
         None,
     )
-    .map_err(|e| e.0)
+    .map_err(|e| e.get().to_owned())
 }
 
 fn emit_legs(
@@ -291,7 +293,7 @@ fn the_gathered_operand_must_be_the_last_input() {
         &mut sym,
         None,
     ) {
-        Err(e) => e.0,
+        Err(e) => e.get().to_owned(),
         Ok(_) => panic!(
             "a gather on input 0 of 2 EMITTED — the index would sit two operands from the table it \
              indexes, which is the dominance failure this refusal exists for"
@@ -375,14 +377,18 @@ fn the_same_op_without_a_gather_declares_none() {
     let t = tile(ROWS, COLS);
     let inputs = [In::full(&table).ew(), In::scalar(&scale).ew()];
     let op = ktir_superdsc::ir::bridge::tiled_op_sdsc_op::pointwise_broadcast_opspec_from_tile(
-        &t,
-        ROWS,
-        COLS,
+        TiledRows {
+            tile_op: &t,
+            rows: ROWS,
+            cols: COLS,
+        },
         superdsc::op_func_from_str("multiply"),
         &inputs,
-        out.name(),
-        ktir_superdsc::addr::OutCorner::ZERO,
-        false,
+        EwOutput {
+            o_name: out.name(),
+            out_offset: ktir_superdsc::addr::OutCorner::ZERO,
+            head_major: false,
+        },
         None,
         ktir_superdsc::work::CoreDivision::Ew(ktir_superdsc::work::EwDivision::Law),
     )

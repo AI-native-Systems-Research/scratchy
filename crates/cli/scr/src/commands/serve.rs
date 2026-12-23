@@ -48,9 +48,7 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
     #[cfg(feature = "otel")]
     let _otel_guard = {
         if let Some(ref endpoint) = args.otlp_traces_endpoint {
-            let otel_config = telemetry::OtelConfig {
-                endpoint: endpoint.clone(),
-            };
+            let otel_config = telemetry::OtelConfig::new(endpoint.clone());
             let guard = telemetry::init_tracing_with_otel(&args.log_level, &otel_config);
             if guard.is_some() {
                 tracing::info!("OpenTelemetry tracing enabled → {}", endpoint);
@@ -94,8 +92,8 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
                 "Speculative decoding (draft model): {} (k={})",
                 spec_model, args.num_speculative_tokens,
             );
-            // Phase 5.5 superseded the global-disable env hack with a
-            // runtime gate (`RuntimeGate::OnlyIfSingleSeqNoSpec`) that
+            // No global-disable env hack: a runtime gate
+            // (`RuntimeGate::OnlyIfSingleSeqNoSpec`)
             // skips the lm_head slice on the spec verify batch only;
             // prefill/decode keep the ~10 ms TTFT win the slice gives.
             // See the target's tape lowering.

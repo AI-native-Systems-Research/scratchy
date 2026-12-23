@@ -33,8 +33,8 @@ SCRATCHY_CONSTANT(uint, ACCEPT_ROWS, 0);
 SCRATCHY_CONSTANT(uint, ACCEPT_MASK, 1);
 
 constant constexpr uint ACCEPT_PROPOSALS = ACCEPT_ROWS - 1;
-// SPLASH_DRAFT_CANDIDATES.
-constant constexpr uint kDraftCandidates = 16;
+// SPLASH_DRAFT_CANDIDATES (`dflash2::CANDIDATES`).
+SCRATCHY_CONSTANT(uint, kDraftCandidates, 2);
 
 inline float sparse_lookup(device const uint *ids, device const float *probabilities, uint count,
                            uint token) {

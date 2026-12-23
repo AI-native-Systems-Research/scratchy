@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! ⭐⭐⭐ WHETHER dxp's CHUNK-PARAMETER EXPLORER RUNS IS THE GROUP'S, AND ONLY ONE SHAPE TURNS IT OFF.
 //!
-//! `DISABLE_ABOVE_LX_CHUNK_EXPLORE=1` used to be set on every `dxp_standalone` child, because the
+//! `DISABLE_ABOVE_LX_CHUNK_EXPLORE=1` is not set on every `dxp_standalone` child, even though the
 //! token-plane gathered expert gemm (gemma-4's MoE, `GatherIndex::of_expert_planes`) only schedules
-//! with the explorer off. Every other group then compiled without the LX chunking the explorer picks.
+//! with the explorer off: every other group would then compile without the LX chunking the explorer picks.
 //! MEASURED, granite-3.1-2b fp16, knob dropped vs set on every group: TTFT 18100.6 → 8846.3 ms at a
 //! 35300-token prompt; granite-3.1-8b fp16 decode at 10,086 tokens: ITL p50 305.9 → 233.1 ms. Same
 //! descriptors both ways.
@@ -14,6 +14,9 @@
 //! admits the gathered KERNEL), and comes from nowhere else.
 
 use ktir_superdsc::emit;
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::MatmulCounts;
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::MatmulDims;
+use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::NamedOperands;
 use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::gather_copy_opspec;
 use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::matmul::{
     SharedKernelBmmForm, matmul_opspec_off_operands_phys_gathered,
@@ -32,10 +35,12 @@ use scratchy_target_spyre::superdsc_bake::Tape;
 fn dense_matmul() -> emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>> {
     superdsc::assemble_matmul(
         "matmul_o7",
-        256,
-        2048,
-        2048,
-        1,
+        MatmulCounts {
+            m: 256,
+            n: 2048,
+            k: 2048,
+            batch: 1,
+        },
         &emit::rb("a", 256, 2048),
         &Stk::<KernelTag>::kernel(2048_usize, 2048_usize, "w"),
         &emit::rb("o", 256, 2048),
@@ -48,17 +53,21 @@ fn dense_matmul() -> emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>> {
 /// operand but the output and the index painted fp8, gathered through `of_expert_planes`.
 fn gathered_expert_matmul() -> emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>> {
     let mut spec = matmul_opspec_off_operands_phys_gathered::<Fp16>(
-        MatM::of_token_rows(32),
-        MatN::of_out_features(64),
-        MatK::of_in_features(2816),
+        MatmulDims {
+            m: MatM::of_token_rows(32),
+            n: MatN::of_out_features(64),
+            k: MatK::of_in_features(2816),
+        },
         MatY::unbatched(),
         SharedKernelBmmForm::of_attn_rows(false, QueryRowCount::of_mq(1)),
-        "Tensor0",
-        "Tensor1",
-        "Tensor3",
-        0,
-        0,
-        0,
+        NamedOperands {
+            a_name: "Tensor0",
+            w_name: "Tensor1",
+            o_name: "Tensor3",
+            a_off: 0,
+            w_off: 0,
+            o_off: 0,
+        },
         <Fp8 as DataFormat>::DF,
         None,
         Some(GatherIndex::of_expert_planes(

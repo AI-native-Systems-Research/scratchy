@@ -13,47 +13,89 @@
 //! No tensor store, no device, no backend — callers fetch the bytes and pass
 //! them in.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rayon::prelude::*;
 use scratchy_tensors::DType;
 
-/// CPU-dequantize one MLX-affine int4 weight to dense `[N, K]` bytes.
-///
-/// * `weight_bytes` — packed nibbles, `n * k / 2` bytes (low nibble first).
-/// * `scales_bytes` / `biases_bytes` — `n_groups` elements of `scale_dtype`
-///   (`F16` or `BF16`), 2 bytes each, where `n_groups = n * k / group_size`.
-/// * `n` / `k` — dequantized output dims (`k` already in elements, i.e.
-///   `packed_cols * 8`).
-/// * `group_size` — affine group width along `k`.
-/// * `bits` — 2, 3, 4 or 8.
-/// * `scale_dtype` — dtype of the scales/biases (`F16` or `BF16`).
-/// * `dtype_out` — output dtype (`F16` or `BF16`).
+/// A 2-byte float format: what the scales, biases and output may be.
+#[derive(Clone, Copy)]
+enum Half {
+    F16,
+    Bf16,
+}
+
+impl Half {
+    fn of(dtype: DType) -> Option<Self> {
+        match dtype {
+            DType::F16 => Some(Self::F16),
+            DType::BF16 => Some(Self::Bf16),
+            _ => None,
+        }
+    }
+
+    fn decode(self, bits: u16) -> f32 {
+        match self {
+            Self::F16 => half::f16::from_bits(bits).to_f32(),
+            Self::Bf16 => half::bf16::from_bits(bits).to_f32(),
+        }
+    }
+
+    fn encode(self, v: f32) -> u16 {
+        match self {
+            Self::F16 => half::f16::from_f32(v).to_bits(),
+            Self::Bf16 => half::bf16::from_f32(v).to_bits(),
+        }
+    }
+}
+
+/// One MLX-affine quantized weight as a checkpoint stores it: packed codes,
+/// per-group scales and biases, and the geometry they decode at.
+#[derive(Clone, Copy)]
+pub struct AffineWeight<'a> {
+    /// Packed codes, `n * k * bits / 8` bytes (low bits first).
+    pub weight_bytes: &'a [u8],
+    /// `n_groups` elements of `scale_dtype` (`F16` or `BF16`), 2 bytes each,
+    /// where `n_groups = n * k / group_size`.
+    pub scales_bytes: &'a [u8],
+    /// Same layout as `scales_bytes`.
+    pub biases_bytes: &'a [u8],
+    /// Dequantized output rows.
+    pub n: usize,
+    /// Dequantized output columns, in elements (i.e. `packed_cols * 8`).
+    pub k: usize,
+    /// Affine group width along `k`.
+    pub group_size: u32,
+    /// 2, 3, 4 or 8.
+    pub bits: u32,
+    /// Dtype of the scales/biases (`F16` or `BF16`).
+    pub scale_dtype: DType,
+}
+
+/// CPU-dequantize one MLX-affine weight to dense `[N, K]` bytes of
+/// `dtype_out` (`F16` or `BF16`).
 ///
 /// Returns the dequantized `[N, K]` weight as `n * k * 2` little-endian bytes.
-#[allow(clippy::too_many_arguments)]
-pub fn affine_dequant_b4_to_dtype(
-    weight_bytes: &[u8],
-    scales_bytes: &[u8],
-    biases_bytes: &[u8],
-    n: usize,
-    k: usize,
-    group_size: u32,
-    bits: u32,
-    scale_dtype: DType,
-    dtype_out: DType,
-) -> Result<Vec<u8>> {
+pub fn affine_dequant_b4_to_dtype(weight: AffineWeight<'_>, dtype_out: DType) -> Result<Vec<u8>> {
+    let AffineWeight {
+        weight_bytes,
+        scales_bytes,
+        biases_bytes,
+        n,
+        k,
+        group_size,
+        bits,
+        scale_dtype,
+    } = weight;
     anyhow::ensure!(
         bits == 2 || bits == 3 || bits == 4 || bits == 8,
         "affine_dequant_b4_to_dtype: only bits=2, bits=3, bits=4 or bits=8 is supported, got bits={bits}"
     );
-    anyhow::ensure!(
-        matches!(dtype_out, DType::F16 | DType::BF16),
-        "affine_dequant_b4_to_dtype: dtype_out must be F16 or BF16, got {dtype_out}"
-    );
-    anyhow::ensure!(
-        matches!(scale_dtype, DType::F16 | DType::BF16),
-        "affine_dequant_b4_to_dtype: scale_dtype must be F16 or BF16, got {scale_dtype}"
-    );
+    let out_half = Half::of(dtype_out).with_context(|| {
+        format!("affine_dequant_b4_to_dtype: dtype_out must be F16 or BF16, got {dtype_out}")
+    })?;
+    let scale_half = Half::of(scale_dtype).with_context(|| {
+        format!("affine_dequant_b4_to_dtype: scale_dtype must be F16 or BF16, got {scale_dtype}")
+    })?;
     anyhow::ensure!(
         k.is_multiple_of(group_size as usize),
         "affine_dequant_b4_to_dtype: K={k} not divisible by group_size={group_size}"
@@ -99,22 +141,11 @@ pub fn affine_dequant_b4_to_dtype(
     let gs = group_size as usize;
     let out_halves =
         unsafe { std::slice::from_raw_parts_mut(out_bytes.as_mut_ptr() as *mut u16, n * k) };
-    let decode_half = |bits: u16| -> f32 {
-        match scale_dtype {
-            DType::F16 => half::f16::from_bits(bits).to_f32(),
-            DType::BF16 => half::bf16::from_bits(bits).to_f32(),
-            _ => unreachable!("scale_dtype guarded F16|BF16 above"),
-        }
-    };
-    let store = |out_halves: &mut [u16], idx: usize, v: f32| match dtype_out {
-        DType::F16 => out_halves[idx] = half::f16::from_f32(v).to_bits(),
-        // MLX casts F16 → BF16 inline at kernel time (`T scale =
-        // scales[gindex]` with `T = bfloat`); we do the same here at dequant
-        // time. The f32 intermediate covers the cross-dtype expansion exactly
-        // (F16 fits in f32 mantissa).
-        DType::BF16 => out_halves[idx] = half::bf16::from_f32(v).to_bits(),
-        _ => unreachable!("dtype_out guarded above"),
-    };
+    // MLX casts F16 → BF16 inline at kernel time (`T scale = scales[gindex]`
+    // with `T = bfloat`); we do the same here at dequant time. The f32
+    // intermediate covers the cross-dtype expansion exactly (F16 fits in f32
+    // mantissa).
+    let store = |out_halves: &mut [u16], idx: usize, v: f32| out_halves[idx] = out_half.encode(v);
     // A run of whole rows: its codes, its groups' scales and biases, its outputs.
     let dequant =
         |weight_bytes: &[u8], s_halves: &[u16], b_halves: &[u16], out_halves: &mut [u16]| {
@@ -122,8 +153,8 @@ pub fn affine_dequant_b4_to_dtype(
                 for (offset, &byte) in weight_bytes.iter().enumerate() {
                     let oindex = offset * 2;
                     let gindex = oindex / gs;
-                    let scale = decode_half(s_halves[gindex]);
-                    let bias = decode_half(b_halves[gindex]);
+                    let scale = scale_half.decode(s_halves[gindex]);
+                    let bias = scale_half.decode(b_halves[gindex]);
                     let lo = (byte & 0x0f) as f32;
                     let hi = ((byte >> 4) & 0x0f) as f32;
                     store(out_halves, oindex, scale * lo + bias);
@@ -137,8 +168,8 @@ pub fn affine_dequant_b4_to_dtype(
                 // MLX's `qdot` bits==2 shifts.
                 for (b, &byte) in weight_bytes.iter().enumerate() {
                     let gindex = (b * 4) / gs;
-                    let scale = decode_half(s_halves[gindex]);
-                    let bias = decode_half(b_halves[gindex]);
+                    let scale = scale_half.decode(s_halves[gindex]);
+                    let bias = scale_half.decode(b_halves[gindex]);
                     for j in 0..4 {
                         let code = ((byte >> (2 * j)) & 0x03) as f32;
                         store(out_halves, b * 4 + j, scale * code + bias);
@@ -164,8 +195,8 @@ pub fn affine_dequant_b4_to_dtype(
                         }
                         let code = ((triple >> (3 * j)) & 0x07) as f32;
                         let gindex = oindex / gs;
-                        let scale = decode_half(s_halves[gindex]);
-                        let bias = decode_half(b_halves[gindex]);
+                        let scale = scale_half.decode(s_halves[gindex]);
+                        let bias = scale_half.decode(b_halves[gindex]);
                         store(out_halves, oindex, scale * code + bias);
                     }
                 }
@@ -173,8 +204,8 @@ pub fn affine_dequant_b4_to_dtype(
                 // bits == 8: one element per byte, value in 0..=255.
                 for (oindex, &byte) in weight_bytes.iter().enumerate() {
                     let gindex = oindex / gs;
-                    let scale = decode_half(s_halves[gindex]);
-                    let bias = decode_half(b_halves[gindex]);
+                    let scale = scale_half.decode(s_halves[gindex]);
+                    let bias = scale_half.decode(b_halves[gindex]);
                     store(out_halves, oindex, scale * (byte as f32) + bias);
                 }
             }
@@ -240,9 +271,20 @@ mod tests {
         let bias_f = -1.25f32;
         let scale = half::f16::from_f32(scale_f).to_bits().to_le_bytes();
         let bias = half::f16::from_f32(bias_f).to_bits().to_le_bytes();
-        let out =
-            affine_dequant_b4_to_dtype(&packed, &scale, &bias, n, k, gs, 3, DType::F16, DType::F16)
-                .unwrap();
+        let out = affine_dequant_b4_to_dtype(
+            AffineWeight {
+                weight_bytes: &packed,
+                scales_bytes: &scale,
+                biases_bytes: &bias,
+                n,
+                k,
+                group_size: gs,
+                bits: 3,
+                scale_dtype: DType::F16,
+            },
+            DType::F16,
+        )
+        .unwrap();
         let out_halves = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const u16, n * k) };
         for (i, &c) in codes.iter().enumerate() {
             let want = half::f16::from_f32(scale_f * (c as f32) + bias_f).to_bits();
@@ -274,14 +316,16 @@ mod tests {
             })
             .collect();
         let out = affine_dequant_b4_to_dtype(
-            &packed,
-            &scales,
-            &biases,
-            n,
-            k,
-            gs as u32,
-            3,
-            DType::F16,
+            AffineWeight {
+                weight_bytes: &packed,
+                scales_bytes: &scales,
+                biases_bytes: &biases,
+                n,
+                k,
+                group_size: gs as u32,
+                bits: 3,
+                scale_dtype: DType::F16,
+            },
             DType::F16,
         )
         .unwrap();
@@ -335,14 +379,16 @@ mod tests {
             })
             .collect();
         let out = affine_dequant_b4_to_dtype(
-            &packed,
-            &scales,
-            &biases,
-            n,
-            k,
-            gs as u32,
-            2,
-            DType::F16,
+            AffineWeight {
+                weight_bytes: &packed,
+                scales_bytes: &scales,
+                biases_bytes: &biases,
+                n,
+                k,
+                group_size: gs as u32,
+                bits: 2,
+                scale_dtype: DType::F16,
+            },
             DType::F16,
         )
         .unwrap();
@@ -369,40 +415,46 @@ mod tests {
         let scales: Vec<u8> = vec![0x00; n_groups * 2];
         let biases: Vec<u8> = vec![0x00; n_groups * 2];
         let out4 = affine_dequant_b4_to_dtype(
-            &w4,
-            &scales,
-            &biases,
-            n,
-            k,
-            gs as u32,
-            4,
-            DType::F16,
+            AffineWeight {
+                weight_bytes: &w4,
+                scales_bytes: &scales,
+                biases_bytes: &biases,
+                n,
+                k,
+                group_size: gs as u32,
+                bits: 4,
+                scale_dtype: DType::F16,
+            },
             DType::F16,
         )
         .unwrap();
         assert_eq!(out4.len(), n * k * 2);
         let out8 = affine_dequant_b4_to_dtype(
-            &w8,
-            &scales,
-            &biases,
-            n,
-            k,
-            gs as u32,
-            8,
-            DType::F16,
+            AffineWeight {
+                weight_bytes: &w8,
+                scales_bytes: &scales,
+                biases_bytes: &biases,
+                n,
+                k,
+                group_size: gs as u32,
+                bits: 8,
+                scale_dtype: DType::F16,
+            },
             DType::F16,
         )
         .unwrap();
         assert_eq!(out8.len(), n * k * 2);
         let out2 = affine_dequant_b4_to_dtype(
-            &w2,
-            &scales,
-            &biases,
-            n,
-            k,
-            gs as u32,
-            2,
-            DType::F16,
+            AffineWeight {
+                weight_bytes: &w2,
+                scales_bytes: &scales,
+                biases_bytes: &biases,
+                n,
+                k,
+                group_size: gs as u32,
+                bits: 2,
+                scale_dtype: DType::F16,
+            },
             DType::F16,
         )
         .unwrap();

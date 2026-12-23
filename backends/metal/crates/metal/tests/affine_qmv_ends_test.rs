@@ -18,9 +18,10 @@ use half::{bf16, f16};
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions, MTLSize};
 use scratchy_subtile::subtile_ir::ExpertBody;
 use scratchy_target_metal::aot::baked_build;
+use scratchy_target_metal::cpu_reference::AffineMatmul;
 use scratchy_target_metal::cpu_reference::affine_qmv_b3_bf16_s_bf16;
 use scratchy_target_metal::detect_device;
-use scratchy_target_metal::mtl4_dispatch::Mtl4DispatchBatch;
+use scratchy_target_metal::mtl4_dispatch::{Mtl4DispatchBatch, ThreadgroupGrid};
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
@@ -202,9 +203,9 @@ const SCALE: f32 = 0.375;
 
 fn normed(c: &Case) -> QmvEnds {
     let norm = Some(RowNorm {
-        layer: LayerId(0),
-        eps: Eps(EPS),
-        offset: GainOffset(c.offset),
+        layer: LayerId::new(0),
+        eps: Eps::new(EPS),
+        offset: GainOffset::new(c.offset),
     });
     QmvEnds {
         norm,
@@ -216,7 +217,7 @@ fn normed(c: &Case) -> QmvEnds {
 fn ending(all: bool) -> QmvEnds {
     QmvEnds {
         bias: true,
-        scale: all.then_some(Scale(SCALE)),
+        scale: all.then_some(Scale::new(SCALE)),
         residual: all,
         ..QmvEnds::default()
     }
@@ -234,8 +235,8 @@ fn rig(c: &Case) -> Option<Rig> {
     );
     let qmv = |e: QmvEnds| {
         let mut v: Vec<ConstantValue> = PackedQmvConstants {
-            k: KDimI32(c.k as i32),
-            n: NDimI32(c.n as i32),
+            k: KDimI32::new(c.k as i32),
+            n: NDimI32::new(c.n as i32),
             codes: CodesLayout::AsWritten,
         }
         .into();
@@ -252,9 +253,9 @@ fn rig(c: &Case) -> Option<Rig> {
     let norm_name: &'static str =
         Box::leak(format!("rmsnorm_{tag}_s_{tag}_specialized").into_boxed_str());
     let constants = RmsNormConstants {
-        bucket_m: BucketM(1),
-        q_size: QSize(c.k as u32),
-        rms_norm_eps: RmsNormEps(EPS),
+        bucket_m: BucketM::new(1),
+        q_size: QSize::new(c.k as u32),
+        rms_norm_eps: RmsNormEps::new(EPS),
         weight_offset: c.offset,
     };
     let norm = baked_build(
@@ -319,7 +320,17 @@ fn matvec(r: &Rig, c: &Case, w: &Weights, rows: &Rows<'_>, y0: &[u16], how: How)
             (gain, 15),
             (bias, 16),
         ];
-        batch.encode(pso, &binds, &[], &[], &[], size(grid), size(threads));
+        batch.encode(
+            pso,
+            &binds,
+            &[],
+            &[],
+            &[],
+            ThreadgroupGrid {
+                threadgroups: size(grid),
+                threads_per_threadgroup: size(threads),
+            },
+        );
     };
     match how {
         How::Plain => qmv(&mut batch, &r.plain, x),
@@ -335,8 +346,10 @@ fn matvec(r: &Rig, c: &Case, w: &Weights, rows: &Rows<'_>, y0: &[u16], how: How)
                 &[],
                 &[],
                 &[],
-                size(one),
-                size((norm_threads(QSize(c.k as u32)), 1, 1)),
+                ThreadgroupGrid {
+                    threadgroups: size(one),
+                    threads_per_threadgroup: size((norm_threads(QSize::new(c.k as u32)), 1, 1)),
+                },
             );
             batch.barrier();
             qmv(&mut batch, &r.plain, &normed_row);
@@ -469,9 +482,9 @@ fn a_normalizing_wide_matvec_is_as_close_to_the_exact_normed_product_on_every_ro
             );
             let pso = |e: QmvEnds| {
                 let mut v: Vec<ConstantValue> = PackedQmvWideConstants {
-                    k: KDimI32(c.k as i32),
-                    n: NDimI32(c.n as i32),
-                    m: MDimI32(m as i32),
+                    k: KDimI32::new(c.k as i32),
+                    n: NDimI32::new(c.n as i32),
+                    m: MDimI32::new(m as i32),
                     codes: CodesLayout::AsWritten,
                 }
                 .into();
@@ -502,7 +515,17 @@ fn a_normalizing_wide_matvec_is_as_close_to_the_exact_normed_product_on_every_ro
                     (&gb, 15),
                     (&gb, 16),
                 ];
-                batch.encode(pso, &binds, &[], &[], &[], size(grid), size(threads));
+                batch.encode(
+                    pso,
+                    &binds,
+                    &[],
+                    &[],
+                    &[],
+                    ThreadgroupGrid {
+                        threadgroups: size(grid),
+                        threads_per_threadgroup: size(threads),
+                    },
+                );
                 batch.commit(true);
                 read_u16(&y, m * c.n)
             };
@@ -587,8 +610,8 @@ fn a_normalizing_gated_matvec_is_as_close_as_the_norm_then_gated_matvec() {
     let gated = |e: QmvEnds| {
         let mut v: Vec<ConstantValue> = PackedGatedQmvConstants {
             qmv: PackedQmvConstants {
-                k: KDimI32(c.k as i32),
-                n: NDimI32(c.n as i32),
+                k: KDimI32::new(c.k as i32),
+                n: NDimI32::new(c.n as i32),
                 codes: CodesLayout::AsWritten,
             },
             act: ExpertBody::Gated(GatedAct::Silu),
@@ -634,8 +657,10 @@ fn a_normalizing_gated_matvec_is_as_close_as_the_norm_then_gated_matvec() {
                 &[],
                 &[],
                 &[],
-                size((1, 1, 1)),
-                size((norm_threads(QSize(c.k as u32)), 1, 1)),
+                ThreadgroupGrid {
+                    threadgroups: size((1, 1, 1)),
+                    threads_per_threadgroup: size((norm_threads(QSize::new(c.k as u32)), 1, 1)),
+                },
             );
             batch.barrier();
         }
@@ -656,8 +681,10 @@ fn a_normalizing_gated_matvec_is_as_close_as_the_norm_then_gated_matvec() {
             &[],
             &[],
             &[],
-            size((1, c.n as u32 / gated_tile_rows(true), 1)),
-            size((32, 4, 1)),
+            ThreadgroupGrid {
+                threadgroups: size((1, c.n as u32 / gated_tile_rows(true), 1)),
+                threads_per_threadgroup: size((32, 4, 1)),
+            },
         );
         batch.commit(true);
         read_u16(&y, c.n)
@@ -709,8 +736,8 @@ fn a_b3_normed_biased_matvec_matches_the_reference_at_glm_decode_shapes() {
             "picked {name}"
         );
         let mut v: Vec<ConstantValue> = PackedQmvConstants {
-            k: KDimI32(c.k as i32),
-            n: NDimI32(c.n as i32),
+            k: KDimI32::new(c.k as i32),
+            n: NDimI32::new(c.n as i32),
             codes: CodesLayout::AsWritten,
         }
         .into();
@@ -748,7 +775,16 @@ fn a_b3_normed_biased_matvec_matches_the_reference_at_glm_decode_shapes() {
             .map(|i| bf16::from_f32(xf[i] * inv * gainf[i]))
             .collect();
 
-        let want = affine_qmv_b3_bf16_s_bf16(&packed, &scales, &biases, &xn, 1, n, k, group_size);
+        let want = affine_qmv_b3_bf16_s_bf16(AffineMatmul {
+            packed: &packed,
+            scales: &scales,
+            biases: &biases,
+            x: &xn,
+            m: 1,
+            n,
+            k,
+            group_size,
+        });
 
         // Dispatch with the M1 binding layout: w/scales/biases at 0/1/2,
         // x at 3, y at 4, gain at 15, linear bias at 16.
@@ -774,7 +810,17 @@ fn a_b3_normed_biased_matvec_matches_the_reference_at_glm_decode_shapes() {
             (&gb, 15),
             (&lb, 16),
         ];
-        batch.encode(&pso, &binds, &[], &[], &[], size(grid), size(threads));
+        batch.encode(
+            &pso,
+            &binds,
+            &[],
+            &[],
+            &[],
+            ThreadgroupGrid {
+                threadgroups: size(grid),
+                threads_per_threadgroup: size(threads),
+            },
+        );
         batch.commit(true);
 
         // Compare: the reference IS the biased output (the CPU fn has no
@@ -838,8 +884,8 @@ fn a_b3_normed_residual_matvec_matches_the_reference_at_glm_o_proj_shape() {
     );
     // norm (8/9) + bias (11) + residual (10): the o-proj's M1 end.
     let mut v: Vec<ConstantValue> = PackedQmvConstants {
-        k: KDimI32(c.k as i32),
-        n: NDimI32(c.n as i32),
+        k: KDimI32::new(c.k as i32),
+        n: NDimI32::new(c.n as i32),
         codes: CodesLayout::AsWritten,
     }
     .into();
@@ -885,7 +931,16 @@ fn a_b3_normed_residual_matvec_matches_the_reference_at_glm_o_proj_shape() {
     let xn: Vec<bf16> = (0..k)
         .map(|i| bf16::from_f32(xf[i] * inv * gainf[i]))
         .collect();
-    let want = affine_qmv_b3_bf16_s_bf16(&packed, &scales, &biases, &xn, 1, n, k, group_size);
+    let want = affine_qmv_b3_bf16_s_bf16(AffineMatmul {
+        packed: &packed,
+        scales: &scales,
+        biases: &biases,
+        x: &xn,
+        m: 1,
+        n,
+        k,
+        group_size,
+    });
 
     let (wb, sb, bb) = (
         shared(&r.device, &packed),
@@ -910,7 +965,17 @@ fn a_b3_normed_residual_matvec_matches_the_reference_at_glm_o_proj_shape() {
         (&gb, 15),
         (&lb, 16),
     ];
-    batch.encode(&pso, &binds, &[], &[], &[], size(grid), size(threads));
+    batch.encode(
+        &pso,
+        &binds,
+        &[],
+        &[],
+        &[],
+        ThreadgroupGrid {
+            threadgroups: size(grid),
+            threads_per_threadgroup: size(threads),
+        },
+    );
     batch.commit(true);
 
     let got = read_u16(&y, n);
@@ -968,8 +1033,8 @@ fn a_b3_gated_matvec_matches_the_reference_at_glm_shared_expert_shapes() {
         );
         let mut v: Vec<ConstantValue> = PackedGatedQmvConstants {
             qmv: PackedQmvConstants {
-                k: KDimI32(c.k as i32),
-                n: NDimI32(c.n as i32),
+                k: KDimI32::new(c.k as i32),
+                n: NDimI32::new(c.n as i32),
                 codes: CodesLayout::AsWritten,
             },
             act: ExpertBody::Gated(GatedAct::Silu),
@@ -1005,10 +1070,26 @@ fn a_b3_gated_matvec_matches_the_reference_at_glm_shared_expert_shapes() {
         let xn: Vec<bf16> = (0..k)
             .map(|i| bf16::from_f32(xf[i] * inv * gainf[i]))
             .collect();
-        let g =
-            affine_qmv_b3_bf16_s_bf16(&g_packed, &g_scales, &g_biases, &xn, 1, n, k, group_size);
-        let u =
-            affine_qmv_b3_bf16_s_bf16(&u_packed, &u_scales, &u_biases, &xn, 1, n, k, group_size);
+        let g = affine_qmv_b3_bf16_s_bf16(AffineMatmul {
+            packed: &g_packed,
+            scales: &g_scales,
+            biases: &g_biases,
+            x: &xn,
+            m: 1,
+            n,
+            k,
+            group_size,
+        });
+        let u = affine_qmv_b3_bf16_s_bf16(AffineMatmul {
+            packed: &u_packed,
+            scales: &u_scales,
+            biases: &u_biases,
+            x: &xn,
+            m: 1,
+            n,
+            k,
+            group_size,
+        });
 
         let (gw, gs, gb) = (
             shared(&r.device, &g_packed),
@@ -1042,8 +1123,10 @@ fn a_b3_gated_matvec_matches_the_reference_at_glm_shared_expert_shapes() {
             &[],
             &[],
             &[],
-            size((1, n as u32 / gated_tile_rows(true), 1)),
-            size((32, 4, 1)),
+            ThreadgroupGrid {
+                threadgroups: size((1, n as u32 / gated_tile_rows(true), 1)),
+                threads_per_threadgroup: size((32, 4, 1)),
+            },
         );
         batch.commit(true);
 

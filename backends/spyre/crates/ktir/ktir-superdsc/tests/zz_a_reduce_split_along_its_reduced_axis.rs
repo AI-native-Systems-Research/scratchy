@@ -86,7 +86,7 @@ fn emit_divided(
     let folds = SdscFoldSet::new(spec.iter.cores_used());
     let mut sym = 0i64;
     emit_sdsc_tiled(name, &spec, &folds, &mut sym, None)
-        .unwrap_or_else(|e| panic!("{name}: {}", e.0))
+        .unwrap_or_else(|e| panic!("{name}: {}", e.get()))
 }
 
 fn emit(op: OpFunc, name: &str) -> EmittedOp<ktir_superdsc::collective::TpWorld<1>> {
