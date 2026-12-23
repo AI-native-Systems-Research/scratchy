@@ -16,6 +16,9 @@ theirs, in their order:
 * `mask_stack` `[num_blocks, padded_query_len, block_size]`, tiled on dim 0;
 * `out`, which the kernel stores into through `query_row_index` (`out.index_copy_`).
 
+Their layout's `INT32_ELEMS_PER_STICK` (a page-table row's width) is the baked generation's int32
+stick, a constexpr the splice states (`scratchy_triton_splice::INT32_STICK`, read from `DeviceGen`).
+
 The walk is `walk_tiles` at `SPYRE_ATTN_FOR_EACH_TILE=1` (their default): ONE block body over
 `num_blocks` trips, the carry seeded `(-inf, 0, 0)`. A float8 cache's page is widened to the query's
 dtype right after its gather, as theirs is (spyre-inference 4a7d21d, `page_attn_decode.py:94-96`).
@@ -38,9 +41,9 @@ def page_attn_head_major_decode_kernel(query, query_row_index, k_pages, v_pages,
                                        NUM_TOKENS: tl.constexpr, NUM_HEADS: tl.constexpr,  #
                                        NUM_KV_HEADS: tl.constexpr, HEAD_SIZE: tl.constexpr,  #
                                        BLOCK_SIZE: tl.constexpr, NUM_PAGES: tl.constexpr,  #
-                                       NUM_BLOCKS: tl.constexpr, SCALE: tl.constexpr):
+                                       NUM_BLOCKS: tl.constexpr, SCALE: tl.constexpr,  #
+                                       INT32_ELEMS_PER_STICK: tl.constexpr):
     NUM_QUERIES_PER_KV: tl.constexpr = NUM_HEADS // NUM_KV_HEADS
-    INT32_ELEMS_PER_STICK: tl.constexpr = 32
     q_rows = tl.make_tensor_descriptor(query, shape=[NUM_TOKENS, NUM_HEADS * HEAD_SIZE],
                                        strides=[NUM_HEADS * HEAD_SIZE, 1],
                                        block_shape=[1, NUM_HEADS * HEAD_SIZE])

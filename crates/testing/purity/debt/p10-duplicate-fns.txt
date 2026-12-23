@@ -2,8 +2,6 @@
 1	backends/spyre/crates/ktir/ktir-emulator/src/dialects/ktdp_extra.rs	scalar_i64
 1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_superdsc.rs	concrete_trips
 1	backends/spyre/crates/triton/triton-ktir-superdsc/src/bake.rs	trips
-1	crates/compiler/macros/src/config.rs	hash_json_value
-1	crates/compiler/src/lib.rs	hash_json_value
 2	crates/compiler/subtile/src/subtile_tape.rs	TapeBuilder::alloc_slot
 1	crates/serving/api/src/augment/index.rs	resolve_embedding_base_url
 1	crates/serving/api/src/augment/retrieve.rs	resolve_embedding_base_url

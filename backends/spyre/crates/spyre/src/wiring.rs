@@ -223,8 +223,8 @@ impl Wiring {
 
     /// THE FORWARD TAPE FOR THIS BUNDLE.
     ///
-    /// ⭐ EVERY FIELD IS GENERATED DATA. The shape used to be assembled in the worker out of a
-    /// `BundleMeta` the worker had itself built by scanning the artifact; here it is a projection
+    /// ⭐ EVERY FIELD IS GENERATED DATA. The shape is not assembled in the worker out of a
+    /// `BundleMeta` the worker builds by scanning the artifact; it is a projection
     /// of the emitted wiring, so there is nothing for a second opinion to disagree with.
     pub fn forward_shape(
         &self,
@@ -1185,11 +1185,11 @@ pub struct Wiring {
     pub tensor_shapes: &'static [(u32, u32)],
     /// The host-gathered hidden row's source id.
     ///
-    /// ⛔ THE ANSWER, NOT THE DATA TO COMPUTE IT FROM. This used to be a
-    /// `&[Source]` role array that the worker SCANNED at every model load
+    /// ⛔ THE ANSWER, NOT THE DATA TO COMPUTE IT FROM. Not a
+    /// `&[Source]` role array for the worker to SCAN at every model load
     /// (`.position(|s| matches!(s, EmbeddedHidden))`) — a compile-time fact
-    /// re-derived at runtime, which is the same tell as the JSON `role`
-    /// strings this replaced, just with a nicer type. The roles are still an
+    /// re-derived at runtime, which is the same tell as JSON `role`
+    /// strings, just with a nicer type. The roles are still an
     /// exhaustive enum where they belong: in the macro, over `SourceBinding`.
     pub embed_src: u32,
     /// Rotary `cos` / `sin` sources as `(id, full column width, rotary class)`.
@@ -1213,21 +1213,20 @@ pub struct Wiring {
     /// which is the expansion-cost rule broken in its most expensive form. The bake carries the
     /// class HEAD DIMS (a handful of u32s); [`session_constants`] stages each class's table at load
     /// through the SAME shared helpers the emission used (`stage_kernel_table` + `rope_p_entry`),
-    /// so the value and the proof still cannot drift — and [`Wiring::verify_kernel_tables`]
+    /// so the value and the proof cannot drift — and [`Wiring::verify_kernel_tables`]
     /// cross-checks the class set against the PLACEMENTS the bake made.
     ///
-    /// (This replaces the two baked single-table fields `identity: &[f32]` / `rope_p: &[f32]`:
-    /// they were staged at the BASE head dim while the placement was sized at the MAX — the
-    /// gemma-4 defect, a `[64,64]` table in a `[128,128]` placement with the wide class reading
-    /// zeros.)
+    /// (One table per class, not one `identity` / `rope_p` table: a single table staged at the BASE
+    /// head dim in a placement sized at the MAX is the gemma-4 defect, a `[64,64]` table in a
+    /// `[128,128]` placement with the wide class reading zeros.)
     pub rope_class_hds: &'static [u32],
     pub attn_class_hds: &'static [u32],
     /// `1/hidden` broadcast over one stick — the mq>1 sum-based amax pre-scale. A pure function of
-    /// `hidden`, formerly `vec![1.0 / h as f32; 64]` per forward.
+    /// `hidden`, so baked once rather than built per forward.
     pub rms_invcols: &'static [f32],
     /// The ScalarMul weight folds the baked programs carry: `(tensor id, multiplier)` for each
     /// matmul weight the worker must scale at load — `(x·W)·s == x·(W·s)`, so the folded
-    /// multiplier's device op is gone and the scale rides the staged weight bytes instead
+    /// multiplier has no device op and the scale rides the staged weight bytes instead
     /// ([`crate::spyre_load`]'s `stage_bound_weights` applies it, the one runtime half of the fold).
     ///
     /// ⛔ THE MULTIPLY IS POST-STAGING, PRE-CARD — the same staged fp16 bytes the un-folded bundle

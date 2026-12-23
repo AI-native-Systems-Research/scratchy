@@ -1,5 +1,4 @@
 {
-  "_comment": "mlx_vlm.convert layout drift: tower under vision_tower.* (HF original: visual.*), conv weight channels-last.",
   "vision_safetensors_layout": {
     "default_root": "vision_tower",
     "layered_subpath": "blocks",

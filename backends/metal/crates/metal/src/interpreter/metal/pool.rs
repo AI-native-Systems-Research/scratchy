@@ -17,6 +17,7 @@
 //! side is sync (one forward per checked-out worker), so async
 //! primitives buy nothing.
 
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::interpreter::metal::__re::{Buffer, Device, MTLBuffer};
@@ -32,7 +33,6 @@ use super::forward::{
     CommitFeedback, Deferral, Delivered, DeviceInputInto, ForwardError, ForwardInputs,
     ForwardReads, InFlight,
 };
-use super::lowered::PlayedTape;
 use super::pipelines::SpecializedPipelines;
 use super::runtime::{InputWrite, InputWrites, Padding, RuntimeBindings};
 use super::worker::{
@@ -43,6 +43,7 @@ use crate::MetalAllocator;
 use crate::tape::constants::TapeVariant;
 use crate::tape::ids::{DecodeRows, MaxBlocksPerSeq};
 use crate::tape::lowered::PerScratch;
+use crate::tape::lowered::PlayedTape;
 use crate::tape::lowered::{ClassedTape, KvAddressing};
 use objc2::runtime::ProtocolObject;
 use scratchy_ir::CanonicalParams;
@@ -183,8 +184,6 @@ pub enum PoolBuildError {
     },
     /// The device's name names no chip generation a tape is baked for.
     UnknownDevice(String),
-    /// `ScratchyWeights::metal_rungs` handed out something other than [`MetalRungs`].
-    NotMetalRungs,
     /// The eager-spawn first worker (or any structural pool prereq)
     /// reported a [`WorkerError`].
     Worker(WorkerError),
@@ -212,9 +211,6 @@ impl std::fmt::Display for PoolBuildError {
                 "MetalWorkerPool::for_buckets: bucket M={bucket_m} has no baked tape rung for \
                  this device that holds {} KV blocks per sequence",
                 need.get()
-            ),
-            Self::NotMetalRungs => f.write_str(
-                "MetalWorkerPool: the model's `metal_rungs` is not a `MetalRungs` (stale build)",
             ),
             Self::UnknownDevice(name) => write!(
                 f,
@@ -373,7 +369,7 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
     /// allocates every activation in full.
     sparse_plan: Option<SparsePlan>,
     runtime_factory: RuntimeFactory,
-    max_workers: usize,
+    max_workers: NonZeroUsize,
     /// The most rows a decode or verify step brings: a worker's MoE scratch holds the decode split's
     /// partials for at most these ([`LoweredMetalTape::scratch_bytes`]).
     decode_rows: Option<DecodeRows>,
@@ -387,7 +383,7 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
     /// Phase A.3 MTL4 surface. Lazily initialized on the first forward.
     /// Panics on init if MTL4 is unavailable — MTL4 is a hard assertion
     /// on the host (macOS 15+ / Apple Family 7+), not an opt-in gate
-    /// (the metal backend is MTL4-only; MTL3 was removed).
+    /// (the metal backend is MTL4-only; there is no MTL3 path).
     mtl4: Mutex<Option<Mtl4Pool>>,
     inner: Mutex<PoolInner<W>>,
     cv: Condvar,
@@ -716,14 +712,6 @@ pub fn host_guest<W: CanonicalParams>(
 }
 
 impl MetalRungs {
-    /// The rungs `ScratchyWeights::metal_rungs` hands out (typed there as `Any`: the trait cannot
-    /// name this crate).
-    pub fn of(
-        baked: &'static (dyn std::any::Any + Send + Sync),
-    ) -> Result<&'static Self, PoolBuildError> {
-        baked.downcast_ref().ok_or(PoolBuildError::NotMetalRungs)
-    }
-
     /// The row of the bucket a request of `num_tokens` runs among every row of this model, either
     /// band's ([`Self::door`]).
     pub fn bucket_row(&self, num_tokens: u32) -> Result<&'static MetalBucketSpec, ForwardError> {
@@ -773,13 +761,12 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         block_table_stride: MaxBlocksPerSeq,
         arena_layout: ArenaLayout,
         runtime_factory: RuntimeFactory,
-        max_workers: usize,
+        max_workers: NonZeroUsize,
         decode_rows: Option<DecodeRows>,
         share: ArenaShare,
         ranks: ArenaRanks,
         sparse_plan: Option<SparsePlan>,
     ) -> Result<Self, WorkerError> {
-        assert!(max_workers >= 1, "max_workers must be >= 1");
         let bucket_tapes: Arc<[PlayedTape]> = buckets.iter().map(|&(_, tape)| tape).collect();
         let bucket_specs: Arc<[&'static MetalBucketSpec]> =
             buckets.iter().map(|&(spec, _)| spec).collect();
@@ -857,7 +844,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         // The model's buckets and arena ranks, one model's both.
         rungs: &MetalRungs,
         runtime_factory: RuntimeFactory,
-        max_workers: usize,
+        max_workers: NonZeroUsize,
         max_bucket_m: Option<u32>,
         // Runtime per-sequence block-table capacity
         // (`KvCachePool::max_blocks_per_seq`), a KV cap rung itself (see
@@ -926,7 +913,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
     }
 
     pub fn max_workers(&self) -> usize {
-        self.max_workers
+        self.max_workers.get()
     }
 
     /// The Metal device the pool's workers were allocated on. Callers
@@ -969,7 +956,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
                     inner: Some(pooled),
                 });
             }
-            if inner.total_created < self.max_workers {
+            if inner.total_created < self.max_workers.get() {
                 inner.total_created += 1;
                 drop(inner);
                 match self.spawn_worker(&ArenaShare::Own, &ArenaRanks::NONE) {
@@ -1009,7 +996,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
                 inner: Some(pooled),
             }));
         }
-        if inner.total_created < self.max_workers {
+        if inner.total_created < self.max_workers.get() {
             inner.total_created += 1;
             drop(inner);
             match self.spawn_worker(&ArenaShare::Own, &ArenaRanks::NONE) {
@@ -1121,49 +1108,6 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         ) -> Result<(), ForwardError>,
     {
         self.ensure_mtl4();
-        // gemma3-mm SigLIP vision tower: the projector tail
-        // (`AvgPool2d -> soft_emb_norm -> mm_input_projection`) hits an
-        // in-command-buffer write→read coherence failure at the
-        // 4096-patch scale — the projector gemm reads the soft-emb-norm
-        // output as all-zero (→ silent all-zero vision embeds → garbled
-        // text) unless a CB boundary (commit + host-wait) separates the
-        // writer from the reader. No in-CB barrier fixes it (None,
-        // Device, or forced-on-every-dispatch all fail); only the CB
-        // boundary does. So run the WHOLE vision bucket as serialized
-        // single-dispatch segments (each its own CB + host-wait), the
-        // proven-correct execution from the dump replay. This is a
-        // once-per-image prefill path (vision towers have no argmax
-        // tail), so the per-segment host-wait overhead (~0.5 ms ×
-        // dispatches) is immaterial against the multi-second tower.
-        // The AvgPool2d-tape auto-trigger runs the segment at K=1.
-        let needs_serialized = worker.bucket_has_avg_pool_2d(bucket);
-        if needs_serialized {
-            assert!(
-                deferred.is_none(),
-                "a serialized forward waits for each of its command buffers"
-            );
-            assert!(
-                tail.is_none(),
-                "serialized chunked forward does not support a tail hook \
-                 (vision towers have no argmax tail)",
-            );
-            let k = 1;
-            let total = worker.count_dispatches(bucket);
-            let mut start = 0usize;
-            while start < total {
-                let end = (start + k).min(total);
-                self.run_dump_segment(
-                    worker,
-                    bucket,
-                    num_seqs,
-                    sampled_rows,
-                    start..end,
-                    (start == 0).then_some(writes),
-                )?;
-                start = end;
-            }
-            return Ok(());
-        }
         let trace = std::env::var_os("SCRATCHY_METAL_TRACE").is_some();
         let encode = |enc: &::objc2::runtime::ProtocolObject<
             dyn ::objc2_metal::MTL4ComputeCommandEncoder,
@@ -1342,29 +1286,6 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         ))
     }
 
-    /// One activation-dump replay segment: encode flat dispatch
-    /// indices `range` of the bucket's baked tape on a fresh MTL4 CB,
-    /// commit, and host-wait.
-    fn run_dump_segment(
-        &self,
-        worker: &MetalWorker<W>,
-        bucket: &W::Bucket,
-        num_seqs: u32,
-        sampled_rows: crate::tape::ids::SampledRowCount,
-        range: std::ops::Range<usize>,
-        writes: Option<&InputWrites>,
-    ) -> Result<(), ForwardError>
-    where
-        W: BakedBuckets,
-    {
-        self.submit(writes, |enc| {
-            worker
-                .run_bucket_mtl4_range(bucket, num_seqs, sampled_rows, enc, range)
-                .map_err(ForwardError::Worker)
-        })?;
-        Ok(())
-    }
-
     /// Phase 6 chain-driver primitive. Opens ONE MTL4 command buffer
     /// on the pool's internal MTL4 queue and invokes `body` with the
     /// checked-out worker, its `RuntimeBindings`, and the live compute
@@ -1491,10 +1412,10 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         let runtime = &guard.runtime;
         let tail = tail.map(|f| move |enc: &_, worker: &_, b: &_| f(enc, worker, runtime, b));
 
-        // All execution goes through the MTL4 path. (The opt-in MTL3
-        // dispatch path was removed — it only ever ran the all-dispatch
-        // buckets that MTL4 already handles, and its M4-era latency edge
-        // no longer applies.) A bucket has no MTL4 plan
+        // All execution goes through the MTL4 path. (There is no MTL3
+        // dispatch path: it could only run the all-dispatch buckets
+        // that MTL4 already handles, and its M4-era latency edge does
+        // not hold on current hardware.) A bucket has no MTL4 plan
         // (`mtl4_steps == None`) only if a kernel exceeds the 31-entry
         // argument-table bind cap.
         assert!(
@@ -1630,20 +1551,17 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         if staged.is_empty() {
             return (at, None);
         }
-        let mut replaced = None;
-        if staging
-            .as_ref()
-            .is_none_or(|b| b.length() < at + staged.len())
-        {
+        let replaced = staging.take_if(|b| b.length() < at + staged.len());
+        let staging = &*staging.get_or_insert_with(|| {
+            at = 0;
             let len = staged
                 .len()
-                .max(staging.as_ref().map_or(0, |b| 2 * b.length()));
+                .max(replaced.as_ref().map_or(0, |b| 2 * b.length()));
             let buffer = crate::mtl4_dispatch::shared_zeroed(&self.device, len);
-            replaced = staging.replace(self.allocator.residency().pin(buffer));
+            let pinned = self.allocator.residency().pin(buffer);
             self.allocator.residency().commit();
-            at = 0;
-        }
-        let staging = staging.as_ref().expect("sized above");
+            pinned
+        });
         // SAFETY: `staging` is shared storage of at least `at + staged.len()` bytes, and no command
         // buffer reads them: the ones that read what is before `used` are not committed.
         unsafe {
@@ -1834,10 +1752,6 @@ impl<W: CanonicalParams + BakedBuckets> Onto<'_, W> {
             "a forward played in another's command buffer is waited for with it"
         );
         let pool = self.guard.pool;
-        assert!(
-            !self.guard.worker.bucket_has_avg_pool_2d(&bucket),
-            "a serialized forward runs in command buffers of its own"
-        );
         let writes = begin_step(&self.guard, inputs, pool.block_table_stride)?;
         let pooled = &mut *self.guard;
         let staging = &mut pooled.staging[self.slot];
@@ -2432,13 +2346,13 @@ fn bytes_of(src: &[u32]) -> &[u8] {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use crate::interpreter::metal::__re::{Buffer, MTLDevice, MTLResourceOptions};
-    use crate::interpreter::metal::lowered::{
+    use crate::interpreter::metal::test_support::{alloc, empty_runtime, zeroed_f16};
+    use crate::tape::ids::{LayerId, SourceIx};
+    use crate::tape::lowered::{
         Binding, DispatchShape, KernelId, LoweredCommand, LoweredMetalTape, WeightTensor,
     };
-    use crate::tape::ids::{LayerId, SourceIx};
     use scratchy_layers::RmsNorm;
-    use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
+    use scratchy_tensors::GpuTensor;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
@@ -2494,67 +2408,11 @@ mod tests {
     /// weight's backing MTLBuffer, which the weight is placed in.
     fn build_test_weights(device: &Device) -> (Arc<TestWeights>, Arc<MetalAllocator>) {
         let mut allocator = MetalAllocator::new(device.clone());
-        let bytes = vec![0u8; TestWeights::Q_SIZE * 2];
-        let placed = unsafe {
-            allocator
-                .alloc_and_copy_host(bytes.as_ptr(), bytes.len())
-                .expect("rmsnorm weight alloc")
-        };
-        let tensor = unsafe { GpuTensor::placed(placed, &[TestWeights::Q_SIZE], DType::F16) };
+        let tensor = zeroed_f16(&mut allocator, &[TestWeights::Q_SIZE]);
         let weights = Arc::new(TestWeights {
             rmsnorm_layer: RmsNorm::new(tensor, 1e-5),
         });
         (weights, Arc::new(allocator))
-    }
-
-    fn alloc(device: &Device, bytes: u64) -> Buffer {
-        device
-            .newBufferWithLength_options(
-                bytes.max(1) as usize,
-                MTLResourceOptions::StorageModeShared,
-            )
-            .expect("newBuffer")
-    }
-
-    fn empty_runtime(device: &Device, num_layers: usize) -> RuntimeBindings {
-        RuntimeBindings {
-            input_ids: alloc(device, 16),
-            positions: alloc(device, 16),
-            slot_mappings: vec![alloc(device, 16)],
-            cu_seqlens_q: alloc(device, 16),
-            seq_used_k: alloc(device, 16),
-            span_ids: alloc(device, 16),
-            block_tables: vec![alloc(device, 16)],
-            layer_to_group: Vec::new(),
-            kv_cache_k: (0..num_layers).map(|_| alloc(device, 16)).collect(),
-            kv_cache_v: (0..num_layers).map(|_| alloc(device, 16)).collect(),
-            block_unrotated_flags: (0..num_layers).map(|_| alloc(device, 16)).collect(),
-            int8: None,
-            num_tokens_u32: alloc(device, 4),
-            num_sample_rows_u32: alloc(device, 4),
-            sample_indices: alloc(device, 16),
-            gdn_state_conv: ::std::vec::Vec::new(),
-            gdn_state_ssm: ::std::vec::Vec::new(),
-            gdn_lanes_conv: ::std::vec::Vec::new(),
-            gdn_lanes_ssm: ::std::vec::Vec::new(),
-            gdn_state_indices: alloc(device, 16),
-            gdn_is_fresh: alloc(device, 16),
-            vision_rope_freqs: alloc(device, 16),
-            pixels: alloc(device, 16),
-            vision_pos_embeds: alloc(device, 16),
-            target_hidden: alloc(device, 16),
-            mm_embeds: alloc(device, 16),
-            mm_dst_rows: alloc(device, 16),
-            mrope_cos_sin: alloc(device, 16),
-            vision_cu_seqlens_full: alloc(device, 16),
-            vision_cu_seqlens_window: alloc(device, 16),
-            vision_window_index: alloc(device, 16),
-            vision_reverse_indices: alloc(device, 16),
-            vision_position_ids: alloc(device, 16),
-            draft_capture: alloc(device, 16),
-            draft: None,
-            written: Default::default(),
-        }
     }
 
     /// Single-bucket synthetic tape, played: one RmsNorm command, whose weight is slot 0 of its
@@ -2582,7 +2440,7 @@ mod tests {
                 threads_per_threadgroup: (crate::tape::kernel_constants::NORM_THREADS, 1, 1),
                 m_scaling: None,
             },
-            bindings: crate::interpreter::metal::lowered::baked(vec![
+            bindings: crate::tape::lowered::baked(vec![
                 Binding::ArenaSlot {
                     slot: 0,
                     binding_index: 0,
@@ -2602,8 +2460,7 @@ mod tests {
         let tape = LoweredMetalTape {
             bucket_m,
             num_arena_slots: 2,
-            commands: crate::interpreter::metal::lowered::baked_commands(vec![cmd.into()])
-                .expect("commands"),
+            commands: crate::tape::lowered::baked_commands(vec![cmd.into()]).expect("commands"),
             splitk_scratch_bytes: 0,
             barrier_before: &[],
             // Straight-line: this fixture is one hand-built body, no rolled layer loop.
@@ -2700,7 +2557,7 @@ mod tests {
             MaxBlocksPerSeq(128),
             arena_layout,
             runtime_factory,
-            max,
+            NonZeroUsize::new(max).expect("a pool of workers"),
             None,
             ArenaShare::Own,
             ArenaRanks::NONE,
@@ -2958,7 +2815,7 @@ mod tests {
             MaxBlocksPerSeq(128),
             arena_layout,
             runtime_factory,
-            max_workers,
+            NonZeroUsize::new(max_workers).expect("a pool of workers"),
             None,
             ArenaShare::Own,
             ArenaRanks::NONE,
@@ -3331,7 +3188,7 @@ mod tests {
             &crate::specialized_pipeline_cache::PipelineKey::new(
                 "select_rows",
                 "select_rows",
-                Vec::new(),
+                crate::tape::kernel_constants::SelectRowsConstants.into(),
             ),
         )
         .expect("select_rows");
@@ -3887,7 +3744,7 @@ mod tests {
             allocator,
             test_rungs(bucket_specs, ArenaRanks::NONE),
             runtime_factory,
-            max_workers,
+            NonZeroUsize::new(max_workers).expect("a pool of workers"),
             None,
             128, // block_cap (test default — matches the legacy MAX_BLOCKS_PER_SEQ)
             KvAddressing::Direct,
@@ -3921,7 +3778,7 @@ mod tests {
             allocator,
             test_rungs(&[], ArenaRanks::NONE),
             runtime_factory,
-            1,
+            NonZeroUsize::MIN,
             None,
             128, // block_cap (unused — NoBuckets fires first)
             KvAddressing::Direct,
@@ -4168,7 +4025,7 @@ mod tests {
                 allocator.clone(),
                 rungs,
                 factory,
-                1,
+                NonZeroUsize::MIN,
                 None,
                 128,
                 KvAddressing::Direct,
