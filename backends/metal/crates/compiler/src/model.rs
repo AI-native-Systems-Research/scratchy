@@ -2045,7 +2045,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     device.allocator.clone(),
                     &METAL_RUNGS,
                     factory,
-                    1,
+                    ::core::num::NonZeroUsize::MIN,
                     // Target-reactive cap stashed on the device by the worker
                     // after `determine_available_memory`. Prunes the compiled
                     // ladder so the colored arena fits the KV budget.

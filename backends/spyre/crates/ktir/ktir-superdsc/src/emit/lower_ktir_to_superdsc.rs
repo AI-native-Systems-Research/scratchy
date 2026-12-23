@@ -105,7 +105,7 @@ pub struct Region {
     /// ⭐ NOT ALWAYS THE TENSOR'S SHAPE, AND THAT IS THE POINT. The rope program views `x` as
     /// `[rows·heads, hd]`, so this states the HEAD DIM directly.
     ///
-    /// ⛔ `v_rows` USED TO BE DROPPED, AND THAT COST THE FIRST GENERATED TOKEN. The prefill lm-head
+    /// ⛔ DROPPING `v_rows` COSTS THE FIRST GENERATED TOKEN. The prefill lm-head
     /// tail's extraction addresses `hidden[mq, hidden]` as the tall-narrow `[(hidden/64)·mq, 64]` it
     /// physically is, and the row it copies is `j·mq + row` — so `mq` is a term of the ADDRESS, not
     /// decoration. Recovering it as `r_start + 1` from the SSOT identity `selector_lastrow_col(m) =
@@ -115,14 +115,14 @@ pub struct Region {
     /// The window the program takes of the buffer (the access tile's corner + `Shape`). Equal to the
     /// whole view when the program reads all of it.
     ///
-    /// ⛔⛔⛔ `r_start` USED TO BE DISCARDED INTO `_r_start`, AND THAT WAS THE DEFECT. The mq>1
+    /// ⛔⛔⛔ DISCARDING `r_start` INTO `_r_start` IS A DEFECT. The mq>1
     /// prefill lm-head tail states its row in the KTIR — the matmul puts
-    /// `selector_lastrow_col(mq)` on its activation access tile as an `arith.constant` — and this
-    /// walk threw it away, so `matmul` built `rb(&a.name(), m, k)` at the BUFFER BASE and the
-    /// vocab-wide tail read the wrong `hidden` bytes. MEASURED, granite-3.1-2b fp8, prompt `hi`
+    /// `selector_lastrow_col(mq)` on its activation access tile as an `arith.constant` — and a
+    /// walk that throws it away makes `matmul` build `rb(&a.name(), m, k)` at the BUFFER BASE, so the
+    /// vocab-wide tail reads the wrong `hidden` bytes. MEASURED, granite-3.1-2b fp8, prompt `hi`
     /// (14 tokens on the m=15 rung): first generated token `yun` where main gives `Hello`, then a
     /// perfectly fluent continuation — and still wrong on `hi there`, which fills the rung EXACTLY
-    /// (`m_used=15 prefill_m=15`), so it was never the zero-padded row it looked like.
+    /// (`m_used=15 prefill_m=15`), so it is not the zero-padded row it looks like.
     ///
     /// Every emitter here addresses the buffer BASE (`rb(name, rows, cols)` takes no offset — which
     /// is precisely why main MATERIALIZES the row, see [`lmlast`]). So a nonzero `r_start` reaching
@@ -4599,12 +4599,11 @@ pub fn silumul<T: crate::collective::Tp>(
     let up_off = pointwise_chunk_out_offset(up_r.c_start);
     let out_off = pointwise_chunk_out_offset(o.c_start);
     // The FULL tensor width, not this chunk's. `cols` is the chunk extent (the op's view); the
-    // gate/up/tmp/out tensors are the whole intermediate, and a column corner must be taken against
-    // the storage that actually holds it. Passing `cols` made the second chunk of granite-3.1-8b
-    // (start 8192, width 4608 of a 12800-wide intermediate) address column 8192 of a 4608-wide
-    // tensor — caught by the footprint guard. This is the same "op's view standing in for the
-    // tensor's storage" the address module exists to stop, committed inside that module's own
-    // migration.
+    // gate, up, tmp and out tensors are the whole intermediate, and a column corner must be taken
+    // against the storage that actually holds it. Passing `cols` would make the second chunk of
+    // granite-3.1-8b (start 8192, width 4608 of a 12800-wide intermediate) address column 8192 of a
+    // 4608-wide tensor, which the footprint guard catches. That is the "op's view standing in for the
+    // tensor's storage" the address module exists to stop.
     let full_cols = o.c_start + o.c_len.get();
     // ⭐ EACH CORNER IS A [`crate::addr::ColWindow`] (#622): the column pieces of one `[rows, full]`
     // stick-major tensor start on whole sticks (the tiler cuts at `nb = 8192`), so each piece is a
@@ -4617,7 +4616,7 @@ pub fn silumul<T: crate::collective::Tp>(
         })
     };
     let (gate_w, up_w, out_w) = (window(gate_off)?, window(up_off)?, window(out_off)?);
-    // HANDLE-FLOW: bind gate/up/tmp/out once; `tmp` flows from the silu output INTO the mul input.
+    // HANDLE-FLOW: bind gate, up, tmp and out once; `tmp` flows from the silu output INTO the mul input.
     // ⭐ THE HANDLES DECLARE THE **STORAGE**, like the corners above them: each tensor is the WHOLE
     // `[rows, v_cols]` intermediate (the region's own view — `full_cols` is the chunk-relative
     // width the corner arithmetic takes, which for a non-final chunk under-states the view). A
@@ -8656,8 +8655,8 @@ pub(crate) fn split_regions(
     Ok((ins, out))
 }
 
-/// The consumer door for `Program::Elementwise` — the op table, and the extent guard that used to be
-/// absent. Every operand shape below is a SHAPE THE PRODUCER ACTUALLY BUILDS, cited to it.
+/// The consumer door for `Program::Elementwise` — the op table, and its extent guard. Every operand
+/// shape below is a SHAPE THE PRODUCER ACTUALLY BUILDS, cited to it.
 #[cfg(test)]
 mod elementwise_tests {
     use super::*;
@@ -9598,7 +9597,7 @@ mod elementwise_tests {
     //
     // ⭐⭐⭐ THE PROBE'S OWN SHAPE. The sampler's hash adds its per-row seed words against the
     // `[rows, PAD_V]` hash tile: `h = h*C2 + shi + stp` spells three `Col`-broadcast
-    // `addi32toi32` ops over SENUINT32 (the row word is gone from the key — the P3
+    // `addi32toi32` ops over SENUINT32 (the key carries no row word — the P3
     // localization ruling, 2026-10-27), the form this door refused until the int-bcast card leg
     // (a single `[1, 512]` dense i32 + a `[1, 1]` Col-broadcast i32, host-compared bit for bit
     // on nickm2) measures it. The admission routes through the SAME `elementwise_broadcast`
@@ -12033,9 +12032,9 @@ pub fn reshape<T: crate::collective::Tp>(
 /// descriptor.
 ///
 /// ⭐ AND THIS IS THE ONLY BODY. [`scalarmul`] DELEGATES here, so the two doors cannot drift about
-/// what a scalarmul emits — only about where its number came from. It used to be a COPY with that
-/// same sentence on it, and the copy drifted in the one arm nothing could reach; see the operand-order
-/// note below for what that cost.
+/// what a scalarmul emits — only about where its number came from. A COPY with that same sentence
+/// on it drifts in the one arm nothing can reach; see the operand-order note below for what that
+/// costs.
 pub fn scalarmul_at<T: crate::collective::Tp>(
     name: &str,
     scale: f32,
@@ -12410,11 +12409,11 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
 /// kind. A producer whose program states a bare `linalg.reduce` — every Triton `tl.sum(x, 1)` or
 /// `tl.max(x, 1)` that is not part of a recognised rmsnorm — had no entry point at all.
 ///
-/// # ⭐ THE WIDE MULTI-ROW MAX LOWERS — THE REFUSAL THAT USED TO LIVE HERE MISREAD ITS ONE DIAGNOSTIC
+/// # ⭐ THE WIDE MULTI-ROW MAX LOWERS — A REFUSAL HERE WOULD MISREAD ITS ONE DIAGNOSTIC
 ///
-/// This door used to REFUSE `Max` at `rows > 1 && cols > 64` by name, on the reading that the
-/// on-card reduce-MAX "mis-combines the per-stick partial maxima and hands back the seed" inside
-/// exactly that cell. The template's own DDL refutes both halves of that sentence:
+/// This door does NOT refuse `Max` at `rows > 1 && cols > 64`. The reading behind such a refusal —
+/// that the on-card reduce-MAX "mis-combines the per-stick partial maxima and hands back the seed"
+/// inside exactly that cell — is one the template's own DDL refutes in both halves:
 ///
 /// * `summeanmaxexx2.ddl` seeds the identity ITSELF — `negInf`/`posInf`/`zero`/`one`
 ///   `ddl.define_constant`s (`:69-72`) that the PE accumulator LRFs are initialized from (negInf

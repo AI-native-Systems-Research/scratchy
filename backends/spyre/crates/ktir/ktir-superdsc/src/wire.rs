@@ -1014,7 +1014,7 @@ impl Indirection {
 /// An empty tree cannot be written — its fields are private, and the only door takes an op:
 /// ```compile_fail,E0451
 /// use ktir_superdsc::wire::ScheduleTree;
-/// let empty = ScheduleTree { folds: todo!(), nodes: Vec::new() }; // E0451: private fields
+/// let empty = ScheduleTree { folds: todo!(), nodes: Default::default() }; // E0451: private fields
 /// ```
 /// Nor can a node be pushed after the tree is built (the slice it derefs to has no `push`):
 /// ```compile_fail,E0599
@@ -1036,12 +1036,15 @@ impl Indirection {
 /// And a start fold's factors are private — the addresses are open, the factors are not:
 /// ```compile_fail,E0616
 /// fn retarget(a: &mut ktir_superdsc::wire::AddrFold) {
-///     a.dim_prop_attr.clear(); // E0616: private field
+///     let _ = &a.folds; // E0616: private field
 /// }
 /// ```
 /// `coordinates_` is a [`Coordinates`], which only [`build_coordinates`] makes:
 /// ```compile_fail,E0451
-/// let c = ktir_superdsc::wire::Coordinates { coord_info: Default::default() }; // E0451: private
+/// let c = ktir_superdsc::wire::Coordinates {
+///     dims: Default::default(),
+///     stick: todo!(),
+/// }; // E0451: private fields
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ScheduleTree {
@@ -2896,8 +2899,12 @@ pub const SEGMENT_OFFSETS: [u64; 7] = [
     0x14_0000_0000,
     0x18_0000_0000,
 ];
-/// 16 GiB segment stride (torch-spyre `constants.py:55` `SEGMENT_SIZE`).
-pub const SEGMENT_SIZE: u64 = 0x4_0000_0000;
+/// 16 GiB segment stride (torch-spyre `constants.py:55` `SEGMENT_SIZE`): the bytes one segment may
+/// hold, READ from the baked generation's table (`<Baked as DeviceGen>::MAX_SEGMENT_BYTES`, the same
+/// number `scratchy_spyre_bundle::MAX_SEGMENT_BYTES` reads), so the addressing stride and the
+/// allocation ceiling are one number.
+pub const SEGMENT_SIZE: u64 =
+    <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::MAX_SEGMENT_BYTES;
 
 /// Decompose an HBM byte address into its `(segment_index, intra_segment_offset)`.
 /// Every HBM address our emitter produces is `SEGMENT_OFFSETS[seg] + intra` with
