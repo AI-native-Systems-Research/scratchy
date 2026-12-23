@@ -523,13 +523,15 @@ impl ModelRunnerOutput {
         }
     }
 
-    /// Build from pre-ordered req_ids and per-request token IDs.
+    /// Build from pre-ordered requests, each with the token its step sampled (`None`: a step
+    /// that samples none, an intermediate prefill chunk, carries no token).
     ///
-    /// More efficient than `from_token_map` — avoids the intermediate HashMap.
-    /// The `i`-th token is the `i`-th request's ([`Self::refill_ordered`]).
-    pub fn from_ordered(req_ids: Vec<RequestId>, token_ids: Vec<u32>) -> Self {
+    /// More efficient than `from_token_map` — avoids the intermediate HashMap. Each request
+    /// arrives with its own token, so a token can't land on another request's row.
+    pub fn from_ordered(rows: impl IntoIterator<Item = (RequestId, Option<u32>)>) -> Self {
+        let (req_ids, tokens): (Vec<RequestId>, Vec<Option<u32>>) = rows.into_iter().unzip();
         let mut out = Self::empty();
-        out.refill_ordered(req_ids, token_ids.into_iter().map(Some));
+        out.refill_ordered(req_ids, tokens);
         out
     }
 
