@@ -21,6 +21,8 @@
 //!
 //! Bits = 4 only; other bits land alongside the qmv/qmm kernels.
 
+use crate::tape::targets::{AppleSilicon, MetalTarget};
+
 /// Activation / output dtype the affine quant kernels read and write —
 /// the kernel template parameter `T_act`.
 /// Picks between the `affine_*_f16_s_*_*` and `affine_*_bf16_s_*_*`
@@ -191,9 +193,9 @@ pub const NARROW_MATVEC_ROWS: u32 = 64;
 
 /// Whether an `n × k` `bits`-bit projection at an `m`-row bucket on a NAX device runs the
 /// row-parallel fast matvec, whatever the bucket's matvec / matmul boundary
-/// ([`get_qmv_batch_limit`]): 4-bit (the width measured), at most [`NARROW_MATVEC_COLS`] columns
-/// the one-row bucket's matvec is the fast one for (not the quad's K band), at 2 to
-/// [`NARROW_MATVEC_ROWS`] rows. Each row's sum is the one-row matvec's: a threadgroup row a row,
+/// ([`get_qmv_batch_limit`]): 4-bit (the width measured), at most
+/// [`NARROW_MATVEC_COLS`] columns the one-row bucket's matvec is the fast one for (not the quad's
+/// K band), at 2 to [`NARROW_MATVEC_ROWS`] rows. Each row's sum is the one-row matvec's: a threadgroup row a row,
 /// its rows apart.
 pub fn narrow_matvec(n: u32, k: u32, bits: u32, m: u32) -> bool {
     (2..=NARROW_MATVEC_ROWS).contains(&m)
@@ -565,7 +567,7 @@ pub fn pick_qmm_t_split_k(m: u32, n: u32, k: u32, group_size: u32) -> u32 {
     if current_tgs == 0 {
         return 1;
     }
-    let mut split_k = (512u32 / current_tgs).max(1);
+    let mut split_k = (AppleSilicon::QMM_SPLIT_K_THREADGROUPS / current_tgs).max(1);
     let group_cap = k / group_size;
     if group_cap == 0 {
         return 1;
@@ -1020,19 +1022,11 @@ impl W4a8SplitK {
 /// Output columns of a split-K W4A8 threadgroup.
 pub const W4A8_SPLIT_K_COLS: u32 = 32;
 
-/// The simdgroups a W4A8 GEMM's grid keeps in flight before it stops splitting K: 16 a core of
-/// the fewest the wide class holds. The tiled GEMM runs one simdgroup a 32 x 32 output tile over
-/// all of K, so a narrow N or a long K at one row tile leaves a 40-core M5 Max short of loads in
-/// flight (Qwen3.8-27B's 32-row verify, `w4a8_splitk_probe_test`, µs tiled / split: MLP down
-/// 5120 x 17408, 160 simdgroups, 340 / 123 at 4 ways; o_proj 5120 x 6144 100 / 50; k and v
-/// 1024 x 5120, 32 simdgroups, 80 / 18 at 8 ways; gate/up 17408 x 5120, 544, 140 / 140 at 2).
-pub const W4A8_SPLIT_K_MIN_SIMDGROUPS: u32 = 16 * crate::tape::lowered::M5_WIDE_MIN_CORES;
-
 /// The widest one row tile a W4A8 GEMM splits K at: past it the tiled grid's columns alone hide
 /// the loads (the 27B's lm_head, 248320 x 5120, 7760 tiles: 1809 µs tiled, 1616 at 4 ways in the
 /// probe, but within noise in the tape — 1.79 / 1.75 ms — where it is one dispatch a cycle; kept
-/// tiled). A row tile already at [`W4A8_SPLIT_K_MIN_SIMDGROUPS`] but under this still pays for 4
-/// ways, not 2: its tiled simdgroup walks every K chunk in series, and four of them in flight hide
+/// tiled). A row tile already at [`MetalTarget::W4A8_SPLIT_K_MIN_SIMDGROUPS`] but under this still
+/// pays for 4 ways, not 2: its tiled simdgroup walks every K chunk in series, and four of them in flight hide
 /// the chunk loads two do not (gate/up 17408 x 5120, 544 tiles, in the probe at 32 rows tiled /
 /// 2 / 4 ways: 145 / 183 / 169 µs, DRAM-cold the weights only; in the 64-row tape, its activation
 /// fresh, 22.07 / 20.75 ms a cycle at 4 ways, 291 / 309 GB/s).
@@ -1096,8 +1090,8 @@ impl W4a8Gemm {
     /// [`W4A8_TILE_ROWS`]) on a chip of `class`: on the wide class, in a bucket of at most
     /// [`W4A8_SPLIT_K_MAX_ROWS`] whose one row tile is narrower than
     /// [`W4A8_SPLIT_K_MAX_ROW_TILE`], split K the fewest ways that bring one row tile's grid to
-    /// [`W4A8_SPLIT_K_MIN_SIMDGROUPS`], at least 4 where it already holds them (at most 8, and no
-    /// more than K has 64-chunks); elsewhere the widest tile. Unmeasured below the wide
+    /// [`MetalTarget::W4A8_SPLIT_K_MIN_SIMDGROUPS`], at least 4 where it already holds them (at
+    /// most 8, and no more than K has 64-chunks); elsewhere the widest tile. Unmeasured below the wide
     /// class, whose fewer cores the tiled grid fills sooner.
     pub fn for_shape(
         tile: W4a8Tile,
@@ -1116,8 +1110,8 @@ impl W4a8Gemm {
         }
         let mut fits = W4a8SplitK::ALL.into_iter().filter(|s| s.ways() <= k / 64);
         let fill = fits.clone().find(|s| {
-            row_tile * s.ways() >= W4A8_SPLIT_K_MIN_SIMDGROUPS
-                && (row_tile < W4A8_SPLIT_K_MIN_SIMDGROUPS || *s >= W4a8SplitK::Ways4)
+            row_tile * s.ways() >= AppleSilicon::W4A8_SPLIT_K_MIN_SIMDGROUPS
+                && (row_tile < AppleSilicon::W4A8_SPLIT_K_MIN_SIMDGROUPS || *s >= W4a8SplitK::Ways4)
         });
         match fill.or_else(|| fits.next_back()) {
             Some(split) => Self::SplitK(split),
@@ -1127,8 +1121,8 @@ impl W4a8Gemm {
 
     /// The small-M step's kernel of an `n`-column, `k`-deep GEMM: split K the fewest ways from
     /// [`W4A8_SMALL_M_MIN_WAYS`] that bring its one row tile's grid to
-    /// [`W4A8_SPLIT_K_MIN_SIMDGROUPS`] (at most 8, and no more than K has 64-chunks); `None`
-    /// where `n` is not a multiple of its 32 columns or K has fewer chunks than the fewest ways.
+    /// [`MetalTarget::W4A8_SPLIT_K_MIN_SIMDGROUPS`] (at most 8, and no more than K has
+    /// 64-chunks); `None` where `n` is not a multiple of its 32 columns or K has fewer chunks than the fewest ways.
     /// At 16 rows (`small_m_verify_probe_test`, µs at 4 / 8 ways): k and v 1024 x 5120, 32
     /// tiles, 23.8 / 16.4; gdn z 6144 x 5120, 192 tiles, 52.6 / 58.4.
     pub fn for_small_m(n: u32, k: u32, bucket_m: u32) -> Option<Self> {
@@ -1144,9 +1138,9 @@ impl W4a8Gemm {
         // 8 over every such tile, 79.8 at 8 over only the tiles that fill the cores at 1 way (gate/up,
         // lm_head). The 2-lane verify's 64-row bucket keeps 4 (149.2 -> 145.4 tok/s at 8).
         let fill = (fits.clone()).find(|s| {
-            tiles * s.ways() >= W4A8_SPLIT_K_MIN_SIMDGROUPS
+            tiles * s.ways() >= AppleSilicon::W4A8_SPLIT_K_MIN_SIMDGROUPS
                 && (bucket_m > W4A8_SMALL_M_EIGHT_WAYS_ROWS
-                    || tiles * W4a8SplitK::Ways4.ways() < W4A8_SPLIT_K_MIN_SIMDGROUPS
+                    || tiles * W4a8SplitK::Ways4.ways() < AppleSilicon::W4A8_SPLIT_K_MIN_SIMDGROUPS
                     || s.ways() >= 8)
         });
         fill.or_else(|| fits.next_back()).map(Self::SmallM)
