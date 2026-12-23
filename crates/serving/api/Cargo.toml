@@ -106,7 +106,7 @@ scratchy-tls = { workspace = true, optional = true }
 # The tree's one rustls CryptoProvider: the TLS server's `ServerConfig` is
 # built on it (server.rs), matching the client doors.
 scratchy-tls-provider = { workspace = true, optional = true }
-itertools = "0.14"
+itertools = "0.16"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }
