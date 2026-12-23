@@ -16,7 +16,6 @@
 1	backends/metal/crates/e2e/src/server.rs	TestServerBuilder::with_port
 1	backends/metal/crates/e2e/src/server.rs	TestServerBuilder::with_tensor_parallel_size
 1	backends/metal/crates/metal/src/allocator.rs	PooledBuffer::size
-1	backends/metal/crates/metal/src/allocator.rs	PooledBufferAllocator::allocate
 2	backends/metal/crates/metal/src/allocator.rs	PooledBufferAllocator::with_limits
 1	backends/metal/crates/metal/src/aot.rs	Bake
 1	backends/metal/crates/metal/src/argmax.rs	encode_argmax_dual_write_into_mtl4
