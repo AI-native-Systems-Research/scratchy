@@ -12,7 +12,8 @@ using namespace metal;
 // Output: token  [batch]                (uint)
 //
 // Dispatch: threadgroups (batch, 1, 1), threads_per_threadgroup
-// (TG_SIZE, 1, 1) where TG_SIZE is a multiple of 32, at most 1024. One
+// (ARGMAX_THREADS, 1, 1), compiled in (slot 2: the dispatch's own
+// `ARGMAX_DEFAULT_TG_SIZE`), a multiple of 32, at most 1024. One
 // threadgroup per batch row; threads in a group cooperate over the
 // vocab axis. Each thread keeps a (max_val, max_idx) running pair
 // over its 4-wide strided chunks; simdgroup shuffles and one
@@ -23,7 +24,7 @@ using namespace metal;
 // deterministic across thread schedule changes (e.g. different
 // threadgroup sizes for the same input).
 //
-// Vocab can exceed `TG_SIZE` (50K-150K is typical for LLMs); each
+// Vocab can exceed `ARGMAX_THREADS` (50K-150K is typical for LLMs); each
 // thread may walk many elements. The reduction takes one barrier.
 //
 // Bindings:
@@ -34,6 +35,9 @@ using namespace metal;
 // ---------------------------------------------------------------------------
 
 SCRATCHY_CONSTANT(uint, ARGMAX_VOCAB, 0);
+SCRATCHY_CONSTANT(uint, ARGMAX_THREADS, 2);
+static_assert(ARGMAX_THREADS % 32u == 0u && ARGMAX_THREADS <= 1024u,
+              "whole simdgroups, at most the 1024 threads a threadgroup holds");
 
 // A thread's running argmax: `v` at `i` replaces `best` at `best_i` when larger, or equal at a
 // smaller index; NaN never replaces.
@@ -53,10 +57,9 @@ inline void argmax_scan(
     device const T* row,
     uint n,
     uint first,
-    uint tid,
-    uint tg)
+    uint tid)
 {
-    for (uint base = tid * 4u; base < n; base += tg * 4u) {
+    for (uint base = tid * 4u; base < n; base += ARGMAX_THREADS * 4u) {
         for (uint j = 0; j < 4u && base + j < n; j++) {
             argmax_take(best, best_i, float(row[base + j]), first + base + j);
         }
@@ -71,14 +74,13 @@ inline uint argmax_reduce(
     float best,
     uint best_i,
     uint tid,
-    uint tg,
     threadgroup float* shared_max,
     threadgroup uint* shared_idx)
 {
     for (ushort off = 16; off > 0; off >>= 1) {
         argmax_take(best, best_i, simd_shuffle_down(best, off), simd_shuffle_down(best_i, off));
     }
-    const uint lane = tid % 32u, simd = tid / 32u, simds = (tg + 31u) / 32u;
+    const uint lane = tid % 32u, simd = tid / 32u, simds = ARGMAX_THREADS / 32u;
     if (lane == 0) {
         shared_max[simd] = best;
         shared_idx[simd] = best_i;
@@ -104,14 +106,13 @@ inline uint argmax_row(
     device const T* logits,
     uint gid,
     uint tid,
-    uint tg,
     threadgroup float* shared_max,
     threadgroup uint* shared_idx)
 {
     float best = -INFINITY;
     uint  best_i = 0;
-    argmax_scan(best, best_i, logits + uint(gid) * ARGMAX_VOCAB, ARGMAX_VOCAB, 0u, tid, tg);
-    return argmax_reduce(best, best_i, tid, tg, shared_max, shared_idx);
+    argmax_scan(best, best_i, logits + uint(gid) * ARGMAX_VOCAB, ARGMAX_VOCAB, 0u, tid);
+    return argmax_reduce(best, best_i, tid, shared_max, shared_idx);
 }
 
 // The argmax of row `gid` over two segments of one vocabulary: `prefix` [batch, ARGMAX_VOCAB]
@@ -126,17 +127,16 @@ template <typename T>
     constant     uint& batch  [[buffer(2)]],
     device const T*  suffix [[buffer(3)]],
     uint  gid [[threadgroup_position_in_grid]],
-    uint  tid [[thread_position_in_threadgroup]],
-    uint  tg  [[threads_per_threadgroup]])
+    uint  tid [[thread_position_in_threadgroup]])
 {
     if (gid >= batch) return;
     threadgroup float shared_max[1024];
     threadgroup uint  shared_idx[1024];
     float best = -INFINITY;
     uint  best_i = 0;
-    argmax_scan(best, best_i, prefix + gid * ARGMAX_VOCAB, ARGMAX_VOCAB, 0u, tid, tg);
-    argmax_scan(best, best_i, suffix + gid * ARGMAX_SUFFIX, ARGMAX_SUFFIX, ARGMAX_VOCAB, tid, tg);
-    uint v = argmax_reduce(best, best_i, tid, tg, shared_max, shared_idx);
+    argmax_scan(best, best_i, prefix + gid * ARGMAX_VOCAB, ARGMAX_VOCAB, 0u, tid);
+    argmax_scan(best, best_i, suffix + gid * ARGMAX_SUFFIX, ARGMAX_SUFFIX, ARGMAX_VOCAB, tid);
+    uint v = argmax_reduce(best, best_i, tid, shared_max, shared_idx);
     if (tid == 0) {
         output[gid] = v;
     }
@@ -148,13 +148,12 @@ template <typename T>
     device       uint* output [[buffer(1)]],
     constant     uint& batch  [[buffer(2)]],
     uint  gid [[threadgroup_position_in_grid]],
-    uint  tid [[thread_position_in_threadgroup]],
-    uint  tg  [[threads_per_threadgroup]])
+    uint  tid [[thread_position_in_threadgroup]])
 {
     if (gid >= batch) return;
     threadgroup float shared_max[1024];
     threadgroup uint  shared_idx[1024];
-    uint v = argmax_row(logits, gid, tid, tg, shared_max, shared_idx);
+    uint v = argmax_row(logits, gid, tid, shared_max, shared_idx);
     if (tid == 0) {
         output[gid] = v;
     }
@@ -185,13 +184,12 @@ template <typename T>
     constant     uint& batch   [[buffer(2)]],
     device       uint* next_in [[buffer(3)]],
     uint  gid [[threadgroup_position_in_grid]],
-    uint  tid [[thread_position_in_threadgroup]],
-    uint  tg  [[threads_per_threadgroup]])
+    uint  tid [[thread_position_in_threadgroup]])
 {
     if (gid >= batch) return;
     threadgroup float shared_max[1024];
     threadgroup uint  shared_idx[1024];
-    uint v = argmax_row(logits, gid, tid, tg, shared_max, shared_idx);
+    uint v = argmax_row(logits, gid, tid, shared_max, shared_idx);
     if (tid == 0) {
         output[gid]  = v;
         next_in[gid] = v;

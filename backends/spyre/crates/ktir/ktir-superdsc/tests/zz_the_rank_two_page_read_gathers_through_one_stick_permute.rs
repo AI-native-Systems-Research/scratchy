@@ -51,14 +51,14 @@ fn program(entries: i64, w: i64, m: i64) -> KtirNode {
     };
 
     // Parameters: %0 = A, %1 = the cache, %2 = ids, %3 = out.
-    let (p_a, p_cache, p_ids, p_out) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3));
-    let zero = Ssa(4);
+    let (p_a, p_cache, p_ids, p_out) = (Ssa::new(0), Ssa::new(1), Ssa::new(2), Ssa::new(3));
+    let zero = Ssa::new(4);
     // A's view/tile/load, the cache and ids views, the indirect tile and its load.
-    let (v_a, t_a, val_a) = (Ssa(5), Ssa(6), Ssa(7));
-    let (v_c, v_i) = (Ssa(8), Ssa(9));
-    let (ind, load, reshaped) = (Ssa(10), Ssa(11), Ssa(12));
+    let (v_a, t_a, val_a) = (Ssa::new(5), Ssa::new(6), Ssa::new(7));
+    let (v_c, v_i) = (Ssa::new(8), Ssa::new(9));
+    let (ind, load, reshaped) = (Ssa::new(10), Ssa::new(11), Ssa::new(12));
     // The output view/tile, the empty out, the matmul, the store.
-    let (v_o, t_o, outs, mm) = (Ssa(13), Ssa(14), Ssa(15), Ssa(16));
+    let (v_o, t_o, outs, mm) = (Ssa::new(13), Ssa::new(14), Ssa::new(15), Ssa::new(16));
 
     // The `Sym(1) + Dim(0)` subscript `gather_subscripts` builds, anchored at 0.
     let sub = a.expr(AffineExpr::Add(
@@ -272,7 +272,7 @@ fn emitted(
         None,
         &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
     )
-    .map_err(|e| e.message)
+    .map_err(|e| e.get().to_owned())
 }
 
 /// The one gather op's `N_` — its iteration extents `[mb: entries, y: blocks, x: rows, out: cols]`.

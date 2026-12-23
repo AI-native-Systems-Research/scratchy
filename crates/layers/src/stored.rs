@@ -171,7 +171,13 @@ pub(crate) trait Declared {
 }
 
 /// Extents `shape`, exactly.
-pub(crate) struct Shape<'a>(pub(crate) &'a [usize]);
+pub(crate) struct Shape<'a>(&'a [usize]);
+
+impl<'a> Shape<'a> {
+    pub(crate) const fn new(v: &'a [usize]) -> Self {
+        Self(v)
+    }
+}
 
 impl Declared for Shape<'_> {
     fn admits(&self, shape: &[usize]) -> bool {
@@ -188,7 +194,13 @@ impl Declared for Shape<'_> {
 
 /// `numel` elements, of any extents: a weight whose checkpoint holds its rows as a matrix or
 /// as a stack of blocks ([`as_rows`]).
-pub(crate) struct Numel(pub(crate) usize);
+pub(crate) struct Numel(usize);
+
+impl Numel {
+    pub(crate) const fn new(v: usize) -> Self {
+        Self(v)
+    }
+}
 
 impl Declared for Numel {
     fn admits(&self, shape: &[usize]) -> bool {
@@ -206,7 +218,13 @@ impl Declared for Numel {
 /// Extents `shape` once each unit axis is dropped: a tensor its checkpoints store with a unit
 /// axis where each places it (a depthwise conv's `[channels, 1, taps]`, MLX's
 /// `[channels, taps, 1]`).
-pub(crate) struct Squeezed<'a>(pub(crate) &'a [usize]);
+pub(crate) struct Squeezed<'a>(&'a [usize]);
+
+impl<'a> Squeezed<'a> {
+    pub(crate) const fn new(v: &'a [usize]) -> Self {
+        Self(v)
+    }
+}
 
 impl Declared for Squeezed<'_> {
     fn admits(&self, shape: &[usize]) -> bool {
@@ -227,7 +245,13 @@ impl Declared for Squeezed<'_> {
 
 /// Rows of extents `row`, any count of them: a part of a weight packed from several tensors'
 /// rows.
-pub(crate) struct RowsOf<'a>(pub(crate) &'a [usize]);
+pub(crate) struct RowsOf<'a>(&'a [usize]);
+
+impl<'a> RowsOf<'a> {
+    pub(crate) const fn new(v: &'a [usize]) -> Self {
+        Self(v)
+    }
+}
 
 impl Declared for RowsOf<'_> {
     fn admits(&self, shape: &[usize]) -> bool {
@@ -341,7 +365,7 @@ pub fn take_elements<E: Elem, A: DeviceAllocator>(
     elem: E,
     numel: usize,
 ) -> Result<GpuTensor<A::Home>> {
-    gw.take_whole(name, elem, Numel(numel))
+    gw.take_whole(name, elem, Numel::new(numel))
 }
 
 /// The tensor `name`, stored by the rule `elem`, holding `numel` elements: taken whole, as its
@@ -352,7 +376,7 @@ pub fn take<E: Elem, A: DeviceAllocator>(
     elem: E,
     numel: usize,
 ) -> Result<GpuTensor<A::Home>> {
-    gw.take_whole(name, elem, Numel(numel)).map(as_rows)
+    gw.take_whole(name, elem, Numel::new(numel)).map(as_rows)
 }
 
 /// The tensor `name`, of extents `shape` exactly, stored by the rule `elem`: taken whole. An
@@ -363,7 +387,7 @@ pub fn take_shaped<E: Elem, A: DeviceAllocator, const R: usize>(
     elem: E,
     shape: [usize; R],
 ) -> Result<GpuTensor<A::Home>> {
-    gw.take_whole(name, elem, Shape(&shape))
+    gw.take_whole(name, elem, Shape::new(&shape))
 }
 
 /// The tensor `name`, stored by the rule `elem` at `shape` and any unit axes, whole, at its
@@ -374,7 +398,7 @@ pub fn take_squeezed<E: Elem, A: DeviceAllocator, const R: usize>(
     elem: E,
     shape: [usize; R],
 ) -> Result<GpuTensor<A::Home>> {
-    gw.take_whole(name, elem, Squeezed(&shape))
+    gw.take_whole(name, elem, Squeezed::new(&shape))
 }
 
 /// The tensors `names`, each in rows of `row` (`[cols]` a matrix's, `[]` a vector's) stored by

@@ -109,7 +109,7 @@ fn small_m_steps_in_the_eight_row_bucket_at_qwen38_27b_shapes() {
         eprintln!("skipping: no Metal device");
         return;
     };
-    if !scratchy_target_metal::targets::is_nax_capable(di.profile.generation) {
+    if !scratchy_target_metal::tape::targets::is_nax_capable(di.profile.generation) {
         eprintln!("skipping: no NAX matrix unit");
         return;
     }
@@ -157,9 +157,9 @@ fn small_m_steps_in_the_eight_row_bucket_at_qwen38_27b_shapes() {
             let mut cells: Vec<(String, Run)> = Vec::new();
             let wide = pick_qmv_kernel_wide(n, k, 4, BUCKET, true);
             let wide_constants: Vec<ConstantValue> = PackedQmvWideConstants {
-                k: KDimI32(k as i32),
-                n: NDimI32(n as i32),
-                m: MDimI32(BUCKET as i32),
+                k: KDimI32::new(k as i32),
+                n: NDimI32::new(n as i32),
+                m: MDimI32::new(BUCKET as i32),
                 codes,
             }
             .into();

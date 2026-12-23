@@ -73,31 +73,31 @@ pub fn metal_colour_rule<F: RopeForm, S: OpStage>(op: &SubOp<F, S>) -> ColourRul
     const FRESH: ColourRule = ColourRule::FRESH;
     match op {
         // Metadata-only view over operand 0 — no kernel runs.
-        L::Reshape { .. } => FRESH.output(A::Operand(OperandIx(0))).peel_through(0),
+        L::Reshape { .. } => FRESH.output(A::Operand(OperandIx::new(0))).peel_through(0),
         // `add_inplace` mutates the residual (operand 1) and publishes it; the first residual add
         // mutates the embed. Folded into a norm, the norm writes over its delta (operand 0).
         L::Elementwise(E::Add) => FRESH
-            .output(A::Operand(OperandIx(1)))
+            .output(A::Operand(OperandIx::new(1)))
             .pinned_on(1)
             .delta_when_absorbed(0),
         // Elementwise activations rewrite their input buffer.
         L::TanhSoftCap { .. } | L::Elementwise(E::Gelu | E::QuickGelu | E::GeluErf | E::Relu2) => {
-            FRESH.output(A::Operand(OperandIx(0)))
+            FRESH.output(A::Operand(OperandIx::new(0)))
         }
         // The fused-norm winner mutates the delta in place (NormDeltaResidual).
         L::RmsNorm { .. } => FRESH.output(A::AbsorbedDelta).peel_through(0),
         L::RmsNormUnit { .. } => FRESH.peel_through(0),
         // Identity multiply is elided; the embed normalizer's `scale_inplace` mutates the embed.
-        L::ScalarMul { .. } => FRESH.output(A::UnitScale(OperandIx(0))).pinned_on(0),
+        L::ScalarMul { .. } => FRESH.output(A::UnitScale(OperandIx::new(0))).pinned_on(0),
         // Rope is in place on the RAW PROJECTION (RopeTripleAlias), which for the fused-norm class
         // (gemma-4 per-head qk-norm) sits behind a Reshape → norm → Reshape chain; aliasing the
         // direct input there put the rope on the norm's color and garbled on device. The unfused
         // rope (qwen3's qk-norm) aliases its direct input; peeling there emitted nothing.
         L::RopeRotate { .. } | L::RopeAppend { .. } => {
-            FRESH.output(A::PeeledWhenNormed(OperandIx(0)))
+            FRESH.output(A::PeeledWhenNormed(OperandIx::new(0)))
         }
         // The un-rotated writer only reads K and V; its K output IS its K operand.
-        L::KvAppend { .. } => FRESH.output(A::Operand(OperandIx(0))),
+        L::KvAppend { .. } => FRESH.output(A::Operand(OperandIx::new(0))),
         L::MatmulTile { .. } | L::VarlenAttention { .. } | L::EncoderAttn { .. } => {
             FRESH.reads_across()
         }
@@ -118,7 +118,7 @@ pub fn metal_colour_rule<F: RopeForm, S: OpStage>(op: &SubOp<F, S>) -> ColourRul
         | L::DraftContextKv { .. }
         | L::DraftWindowStore
         | L::DraftWindowLoad
-        | L::DraftSelect => FRESH.output(A::Operand(OperandIx(0))),
+        | L::DraftSelect => FRESH.output(A::Operand(OperandIx::new(0))),
         // Two-output ops bind a SECOND buffer (VisionRope's k', GateSplit's gate).
         L::VisionRope => FRESH.reads_across().two_outputs(),
         L::GateSplit { .. } => FRESH.two_outputs(),
@@ -180,13 +180,13 @@ pub fn metal_colour_rule<F: RopeForm, S: OpStage>(op: &SubOp<F, S>) -> ColourRul
         // The codec's packed and staged K/V are runtime stores, and the packed twin writes the
         // output of the attention it replaces.
         L::KvEncode { .. } | L::KvStage { .. } => FRESH.off_arena(),
-        L::AttnPackedKv => FRESH.output(A::Operand(OperandIx(1))),
+        L::AttnPackedKv => FRESH.output(A::Operand(OperandIx::new(1))),
         // The sampled rows move in place — the gather over the matmul's input (the embedded
         // hidden's colour 0 too), the scatter over its output — and the all-rows matmul writes the
         // output it takes over.
-        L::SampleRowsGather => FRESH.output(A::Operand(OperandIx(0))).pinned_on(0),
-        L::SampleRowsScatter => FRESH.output(A::Operand(OperandIx(0))),
-        L::AllRowsMatmul => FRESH.output(A::Operand(OperandIx(1))),
+        L::SampleRowsGather => FRESH.output(A::Operand(OperandIx::new(0))).pinned_on(0),
+        L::SampleRowsScatter => FRESH.output(A::Operand(OperandIx::new(0))),
+        L::AllRowsMatmul => FRESH.output(A::Operand(OperandIx::new(1))),
     }
 }
 
@@ -262,11 +262,23 @@ pub enum GuardRun {
     Dropped,
 }
 
+/// The codec guard's one realization on metal: on every step, ungated. `MetalFusion::KvEncoded`
+/// folds the codec's encodes into their KV writer, which runs ungated, so a gated encode is not a
+/// value of the gate tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ungated;
+
+impl From<Ungated> for GuardRun {
+    fn from(_: Ungated) -> Self {
+        GuardRun::Gated(None)
+    }
+}
+
 /// The runtime gate each codec guard runs under on metal. The codec is the model's, fixed at
 /// build (`ModelFacts::kv_codec`): a dense model inserts no codec step, so a coded one's
 /// guards only ask whether the step is a decode step.
-pub const METAL_GUARD_GATES: GuardGates<GuardRun> = GuardGates {
-    codec: GuardRun::Gated(None),
+pub const METAL_GUARD_GATES: GuardGates<GuardRun, Ungated> = GuardGates {
+    codec: Ungated,
     codec_decode: GuardRun::Gated(Some(RuntimeGate::OnlyIfDecodeStep)),
     codec_not_decode: GuardRun::Gated(Some(RuntimeGate::UnlessDecodeStep)),
     unless_codec_decode: GuardRun::Gated(Some(RuntimeGate::UnlessDecodeStep)),
@@ -275,27 +287,20 @@ pub const METAL_GUARD_GATES: GuardGates<GuardRun> = GuardGates {
 /// A verify-sized multi-row bucket's guards ([`METAL_VERIFY_ROWS`]): its coded attention is the
 /// packed-store decode twin, one query row per token, on every step; the prefill form, and the
 /// staging and rotations around it, are dropped.
-pub const METAL_VERIFY_GUARD_GATES: GuardGates<GuardRun> = GuardGates {
-    codec: GuardRun::Gated(None),
+pub const METAL_VERIFY_GUARD_GATES: GuardGates<GuardRun, Ungated> = GuardGates {
+    codec: Ungated,
     codec_decode: GuardRun::Gated(None),
     codec_not_decode: GuardRun::Dropped,
     unless_codec_decode: GuardRun::Dropped,
 };
 
 /// The guards' realization at a bucket of `bucket_m` rows.
-pub fn metal_guard_gates(bucket_m: u32) -> &'static GuardGates<GuardRun> {
+pub fn metal_guard_gates(bucket_m: u32) -> &'static GuardGates<GuardRun, Ungated> {
     match bucket_m {
         2..=METAL_VERIFY_ROWS => &METAL_VERIFY_GUARD_GATES,
         _ => &METAL_GUARD_GATES,
     }
 }
-
-// `MetalFusion::KvEncoded` folds the codec's encodes into their KV writer, which runs ungated.
-const _: () = assert!(
-    matches!(METAL_GUARD_GATES.codec, GuardRun::Gated(None))
-        && matches!(METAL_VERIFY_GUARD_GATES.codec, GuardRun::Gated(None)),
-    "a gated encode cannot fold into its ungated writer"
-);
 
 // ── The MoE block ───────────────────────────────────────────────────
 
@@ -321,18 +326,18 @@ pub fn moe_write(op: &SubOp) -> Option<MoeWrite> {
         // Fold-only pre: no command of its own (the biased keys and the unbiased scores cannot
         // share a buffer), but it colours with the logits it rewrites, like the softmax it
         // generalizes.
-        L::RouteSigmoidBias { .. } => W::OverOperand(OperandIx(0)),
+        L::RouteSigmoidBias { .. } => W::OverOperand(OperandIx::new(0)),
         // Fold-only pre, gpt-oss's: the biased keys and the gathered scores CAN share a buffer
         // (the fold adds the bias on the fly and reads it back the same way), so like the
         // sigmoid's it runs no command of its own — the routing program's PRE 3 owns its math.
-        L::RouteBias { .. } => W::OverOperand(OperandIx(0)),
+        L::RouteBias { .. } => W::OverOperand(OperandIx::new(0)),
         L::RouteSoftmax
         | L::RouteScale { .. }
         | L::RouteRenorm
         | L::RouteExpertScale { .. }
         | L::ExpertGatedAct { .. }
         | L::ExpertAct { .. }
-        | L::ExpertUnsort => W::OverOperand(OperandIx(0)),
+        | L::ExpertUnsort => W::OverOperand(OperandIx::new(0)),
         L::ExpertSort { .. } => W::Region(R::SortedRows),
         L::ExpertMatmul { proj, .. } => W::Region(match proj {
             ExpertProj::Gate => R::ExpertGate,
@@ -731,7 +736,7 @@ const SWEEP_AFTER_ROPE_NARROW: &[FoldPattern<MetalFusion>] = &[
 pub const METAL_FUSIONS: FusionTable<MetalFusion> = FusionTable {
     counted: &[CountedOperands {
         kind: SubOpKind::AttnDecode,
-        before: OperandIx(1),
+        before: OperandIx::new(1),
     }],
     sweeps: &[SWEEP_ELEMENTWISE, SWEEP_EXPERTS, SWEEP_AFTER_ROPE_WIDE],
     // `row_program.metal`'s limits: 16 instructions hold 8 steps with their loads and stores.

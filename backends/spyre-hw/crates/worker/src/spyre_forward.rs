@@ -18,7 +18,7 @@ pub(crate) use crate::card::forward::*;
 pub(crate) use crate::emu::forward::*;
 use crate::spyre_types::*;
 use crate::spyre_worker::*;
-use scratchy_serving_worker::error::ExecutorResult;
+use scratchy_serving_engine::error::ExecutorResult;
 
 /// ⭐ WHAT ONE CHUNK'S FORWARD PRODUCED — the per-row logits the host sampler
 /// reads. One enum (not a bare `Vec<Vec<f32>>`) because the shape is a fact of the

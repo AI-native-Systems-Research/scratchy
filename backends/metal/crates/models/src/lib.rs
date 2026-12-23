@@ -33,11 +33,11 @@ mod baked_tokenizer_tables {
         for (i, a) in baked.iter().enumerate() {
             for b in &baked[i + 1..] {
                 assert!(
-                    a.tables.0 != b.tables.0 || std::ptr::eq(a.tables, b.tables),
+                    a.tables.get() != b.tables.get() || std::ptr::eq(a.tables, b.tables),
                     "{} and {} embed the same {}-byte tables twice",
                     a.digest,
                     b.digest,
-                    a.tables.0.len(),
+                    a.tables.get().len(),
                 );
             }
         }

@@ -131,7 +131,7 @@ impl Families {
             };
             for ext in weight_exts(lowered, op_idx) {
                 if let Some((id, index)) = weight_of(lowered, ext) {
-                    split.entry(id.0).or_default().insert(index, codes);
+                    split.entry(id.get()).or_default().insert(index, codes);
                 }
             }
         }
@@ -167,9 +167,9 @@ impl Families {
     /// must not hold a token (a bake's parallel rungs: a `proc_macro2::Ident` cannot cross
     /// threads).
     pub fn field_stem(&self, id: WeightId, index: Option<UnrollIndex>) -> String {
-        let base = self.base(id.0, index);
+        let base = self.base(id.get(), index);
         match index {
-            Some(i) => format!("{base}_{}", i.0),
+            Some(i) => format!("{base}_{}", i.get()),
             None => base,
         }
     }
@@ -190,7 +190,7 @@ fn fused_field_name(
 ) -> syn::Ident {
     let base = fused_base(families, gate, up, index);
     match index {
-        Some(i) => quote::format_ident!("{}_{}", base, i.0),
+        Some(i) => quote::format_ident!("{}_{}", base, i.get()),
         None => quote::format_ident!("{}", base),
     }
 }
@@ -204,8 +204,8 @@ fn fused_base(
 ) -> String {
     format!(
         "{}__fused__{}",
-        families.base(gate.0, index),
-        families.base(up.0, index)
+        families.base(gate.get(), index),
+        families.base(up.get(), index)
     )
 }
 
@@ -295,7 +295,7 @@ fn weight_of<E: EmbedState>(
     match &lowered.bindings()[ext] {
         SourceBinding::Weight { id, index }
         | SourceBinding::WeightScale { id, index }
-        | SourceBinding::BundleTensor { id, index, .. } => Some((WeightId(*id), *index)),
+        | SourceBinding::BundleTensor { id, index, .. } => Some((WeightId::new(*id), *index)),
         _ => None,
     }
 }
@@ -498,7 +498,7 @@ pub fn from_tape(
                 continue;
             }
             let name = families.field_name(id, index);
-            let owned = field_type(&kind, &families.base(id.0, index))?;
+            let owned = field_type(&kind, &families.base(id.get(), index))?;
             kind_of_field.insert(name.to_string(), kind.clone());
             by_field
                 .entry(name.to_string())
@@ -528,7 +528,7 @@ pub fn from_tape(
     if let Some(id) = embed {
         let kind = WeightKind::Embedding;
         let name = families.field_name(id, None);
-        let owned = field_type(&kind, &families.base(id.0, None))?;
+        let owned = field_type(&kind, &families.base(id.get(), None))?;
         kind_of_field.insert(name.to_string(), kind.clone());
         by_field
             .entry(name.to_string())
@@ -673,7 +673,7 @@ mod tests {
             .expect("fused accessor");
         assert_eq!(
             fused.source_weights,
-            vec![(WeightId(0), None), (WeightId(1), None)],
+            vec![(WeightId::new(0), None), (WeightId::new(1), None)],
             "sources must be gate THEN up — the order the name spells, which is how the load \
              body inverts it"
         );
@@ -722,7 +722,7 @@ mod tests {
         let program = program_with(&[&["self_attn", "o_proj"], &["self_attn", "q_proj"]]);
         let at = |id, layer| SourceBinding::Weight {
             id,
-            index: Some(UnrollIndex(layer)),
+            index: Some(UnrollIndex::new(layer)),
         };
         let tape = decode(
             vec![
@@ -758,10 +758,13 @@ mod tests {
         }
         let families = Families::of(&tape, &program);
         assert_eq!(
-            families.base(0, Some(UnrollIndex(1))),
+            families.base(0, Some(UnrollIndex::new(1))),
             "self_attn_o_proj__b4g64"
         );
-        assert_eq!(families.base(1, Some(UnrollIndex(1))), "self_attn_q_proj");
+        assert_eq!(
+            families.base(1, Some(UnrollIndex::new(1))),
+            "self_attn_q_proj"
+        );
     }
 
     fn decode(bindings: Vec<SourceBinding>, ops: Vec<OpDesc>) -> LoweredDecode {
@@ -799,15 +802,15 @@ mod tests {
                     SourceBinding::EmbeddedHidden,
                     SourceBinding::Weight {
                         id: 0,
-                        index: Some(UnrollIndex(0)),
+                        index: Some(UnrollIndex::new(0)),
                     },
                     SourceBinding::Weight {
                         id: 0,
-                        index: Some(UnrollIndex(1)),
+                        index: Some(UnrollIndex::new(1)),
                     },
                     SourceBinding::Weight {
                         id: 1,
-                        index: Some(UnrollIndex(0)),
+                        index: Some(UnrollIndex::new(0)),
                     },
                 ],
                 vec![gemm(1), gemm(2), norm(3), norm(3)],

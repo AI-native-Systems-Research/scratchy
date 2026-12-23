@@ -193,7 +193,8 @@ pub fn execute_op(
             None => {
                 return Err(format!(
                     "op {:?} has result %{} but produced no value",
-                    op.op_type, res.0
+                    op.op_type,
+                    res.get()
                 ));
             }
         }
@@ -323,7 +324,7 @@ fn try_fuse_matmul_epilogue(
 fn as_tile(ctx: &CoreContext, v: Ssa) -> Result<&crate::tile::Tile, String> {
     match ctx.get_value(v)? {
         crate::ir::Value::Tile(t) => Ok(t),
-        _ => Err(format!("fuse: %{} is not a tile", v.0)),
+        _ => Err(format!("fuse: %{} is not a tile", v.get())),
     }
 }
 

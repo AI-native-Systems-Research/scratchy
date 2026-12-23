@@ -264,7 +264,7 @@ fn windowed_rmsnorm_matches_the_unfused_sandwich() {
                     // One request of the graph's m rows — the S=1 prefill pair (no
                     // AttnDecode here; the pair still states what the graph is).
                     superdsc_pair_of_one_request(&ir, m),
-                    scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
+                    scratchy_target_spyre::superdsc_bake::ModelName::new("fixture"),
                 )
                 .unwrap_or_else(|e| panic!("lower the sandwich (m={m}, H={heads}, D={d}): {e:?}"));
             let windowed: Vec<&str> = ops
@@ -371,7 +371,7 @@ fn a_whole_row_rmsnorm_never_enters_the_windowed_path() {
         superdsc::ActiveCap::FULL,
         false,
         superdsc_pair_of_one_request(&ir, m),
-        scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
+        scratchy_target_spyre::superdsc_bake::ModelName::new("fixture"),
     )
     .expect("lower the granite-shaped norm");
     for e in &ops {
@@ -484,7 +484,7 @@ fn a_shared_view_folds_into_one_windowed_program_per_norm() {
                 superdsc::ActiveCap::FULL,
                 false,
                 superdsc_pair_of_one_request(&ir, m),
-                scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
+                scratchy_target_spyre::superdsc_bake::ModelName::new("fixture"),
             )
             .unwrap_or_else(|e| panic!("lower the shared view (m={m}, H={heads}, D={d}): {e:?}"));
             let programs: Vec<(&str, ktir_superdsc::ktir_node::Program)> = ops
@@ -578,7 +578,7 @@ fn an_extra_consumer_of_the_split_refuses_the_fusion() {
                 superdsc::ActiveCap::FULL,
                 false,
                 superdsc_pair_of_one_request(&ir, m),
-                scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
+                scratchy_target_spyre::superdsc_bake::ModelName::new("fixture"),
             )
             .expect("lower the refused sandwich");
         // NO windowed program was minted...

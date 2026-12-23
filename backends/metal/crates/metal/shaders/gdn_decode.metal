@@ -31,8 +31,8 @@
 // (`gdn_state.h`): a slot start reads a restore's snapshot entries when it has one, and a save —
 // after the step's one row — stores the state into its snapshot's entries too.
 //
-// Baked constants: 0-4 the scan's (num_k_heads, num_v_heads, head_k, head_v, scale), 5 the conv
-// kernel width, 6 the norm's eps.
+// Baked constants: 0-6 `gdn_fused.h`'s — 0-4 the scan's (num_k_heads, num_v_heads, head_k, head_v,
+// scale), 5 the conv kernel width, 6 the norm's eps.
 // Dispatch: grid (1, num_k_heads, num_seqs), threads (1024, 1, 1).
 
 #include <metal_stdlib>
@@ -41,44 +41,20 @@
 
 using namespace metal;
 
-SCRATCHY_CONSTANT(uint, GDN_DEC_NUM_K_HEADS, 0);
-SCRATCHY_CONSTANT(uint, GDN_DEC_NUM_V_HEADS, 1);
-SCRATCHY_CONSTANT(uint, GDN_DEC_HEAD_K, 2);
-SCRATCHY_CONSTANT(uint, GDN_DEC_HEAD_V, 3);
-SCRATCHY_CONSTANT(float, GDN_DEC_SCALE, 4);
-SCRATCHY_CONSTANT(uint, GDN_DEC_CONV_KERNEL, 5);
-SCRATCHY_CONSTANT(float, GDN_DEC_EPS, 6);
+#include "gdn_fused.h"
 
-constant constexpr uint H = GDN_DEC_NUM_K_HEADS;
-constant constexpr uint HV = GDN_DEC_NUM_V_HEADS;
-constant constexpr uint K = GDN_DEC_HEAD_K;
-constant constexpr uint Vd = GDN_DEC_HEAD_V;
-// Value heads a key head serves, and their value dims.
-constant constexpr uint R = HV / H;
+// The value dims of the value heads a key head serves.
 constant constexpr uint RV = R * Vd;
-constant constexpr uint KEY_DIM = H * K;
-constant constexpr uint VALUE_DIM = HV * Vd;
-constant constexpr uint CONV_DIM = 2u * KEY_DIM + VALUE_DIM;
 // A threadgroup's conv channels: q, k, then the value heads' v.
 constant constexpr uint CHANNELS = 2u * K + RV;
-constant constexpr uint THREADS = 1024u;
-constant constexpr uint SIMDGROUPS = THREADS / 32u;
-constant constexpr uint NPT = K / 32u;
-constant constexpr uint STATE_LEN = GDN_DEC_CONV_KERNEL - 1u;
-// A slot's ssm floats, as the scan lays them out.
-constant constexpr uint SSM_SLOT_LEN = HV * Vd * K;
-// Value dims a simdgroup scans, and how many it holds the state rows of at once.
+// Value dims a simdgroup scans.
 constant constexpr uint DIMS = RV / SIMDGROUPS;
-constant constexpr uint BATCH = 4u;
 // The norm kernel's threadgroup, whose halvings the reduction below repeats.
 constant constexpr uint NORM_THREADS = 256u;
 
-static_assert(K % 32u == 0u && K / 32u > 0u, "lanes split head_k");
-static_assert(HV % H == 0u, "a key head serves whole value heads");
 static_assert(CHANNELS <= THREADS, "a thread a conv channel");
 static_assert(RV % SIMDGROUPS == 0u, "simdgroups share the value dims evenly");
 static_assert(Vd % 32u == 0u && Vd <= NORM_THREADS, "a value head's first 32 dims are one simdgroup");
-static_assert(STATE_LEN < 8u, "the conv window lives in registers");
 
 template <typename T>
 [[kernel]] void gdn_decode(
@@ -130,7 +106,7 @@ template <typename T>
                                 : 2u * KEY_DIM + h * RV + tid - 2u * K;
     float wlocal[8], window[8];
     for (uint ki = 0; ki <= STATE_LEN; ki++) {
-      wlocal[ki] = float(conv_w[c * GDN_DEC_CONV_KERNEL + ki]);
+      wlocal[ki] = float(conv_w[c * GDN_FUSED_CONV_KERNEL + ki]);
     }
     // This channel's window in slot `s`.
     auto ring = [&](uint s) { return conv_state + (s * CONV_DIM + c) * STATE_LEN; };
@@ -193,7 +169,7 @@ template <typename T>
         q_sq += q[i] * q[i];
         k_sq += k[i] * k[i];
       }
-      const float q_inv = rsqrt(simd_sum(q_sq) + 1e-6f) * GDN_DEC_SCALE;
+      const float q_inv = rsqrt(simd_sum(q_sq) + 1e-6f) * GDN_FUSED_SCALE;
       const float k_inv = rsqrt(simd_sum(k_sq) + 1e-6f);
 
       float kv = 0.0f;
@@ -255,7 +231,7 @@ template <typename T>
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (tid < RV) {
-    const float inv = rsqrt(ss[head] / float(Vd) + GDN_DEC_EPS);
+    const float inv = rsqrt(ss[head] / float(Vd) + GDN_FUSED_EPS);
     const uint row = t * VALUE_DIM + h * RV + tid;
     const float zi = float(z[row]);
     const float silu_z = zi / (1.0f + exp(-zi));

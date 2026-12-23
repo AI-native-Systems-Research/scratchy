@@ -60,14 +60,14 @@ fn scale_program(view: ScaleView) -> KtirNode {
     };
 
     // Parameters: %0 = x, %1 = scale, %2 = out.
-    let (p_x, p_s, p_out) = (Ssa(0), Ssa(1), Ssa(2));
-    let zero = Ssa(3);
+    let (p_x, p_s, p_out) = (Ssa::new(0), Ssa::new(1), Ssa::new(2));
+    let zero = Ssa::new(3);
     // x's chain.
-    let (v_x, t_x, val_x) = (Ssa(4), Ssa(5), Ssa(6));
+    let (v_x, t_x, val_x) = (Ssa::new(4), Ssa::new(5), Ssa::new(6));
     // The scale's chain: view, [1,1] access tile, load, splat.
-    let (v_s, t_s, val_s, splat) = (Ssa(7), Ssa(8), Ssa(9), Ssa(10));
+    let (v_s, t_s, val_s, splat) = (Ssa::new(7), Ssa::new(8), Ssa::new(9), Ssa::new(10));
     // The mulf and the store.
-    let (mul, v_o, t_o) = (Ssa(11), Ssa(12), Ssa(13));
+    let (mul, v_o, t_o) = (Ssa::new(11), Ssa::new(12), Ssa::new(13));
 
     let ops = vec![
         Operation::new(a, Some(zero), OpKind::ArithConstant, &[]).with_attr(
@@ -256,7 +256,7 @@ fn a_degenerate_splat_of_a_loaded_parameter_is_a_bound_scale() {
     );
     assert_eq!(
         b.tensor,
-        Ssa(6),
+        Ssa::new(6),
         "the tensor side is the mulf's other operand — x's load"
     );
 }
@@ -290,7 +290,7 @@ fn a_row_view_is_not_a_bound_scale_and_the_walk_refuses_it() {
         None,
         &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
     ) {
-        Err(e) => e.message,
+        Err(e) => e.get().to_owned(),
         Ok(_) => panic!("a row-vector scale must be refused, not lowered as a scalarmul"),
     };
     assert!(
@@ -371,7 +371,7 @@ fn a_baked_scale_does_not_read_the_scale_parameter() {
             let mut k = scale_program(ScaleView::Degenerate);
             // The scale chain stays (the parameter is still bound and placed); only the SPLAT's
             // operand changes to a fresh float constant.
-            let const_ssa = Ssa(20);
+            let const_ssa = Ssa::new(20);
             let mut ops: Vec<Operation<'static>> = Vec::new();
             for o in k.func.operations.iter() {
                 if o.op_type == OpKind::TensorSplat {

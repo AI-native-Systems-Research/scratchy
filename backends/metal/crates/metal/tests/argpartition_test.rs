@@ -86,7 +86,7 @@ fn run_argsort_mtl4(
     let bn = if axis_size > 128 { 64 } else { 32 };
     let symbol = format!("c_arg_block_sort_{}_uint32_bn{bn}_tn4", dtype.tag());
     let constants = ArgsortConstants {
-        experts: NumExperts(axis_size),
+        experts: NumExperts::new(axis_size),
     };
     let pipeline = baked_pipeline(&device, "argpartition", &symbol, constants.into())
         .expect("argsort pipeline");

@@ -159,7 +159,6 @@
 1	crates/serving/api/src/init.rs	init_cache
 1	crates/serving/api/src/server.rs	build_router
 1	crates/serving/api/src/server.rs	serve
-1	crates/serving/api/src/spans.rs	SpanConfig::with_pad_token
 1	crates/serving/api/src/spans.rs	dispatch_spnl_query_sync
 1	crates/serving/api/src/spans.rs	execute_nested_generate_sync
 1	crates/serving/api/src/spans.rs	execute_spnl_query_sync
