@@ -469,9 +469,12 @@ impl Worker for SpyreWorker {
                 .copied()
                 .unwrap_or(0);
             let start = cr.num_computed_tokens.get(i).copied().unwrap_or(0) as usize;
-            if n <= 1 || !requests.contains_key(&id) {
+            if n <= 1 {
                 continue;
             }
+            let Some(draw) = requests.get(&id).map(|r| r.draw) else {
+                continue;
+            };
             let prompt_len = input_batch.prompt_len(id);
             let toks: Vec<usize> = (start..start + n)
                 .map(|p| {
@@ -485,7 +488,6 @@ impl Worker for SpyreWorker {
                 .block_table(id)
                 .map(|t| scratchy_target_spyre::paged_step::request_pages(t).collect())
                 .unwrap_or_default();
-            let draw = requests.get(&id).expect("checked contains_key").draw;
             wave.push(PackedTail {
                 id,
                 start,
@@ -586,7 +588,7 @@ impl Worker for SpyreWorker {
         }
         // ── BATCHED DECODE ────────────────────────────────────────────────────────────────────────
         // Every cached request scheduled for exactly ONE GENERATED token is a decode step, and those
-        // are the whole reason the weight set gets streamed over and over: each used to be its own
+        // are the whole reason the weight set gets streamed over and over when each is its own
         // forward. Run them together on the smallest rung that holds them and the weights move once.
         // A 1-token slice of an UNFINISHED prompt is not one of them (`solo_step_is_decode`): it is
         // a prefill continuation and stays on the per-request path below.

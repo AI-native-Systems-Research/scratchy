@@ -18,11 +18,11 @@ use crate::off_tape::{OffTapeKernels, OffTapePipeline};
 use crate::stream::MetalStreamError;
 
 /// The top tokens scored for every entry: OpenAI's `top_logprobs` maximum. A request keeps the
-/// first as many as it asked for.
+/// first as many as it asked for. The kernel takes it compiled in (`LOGPROBS_TOP`, slot 2).
 pub const TOP: usize = 20;
 /// An entry's slots: its emitted token, then the top tokens.
 pub const SLOTS: usize = TOP + 1;
-/// Threads a threadgroup: the kernel's `LOGPROBS_THREADS`.
+/// Threads a threadgroup: the kernel takes them compiled in (`LOGPROBS_THREADS`, slot 1).
 pub const THREADS: usize = 1024;
 
 pub struct LogprobsKernels {
