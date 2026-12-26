@@ -37,14 +37,17 @@ The digest is the name of the blob the snapshot's `tokenizer.json` links to:
   room in the `Vec` and `String` you hand them.
 - **Words are met once.** A `Scratch` remembers the tokens of the words it has encoded, by
   their bytes, so remembering changes how soon an answer comes and never the answer. That is
-  about ten megabytes of address space, which the system backs a page at a time as words land
-  in it. [`Tokenizer::encode`] and [`Tokenizer::encode_into`] keep one for each thread.
+  about fourteen megabytes of address space, which the system backs a page at a time as words
+  land in it. [`Tokenizer::encode`] and [`Tokenizer::encode_into`] keep one for each thread.
 - **Exact lookups.** A word is a token when its bytes are that token's bytes. Hashes decide
   where to look and never what was found, so there is no seed to keep secret.
 - **The same ids.** The stages follow Hugging Face's `tokenizers`, and the repository's tests
   hold every compiled tokenizer to it, text by text (see [Parity](#parity)).
-- **No `unsafe`, and one small dependency** (`unicode-normalization`, for `NFC`, behind the `nfc`
-  feature). No regex engine: a split pattern is compiled to an automaton by the macro.
+- **Code for your pattern.** A GPT-style split pattern is written out by the macro as the Rust
+  that finds every word of sixty-four bytes at once, in any script; what it cannot write out
+  that way it compiles to an automaton. There is no regex engine at run time.
+- **No `unsafe`, and two small dependencies**: [`bitcannon`], and `unicode-normalization` for
+  `NFC`, behind the `nfc` feature.
 
 ## What a `tokenizer.json` may name
 
@@ -69,7 +72,7 @@ of every GPT-style pattern, and nothing else an automaton cannot do.
 
 Not here: Unigram and WordPiece, pairs of texts, padding, truncation, offsets, training.
 
-Rust 1.88 or later, edition 2024.
+Rust 1.89 or later, edition 2024.
 
 ## Encoding text you do not trust
 
@@ -106,15 +109,22 @@ cargo bench --features bench-gemma-4          # a real one, from your Hugging Fa
 The `bench-*` features name the files in `benches/models.rs`. `tokenizers` is a dependency of
 the benches alone.
 
-## Parity
+Encoding, in MiB/s on an Apple M-series laptop, this crate then `tokenizers` 1. The text is this
+README and `tests/data/sample.txt`, which is a fifth text in every script, over and over:
 
-`parity/` is a crate of its own, in a workspace of its own, that compiles real tokenizers with
-this crate and compares them to `tokenizers` on the same files. It is the only place either
-crate meets the other.
+| tokenizer | 64 B | 1 KiB | 16 KiB | 1 MiB | first pass |
+|---|---|---|---|---|---|
+| gpt-oss | 459 / 231 | 697 / 536 | 781 / 615 | 782 / 631 | 691 / 454 |
+| Qwen 3.6 | 461 / 224 | 616 / 512 | 729 / 664 | 752 / 658 | 668 / 477 |
+| GLM 4.7 | 530 / 260 | 766 / 679 | 826 / 778 | 828 / 782 | 723 / 551 |
+| Gemma 4 | 1766 / 214 | 749 / 625 | 806 / 756 | 823 / 812 | 731 / 361 |
 
-```bash
-cd parity && cargo test
-```
+Both remember the words they have seen, so a text that repeats flatters both. Gemma's
+tokenizer takes a text as one word, and each remembers such a word whole: this crate up to
+250 bytes, which is its 64-byte cell, and `tokenizers` at a megabyte too. Change the
+last byte of a megabyte of English between passes and `tokenizers` encodes 20 MiB/s where
+this crate encodes over 900. Decoding is two to twelve times as fast.
 
+[`bitcannon`]: https://docs.rs/bitcannon
 [`regex-automata`]: https://docs.rs/regex-automata
 [`tokenizers`]: https://docs.rs/tokenizers
