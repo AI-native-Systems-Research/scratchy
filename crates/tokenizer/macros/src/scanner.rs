@@ -378,17 +378,76 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
     if !fits {
         return None;
     }
+    // What each character that is not ASCII is: one of the others (0), a letter (1), a digit
+    // (2) or white space (3). Two bits each, in blocks of 256 characters, each different
+    // block written once.
+    let ranges = |node: Option<&Hir>| -> Option<Vec<(u32, u32)>> {
+        let mut node = bare(node?);
+        if let HirKind::Repetition(repeat) = node.kind() {
+            node = bare(&repeat.sub);
+        }
+        match node.kind() {
+            HirKind::Class(Class::Unicode(class)) => Some(
+                class
+                    .ranges()
+                    .iter()
+                    .map(|range| (range.start() as u32, range.end() as u32))
+                    .collect(),
+            ),
+            _ => None,
+        }
+    };
+    let (word_hir, digits_hir, space_hir) = (parse(word)?, parse(digits)?, parse(space)?);
+    let letters = match bare(&word_hir).kind() {
+        HirKind::Concat(nodes) => ranges(nodes.get(1)),
+        _ => None,
+    };
+    let mut kinds = vec![0u8; 0x11_0000];
+    let each = [
+        (1, letters?),
+        (2, ranges(Some(&digits_hir))?),
+        (3, ranges(Some(&space_hir))?),
+    ];
+    for (kind, ranges) in each {
+        for (start, end) in ranges {
+            kinds[start as usize..=end as usize].fill(kind);
+        }
+    }
+    let (mut kind_at, mut kind_blocks) = (Vec::new(), Vec::<Vec<u8>>::new());
+    for block in kinds.chunks(256) {
+        let packed: Vec<u8> = block
+            .chunks(4)
+            .map(|four| four.iter().rev().fold(0, |byte, kind| byte << 2 | kind))
+            .collect();
+        let at = kind_blocks
+            .iter()
+            .position(|known| *known == packed)
+            .unwrap_or_else(|| {
+                kind_blocks.push(packed);
+                kind_blocks.len() - 1
+            });
+        kind_at.extend_from_slice(&(at as u16).to_le_bytes());
+    }
+    let written = |bytes: &[u8]| -> String {
+        let escaped: String = bytes.iter().map(|byte| format!("\\x{byte:02x}")).collect();
+        format!("b\"{escaped}\"")
+    };
+    let (kind_at, kind_blocks) = (written(&kind_at), written(&kind_blocks.concat()));
     // The literals, in the order they are tried: a first byte among the others, then letters.
     let lits = regex_syntax::hir::literal::Extractor::new().extract(&parse(lits)?);
     let lits: Vec<&[u8]> = lits.literals()?.iter().map(|lit| lit.as_bytes()).collect();
-    let lits: Vec<&[u8]> = lits.into_iter().filter(|lit| lit.is_ascii()).collect();
     let lead = *lits.first()?.first()?;
     let spelled = lits.iter().all(|lit| {
         (2..=3).contains(&lit.len())
             && lit[0] == lead
-            && lit[1..].iter().all(|byte| l >> byte & 1 == 1)
+            && (lit[1..]
+                .iter()
+                .all(|byte| *byte < 0x80 && l >> byte & 1 == 1)
+                || std::str::from_utf8(&lit[1..]).is_ok_and(|rest| {
+                    rest.chars().count() == 1 && rest.chars().all(|c| kinds[c as usize] == 1)
+                }))
     });
-    if !spelled || o >> lead & 1 == 0 {
+    if !spelled || lead >= 0x80 || o >> lead & 1 == 0 {
         return None;
     }
     let tries: String = lits
@@ -402,25 +461,46 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
         })
         .collect();
     let groups = match cap {
-        1 => "let groups = n;".to_string(),
+        1 => "let groups = n & !cont;".to_string(),
         u32::MAX => "let groups = n & !after(n, was.n);".to_string(),
         _ => {
             let full: Vec<String> = (0..=cap).map(|back| format!("(n << {back})")).collect();
             format!(
                 "let full = {};
                 let mut groups = n & !after(n, was.n);
-                // A run that came in from the block before goes on counting from there.
-                let next = ({cap} - digits) % {cap};
-                if was.n && next < n.trailing_ones() {{
-                    groups |= 1 << next;
-                }}
-                loop {{
-                    let more = (groups << {cap}) & full & !groups;
-                    if more == 0 {{ break; }}
-                    groups |= more;
-                }}
-                if n >> 63 == 1 {{
-                    digits = (1 + groups.leading_zeros()) % {cap};
+                if n & cont == 0 {{
+                    // A run that came in from the block before goes on counting from there.
+                    let next = ({cap} - digits) % {cap};
+                    if was.n && next < n.trailing_ones() {{
+                        groups |= 1 << next;
+                    }}
+                    loop {{
+                        let more = (groups << {cap}) & full & !groups;
+                        if more == 0 {{ break; }}
+                        groups |= more;
+                    }}
+                    if n >> 63 == 1 {{
+                        digits = (1 + groups.leading_zeros()) % {cap};
+                    }}
+                }} else {{
+                    // Digits of several bytes: they are counted one at a time.
+                    let (run_starts, mut leads) = (groups, n & !cont);
+                    let mut count = if was.n {{ digits }} else {{ 0 }};
+                    groups = 0;
+                    while leads != 0 {{
+                        let bit = leads & leads.wrapping_neg();
+                        if run_starts & bit != 0 {{
+                            count = 0;
+                        }}
+                        if count == 0 {{
+                            groups |= bit;
+                        }}
+                        count = (count + 1) % {cap};
+                        leads &= leads - 1;
+                    }}
+                    if n >> 63 == 1 {{
+                        digits = count;
+                    }}
                 }}",
                 full.join(" & "),
             )
@@ -428,7 +508,7 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
     };
     Some(format!(
         "#[inline(always)]
-        fn masks(block: &[u8; 64]) -> [u64; 7] {{
+        fn masks(block: &[u8; 64]) -> [u64; 8] {{
             let (mut l, mut n, mut w) = ([0u8; 64], [0u8; 64], [0u8; 64]);
             let (mut nl, mut sp, mut lead) = ([0u8; 64], [0u8; 64], [0u8; 64]);
             let mut other = [0u8; 64];
@@ -442,8 +522,75 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
                 lead[at] = (b == {lead}) as u8;
                 other[at] = b >> 7;
             }}
-            [bits(&l), bits(&n), bits(&w), bits(&nl), bits(&sp), bits(&lead), bits(&other)]
+            [bits(&l), bits(&n), bits(&w), bits(&nl), bits(&sp), bits(&lead), bits(&other), 0]
         }}
+        static KIND_AT: &[u8] = {kind_at};
+        static KINDS: &[u8] = {kind_blocks};
+        /// What the character `cp`, which is not ASCII, is: one of the others (0), a letter
+        /// (1), a digit (2) or white space (3).
+        #[inline(always)]
+        fn kind(cp: u32) -> u8 {{
+            let at = (cp >> 8) as usize * 2;
+            let half = |at: usize| KIND_AT.get(at).map_or(0, |byte| *byte as usize);
+            let block = half(at) | half(at + 1) << 8;
+            KINDS.get(block * 64 + (cp as usize >> 2 & 63)).map_or(0, |byte| *byte >> ((cp & 3) * 2) & 3)
+        }}
+        /// The masks of the block at `base`, which has bytes that are not ASCII: each
+        /// character of them is told apart, every byte of it being what the character is,
+        /// and every byte of one after its first is marked, last.
+        #[inline(never)]
+        fn wide(text: &[u8], base: usize, block: &[u8; 64], masks: &mut [u64; 8]) {{
+            let mut cont = [0u8; 64];
+            for at in 0..64 {{
+                cont[at] = (block[at] & 0xC0 == 0x80) as u8;
+            }}
+            let cont = bits(&cont);
+            // The character that starts at `start`, by what it is.
+            let kind_at = |start: usize| -> usize {{
+                let next = |at: usize| text.get(start + at).map_or(0, |byte| *byte as u32 & 0x3F);
+                let lead = text.get(start).map_or(0, |byte| *byte as u32);
+                kind(match lead {{
+                    0xF0.. => (lead & 0x07) << 18 | next(1) << 12 | next(2) << 6 | next(3),
+                    0xE0.. => (lead & 0x0F) << 12 | next(1) << 6 | next(2),
+                    _ => (lead & 0x1F) << 6 | next(1),
+                }}) as usize
+            }};
+            // Where each kind of character starts: none waits on the one before it.
+            let mut first = [0u64; 4];
+            let mut leads = masks[6] & !cont;
+            while leads != 0 {{
+                let at = leads.trailing_zeros() as usize;
+                leads &= leads - 1;
+                first[kind_at(base + at)] |= 1 << at;
+            }}
+            // One that started in the block before is told of at the first byte here.
+            let mut came = [0u64; 4];
+            if cont & 1 == 1 {{
+                let mut start = base;
+                while start > 0 && text[start] & 0xC0 == 0x80 {{
+                    start -= 1;
+                }}
+                came[kind_at(start)] = 1;
+            }}
+            // Each goes on through the bytes after its first, found by carrying past them.
+            let spread = |kind: usize| {{
+                let sum = cont.wrapping_add((first[kind] << 1 | came[kind]) & cont);
+                first[kind] | cont & !sum
+            }};
+            masks[0] |= spread(1);
+            masks[1] |= spread(2);
+            masks[2] |= spread(3);
+            masks[6] = 0;
+            masks[7] = cont;
+        }}
+        let masks_at = |base: usize| {{
+            let block = text.get(base..)?.first_chunk::<64>()?;
+            let mut masks = masks(block);
+            if masks[6] != 0 {{
+                wide(text, base, block, &mut masks);
+            }}
+            Some(masks)
+        }};
         /// The last byte of the block before: which of these it was.
         #[derive(Clone, Copy, Default)]
         struct Was {{ l: bool, n: bool, w: bool, nl: bool, sp: bool, o: bool, o_start: bool }}
@@ -451,22 +598,25 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
         fn after(bits: u64, was: bool) -> u64 {{ bits << 1 | was as u64 }}
 
         let (mut word, mut base) = (from, from);
-        let Some(mut block) = text[base..].first_chunk::<64>().map(masks) else {{ return from }};
+        let Some(mut block) = masks_at(base) else {{ return from }};
         let mut was = Was::default();
         // How many digits the block before left in a match, whether it ended in the line
         // ends after a run of others, and the starts it found past its end.
         let (mut digits, mut in_tail, mut found_ahead) = (0u32, false, 0u64);
+        // Whether the block before ended in a character that started a run of others.
+        let mut joining = false;
         let mut first = 1u64;
         loop {{
-            let ahead = text[base + 64..].first_chunk::<64>().map(masks);
-            let [l, n, w, nl, sp, lead, other] = block;
+            let ahead = masks_at(base + 64);
+            let [l, n, w, nl, sp, lead, other, cont] = block;
             // The block is the last one read if what comes after it does not say how its
             // own white space ends: no block, one that is not ASCII, one of white space only.
-            let last_block = other != 0 || ahead.is_none_or(|[_, _, w, _, _, _, other]| other != 0 || w == u64::MAX);
+            let last_block = other != 0 || ahead.is_none_or(|[_, _, w, _, _, _, other, _]| other != 0 || w == u64::MAX);
             // It is read up to its first byte that is not ASCII.
             let ascii = other.trailing_zeros();
             let read = 1u64.checked_shl(ascii).map_or(u64::MAX, |bit| bit - 1);
             let (l, n, w, nl, sp, lead) = (l & read, n & read, w & read, nl & read, sp & read, lead & read);
+            let cont = cont & read;
             let o = !(l | n | w) & read;
             // What the next block starts with: white space, and a line end in that.
             let (w_ahead, nl_ahead) = match ahead {{
@@ -479,7 +629,12 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
             // A run of others starts a match, unless a space before it does.
             let o_start = o & !after(o, was.o) & !after(sp, was.sp);
             // So does a run of letters, unless the one character before it does.
-            let l_start = l & !after(l, was.l) & !after(w & !nl, was.w && !was.nl) & !after(o_start, was.o_start);
+            // That character may be of several bytes: the byte after its last is found by
+            // carrying past the others of it.
+            let inject = after(o_start, was.o_start) | joining as u64;
+            let (carried, joins_on) = (inject & cont).overflowing_add(cont);
+            let after_one = (inject | carried) & !cont;
+            let l_start = l & !after(l, was.l) & !after(w & !nl, was.w && !was.nl) & !after_one;
             {groups}
             // The line ends right after a run of others are its match's, and the next starts
             // after them.
@@ -494,7 +649,18 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
                 ((through ^ run) | from).reverse_bits() & w
             }};
             let after_line_end = after(nl, was.nl) & w & !nl & !(to_line_end >> 1 | nl_ahead << 63);
+            // That character starts at its first byte, which is found from its last by
+            // carrying back past the others of it; one that ends in the next block is told
+            // of here, by what comes after it there.
             let last = w & !nl & !(w >> 1 | w_ahead << 63);
+            let last = {{
+                let (last, cont) = (last.reverse_bits(), cont.reverse_bits());
+                ((last & cont).wrapping_add(cont) & !cont | last & !cont).reverse_bits()
+            }};
+            let ends_ahead = ahead.filter(|_| !last_block).is_some_and(|[_, _, w, _, _, _, _, cont]| {{
+                cont & 1 == 1 && 1u64.checked_shl(cont.trailing_ones()).is_none_or(|bit| w & bit == 0)
+            }});
+            let last = last | ((ends_ahead && w >> 63 == 1) as u64) << (63 - cont.leading_ones().min(63));
             let mut starts = groups | l_start | o_start | (w & !after(w, was.w)) | after_line_end | last;
             starts = starts & !tail | after_tail | found_ahead;
             found_ahead = 0;
@@ -538,9 +704,12 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
                 o_start: o_start >> 63 == 1,
             }};
             in_tail = over | over_too;
+            joining = joins_on;
             (first, base, block) = (0, base + 64, ahead);
         }}",
         l = member(l),
+        kind_at = kind_at,
+        kind_blocks = kind_blocks,
         n = member(n),
         w = member(w),
         nl = member(nl),

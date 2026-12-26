@@ -136,6 +136,14 @@ const PARTS: &[&str] = &[
     "\u{7f}",
     "\u{80}",
     "\u{ffff}",
+    "ſ",
+    "'ſ",
+    "１２３４",
+    "１",
+    "\u{2003}",
+    "\u{85}",
+    "𝒜",
+    "𝟙",
 ];
 
 /// The texts every tokenizer is held to: this crate's corpus, this repository's prose, and
@@ -171,6 +179,19 @@ fn texts(case: &Case) -> Vec<String> {
         let mut text = String::new();
         for _ in 0..1 + random.below(24) {
             if !added.is_empty() && random.below(12) == 0 {
+                text += random.pick(&added);
+            } else {
+                text += random.pick(PARTS);
+            }
+        }
+        texts.push(text);
+    }
+    // Long ones: what is read sixty-four bytes at a time is read across many blocks, with
+    // characters of several bytes over their edges.
+    for _ in 0..600 {
+        let mut text = String::new();
+        for _ in 0..1 + random.below(400) {
+            if !added.is_empty() && random.below(40) == 0 {
                 text += random.pick(&added);
             } else {
                 text += random.pick(PARTS);
