@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The tables a tokenizer reads, as the bytes they are in the binary.
+//!
+//! A table is a byte string the macro wrote, read in place: nothing is copied or built when a
+//! program starts. Integers are little-endian and read a byte at a time, so a table needs no
+//! alignment and reading one needs no `unsafe`.
+
+/// The slot of a table that holds nothing, and the id of a token that does not exist.
+pub const EMPTY: u32 = u32::MAX;
+
+/// An array of `u32`s.
+#[derive(Clone, Copy)]
+pub struct U32s(pub &'static [u8]);
+
+impl U32s {
+    #[inline(always)]
+    pub fn get(&self, index: usize) -> u32 {
+        let at = index * 4;
+        let bytes = &self.0[at..at + 4];
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len() / 4
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// One bit per token id. An id past the end is a clear bit.
+#[derive(Clone, Copy)]
+pub struct Bits(pub &'static [u8]);
+
+impl Bits {
+    #[inline(always)]
+    pub fn get(&self, index: u32) -> bool {
+        self.0
+            .get(index as usize >> 3)
+            .is_some_and(|byte| byte >> (index & 7) & 1 == 1)
+    }
+}
+
+impl Bits {
+    /// How many bits there are.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.0.len() * 8
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Each token's bytes: `ends[id]..ends[id + 1]` of `pool`.
+#[derive(Clone, Copy)]
+pub struct Pieces {
+    pub ends: U32s,
+    pub pool: &'static [u8],
+}
+
+impl Pieces {
+    /// How many ids there are.
+    pub fn len(&self) -> usize {
+        self.ends.len().saturating_sub(1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline(always)]
+    pub fn get(&self, id: u32) -> Option<&'static [u8]> {
+        let (start, end) = self.span(id)?;
+        Some(&self.pool[start..end])
+    }
+
+    /// Where in the pool the bytes of token `id` are.
+    #[inline(always)]
+    pub fn span(&self, id: u32) -> Option<(usize, usize)> {
+        // One read of eight bytes: where this token ends and where the one before it did.
+        let both = self.ends.0.get(id as usize * 4..)?.first_chunk::<8>()?;
+        let (start, end) = (
+            u64::from_le_bytes(*both) as u32,
+            (u64::from_le_bytes(*both) >> 32) as u32,
+        );
+        (start <= end && end as usize <= self.pool.len()).then_some((start as usize, end as usize))
+    }
+}
+
+/// Where a hash lands in a table of `slots`.
+#[inline(always)]
+pub fn slot(hash: u64, slots: usize) -> usize {
+    (((hash >> 32) * slots as u64) >> 32) as usize
+}
+
+/// The hash a vocabulary is laid out by. It decides where a token is looked for, never whether it
+/// is found: a lookup compares the token's bytes.
+#[inline]
+pub fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = 0x9E37_79B9_7F4A_7C15 ^ bytes.len() as u64;
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        hash = (hash ^ u64::from_le_bytes(*chunk)).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        hash ^= hash >> 32;
+    }
+    let mut tail = 0u64;
+    for (at, byte) in rest.iter().enumerate() {
+        tail |= (*byte as u64) << (8 * at);
+    }
+    hash = (hash ^ tail).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    hash ^ (hash >> 29)
+}
+
+/// The hash the merge table is laid out by.
+#[inline(always)]
+pub fn hash_pair(left: u32, right: u32) -> u64 {
+    let hash = ((left as u64) << 32 | right as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (hash ^ (hash >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+}
+
+/// Token bytes to token id, exactly: an open-addressed table of ids, each confirmed against the
+/// token's own bytes.
+#[derive(Clone, Copy)]
+pub struct Lookup {
+    /// An id, or [`EMPTY`].
+    pub slots: U32s,
+    pub pieces: Pieces,
+}
+
+impl Lookup {
+    #[inline]
+    pub fn find(&self, bytes: &[u8]) -> Option<u32> {
+        let slots = self.slots.len();
+        if slots == 0 {
+            return None;
+        }
+        let mut at = slot(hash_bytes(bytes), slots);
+        loop {
+            let id = self.slots.get(at);
+            if id == EMPTY {
+                return None;
+            }
+            if self.pieces.get(id) == Some(bytes) {
+                return Some(id);
+            }
+            at = if at + 1 == slots { 0 } else { at + 1 };
+        }
+    }
+}

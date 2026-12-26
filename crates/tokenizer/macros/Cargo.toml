@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "scratchy-tokenizer-macros"
+description = "`tokenizer!`: a `tokenizer.json` read at compile time. Use `scratchy-tokenizer`."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+bitcannon = "0.1.1"
+scratchy-tokenizer-core = { path = "../core", version = "0.1.0" }
+serde_json = "1"
+regex-automata = { version = "0.4.9", default-features = false, features = ["std", "syntax", "unicode", "dfa-build", "dfa-search"] }
+regex-syntax = "0.8"

@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: Apache-2.0
+# A workspace of its own: these crates depend on nothing else in this repository, and are
+# published on their own. `parity` (the tests against Hugging Face's `tokenizers`) is a third
+# workspace, so that crate is in no lockfile but its own.
+[workspace]
+members = [".", "core", "macros"]
+exclude = ["parity"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+repository = "https://github.com/AI-native-Systems-Research/scratchy"
+keywords = ["tokenizer", "bpe", "llm", "nlp", "proc-macro"]
+categories = ["text-processing", "science"]
+
+[package]
+name = "scratchy-tokenizer"
+description = "A tokenizer compiled into your binary: `tokenizer!` turns one `tokenizer.json` into Rust that starts in no time"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["nfc"]
+# The `NFC` normalizer (Qwen's). Off, a `tokenizer.json` that names it does not compile.
+nfc = ["scratchy-tokenizer-core/nfc"]
+# The benches' real models, each read from the Hugging Face cache of the machine that builds.
+bench-gemma-4 = []
+bench-gpt-oss = []
+bench-qwen-3_6 = []
+bench-glm-4_7 = []
+
+[dependencies]
+scratchy-tokenizer-core = { path = "core", version = "0.1.0" }
+scratchy-tokenizer-macros = { path = "macros", version = "0.1.0" }
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false }
+# What the benches measure this crate against, on the same files and text. For the benches
+# alone: nothing that depends on this crate sees it. Without `parallelism`, so that one thread is
+# compared with one thread.
+tokenizers = { version = "1", default-features = false, features = ["bpe", "normalizers", "unicode-scripts", "convert", "regex"] }
+
+[[bench]]
+name = "throughput"
+harness = false
+
+[[bench]]
+name = "startup"
+harness = false
+
+# A `tokenizer!` runs when the crate that invokes it is compiled, in the profile build scripts
+# and macros get: unoptimized unless said otherwise. It reads a file of tens of megabytes.
+[profile.dev.build-override]
+opt-level = 3
+[profile.release.build-override]
+opt-level = 3
+[profile.bench.build-override]
+opt-level = 3
+[profile.test.build-override]
+opt-level = 3

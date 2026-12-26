@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The two tokenizers in `tests/data`, compiled and used. That their ids are the ids Hugging
+//! Face's `tokenizers` makes of the same files is `parity/`'s to show; this is the crate on its
+//! own.
+
+use scratchy_tokenizer::{Scratch, Specials, Stream, Tokenizer, tokenizer};
+
+tokenizer!(static BYTES = file("tests/data/bytes.json"));
+tokenizer!(static CHARS = file("tests/data/chars.json"));
+
+const SAMPLE: &str = include_str!("data/sample.txt");
+
+fn both() -> [(&'static str, &'static dyn Tokenizer); 2] {
+    [("bytes", &BYTES), ("chars", &CHARS)]
+}
+
+#[test]
+fn text_survives_a_round_trip() {
+    for (name, tokenizer) in both() {
+        for line in SAMPLE.lines().chain([SAMPLE, ""]) {
+            let mut ids = Vec::new();
+            tokenizer.encode_into(line, Specials::Without, &mut ids);
+            assert_eq!(tokenizer.decode(&ids), line, "{name}");
+            assert!(
+                ids.iter().all(|id| (*id as usize) < tokenizer.vocab_size()),
+                "{name}"
+            );
+        }
+    }
+}
+
+/// Pinned ids: what `tokenizers` 0.23 makes of these files, as `parity/` checks at large.
+#[test]
+fn ids_are_the_files_ids() {
+    assert_eq!(BYTES.encode("Hello, tokenizer!"), BYTES_HELLO);
+    assert_eq!(CHARS.encode("Hello, tokenizer!"), CHARS_HELLO);
+}
+const BYTES_HELLO: &[u32] = &[1103, 13, 266, 80, 628, 74, 685, 2];
+const CHARS_HELLO: &[u32] = &[1, 909, 595, 63, 608, 6];
+
+#[test]
+fn an_added_token_in_the_text_is_that_token() {
+    for (name, tokenizer) in both() {
+        let (start, end) = (
+            tokenizer.added_token("<|start|>").expect("an added token"),
+            tokenizer.added_token("<|end|>").expect("an added token"),
+        );
+        let mut ids = Vec::new();
+        tokenizer.encode_into("<|start|>a b<|end|>", Specials::Without, &mut ids);
+        assert_eq!((ids[0], ids[ids.len() - 1]), (start, end), "{name}");
+        assert!(
+            tokenizer.is_special(start) && !tokenizer.is_special(ids[1]),
+            "{name}"
+        );
+
+        let mut plain = String::new();
+        tokenizer.decode_into(&ids, Specials::Without, &mut plain);
+        assert_eq!(plain, "a b", "{name}");
+        assert_eq!(tokenizer.decode(&ids), "<|start|>a b<|end|>", "{name}");
+        assert_eq!(tokenizer.added_token("<|nope|>"), None, "{name}");
+    }
+}
+
+/// The text is searched for added tokens eight bytes at a time, so a token is put at every
+/// place in eight, after text that has the bytes tokens start with, and before text that ends
+/// at every place in eight.
+#[test]
+fn an_added_token_is_found_wherever_it_starts() {
+    for (name, tokenizer) in both() {
+        let end = tokenizer.added_token("<|end|>").expect("an added token");
+        let encode = |text: &str| {
+            let mut ids = Vec::new();
+            tokenizer.encode_into(text, Specials::Without, &mut ids);
+            ids
+        };
+        // Text with none of those bytes, which ends where a stretch of eight does.
+        for eights in 1..4 {
+            let plain = "abcdefgh".repeat(eights);
+            let mut ids = encode(&plain);
+            ids.push(end);
+            assert_eq!(encode(&format!("{plain}<|end|>")), ids, "{name}");
+        }
+        let (before, after) = ("a<b |c<".repeat(6), "d<|e |f".repeat(3));
+        for head in 0..before.len() {
+            for tail in 0..after.len() {
+                let (head, tail) = (&before[..head], &after[..tail]);
+                let mut ids = encode(head);
+                ids.push(end);
+                ids.extend(encode(tail));
+                assert_eq!(encode(&format!("{head}<|end|>{tail}")), ids, "{name}");
+            }
+        }
+    }
+}
+
+/// `chars.json` frames a text with `<|start|>`; `bytes.json` frames it with nothing.
+#[test]
+fn a_frame_is_put_around_the_text_when_asked() {
+    let start = CHARS.added_token("<|start|>").expect("an added token");
+    let (mut framed, mut bare) = (Vec::new(), Vec::new());
+    CHARS.encode_into("a b", Specials::With, &mut framed);
+    CHARS.encode_into("a b", Specials::Without, &mut bare);
+    assert_eq!(framed[0], start);
+    assert_eq!(framed[1..], bare[..]);
+    assert_eq!(CHARS.encode("a b"), framed);
+
+    assert_eq!(BYTES.encode("a b"), {
+        let mut bare = Vec::new();
+        BYTES.encode_into("a b", Specials::Without, &mut bare);
+        bare
+    });
+}
+
+/// A character `chars.json` has no token for is the tokens of its bytes, and decodes back.
+#[test]
+fn a_character_with_no_token_is_spelled_in_bytes() {
+    let ids = CHARS.encode("\u{1F600}");
+    let bytes: Vec<&[u8]> = ids[1..]
+        .iter()
+        .map(|id| CHARS.piece(*id).expect("a token"))
+        .collect();
+    assert_eq!(bytes, [[0xF0u8].as_slice(), &[0x9F], &[0x98], &[0x80]]);
+    assert_eq!(CHARS.decode(&ids[1..]), "\u{1F600}");
+    // Three of its four bytes are no character: a replacement character each.
+    assert_eq!(CHARS.decode(&ids[1..4]), "\u{FFFD}\u{FFFD}\u{FFFD}");
+}
+
+#[test]
+fn a_stream_shows_a_character_once_it_is_whole() {
+    for (name, tokenizer) in both() {
+        let text = "caf\u{e9} \u{4f60}\u{597d} \u{1f600}!";
+        let mut ids = Vec::new();
+        tokenizer.encode_into(text, Specials::Without, &mut ids);
+        let (mut stream, mut shown) = (Stream::default(), String::new());
+        for id in ids {
+            stream.push(tokenizer.piece(id).expect("a token"), &mut shown);
+            assert!(text.starts_with(&shown), "{name}: {shown:?}");
+        }
+        stream.finish(&mut shown);
+        assert_eq!(shown, text, "{name}");
+    }
+}
+
+#[test]
+fn an_id_that_is_no_token_decodes_to_nothing() {
+    for (name, tokenizer) in both() {
+        let past = tokenizer.vocab_size() as u32;
+        assert_eq!(tokenizer.piece(past), None, "{name}");
+        assert_eq!(tokenizer.decode(&[past, u32::MAX]), "", "{name}");
+    }
+}
+
+/// What a scratch held before does not change what a text encodes to: here a word of several
+/// hundred characters, after longer and shorter texts.
+#[test]
+fn a_kept_scratch_changes_no_ids() {
+    let word = "tokenizer".repeat(60);
+    let mut scratch = Scratch::default();
+    for (name, tokenizer) in both() {
+        let fresh = tokenizer.encode(&word);
+        let mut text = String::new();
+        tokenizer.decode_into(&fresh, Specials::Without, &mut text);
+        assert_eq!(text, word, "{name}");
+        for warm in ["x", SAMPLE, ""] {
+            tokenizer.encode_with(warm, Specials::With, &mut scratch, &mut Vec::new());
+            let mut again = Vec::new();
+            tokenizer.encode_with(&word, Specials::With, &mut scratch, &mut again);
+            assert_eq!(again, fresh, "{name}");
+        }
+    }
+}

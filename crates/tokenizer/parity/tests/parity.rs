@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A compiled tokenizer is the `tokenizer.json` it was compiled from: the ids and the text
+//! Hugging Face's `tokenizers` makes of the same file, for every text here.
+
+use scratchy_tokenizer::{Scratch, Specials, Stream};
+use scratchy_tokenizer_tests::{Case, cases};
+
+/// A small generator, so the random texts are the same texts every run.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound as u64) as usize
+    }
+    fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+        of[self.below(of.len())]
+    }
+}
+
+/// What the random texts are made of: the pieces the split patterns tell apart, in every script
+/// they have a class for.
+const PARTS: &[&str] = &[
+    " ",
+    " ",
+    " ",
+    "  ",
+    "   ",
+    "\n",
+    "\n\n",
+    "\r\n",
+    "\t",
+    "\u{a0}",
+    "\u{3000}",
+    "\u{2028}",
+    "a",
+    "the",
+    "The",
+    "HELLO",
+    "word",
+    "Word",
+    "tokenizer",
+    "ing",
+    "un",
+    "ß",
+    "é",
+    "e\u{301}",
+    "Ω",
+    "я",
+    "Привет",
+    "שלום",
+    "مرحبا",
+    "नमस्ते",
+    "中",
+    "中文",
+    "日本語",
+    "한국어",
+    "ไทย",
+    "0",
+    "1",
+    "23",
+    "456",
+    "7890",
+    "٣",
+    "४",
+    "½",
+    "Ⅻ",
+    "²",
+    ".",
+    ",",
+    "!",
+    "?",
+    ":",
+    ";",
+    "-",
+    "_",
+    "/",
+    "\\",
+    "(",
+    ")",
+    "[",
+    "]",
+    "{",
+    "}",
+    "<",
+    ">",
+    "'",
+    "\"",
+    "’",
+    "—",
+    "…",
+    "=",
+    "+",
+    "*",
+    "&",
+    "%",
+    "$",
+    "#",
+    "@",
+    "|",
+    "~",
+    "^",
+    "`",
+    "'s",
+    "'t",
+    "'re",
+    "'ve",
+    "'m",
+    "'ll",
+    "'d",
+    "'S",
+    "'LL",
+    "’s",
+    "😀",
+    "👍🏽",
+    "👨\u{200d}👩\u{200d}👧",
+    "🇺🇸",
+    "\u{200b}",
+    "\u{feff}",
+    "\u{301}",
+    "\u{20dd}",
+    "<",
+    "<|",
+    "|>",
+    "<0x41>",
+    "</",
+    "▁",
+    "Ġ",
+    "Ċ",
+    "\u{0}",
+    "\u{7f}",
+    "\u{80}",
+    "\u{ffff}",
+];
+
+/// The texts every tokenizer is held to: this crate's corpus, this repository's prose, and
+/// random texts, each also with the tokenizer's own added tokens written into it.
+fn texts(case: &Case) -> Vec<String> {
+    let mut texts: Vec<String> = Vec::new();
+    let corpus = include_str!("../../tests/data/sample.txt");
+    texts.extend(corpus.split('\n').map(str::to_string));
+    texts.push(corpus.to_string());
+    texts.push(String::new());
+    // The text the crate's own tests pin the ids of.
+    texts.push("Hello, tokenizer!".to_string());
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for file in [
+        "README.md",
+        "CLAUDE.md",
+        "docs/BUILD.md",
+        "docs/MODELS.md",
+        "docs/TESTING.md",
+    ] {
+        let prose = std::fs::read_to_string(root.join(file)).expect("the repository's prose");
+        texts.extend(prose.lines().map(str::to_string));
+        texts.push(prose);
+    }
+    let added: Vec<&str> = case
+        .compiled
+        .added_tokens()
+        .iter()
+        .map(|t| t.content)
+        .collect();
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    for _ in 0..4000 {
+        let mut text = String::new();
+        for _ in 0..1 + random.below(24) {
+            if !added.is_empty() && random.below(12) == 0 {
+                text += random.pick(&added);
+            } else {
+                text += random.pick(PARTS);
+            }
+        }
+        texts.push(text);
+    }
+    texts
+}
+
+fn oracle(case: &Case) -> tokenizers::Tokenizer {
+    let mut oracle =
+        tokenizers::Tokenizer::from_file(&case.file).expect("tokenizers reads the file");
+    oracle.with_padding(None);
+    oracle.with_truncation(None).expect("no truncation");
+    oracle
+}
+
+/// The first few of `wrong`, and how many there were.
+fn report(case: &Case, what: &str, wrong: &[String]) -> Option<String> {
+    (!wrong.is_empty()).then(|| {
+        format!(
+            "{}: {} {what} differ, the first:\n{}",
+            case.name,
+            wrong.len(),
+            wrong.iter().take(5).cloned().collect::<Vec<_>>().join("\n")
+        )
+    })
+}
+
+#[test]
+fn encodes_as_tokenizers_does() {
+    let mut failures = Vec::new();
+    for case in cases() {
+        let oracle = oracle(&case);
+        let mut scratch = Scratch::default();
+        let mut wrong = Vec::new();
+        let texts = texts(&case);
+        for text in &texts {
+            for (specials, add) in [(Specials::With, true), (Specials::Without, false)] {
+                let expected = oracle
+                    .encode(text.as_str(), add)
+                    .expect("tokenizers encodes");
+                let mut ids = Vec::new();
+                case.compiled
+                    .encode_with(text, specials, &mut scratch, &mut ids);
+                if ids != expected.get_ids() {
+                    wrong.push(format!(
+                        "  {text:?} ({specials:?})\n    tokenizers {:?}\n    compiled   {ids:?}",
+                        expected.get_ids()
+                    ));
+                }
+            }
+        }
+        println!("{}: {} texts encoded", case.name, texts.len());
+        failures.extend(report(&case, "encodings", &wrong));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn decodes_as_tokenizers_does() {
+    let mut failures = Vec::new();
+    for case in cases() {
+        let oracle = oracle(&case);
+        let mut wrong = Vec::new();
+        // The ids of every text, and random ids: runs no text encodes to, cut mid-character.
+        let mut runs: Vec<Vec<u32>> = texts(&case)
+            .iter()
+            .map(|text| case.compiled.encode(text))
+            .collect();
+        let mut random = Random(0xD1B5_4A32_D192_ED03);
+        let size = case.compiled.vocab_size();
+        for _ in 0..4000 {
+            runs.push(
+                (0..1 + random.below(12))
+                    .map(|_| random.below(size + 3) as u32)
+                    .collect(),
+            );
+        }
+        for ids in &runs {
+            for (specials, skip) in [(Specials::With, false), (Specials::Without, true)] {
+                let expected = oracle.decode(ids, skip).expect("tokenizers decodes");
+                let mut text = String::new();
+                case.compiled.decode_into(ids, specials, &mut text);
+                if text != expected {
+                    wrong.push(format!(
+                        "  {ids:?} ({specials:?})\n    tokenizers {expected:?}\n    compiled   {text:?}"
+                    ));
+                }
+            }
+        }
+        println!("{}: {} runs decoded", case.name, runs.len());
+        failures.extend(report(&case, "decodings", &wrong));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Pieces pushed one at a time are the bytes of the pieces end to end, read leniently.
+#[test]
+fn a_stream_of_pieces_is_their_bytes() {
+    for case in cases() {
+        for text in texts(&case).iter().take(400) {
+            let ids = case.compiled.encode(text);
+            let bytes: Vec<u8> = ids
+                .iter()
+                .filter_map(|id| case.compiled.piece(*id))
+                .flatten()
+                .copied()
+                .collect();
+            let (mut stream, mut streamed) = (Stream::default(), String::new());
+            for id in &ids {
+                stream.push(
+                    case.compiled.piece(*id).expect("an encoded id is a token"),
+                    &mut streamed,
+                );
+            }
+            stream.finish(&mut streamed);
+            assert_eq!(
+                streamed,
+                String::from_utf8_lossy(&bytes),
+                "{}: {text:?}",
+                case.name
+            );
+        }
+    }
+}
