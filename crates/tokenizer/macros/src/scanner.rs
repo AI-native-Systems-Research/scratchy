@@ -432,6 +432,25 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
         let escaped: String = bytes.iter().map(|byte| format!("\\x{byte:02x}")).collect();
         format!("b\"{escaped}\"")
     };
+    // What a character is by its first two bytes alone, where every character that starts
+    // with them is the same: 4 where they are not.
+    let mut kind_quick = vec![4u8; 4096];
+    for lead in 0xC2..=0xF4u32 {
+        for second in 0..64u32 {
+            let (start, count) = match lead {
+                0xF0.. => ((lead & 0x07) << 18 | second << 12, 4096),
+                0xE0.. => ((lead & 0x0F) << 12 | second << 6, 64),
+                _ => ((lead & 0x1F) << 6 | second, 1),
+            };
+            let Some(all) = kinds.get(start as usize..(start + count) as usize) else {
+                continue;
+            };
+            if all.iter().all(|kind| *kind == all[0]) {
+                kind_quick[((lead & 0x3F) << 6 | second) as usize] = all[0];
+            }
+        }
+    }
+    let kind_quick = written(&kind_quick);
     let (kind_at, kind_blocks) = (written(&kind_at), written(&kind_blocks.concat()));
     // The literals, in the order they are tried: a first byte among the others, then letters.
     let lits = regex_syntax::hir::literal::Extractor::new().extract(&parse(lits)?);
@@ -526,6 +545,7 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
         }}
         static KIND_AT: &[u8] = {kind_at};
         static KINDS: &[u8] = {kind_blocks};
+        static KIND_QUICK: &[u8; 4096] = {kind_quick};
         /// What the character `cp`, which is not ASCII, is: one of the others (0), a letter
         /// (1), a digit (2) or white space (3).
         #[inline(always)]
@@ -561,7 +581,14 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
             while leads != 0 {{
                 let at = leads.trailing_zeros() as usize;
                 leads &= leads - 1;
-                first[kind_at(base + at)] |= 1 << at;
+                // Its first two bytes say what most are.
+                let second = text.get(base + at + 1).map_or(0, |byte| *byte as usize & 0x3F);
+                let quick = KIND_QUICK[(block[at] as usize & 0x3F) << 6 | second] as usize;
+                let kind = if quick < 4 {{ quick }} else {{ kind_at(base + at) }};
+                // Each kept apart, so that none waits on a store of the one before.
+                first[1] |= ((kind == 1) as u64) << at;
+                first[2] |= ((kind == 2) as u64) << at;
+                first[3] |= ((kind == 3) as u64) << at;
             }}
             // One that started in the block before is told of at the first byte here.
             let mut came = [0u64; 4];
@@ -709,6 +736,7 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
         }}",
         l = member(l),
         kind_at = kind_at,
+        kind_quick = kind_quick,
         kind_blocks = kind_blocks,
         n = member(n),
         w = member(w),

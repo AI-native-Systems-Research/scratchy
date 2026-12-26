@@ -377,6 +377,9 @@ pub struct Scratch {
 /// The tag of a word that is part of a longer one.
 const PART: u8 = 1;
 
+/// The tag of a whole word longer than [`KEPT`].
+const WHOLE: u8 = 2;
+
 /// A word no longer than this finds its next merge by looking at every pair.
 const SHORT: usize = 24;
 
@@ -908,10 +911,47 @@ impl<T: Tables> Bpe<T> {
         }
     }
 
-    /// The tokens of a word longer than [`KEPT`].
+    /// The tokens of a word longer than [`KEPT`], from memory if it is one that is remembered
+    /// and has been seen: such a word is long in bytes more often than in characters.
     #[cold]
     #[inline(never)]
     fn long_word(&self, word: &[u8], scratch: &mut Scratch, ids: &mut Vec<u32>) {
+        if word.len() > KEPT_LONG {
+            return self.cut_word(word, scratch, ids);
+        }
+        if scratch.remembered_long.is_empty() {
+            scratch.remembered_long = vec![0; REMEMBERED_LONG * LONG];
+        }
+        let at = slot(crate::data::hash_bytes(word), REMEMBERED_LONG) * LONG;
+        let len = [word.len() as u8, (word.len() >> 8) as u8, WHOLE];
+        let kept = &scratch.remembered_long[at..at + LONG];
+        if kept[..3] == len && kept[LONG_WORD..LONG_WORD + word.len()] == *word {
+            let tokens = kept[LONG_IDS..LONG_IDS + 4 * kept[3] as usize]
+                .as_chunks::<4>()
+                .0;
+            return ids.extend(tokens.iter().map(|token| u32::from_le_bytes(*token)));
+        }
+        let before = ids.len();
+        self.cut_word(word, scratch, ids);
+        let found = &ids[before..];
+        if found.len() <= KEPT_LONG_IDS {
+            let kept = &mut scratch.remembered_long[at..at + LONG];
+            kept[..3].copy_from_slice(&len);
+            kept[3] = found.len() as u8;
+            kept[LONG_WORD..LONG_WORD + word.len()].copy_from_slice(word);
+            for (to, token) in kept[LONG_IDS..]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(found)
+            {
+                *to = token.to_le_bytes();
+            }
+        }
+    }
+
+    /// The tokens of a word longer than [`KEPT`], by its parts.
+    fn cut_word(&self, word: &[u8], scratch: &mut Scratch, ids: &mut Vec<u32>) {
         if word.len() <= self.0.longest()
             && let Some(id) = self.0.vocab().find(word)
             && (self.0.ignore_merges() || self.0.whole().get(id))
