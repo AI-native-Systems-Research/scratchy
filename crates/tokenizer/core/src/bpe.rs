@@ -559,8 +559,19 @@ impl<T: Tables> Bpe<T> {
         if slots == 0 {
             return (EMPTY, EMPTY);
         }
-        let mut at = slot(hash_pair(left, right), slots);
+        // Most pairs are no merge, which a byte for each slot says without the slot being
+        // read: zero for an empty one, and else what the pair in it would have of its own.
+        let (marks, hash) = (self.0.joins(), hash_pair(left, right));
+        let (mut at, mark) = (slot(hash, slots), (hash & 0x7F) as u8 + 1);
         loop {
+            match marks.get(at) {
+                Some(0) => return (EMPTY, EMPTY),
+                Some(other) if *other != mark => {
+                    at = if at + 1 == slots { 0 } else { at + 1 };
+                    continue;
+                }
+                _ => {}
+            }
             let Some(found) = pairs[at * 16..].first_chunk::<16>() else {
                 return (EMPTY, EMPTY);
             };
