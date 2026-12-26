@@ -26,22 +26,23 @@ impl<R> Replace<R> {
     pub const NEW: Self = Self(PhantomData);
 }
 
-/// Where `what` first is in `text`. Where it does not start with an ASCII byte it is not in
-/// text that is all ASCII, which is passed thirty-two bytes at a time, and it is seldom there.
+/// Where `what` first is in `text`. Where it does not start with an ASCII byte it is looked
+/// for by its second byte, which fewer characters share than share its first, thirty-two
+/// bytes at a time: it is seldom there.
 #[inline]
 fn find(text: &str, what: &str) -> Option<usize> {
     let (bytes, what) = (text.as_bytes(), what.as_bytes());
-    let Some(lead @ 0x80..) = what.first().copied() else {
+    let [0x80..=0xFF, second, ..] = *what else {
         return text.find(std::str::from_utf8(what).ok()?);
     };
-    let is_at = |at: &usize| bytes[*at] == lead && bytes[*at..].starts_with(what);
+    let is_at = |at: &usize| bytes[*at..].starts_with(what);
     let (ahead, _) = bytes.as_chunks::<32>();
     let other = ahead
         .iter()
         .enumerate()
-        .filter(|(_, ahead)| ahead.iter().fold(0, |any, byte| any | byte) >= 0x80)
-        .find_map(|(chunk, _)| (chunk * 32..chunk * 32 + 32).find(is_at));
-    other.or_else(|| (ahead.len() * 32..bytes.len()).find(is_at))
+        .filter(|(_, ahead)| ahead.iter().fold(false, |any, byte| any | (*byte == second)))
+        .find_map(|(chunk, _)| ((chunk * 32).saturating_sub(1)..chunk * 32 + 31).find(is_at));
+    other.or_else(|| ((ahead.len() * 32).saturating_sub(1)..bytes.len()).find(is_at))
 }
 
 /// What one [`Replace`] replaces and with what, as the macro writes it out.
