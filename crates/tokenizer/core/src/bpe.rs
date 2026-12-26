@@ -363,6 +363,7 @@ pub struct Scratch {
     short: Vec<Short>,
     remembered: Vec<Remembered>,
     remembered_long: Vec<u8>,
+    longer: Longer,
     /// Whose words are remembered: where that model and its tables are.
     of: [usize; 4],
     symbols: Vec<u32>,
@@ -373,6 +374,21 @@ pub struct Scratch {
     first: Vec<u64>,
     due: BinaryHeap<Reverse<u64>>,
 }
+
+/// The words longer than [`KEPT_LONG`] that are remembered: where each one's bytes and
+/// tokens are, its length and how many tokens, and then those, one word after another.
+#[derive(Default)]
+struct Longer {
+    places: Vec<[u32; 4]>,
+    text: Vec<u8>,
+    ids: Vec<u32>,
+}
+
+/// How many words longer than [`KEPT_LONG`] are remembered, the longest that is, and how many
+/// bytes they are between them.
+const LONGER: usize = 1 << 10;
+const LONGER_WORD: usize = 1 << 20;
+const LONGER_TEXT: usize = 1 << 23;
 
 /// The tag of a word that is part of a longer one.
 const PART: u8 = 1;
@@ -697,6 +713,7 @@ impl<T: Tables> Bpe<T> {
             scratch.remembered.fill([0; 8]);
             scratch.short.fill([0; 4]);
             scratch.remembered_long.fill(0);
+            scratch.longer.places.clear();
         }
         if scratch.remembered.is_empty() {
             scratch.remembered = vec![[0; 8]; REMEMBERED];
@@ -917,7 +934,7 @@ impl<T: Tables> Bpe<T> {
     #[inline(never)]
     fn long_word(&self, word: &[u8], scratch: &mut Scratch, ids: &mut Vec<u32>) {
         if word.len() > KEPT_LONG {
-            return self.cut_word(word, scratch, ids);
+            return self.longer_word(word, scratch, ids);
         }
         if scratch.remembered_long.is_empty() {
             scratch.remembered_long = vec![0; REMEMBERED_LONG * LONG];
@@ -948,6 +965,52 @@ impl<T: Tables> Bpe<T> {
                 *to = token.to_le_bytes();
             }
         }
+    }
+
+    /// The tokens of a word longer than [`KEPT_LONG`], from memory if it has been seen: a
+    /// text that is one word to its model (a model of characters with nothing to split it),
+    /// or a long run of white space, said again as a conversation says its earlier turns
+    /// again. It is looked for by its length and a few of its bytes, and is the word
+    /// remembered there if all its bytes are that word's.
+    fn longer_word(&self, word: &[u8], scratch: &mut Scratch, ids: &mut Vec<u32>) {
+        if word.len() > LONGER_WORD {
+            return self.cut_word(word, scratch, ids);
+        }
+        let eight = |at: usize| {
+            word[at..]
+                .first_chunk::<8>()
+                .map_or(0, |b| u64::from_le_bytes(*b))
+        };
+        let said = (eight(0) ^ word.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ eight(word.len() / 2).wrapping_mul(0xFF51_AFD7_ED55_8CCD)
+            ^ eight(word.len() - 8).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let place = (said ^ said >> 29) as usize & (LONGER - 1);
+        let longer = &mut scratch.longer;
+        if let Some([at, len, tokens, count]) = longer.places.get(place).copied()
+            && len as usize == word.len()
+            && longer.text[at as usize..at as usize + word.len()] == *word
+        {
+            let tokens = tokens as usize;
+            return ids.extend_from_slice(&longer.ids[tokens..tokens + count as usize]);
+        }
+        let before = ids.len();
+        self.cut_word(word, scratch, ids);
+        let (longer, found) = (&mut scratch.longer, &ids[before..]);
+        // What is remembered is no more than so much: past that, all of it is forgotten.
+        if longer.text.len() + word.len() > LONGER_TEXT || longer.places.is_empty() {
+            longer.places.clear();
+            longer.places.resize(LONGER, [0; 4]);
+            longer.text.clear();
+            longer.ids.clear();
+        }
+        longer.places[place] = [
+            longer.text.len() as u32,
+            word.len() as u32,
+            longer.ids.len() as u32,
+            found.len() as u32,
+        ];
+        longer.text.extend_from_slice(word);
+        longer.ids.extend_from_slice(found);
     }
 
     /// The tokens of a word longer than [`KEPT`], by its parts.

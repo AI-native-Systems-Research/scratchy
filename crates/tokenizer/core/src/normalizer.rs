@@ -40,7 +40,11 @@ fn find(text: &str, what: &str) -> Option<usize> {
     let other = ahead
         .iter()
         .enumerate()
-        .filter(|(_, ahead)| ahead.iter().fold(false, |any, byte| any | (*byte == second)))
+        .filter(|(_, ahead)| {
+            ahead
+                .iter()
+                .fold(false, |any, byte| any | (*byte == second))
+        })
         .find_map(|(chunk, _)| ((chunk * 32).saturating_sub(1)..chunk * 32 + 31).find(is_at));
     other.or_else(|| ((ahead.len() * 32).saturating_sub(1)..bytes.len()).find(is_at))
 }

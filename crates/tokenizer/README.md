@@ -38,7 +38,7 @@ The digest is the name of the blob the snapshot's `tokenizer.json` links to:
 - **Words are met once.** A `Scratch` remembers the tokens of the words it has encoded, by
   their bytes, so remembering changes how soon an answer comes and never the answer. That is
   about fourteen megabytes of address space, which the system backs a page at a time as words
-  land in it. [`Tokenizer::encode`] and [`Tokenizer::encode_into`] keep one for each thread.
+  land in it, and up to eight more for the words longer than 250 bytes that a text has. [`Tokenizer::encode`] and [`Tokenizer::encode_into`] keep one for each thread.
 - **Exact lookups.** A word is a token when its bytes are that token's bytes. Hashes decide
   where to look and never what was found, so there is no seed to keep secret.
 - **The same ids.** The stages follow Hugging Face's `tokenizers`, and the repository's tests
@@ -117,13 +117,14 @@ README and `tests/data/sample.txt`, which is a fifth text in every script, over 
 | gpt-oss | 459 / 231 | 697 / 536 | 781 / 615 | 782 / 631 | 691 / 454 |
 | Qwen 3.6 | 461 / 224 | 616 / 512 | 729 / 664 | 752 / 658 | 668 / 477 |
 | GLM 4.7 | 530 / 260 | 766 / 679 | 826 / 778 | 828 / 782 | 723 / 551 |
-| Gemma 4 | 1766 / 214 | 749 / 625 | 806 / 756 | 823 / 812 | 731 / 361 |
+| Gemma 4 | 2064 / 222 | 1680 / 633 | 4808 / 767 | 10016 / 815 | 4009 / 360 |
 
 Both remember the words they have seen, so a text that repeats flatters both. Gemma's
-tokenizer takes a text as one word, and each remembers such a word whole: this crate up to
-250 bytes, which is its 64-byte cell, and `tokenizers` at a megabyte too. Change the
-last byte of a megabyte of English between passes and `tokenizers` encodes 20 MiB/s where
-this crate encodes over 900. Decoding is two to twelve times as fast.
+tokenizer takes a text as one word, and both remember such a word whole, this crate up to a
+megabyte: its row is of texts found again, which is what a conversation's earlier turns are,
+and not of encoding. Text Gemma has not seen this crate encodes at about 770 MiB/s; change
+the last byte of a megabyte of English between passes and `tokenizers` encodes 20 MiB/s.
+Decoding is two to twelve times as fast.
 
 [`bitcannon`]: https://docs.rs/bitcannon
 [`regex-automata`]: https://docs.rs/regex-automata
