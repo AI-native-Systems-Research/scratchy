@@ -135,6 +135,8 @@ pub trait Vocabulary {
     const SPECIAL: Bits;
     /// The ids of the `<0xNN>` tokens, whose piece is a byte of a character.
     const RAW: Bits;
+    /// Every table the tokenizer reads, as the binary holds them.
+    const TABLES: &'static [&'static [u8]];
 }
 
 /// Whether special tokens take part.
@@ -182,6 +184,14 @@ pub trait Tokenizer: Sync {
             Err(_) => self.encode_with(text, specials, &mut Scratch::default(), ids),
         });
     }
+
+    /// Reads the tokenizer's tables into memory, and says how many bytes they are.
+    ///
+    /// Nothing has to call this: the tables are part of the binary, and the system reads a
+    /// page of them from it when a text first needs that page. But then the first texts wait
+    /// for those reads, megabytes of them. A program that would rather wait once, before its
+    /// first text, calls this as it starts.
+    fn load(&self) -> usize;
 
     /// The text of `ids`, appended to `text`. An id that is no token is skipped.
     fn decode_into(&self, ids: &[u32], specials: Specials, text: &mut String);
@@ -258,6 +268,19 @@ where
         if specials == Specials::With {
             ids.extend_from_slice(V::SUFFIX);
         }
+    }
+
+    fn load(&self) -> usize {
+        // The smallest page there is: a larger one is read more than once, and no slower.
+        const PAGE: usize = 4096;
+        V::TABLES
+            .iter()
+            .map(|table| {
+                let read: usize = table.iter().step_by(PAGE).map(|byte| *byte as usize).sum();
+                std::hint::black_box(read);
+                table.len()
+            })
+            .sum()
     }
 
     fn decode_into(&self, ids: &[u32], specials: Specials, text: &mut String) {

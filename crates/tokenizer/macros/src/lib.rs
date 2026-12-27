@@ -64,6 +64,12 @@ fn build(declaration: &str, source: &source::Source) -> Result<TokenStream, Fail
             format!("static B{i}: [u8; {len}] = *{table};\n")
         })
         .collect();
+    // Every table, for `Tokenizer::load` to read.
+    let all: String = (0..blobs.0.len()).map(|i| format!("&B{i}, ")).collect();
+    let statics = format!(
+        "{statics}static TABLES: [&[u8]; {}] = [{all}];\n",
+        blobs.0.len()
+    );
     // The tokenizer's own items go in a module beside the static, named after it.
     let (visibility, name) = declaration
         .split_once("static")

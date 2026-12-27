@@ -1014,6 +1014,7 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
             const PIECES: {HOME}::tables::Pieces = {};
             const SPECIAL: {HOME}::tables::Bits = {};
             const RAW: {HOME}::tables::Bits = {};
+            const TABLES: &'static [&'static [u8]] = &TABLES;
         }}
         ",
         blobs.pieces(&decoded),
