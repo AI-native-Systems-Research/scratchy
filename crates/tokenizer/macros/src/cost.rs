@@ -6,12 +6,17 @@
 //! body for as many times as it is expected to go round, and no less each time than its own
 //! values take to come round. A transformation is taken where this says the program is
 //! cheaper for it.
+//!
+//! What a program costs depends on what it is run on, and not evenly: a loop inside a loop
+//! costs a long word far more than as many bytes of short ones. So the program is costed
+//! for the words of each length apart, [`Units::parted`], as many of each as the text has,
+//! and a block that is reached only by some of them, a [`Given`], for those.
 
 use std::collections::HashMap;
 
-use crate::ir::{Expr, Given, LEN, Life, Odds, Op, Program, Stmt, Var};
+use crate::ir::{Expr, Given, Kept, LEN, Life, Odds, Op, Program, Sought, Stmt, Var};
 use crate::machine::Machine;
-use crate::text::{Kind, Text, Units};
+use crate::text::{Kind, Part, Text, Units};
 
 /// How many times a loop goes round when nothing says.
 const ROUNDS: f64 = 4.0;
@@ -21,56 +26,274 @@ pub struct Estimate {
     pub cycles: f64,
 }
 
+/// What `program` costs for a word of `text`: of a tokenizer that has run a while, and of
+/// one that has only just started, as much the one as the other.
 pub fn estimate(program: &Program, machine: &Machine, text: &Text) -> Estimate {
-    let mut expect = vec![None; program.vars];
-    expect[LEN] = Some(text.words.len);
+    let cycles = run(program, machine, text);
+    let cycles = match &text.start {
+        Some(start) => (cycles + run(program, machine, start)) / 2.0,
+        None => cycles,
+    };
+    Estimate { cycles }
+}
+
+fn run(program: &Program, machine: &Machine, text: &Text) -> f64 {
+    // How many of its bytes a text is expected to reach of each array, and in how many
+    // places apart.
+    let reach = |array: &crate::ir::Array| match (array.life, array.places) {
+        (Life::Scratch, _) => (0, 0.0),
+        (Life::Kept(len), None) => (len * array.width, 1.0),
+        (Life::Kept(len), Some(places)) => {
+            let units = if places.stretches {
+                text.pieces()
+            } else {
+                &text.words
+            };
+            let written = units.written(places.kept);
+            let bytes = written * (places.entries * array.width) as f64;
+            ((bytes as usize).min(len * array.width), written)
+        }
+    };
+    let reach: Vec<(usize, f64)> = program.arrays.iter().map(reach).collect();
+    // Once for how often each table is read, and once more for what the reads then take.
+    let (_, read) = walk(program, machine, text, None);
+    let held = held(program, machine, &read, &reach, text);
+    let (cycles, _) = walk(program, machine, text, Some(&held));
+    // What is kept is the system's to give, a page at a time as each is first written.
+    let pages = |(array, (used, apart)): (&crate::ir::Array, &(usize, f64))| match array.life {
+        Life::Scratch => 0.0,
+        Life::Kept(len) => {
+            // As many pages as it is, or as its bytes reach in so many places apart.
+            let all = ((len * array.width) as f64 / machine.page as f64).ceil();
+            let reached = (*used as f64 / machine.page as f64).ceil();
+            reached.max(all * (1.0 - (-apart / all).exp())).min(all)
+        }
+    };
+    let faults = program.arrays.iter().zip(&reach).map(pages).sum::<f64>() * machine.fault;
+    cycles + faults / text.words.count
+}
+
+/// Where the lines are that the reads of each table and array are of, the tables first and
+/// then the arrays.
+struct Held {
+    /// For each cache: how many of the reads are of a line it still holds.
+    levels: Vec<Vec<f64>>,
+    /// How many of the reads are the first of their line in a text: no cache holds it.
+    first: Vec<f64>,
+    /// How long a read takes that no cache holds the line of.
+    uncached: f64,
+}
+
+/// How many of the reads of each table are of a line a cache still holds, for each cache,
+/// given how often a word reads each: `read`, the tables first and then the arrays.
+///
+/// A cache holds the lines read lately: what was read in as many words as fill it, of
+/// every table together. What a table is read at is a byte, a pair, a token or a word of
+/// the text, and those are as frequent as Zipf's law has them: the line read `i`th most
+/// often is read `1 / i` as often as the first. So of a table's reads, most are of the few
+/// lines that are read most, and those a cache holds though the table is far larger.
+fn held(
+    program: &Program,
+    machine: &Machine,
+    read: &[f64],
+    reach: &[(usize, f64)],
+    text: &Text,
+) -> Held {
+    let lines = |bytes: usize| (bytes as f64 / machine.line as f64).max(1.0);
+    let sizes: Vec<f64> = (program.tables.iter())
+        .map(|table| lines(table.bytes.len()))
+        .chain(
+            program
+                .arrays
+                .iter()
+                .zip(reach)
+                .map(|(array, (used, _))| match array.life {
+                    Life::Scratch => 0.0,
+                    Life::Kept(_) => lines(*used),
+                }),
+        )
+        .collect();
+    let reuse: Vec<Option<&crate::text::Reuse>> = (program.tables.iter())
+        .map(|table| text.reuse(table.keys))
+        .chain(program.arrays.iter().map(|_| None))
+        .collect();
+    let harmonic = |lines: f64| lines.max(1.0).ln() + 0.577;
+    // Of `reads` reads of a table of `size` lines, where nothing says how they come again:
+    // the lines read more than once among them.
+    let often = |size: f64, reads: f64| (reads / harmonic(size)).min(size);
+    // How many lines `reads` reads of a table are of in all.
+    let touched = |which: usize, reads: f64| {
+        let size = sizes[which];
+        let lines = match reuse[which] {
+            // As many different things as the reads are of, each on a line as likely any
+            // of the table's as another.
+            Some(reuse) => size * (1.0 - (-reuse.window(reads) / size).exp()),
+            None => {
+                let often = often(size, reads);
+                often * (1.0 + (size / often.max(1e-9)).max(1.0).ln())
+            }
+        };
+        lines.min(size).min(reads)
+    };
+    // How many of a table's reads are of a line among those `reads` reads were of.
+    let again = |which: usize, reads: f64| {
+        let size = sizes[which];
+        match reuse[which] {
+            Some(reuse) if reuse.window(reads) < size => reuse.again(reads),
+            Some(_) => 1.0,
+            None => {
+                let often = often(size, reads);
+                let seen = harmonic(often) * often.min(1.0) + often.min(1.0);
+                (seen / (harmonic(size) + 1.0)).min(1.0)
+            }
+        }
+    };
+    let within = |words: f64| -> f64 {
+        (sizes.iter().zip(read).enumerate())
+            .filter(|(_, (size, read))| **size > 0.0 && **read > 0.0)
+            .map(|(which, (_, read))| touched(which, read * words))
+            .sum()
+    };
+    let all: f64 = (sizes.iter().zip(read))
+        .map(|(size, read)| size * (*read > 0.0) as u8 as f64)
+        .sum();
+    let levels = machine.levels.iter().map(|level| {
+        let room = lines(level.bytes);
+        if all <= room {
+            return f64::INFINITY;
+        }
+        // As many words as fill the cache: found by halving.
+        let (mut low, mut high) = (0.0, 1.0);
+        while within(high) < room {
+            high *= 2.0;
+        }
+        for _ in 0..48 {
+            let middle = (low + high) / 2.0;
+            match within(middle) < room {
+                true => low = middle,
+                false => high = middle,
+            }
+        }
+        low
+    });
+    let words: Vec<f64> = levels.collect();
+    let levels = (sizes.iter().zip(read).enumerate())
+        .map(|(which, (size, read))| {
+            (words.iter())
+                .map(|words| match *size > 0.0 && words.is_finite() {
+                    true => again(which, read * words),
+                    false => 1.0,
+                })
+                .collect()
+        })
+        .collect();
+    // A text of `count` words reads each line it reads for the first time once. Of what is
+    // kept of words, the lines are those the text writes.
+    let kept = (program.arrays.iter().zip(reach))
+        .map(|(array, (used, _))| array.places.map(|_| lines(*used)));
+    let first = (sizes.iter().zip(read).enumerate())
+        .zip(program.tables.iter().map(|_| None).chain(kept))
+        .map(|((which, (size, read)), kept)| {
+            let reads = read * text.words.count;
+            match *size > 0.0 && reads > 0.0 {
+                true => (kept.unwrap_or_else(|| touched(which, reads)) / reads).min(1.0),
+                false => 0.0,
+            }
+        })
+        .collect();
+    // All the program reads of: its tables, and of what it keeps as much as a text reaches.
+    let all = program
+        .tables
+        .iter()
+        .map(|table| table.bytes.len())
+        .sum::<usize>()
+        + reach.iter().map(|(used, _)| *used).sum::<usize>();
+    Held {
+        levels,
+        first,
+        uncached: machine.uncached(all),
+    }
+}
+
+/// What the program costs for a word, and how often a word reads each table and array.
+fn walk(program: &Program, machine: &Machine, text: &Text, held: Option<&Held>) -> (f64, Vec<f64>) {
     let mut walk = Walk {
         program,
         machine,
         text,
         units: &text.words,
-        kind: text.words.all(),
+        part: Part::default(),
+        kind: text.words.all().kind(),
         rounds: Vec::new(),
         exits: HashMap::new(),
+        held,
+        read: std::cell::RefCell::new(vec![0.0; program.tables.len() + program.arrays.len()]),
+        walked: HashMap::new(),
     };
     let mut state = State {
         now: 0.0,
         live: 1.0,
+        cost: 0.0,
         vars: vec![0.0; program.vars],
         arrays: vec![0.0; program.arrays.len()],
-        expect,
+        bases: Vec::new(),
+        writes: Vec::new(),
+        expect: vec![None; program.vars],
         chance: vec![None; program.vars],
         near: Vec::new(),
     };
-    walk.block(&program.body, &mut state);
-    // What is kept is the system's to give, a page at a time as each is first written.
-    let pages = |array: &crate::ir::Array| match array.life {
-        Life::Scratch => 0.0,
-        Life::Kept(len) => {
-            // As many pages as it is, or as its bytes reach in so many places apart.
-            let all = ((len * array.width) as f64 / machine.page as f64).ceil();
-            let reached = (array.used.min(len * array.width) as f64 / machine.page as f64).ceil();
-            reached
-                .max(all * (1.0 - (-(array.apart as f64) / all).exp()))
-                .min(all)
-        }
-    };
-    let faults: f64 = program.arrays.iter().map(pages).sum::<f64>() * machine.fault;
-    Estimate {
-        cycles: state.now + faults / text.words.count,
+    walk.among(&text.words, &program.body, &mut state);
+    (state.cost, walk.read.into_inner())
+}
+
+/// What an index into an array is counted from: nothing, a local, or what is not known.
+#[derive(Clone, Copy, PartialEq)]
+enum Base {
+    Fixed,
+    Local(Var),
+    Unknown,
+}
+
+/// What `index` is counted from, and how far on it is.
+fn placed(index: &Expr) -> (Base, i64) {
+    match index {
+        Expr::Const(offset) => (Base::Fixed, *offset as i64),
+        Expr::Var(var) => (Base::Local(*var), 0),
+        Expr::Bin(op @ (Op::Add | Op::Sub), base, offset) => match (&**base, &**offset) {
+            (Expr::Var(var), Expr::Const(offset)) => {
+                let offset = *offset as i64;
+                (
+                    Base::Local(*var),
+                    if *op == Op::Add { offset } else { -offset },
+                )
+            }
+            _ => (Base::Unknown, 0),
+        },
+        _ => (Base::Unknown, 0),
     }
 }
 
+/// How many writes are kept track of by where each was to.
+const WRITES: usize = 24;
+
 #[derive(Clone)]
 struct State {
-    /// When the next operation is started.
+    /// When the next operation is started, where the program is here.
     now: f64,
     /// How likely it is that the program is here at all.
     live: f64,
+    /// The cycles spent so far for a word: each as often as the program was where it was
+    /// spent.
+    cost: f64,
     /// When each local is known.
     vars: Vec<f64>,
     /// When the last write to each array is done.
     arrays: Vec<f64>,
+    /// When the last write to each array from each base is done, and when the latest
+    /// writes are, each to where it was: an entry is read no sooner than it was written,
+    /// and two entries counted from the same base are the same one or are not.
+    bases: Vec<(usize, Base, f64)>,
+    writes: Vec<(usize, Base, i64, f64)>,
     /// What each local is expected to be, where that is known.
     expect: Vec<Option<f64>>,
     /// How likely each local is not to be zero, where that is known.
@@ -80,6 +303,68 @@ struct State {
 }
 
 impl State {
+    /// When what entry `index` of `array` holds is written.
+    fn written(&self, array: usize, index: &Expr) -> f64 {
+        let (base, offset) = placed(index);
+        if base == Base::Unknown {
+            return self.arrays[array];
+        }
+        let others = (self.bases.iter())
+            .filter(|(of, from, _)| *of == array && *from != base)
+            .map(|(_, _, ready)| *ready);
+        let same = (self.writes.iter())
+            .filter(|(of, from, at, _)| (*of, *from, *at) == (array, base, offset))
+            .map(|(_, _, _, ready)| *ready);
+        others.chain(same).fold(0.0, f64::max)
+    }
+
+    /// Entry `index` of `array` is written at `ready`.
+    fn write(&mut self, array: usize, index: &Expr, ready: f64) {
+        let (base, offset) = placed(index);
+        self.arrays[array] = self.arrays[array].max(ready);
+        match (self.bases.iter_mut()).find(|(of, from, _)| (*of, *from) == (array, base)) {
+            Some((_, _, known)) => *known = known.max(ready),
+            None => self.bases.push((array, base, ready)),
+        }
+        if base != Base::Unknown {
+            (self.writes).retain(|(of, from, at, _)| (*of, *from, *at) != (array, base, offset));
+            self.writes.push((array, base, offset, ready));
+            if self.writes.len() > WRITES {
+                self.writes.remove(0);
+            }
+        }
+    }
+
+    /// The local `var` is set to `value`: what was counted from it is counted from what
+    /// it now is, where that is so much more or less, and else from what is not known.
+    fn moved(&mut self, var: Var, value: &Expr) {
+        if let (Base::Local(from), by) = placed(value)
+            && from == var
+        {
+            for (_, base, offset, _) in &mut self.writes {
+                if *base == Base::Local(var) {
+                    *offset -= by;
+                }
+            }
+            return;
+        }
+        self.writes
+            .retain(|(_, base, _, _)| *base != Base::Local(var));
+        let lost: Vec<(usize, f64)> = (self.bases.iter())
+            .filter(|(_, base, _)| *base == Base::Local(var))
+            .map(|(array, _, ready)| (*array, *ready))
+            .collect();
+        self.bases.retain(|(_, base, _)| *base != Base::Local(var));
+        for (array, ready) in lost {
+            match (self.bases.iter_mut())
+                .find(|(of, from, _)| (*of, *from) == (array, Base::Unknown))
+            {
+                Some((_, _, known)) => *known = known.max(ready),
+                None => self.bases.push((array, Base::Unknown, ready)),
+            }
+        }
+    }
+
     /// `this` as often as `odds`, and else `other`.
     fn blend(
         this: State,
@@ -90,10 +375,33 @@ impl State {
         let mix = |a: f64, b: f64| odds * a + (1.0 - odds) * b;
         let both = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| mix(*a, *b)).collect();
         State {
-            now: this.now,
-            live: this.live,
+            now: mix(this.now, other.now),
+            live: this.live + other.live,
+            cost: this.cost,
             vars: both(&this.vars, &other.vars),
             arrays: both(&this.arrays, &other.arrays),
+            bases: {
+                let mut bases = this.bases.clone();
+                for (array, base, ready) in &other.bases {
+                    match bases.iter_mut().find(|(a, b, _)| (a, b) == (array, base)) {
+                        Some((_, _, known)) => *known = known.max(*ready),
+                        None => bases.push((*array, *base, *ready)),
+                    }
+                }
+                bases
+            },
+            writes: {
+                let mut writes = this.writes.clone();
+                for write in &other.writes {
+                    let same = |(array, base, offset, _): &(usize, Base, i64, f64)| {
+                        (array, base, offset) == (&write.0, &write.1, &write.2)
+                    };
+                    if !writes.iter().any(same) {
+                        writes.push(*write);
+                    }
+                }
+                writes
+            },
             expect: (this.expect.iter().zip(&other.expect))
                 .map(|(a, b)| Some(mix((*a)?, (*b)?)))
                 .collect(),
@@ -109,13 +417,30 @@ struct Walk<'a> {
     program: &'a Program,
     machine: &'a Machine,
     text: &'a Text,
-    /// What the program is run on, where the walk is.
+    /// What the program is run on, where the walk is: which of them, and what those are.
     units: &'a Units,
+    part: Part,
     kind: Kind,
     /// How many times each loop that is open goes round.
     rounds: Vec<f64>,
-    /// How likely each named block is left from inside.
-    exits: HashMap<usize, f64>,
+    /// How likely each named block is left from inside, and when, as often as it is.
+    exits: HashMap<usize, (f64, f64)>,
+    /// How many of the reads of each table and array each cache holds, once that is known.
+    held: Option<&'a Held>,
+    /// How often a word reads each table and array.
+    read: std::cell::RefCell<Vec<f64>>,
+    /// What a block costs among the units it was walked for, for each such unit: the same
+    /// wherever it is reached from.
+    walked: HashMap<(usize, usize), Walked>,
+}
+
+/// What walking a block for its units came to, for each one of them.
+struct Walked {
+    /// How much later the program is after it, and what it spent.
+    took: f64,
+    spent: f64,
+    lived: f64,
+    read: Vec<f64>,
 }
 
 /// A local and what is added to it, if `index` is that.
@@ -137,39 +462,104 @@ fn leaves(block: &[Stmt]) -> Option<&Stmt> {
         .filter(|last| matches!(last, Stmt::Break | Stmt::Return | Stmt::Exit(_)))
 }
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
     fn spend(&self, state: &mut State, operations: f64) {
-        state.now += state.live * operations / self.machine.width;
+        self.wait(state, operations / self.machine.width);
     }
 
-    /// A read of entry `index` of a table or an array, `bytes` long in all, of entries
-    /// `width` wide: how long it takes.
+    /// The program is `cycles` later here, as often as it is here.
+    fn wait(&self, state: &mut State, cycles: f64) {
+        state.now += cycles;
+        state.cost += state.live * cycles;
+    }
+
+    /// A read of entry `index` of a table or an array, of entries `width` wide, that takes
+    /// `far` where its line was not read a moment ago: how long it takes.
     fn read(
         &self,
         state: &mut State,
         place: (bool, usize),
         index: &Expr,
-        (bytes, width): (usize, usize),
+        (far, width): (f64, usize),
     ) -> f64 {
-        let far = self.machine.read(bytes);
-        let Some((base, offset)) = based(index) else {
-            return far;
-        };
-        let line = offset * width as u64 / self.machine.line as u64;
-        let key = (place.0, place.1, base, line);
-        if state.near.contains(&key) {
-            return self.machine.near();
+        // A loop that is open is walked twice, for as many rounds as it goes.
+        let often: f64 = self.rounds.iter().map(|rounds| rounds / 2.0).product();
+        let which = if place.0 {
+            self.program.tables.len()
+        } else {
+            0
+        } + place.1;
+        if let Some((base, offset)) = based(index) {
+            let line = offset * width as u64 / self.machine.line as u64;
+            let key = (place.0, place.1, base, line);
+            if state.near.contains(&key) {
+                return self.machine.near();
+            }
+            state.near.push(key);
         }
-        state.near.push(key);
+        self.read.borrow_mut()[which] += state.live * often;
         far
     }
 
-    fn array(&self, array: usize) -> (usize, usize) {
+    /// How long a read of a table or array takes that is number `which` of them and
+    /// `bytes` long, as likely at one place in it as another.
+    fn far(&self, which: usize, bytes: usize) -> f64 {
+        let Some(held) = self.held else {
+            return self.machine.read(bytes);
+        };
+        let levels = &self.machine.levels;
+        let lately = (self.machine).read_where(
+            &|level| {
+                let at = levels.iter().position(|other| other.bytes == level);
+                at.map_or(0.0, |at| held.levels[which][at])
+            },
+            held.uncached,
+        );
+        self.first(which, lately)
+    }
+
+    /// How long a read of a table or array takes that takes `lately` where its line was
+    /// read before in the text.
+    fn first(&self, which: usize, lately: f64) -> f64 {
+        let (first, uncached) = (self.held).map_or((0.0, self.machine.memory), |held| {
+            (held.first[which], held.uncached)
+        });
+        first * uncached + (1.0 - first) * lately
+    }
+
+    /// How long a read of an array takes, and how wide its entries are.
+    fn array(&self, array: usize) -> (f64, usize) {
         let found = &self.program.arrays[array];
-        match found.life {
-            Life::Scratch => (0, found.width),
-            Life::Kept(len) => ((len * found.width).min(found.used), found.width),
-        }
+        let far = match (found.life, found.places) {
+            (Life::Scratch, _) => self.machine.near(),
+            // A word that is found at its place was looked for there before: as lately
+            // as it would be found among as many places as a cache holds.
+            (Life::Kept(len), Some(places)) => {
+                let uncached = self.held.map_or(self.machine.memory, |held| held.uncached);
+                let lately = self.machine.read_where(
+                    &|level| {
+                        let held = (level / (places.entries * found.width).max(1)).max(1);
+                        let bits = places.kept.bits.min(held.ilog2());
+                        match len * found.width <= level {
+                            true => 1.0,
+                            false => (self.units).found(
+                                &self.part,
+                                Kept {
+                                    bits,
+                                    ..places.kept
+                                },
+                            ),
+                        }
+                    },
+                    uncached,
+                );
+                self.first(self.program.tables.len() + array, lately)
+            }
+            (Life::Kept(len), None) => {
+                self.far(self.program.tables.len() + array, len * found.width)
+            }
+        };
+        (far, found.width)
     }
 
     /// When `expr` is known.
@@ -199,12 +589,8 @@ impl Walk<'_> {
             Expr::Load(table, index) => {
                 let ready = self.expr(index, state);
                 let found = &self.program.tables[*table];
-                let cycles = self.read(
-                    state,
-                    (false, *table),
-                    index,
-                    (found.bytes.len(), found.width),
-                );
+                let far = self.far(*table, found.bytes.len());
+                let cycles = self.read(state, (false, *table), index, (far, found.width));
                 self.spend(
                     state,
                     1.0 + (cycles - near) * self.machine.width / self.machine.overlap,
@@ -212,7 +598,7 @@ impl Walk<'_> {
                 ready.max(state.now) + cycles
             }
             Expr::Read(array, index) => {
-                let ready = self.expr(index, state).max(state.arrays[*array]);
+                let ready = self.expr(index, state).max(state.written(*array, index));
                 let cycles = self.read(state, (true, *array), index, self.array(*array));
                 self.spend(
                     state,
@@ -238,8 +624,67 @@ impl Walk<'_> {
         }
     }
 
+    /// `body` for each part of `units`, as many of each as there are.
+    fn among(&mut self, units: &'a Units, body: &[Stmt], state: &mut State) {
+        let key = (body.as_ptr() as usize, units as *const Units as usize);
+        let often: f64 = self.rounds.iter().map(|rounds| rounds / 2.0).product();
+        if let Some(walked) = self.walked.get(&key) {
+            state.now += walked.took;
+            state.cost += state.live * walked.spent;
+            for (read, walked) in self.read.borrow_mut().iter_mut().zip(&walked.read) {
+                *read += state.live * often * walked;
+            }
+            state.live *= walked.lived;
+            return;
+        }
+        let read = self.read.borrow().clone();
+        let outer = (self.units, std::mem::take(&mut self.part), self.kind);
+        let len = state.expect[LEN];
+        let (now, live, cost, near) = (state.now, state.live, state.cost, state.near.clone());
+        let mut spent = 0.0;
+        let mut blend: Option<State> = None;
+        self.units = units;
+        for part in units.parted() {
+            let mut this = state.clone();
+            this.live = live * part.share();
+            (self.kind, self.part) = (part.kind(), part);
+            this.expect[LEN] = Some(self.kind.len);
+            self.block(body, &mut this);
+            spent += this.cost - cost;
+            blend = Some(match blend {
+                None => this,
+                Some(other) => {
+                    let all = this.live + other.live;
+                    let odds = if all > 0.0 { this.live / all } else { 0.5 };
+                    State::blend(this, other, odds, near.clone())
+                }
+            });
+        }
+        if let Some(blended) = blend {
+            *state = blended;
+        }
+        (state.cost, state.expect[LEN]) = (cost + spent, len);
+        (self.units, self.part, self.kind) = outer;
+        if live > 0.0 {
+            let read = (self.read.borrow().iter().zip(&read))
+                .map(|(after, before)| (after - before) / (live * often))
+                .collect();
+            let walked = Walked {
+                took: state.now - now,
+                spent: spent / live,
+                lived: state.live / live,
+                read,
+            };
+            self.walked.insert(key, walked);
+        }
+    }
+
+    /// The statements of `block`, up to where none of what it is run on is left.
     fn block(&mut self, block: &[Stmt], state: &mut State) {
         for stmt in block {
+            if state.live <= 0.0 {
+                break;
+            }
             self.stmt(stmt, state);
         }
     }
@@ -251,17 +696,17 @@ impl Walk<'_> {
                 state.expect[*var] = Self::expected(value, state);
                 state.chance[*var] = self.chance(value, state);
                 state.near.retain(|(_, _, base, _)| *base != Some(*var));
+                state.moved(*var, value);
             }
             Stmt::Store(array, index, value) => {
                 let ready = self.expr(index, state).max(self.expr(value, state));
-                let (bytes, width) = self.array(*array);
-                let cycles = self.read(state, (true, *array), index, (bytes, width));
+                let cycles = self.read(state, (true, *array), index, self.array(*array));
                 self.spend(
                     state,
                     1.0 + (cycles - self.machine.near()) * self.machine.width
                         / self.machine.overlap,
                 );
-                state.arrays[*array] = state.arrays[*array].max(ready.max(state.now) + 1.0);
+                state.write(*array, index, ready.max(state.now) + 1.0);
             }
             Stmt::Grow(_, len) => {
                 self.expr(len, state);
@@ -280,47 +725,58 @@ impl Walk<'_> {
                 self.spend(state, 1.0);
                 let wrong = odds.min(1.0 - odds);
                 let lost = self.machine.mispredict + (known - state.now).max(0.0);
-                state.now += state.live * wrong * lost;
-                let (near, now) = (state.near.clone(), state.now);
+                self.wait(state, wrong * lost);
+                let (near, cost) = (state.near.clone(), state.cost);
                 let (mut this, mut other) = (state.clone(), state.clone());
                 this.live *= odds;
                 other.live *= 1.0 - odds;
                 self.block(then, &mut this);
                 self.block(otherwise, &mut other);
-                let (spent, live) = (this.now + other.now - 2.0 * now, this.live + other.live);
-                *state = State::blend(this, other, odds, near);
-                (state.now, state.live) = (now + spent, live);
+                // Where the two meet, the program is as often from the one as the other
+                // came through.
+                let spent = this.cost + other.cost - 2.0 * cost;
+                let all = this.live + other.live;
+                let from = if all > 0.0 { this.live / all } else { odds };
+                *state = State::blend(this, other, from, near);
+                state.cost = cost + spent;
             }
             Stmt::Loop(body) => self.repeat(body, state),
             Stmt::Break | Stmt::Return => state.live = 0.0,
             Stmt::Scope(name, body) => {
                 self.block(body, state);
-                state.live += self.exits.remove(name).unwrap_or(0.0);
+                let (left, when) = self.exits.remove(name).unwrap_or((0.0, 0.0));
+                let all = state.live + left;
+                if all > 0.0 {
+                    state.now = (state.live * state.now + when) / all;
+                }
+                state.live = all;
             }
             Stmt::Within(from, to, body) => {
                 self.expr(from, state);
                 self.expr(to, state);
                 self.spend(state, 2.0);
-                let outer = state.expect[LEN];
-                let (from, to) = (Self::expected(from, state), Self::expected(to, state));
-                let _ = (from, to);
-                let units = std::mem::replace(&mut self.units, self.text.pieces());
-                let kind = std::mem::replace(&mut self.kind, self.units.all());
-                state.expect[LEN] = Some(self.kind.len);
-                self.block(body, state);
-                (self.units, self.kind) = (units, kind);
-                state.expect[LEN] = outer;
+                self.among(self.text.pieces(), body, state);
             }
-            Stmt::Given(Given::Fresh(bits), body) => {
-                let outer = state.expect[LEN];
-                let kind = std::mem::replace(&mut self.kind, self.units.fresh(*bits));
+            Stmt::Given(given, body) => {
+                let part = match *given {
+                    Given::Fresh(kept) => self.units.fresh(&self.part, kept),
+                    Given::Longer(bytes) => self.part.longer(bytes),
+                    Given::Shorter(bytes) => self.part.shorter(bytes),
+                };
+                let outer = (
+                    state.expect[LEN],
+                    self.kind,
+                    std::mem::replace(&mut self.part, part),
+                );
+                self.kind = self.part.kind();
                 state.expect[LEN] = Some(self.kind.len);
                 self.block(body, state);
-                self.kind = kind;
-                state.expect[LEN] = outer;
+                (state.expect[LEN], self.kind, self.part) = outer;
             }
             Stmt::Exit(name) => {
-                *self.exits.entry(*name).or_default() += state.live;
+                let (left, when) = self.exits.entry(*name).or_default();
+                *left += state.live;
+                *when += state.live * state.now;
                 state.live = 0.0;
             }
             Stmt::Emit(id) => {
@@ -350,6 +806,11 @@ impl Walk<'_> {
         }
     }
 
+    /// How often a search of what the program is run on decides `which`.
+    fn sought(&self, which: Sought) -> f64 {
+        (self.text.sought(self.kind.len, which)).unwrap_or_else(|| self.odds(which.assumed()))
+    }
+
     fn odds(&self, odds: Odds) -> f64 {
         let Kind { len, tokens, one } = self.kind;
         match odds {
@@ -359,9 +820,16 @@ impl Walk<'_> {
             Odds::Shifted => 1.0 / ((len + tokens) / 4.0 + 1.0),
             Odds::Tokens => 1.0 / (tokens + 1.0),
             Odds::Bytes => 1.0 / (len / tokens.max(1.0) + 1.0),
-            // As many of each length as fall off evenly from how long one is.
-            Odds::Within(bytes) => 1.0 - (-(bytes as f64) / len.max(0.01)).exp(),
+            Odds::Eights => 1.0 / (len / 8.0 + 1.0),
+            Odds::Within(bytes) => self.part.within(bytes),
+            Odds::Found(kept) => self.units.found(&self.part, kept),
+            Odds::More(tokens) => self.part.more(tokens),
             Odds::Near(side) => self.text.pairs.near(side),
+            Odds::Sought(which) => self.sought(which),
+            Odds::Asked { merge, none } => {
+                let merges = self.sought(Sought::Made);
+                merges * merge + (1.0 - merges) * none
+            }
             Odds::Apart { side, merge, none } => {
                 let merges = self.text.pairs.apart(side);
                 merges * merge + (1.0 - merges) * none
@@ -426,22 +894,35 @@ impl Walk<'_> {
         let rounds = self.rounds(body, state);
         let (live, near) = (state.live, state.near.clone());
         self.rounds.push(rounds);
-        // Once for what it does, and once more for what one more round takes.
+        // Once for what it does, and once more for what one more round takes: a round as
+        // far on as half of them are, where what a round adds to a local it adds each
+        // round, so the loops inside it go round as often as they do on the whole.
         let mut first = state.clone();
         self.block(body, &mut first);
         first.live = live;
         let mut second = first.clone();
+        let half = (rounds / 2.0 - 1.0).max(0.0);
+        for (at, expect) in second.expect.iter_mut().enumerate() {
+            if let (Some(before), Some(after)) = (state.expect[at], first.expect[at]) {
+                *expect = Some((after + half * (after - before)).max(0.0));
+            }
+        }
         self.block(body, &mut second);
         self.rounds.pop();
 
-        // A round is no shorter than what the loop's own values take to come round.
+        // A round is no shorter than what the loop's own values take to come round: those
+        // that are known later than the round is done, by as much more each round.
         let round = |before: &[f64], after: &[f64]| {
             (before.iter().zip(after))
+                .filter(|(_, after)| **after > second.now)
                 .map(|(before, after)| after - before)
                 .fold(0.0, f64::max)
         };
         let around = round(&first.vars, &second.vars).max(round(&first.arrays, &second.arrays));
-        let each = (second.now - first.now).max(live * around);
+        let took = second.now - first.now;
+        let each = took.max(around);
+        // What a round spends, and as much more as it waits for those values.
+        let spent = (second.cost - first.cost) + live * (each - took);
         let more = (rounds - 1.0).max(0.0);
         let stretch = |before: &[f64], after: &[f64]| -> Vec<f64> {
             (before.iter().zip(after))
@@ -449,8 +930,17 @@ impl Walk<'_> {
                 .collect()
         };
         state.now = first.now + more * each;
+        state.cost = first.cost + more * spent;
         state.vars = stretch(&first.vars, &second.vars);
         state.arrays = stretch(&first.arrays, &second.arrays);
+        // What the last round wrote, it wrote as much later as the rounds took.
+        let later = |array: usize| state.arrays[array] - second.arrays[array];
+        state.bases = (second.bases.iter())
+            .map(|(array, base, ready)| (*array, *base, ready + later(*array)))
+            .collect();
+        state.writes = (second.writes.iter())
+            .map(|(array, base, offset, ready)| (*array, *base, *offset, ready + later(*array)))
+            .collect();
         // What a round adds to a local, it adds each round.
         let grown = |at: usize| {
             let (before, after) = (state.expect[at]?, first.expect[at]?);

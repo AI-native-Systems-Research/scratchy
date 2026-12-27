@@ -15,7 +15,7 @@ use scratchy_tokenizer_core::data::EMPTY;
 
 use crate::grammar::Grammar;
 use crate::ir::{
-    Build, Expr, LEN, Life, Odds, Program, Stmt, byte, c, eight, load, read, select, var,
+    Build, Expr, Keys, LEN, Life, Odds, Program, Stmt, byte, c, eight, load, read, select, var,
 };
 use crate::maps::{Characters, NONE, Pairs, Words, le32};
 use crate::passes::derive::Derived;
@@ -71,7 +71,7 @@ pub fn lower(grammar: &Grammar, derived: &Derived, numbers: &Numbers) -> (Progra
     };
     let atoms: Vec<u32> = (0..=255).map(one).collect();
     let atoms = b.table(4, le32(&atoms));
-    let unmap = b.table(4, le32(&numbers.unmap));
+    let unmap = b.keyed(Keys::Tokens, 4, le32(&numbers.unmap));
     let mut made: Vec<(u32, u32, u32)> = (0..grammar.ids)
         .filter_map(|id| {
             let (left, right, _) = derived.split[id]?;

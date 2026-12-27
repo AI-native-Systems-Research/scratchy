@@ -25,8 +25,12 @@ pub fn optimize(
 ) -> Program {
     let mut best: Option<(f64, Program)> = None;
     let grammar_of = (grammar, derived, numbers);
-    let searched = search::search(&program, &merging, grammar_of, (machine, text));
-    for base in [Some(program.clone()), searched].into_iter().flatten() {
+    // The program as it was, and with the words searched that are as long as each of these.
+    let search = search::search(&program, &merging, grammar_of, (machine, text));
+    let searched = (search.iter())
+        .flat_map(|search| [0, 16, 32, 64, 128, 256].map(|from| search.from(&merging, from)))
+        .flatten();
+    for base in std::iter::once(program.clone()).chain(searched) {
         let cuts = [Some(base.clone()), cut::cut(&base, grammar, joins, text)];
         for cut in cuts.into_iter().flatten() {
             let tabulated = [

@@ -93,12 +93,19 @@ impl<'g> Merges<'g> {
         }
     }
 
-    /// How many tokens `text` has: a character that is no token is counted as one. `asked`
-    /// is told each pair of neighbours merging it asks after, and whether they merge.
-    pub fn tokens(&self, text: &[u8], asked: &mut dyn FnMut(u32, u32, bool)) -> usize {
+    /// How many tokens `text` has, a character that is no token counted as one, and the
+    /// tokens: which each is and how many bytes, where the text is not too long to merge.
+    /// `asked` is told each pair of neighbours merging it asks after, and whether they
+    /// merge.
+    pub fn merged(
+        &self,
+        text: &[u8],
+        asked: &mut dyn FnMut(u32, u32, bool),
+    ) -> (usize, Vec<(u32, u16)>) {
         /// More symbols than this are not merged, only counted: three to a token.
         const MANY: usize = 512;
         let mut symbols: Vec<u32> = Vec::new();
+        let mut lens: Vec<u16> = Vec::new();
         let mut at = 0;
         while at < text.len() {
             let bytes = match (self.grammar.byte_level, text[at]) {
@@ -111,10 +118,11 @@ impl<'g> Merges<'g> {
             // A token that is none merges with nothing.
             let none = u32::MAX - symbols.len() as u32;
             symbols.push(self.atom.get(character).copied().unwrap_or(none));
+            lens.push(character.len() as u16);
             at += bytes;
         }
         if symbols.len() > MANY {
-            return symbols.len() / 3;
+            return (symbols.len() / 3, Vec::new());
         }
         let mut ask = |left: u32, right: u32| {
             asked(left, right, self.made.contains_key(&(left, right)));
@@ -133,6 +141,7 @@ impl<'g> Merges<'g> {
         {
             symbols[at] = made;
             symbols.remove(at + 1);
+            lens[at] += lens.remove(at + 1);
             if at > 0 {
                 ask(symbols[at - 1], made);
             }
@@ -140,6 +149,6 @@ impl<'g> Merges<'g> {
                 ask(made, symbols[at + 1]);
             }
         }
-        symbols.len()
+        (symbols.len(), symbols.into_iter().zip(lens).collect())
     }
 }

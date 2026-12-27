@@ -22,16 +22,42 @@ pub struct Machine {
     pub fault: f64,
     /// What a read takes by how much it is a read of, the least first.
     pub levels: Vec<Level>,
-    /// How long a read of more than any of those takes: its line is in no cache.
+    /// What a read takes whose line is in no cache, by how many bytes the program reads
+    /// of in all: where the line is has to be found too, and that is further to go for
+    /// the more there is.
+    pub far: Vec<Level>,
+    /// How long a read of more than any of those takes.
     pub memory: f64,
 }
 
 impl Machine {
+    /// How long a read takes, where `held` says how many of such reads are of what was
+    /// read lately enough to be found among so many bytes of lines.
+    /// A read that no cache holds the line of takes `uncached`.
+    pub fn read_where(&self, held: &dyn Fn(usize) -> f64, uncached: f64) -> f64 {
+        let (mut near, mut cycles) = (0.0, 0.0);
+        for level in &self.levels {
+            let within = held(level.bytes).clamp(near, 1.0);
+            cycles += (within - near) * level.cycles;
+            near = within;
+        }
+        cycles + (1.0 - near) * uncached
+    }
+
     /// How long a read of something `bytes` long takes, when it is as likely to be of one
-    /// place in it as of another.
+    /// place in it as of another: as many are found in a cache as it holds of the whole.
     pub fn read(&self, bytes: usize) -> f64 {
-        let held = self.levels.iter().find(|level| bytes <= level.bytes);
-        held.map_or(self.memory, |level| level.cycles)
+        self.read_where(
+            &|level| level as f64 / bytes.max(1) as f64,
+            self.uncached(bytes),
+        )
+    }
+
+    /// How long a read takes whose line is in no cache, of a program that reads of
+    /// `bytes` bytes in all.
+    pub fn uncached(&self, bytes: usize) -> f64 {
+        let within = self.far.iter().find(|level| bytes <= level.bytes);
+        within.map_or(self.memory, |level| level.cycles)
     }
 
     /// How long a read of what was read a moment ago takes.
@@ -63,7 +89,8 @@ pub fn host() -> Machine {
                 level(2 << 20, 16.0),
                 level(12 << 20, 36.0),
             ],
-            memory: 400.0,
+            far: vec![level(48 << 20, 209.0), level(192 << 20, 373.0)],
+            memory: 407.0,
         }
     } else {
         Machine {
@@ -78,6 +105,7 @@ pub fn host() -> Machine {
                 level(2 << 20, 15.0),
                 level(32 << 20, 45.0),
             ],
+            far: Vec::new(),
             memory: 180.0,
         }
     }

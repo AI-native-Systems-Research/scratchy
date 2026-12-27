@@ -2,7 +2,7 @@
 //! What the grammar gives as a function of finitely many keys, as tables and the operations
 //! that read them: the merges by their two tokens, the vocabulary by a word's bytes.
 
-use crate::ir::{Build, Expr, LEN, Odds, Stmt, c, eight, load, var};
+use crate::ir::{Build, Expr, Keys, LEN, Odds, Sought, Stmt, c, eight, load, var};
 
 /// What a table says of a key it does not have.
 pub const NONE: u64 = u32::MAX as u64;
@@ -87,12 +87,12 @@ impl Pairs {
             }
             slots[at] = *left as u64 | (*right as u64) << bits | (*made as u64) << (2 * bits);
         }
-        let grid = b.table(4, le32(&grid));
+        let grid = b.keyed(Keys::Pairs, 4, le32(&grid));
         let slots = (apart != 0).then(|| {
             let free: Vec<bool> = slots.iter().map(|slot| *slot == u64::MAX).collect();
             let bytes = slots.iter().flat_map(|slot| slot.to_le_bytes()).collect();
             (
-                b.table(8, bytes),
+                b.keyed(Keys::Pairs, 8, bytes),
                 count as u64,
                 Probes::of(&free, apart, read),
             )
@@ -109,19 +109,39 @@ impl Pairs {
         ((left << 32 | right).wrapping_mul(MIX)) >> (64 - count.trailing_zeros())
     }
 
-    /// What `left` and `right` make, or [`NONE`]: a new local.
+    /// Below what number two tokens are both of a low number.
+    pub fn side(&self) -> u64 {
+        self.side
+    }
+
+    /// What `left` and `right` make, or [`NONE`]: a new local. The two are neighbours
+    /// that merging asks after.
     pub fn get(&self, b: &mut Build, left: Expr, right: Expr) -> Expr {
+        let side = self.side as u32;
+        let apart = |merge: f64, none: f64| Odds::Apart { side, merge, none };
+        self.read(b, (left, right), Odds::Near(side), &apart)
+    }
+
+    /// The same, of two tokens a search asks after.
+    pub fn asked(&self, b: &mut Build, left: Expr, right: Expr) -> Expr {
+        let apart = |merge: f64, none: f64| Odds::Asked { merge, none };
+        self.read(b, (left, right), Odds::Sought(Sought::Near), &apart)
+    }
+
+    /// What `left` and `right` make: `near` is how likely both have a low number, and
+    /// `apart` how likely a thing is of two that do not, given how likely it is where
+    /// they are a merge's and where they are not.
+    fn read(
+        &self,
+        b: &mut Build,
+        (left, right): (Expr, Expr),
+        near: Odds,
+        apart: &dyn Fn(f64, f64) -> Odds,
+    ) -> Expr {
         let made = b.local(c(NONE));
         let (side, grid, bits) = (self.side, self.grid, self.bits);
-        let near = (left.clone() | right.clone())
-            .lt(c(side))
-            .odds(Odds::Near(side as u32));
+        let near = (left.clone() | right.clone()).lt(c(side)).odds(near);
         let cell = left.clone() * c(side) + right.clone();
-        let apart = |merge: f64, none: f64| Odds::Apart {
-            side: side as u32,
-            merge,
-            none,
-        };
         let Some((slots, count, probes)) = self.slots else {
             b.when(near, |b| b.set(&made, load(grid, cell)));
             return made;
@@ -212,7 +232,7 @@ impl Words {
         let free: Vec<bool> = slots.chunks(2).map(|slot| slot[1] == 0).collect();
         let bytes = slots.iter().flat_map(|slot| slot.to_le_bytes()).collect();
         let short = (
-            b.table(8, bytes),
+            b.keyed(Keys::Units, 8, bytes),
             count as u64,
             Probes::of(&free, short.len(), read),
         );
@@ -238,12 +258,13 @@ impl Words {
             }
             let free: Vec<bool> = slots.iter().map(|slot| *slot == NONE as u32).collect();
             Long {
-                slots: b.table(4, le32(&slots)),
+                slots: b.keyed(Keys::Units, 4, le32(&slots)),
                 count: count as u64,
                 probes: Probes::of(&free, long.len(), read),
-                lens: b.table(4, le32(&lens)),
-                starts: b.table(4, le32(&starts)),
-                pool: b.table(
+                lens: b.keyed(Keys::Units, 4, le32(&lens)),
+                starts: b.keyed(Keys::Units, 4, le32(&starts)),
+                pool: b.keyed(
+                    Keys::Units,
                     8,
                     pool.iter().flat_map(|eight| eight.to_le_bytes()).collect(),
                 ),

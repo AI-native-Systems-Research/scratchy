@@ -8,21 +8,32 @@
 //! token is taken to be as frequent as its merge is early, and a word to be as a token is.
 //! The rest is Zipf's law.
 
+use std::cell::{self, OnceCell, RefCell};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::rc::Rc;
 
 use crate::grammar::Grammar;
+use crate::ir::{Kept, Keys, Sought};
 use crate::passes::derive::{self, Derived};
 use crate::passes::number::Numbers;
 use crate::passes::prove::Joins;
 
 /// The longest and the most tokens a unit is told apart by: all beyond are as one.
-const LENS: usize = 128;
-const TOKENS: usize = 64;
+const LENS: u32 = 512;
+const TOKENS: u32 = 64;
 /// The most places, as a power of two, a unit is looked for among.
 const BITS: u32 = 24;
 /// The part of a sample, as one in so many, that is looked for among what the rest put in
 /// those places.
 const SETTLED: usize = 4;
+/// How many bytes of text a tokenizer that has only just started has been given, and from
+/// how many places in a sample such a text is taken.
+const START: usize = 1 << 18;
+const STARTS: usize = 4;
+/// The lengths a text's units are parted at for a program to be costed for each part: a
+/// part is the units no longer than one of these and longer than the one before it.
+const PARTED: [u32; 7] = [4, 8, 16, 32, 64, 128, 256];
 
 /// What is known of the units a block is run on: how many bytes one is, how many tokens it
 /// has, and how likely it has just the one.
@@ -33,168 +44,439 @@ pub struct Kind {
     pub one: f64,
 }
 
+/// The units of one number of bytes and one of tokens.
+#[derive(Clone, Copy)]
+struct Cell {
+    /// Which of its text's such this is.
+    at: u32,
+    /// How many bytes and tokens, and no more than are told apart.
+    long: u32,
+    many: u32,
+    /// How many of all the units these are, and how many bytes and tokens one of them is.
+    share: f64,
+    len: f64,
+    tokens: f64,
+}
+
+/// Some of the units of a text: so many of each number of bytes and of tokens.
+#[derive(Clone, Default)]
+pub struct Part(Vec<Cell>);
+
+impl Part {
+    /// How many of all the units of the text these are.
+    pub fn share(&self) -> f64 {
+        self.0.iter().map(|cell| cell.share).sum()
+    }
+
+    pub fn kind(&self) -> Kind {
+        let share = self.share();
+        if share <= 0.0 {
+            return Kind {
+                len: 1.0,
+                tokens: 1.0,
+                one: 1.0,
+            };
+        }
+        let mean = |of: &dyn Fn(&Cell) -> f64| {
+            self.0.iter().map(|cell| cell.share * of(cell)).sum::<f64>() / share
+        };
+        Kind {
+            len: mean(&|cell| cell.len),
+            tokens: mean(&|cell| cell.tokens),
+            one: mean(&|cell| (cell.many <= 1) as u8 as f64),
+        }
+    }
+
+    fn only(&self, keep: impl Fn(&Cell) -> bool) -> Part {
+        Part(self.0.iter().filter(|cell| keep(cell)).copied().collect())
+    }
+
+    /// Those of `bytes` bytes or more.
+    pub fn longer(&self, bytes: u32) -> Part {
+        self.only(|cell| cell.long >= bytes)
+    }
+
+    /// Those of fewer than `bytes` bytes.
+    pub fn shorter(&self, bytes: u32) -> Part {
+        self.only(|cell| cell.long < bytes)
+    }
+
+    /// How likely one of them has `bytes` bytes or fewer.
+    pub fn within(&self, bytes: u32) -> f64 {
+        match self.share() {
+            share if share > 0.0 => self.shorter(bytes.saturating_add(1)).share() / share,
+            _ => 1.0,
+        }
+    }
+
+    /// How likely one of them that has `tokens` tokens or more has more.
+    pub fn more(&self, tokens: u32) -> f64 {
+        let of = |from: u32| self.only(|cell| cell.many >= from).share();
+        match of(tokens) {
+            share if share > 0.0 => of(tokens + 1) / share,
+            _ => 0.0,
+        }
+    }
+}
+
+/// What looking for each unit at the place its bytes say finds, where it is put if it is
+/// not there.
+struct Looked {
+    /// For the units of each number of bytes and of tokens: how many of them are found.
+    found: Vec<f64>,
+    /// How many of the places a text writes.
+    written: f64,
+}
+
 /// What a model is run on, one after another: the words of a text, or the stretches of its
 /// words.
 pub struct Units {
     /// How many a text has.
     pub count: f64,
-    /// How many bytes one is, and how many tokens it has.
+    /// How many bytes one is.
     pub len: f64,
-    pub tokens: f64,
-    /// How many of them, of all, have each number of bytes and of tokens.
-    shape: Vec<f64>,
-    /// For each power of two of places: how likely one is found at the place its bytes say,
-    /// having been put there before, and how many of the places are written in a text.
-    reuse: Vec<(f64, f64)>,
-    /// For each power of two of places: what those that are not found there are.
-    fresh: Vec<Kind>,
+    all: Part,
+    /// A sample's units in the order they came: what the bytes of each mix to, which of
+    /// the numbers of bytes and tokens it has, and how many bytes. None where there is no
+    /// sample.
+    order: Vec<(u64, u32, u32)>,
+    /// Where in that order a text starts, of which there was nothing before: none where
+    /// the sample is the one text, of a tokenizer that has run a while.
+    runs: Vec<usize>,
+    /// What was found looking for those of more than so many bytes among so many places.
+    looked: RefCell<HashMap<(u32, u32), Rc<Looked>>>,
 }
 
 impl Units {
-    /// How likely one has `bytes` bytes or fewer and `tokens` tokens or fewer.
-    pub fn covered(&self, bytes: usize, tokens: usize) -> f64 {
-        let (bytes, tokens) = (bytes.min(LENS), tokens.min(TOKENS));
-        (0..=bytes)
-            .flat_map(|len| (0..=tokens).map(move |count| len * (TOKENS + 1) + count))
-            .map(|at| self.shape[at])
-            .sum()
-    }
-
-    /// How likely one has `bytes` bytes or fewer.
-    pub fn fits(&self, bytes: usize) -> f64 {
-        self.covered(bytes, TOKENS)
-    }
-
     /// All of them.
-    pub fn all(&self) -> Kind {
-        Kind {
-            len: self.len,
-            tokens: self.tokens,
-            one: self.covered(LENS, 1),
+    pub fn all(&self) -> &Part {
+        &self.all
+    }
+
+    /// All of them, parted by how long they are.
+    pub fn parted(&self) -> Vec<Part> {
+        let bounds = std::iter::once(0)
+            .chain(PARTED)
+            .zip(PARTED.into_iter().chain([u32::MAX]));
+        bounds
+            .map(|(above, up_to)| {
+                self.all
+                    .only(|cell| cell.long > above && cell.long <= up_to)
+            })
+            .filter(|part| part.share() > 0.0)
+            .collect()
+    }
+
+    fn looked(&self, above: u32, bits: u32) -> Rc<Looked> {
+        let bits = bits.min(BITS);
+        if let Some(looked) = self.looked.borrow().get(&(above, bits)) {
+            return looked.clone();
+        }
+        let looked = Rc::new(match self.order.is_empty() {
+            true => self.assumed_looked(above, bits),
+            false => self.measured_looked(above, bits),
+        });
+        self.looked
+            .borrow_mut()
+            .insert((above, bits), looked.clone());
+        looked
+    }
+
+    /// Each unit of a sample looked for at the place its bytes say, and put there if it is
+    /// not. Where the sample is one text, a tokenizer is given more than it has, so what
+    /// it finds is counted once the places hold what most of the sample put in them. Where
+    /// it is texts that each start with nothing, all of each is counted.
+    fn measured_looked(&self, above: u32, bits: u32) -> Looked {
+        let settled = match self.runs.is_empty() {
+            true => self.order.len() - self.order.len().div_ceil(SETTLED),
+            false => 0,
+        };
+        let mut places = vec![0u64; 1 << bits];
+        let mut found = vec![0.0f64; self.all.0.len()];
+        let mut asked = vec![0.0f64; self.all.0.len()];
+        let (mut written, mut run) = (0.0, 0);
+        for (at, (hash, cell, long)) in self.order.iter().enumerate() {
+            run += self.runs.get(run).is_some_and(|start| *start <= at) as usize;
+            if *long <= above {
+                continue;
+            }
+            // What a place holds says which text put it there.
+            let unit = (*hash >> 8) | ((run as u64) << 56);
+            let place = &mut places[(*hash >> (63 - bits) >> 1) as usize];
+            written += (*place == 0 || *place >> 56 != run as u64) as u8 as f64;
+            if at >= settled {
+                asked[*cell as usize] += 1.0;
+                found[*cell as usize] += (*place == unit) as u8 as f64;
+            }
+            *place = unit;
+        }
+        for (found, asked) in found.iter_mut().zip(&asked) {
+            *found /= asked.max(1.0);
+        }
+        Looked {
+            found,
+            written: written / self.runs.len().max(1) as f64,
         }
     }
 
-    /// Those that are not found among `1 << bits` places.
-    pub fn fresh(&self, bits: u32) -> Kind {
-        self.fresh[bits.min(BITS) as usize]
-    }
-
-    /// How likely one is found among `1 << bits` places.
-    pub fn found(&self, bits: u32) -> f64 {
-        self.reuse[bits.min(BITS) as usize].0
-    }
-
-    /// How many of `1 << bits` places a text writes.
-    pub fn written(&self, bits: u32) -> f64 {
-        self.reuse[bits.min(BITS) as usize].1
-    }
-
-    /// `count` units of `len` bytes and `tokens` tokens on average, of which nothing else
-    /// is known: as many of each length as fall off evenly, and as frequent as Zipf's law
-    /// has the words of a language.
-    fn assumed(count: f64, len: f64, tokens: f64) -> Self {
-        let share = |mean: f64, at: usize, last: usize| {
-            let below = |bound: f64| 1.0 - (-bound / mean.max(0.01)).exp();
-            match at {
-                0 => 0.0,
-                at if at == last => 1.0 - below(at as f64 - 1.0),
-                at => below(at as f64) - below(at as f64 - 1.0),
-            }
-        };
-        let shape = (0..=LENS)
-            .flat_map(|at| {
-                (0..=TOKENS).map(move |many| share(len, at, LENS) * share(tokens, many, TOKENS))
-            })
-            .collect();
+    /// Where there is no sample: as frequent as Zipf's law has the words of a language.
+    fn assumed_looked(&self, above: u32, bits: u32) -> Looked {
         // How many different ones there are to meet, the one at place `r` among them met
         // `1 / r` as often as the first.
         let kinds = (1u64 << 22) as f64;
         let harmonic = |n: f64| n.max(1.0).ln() + 0.577;
         let all = harmonic(kinds);
+        let count = (self.count * self.all.longer(above + 1).share()).max(1.0);
         // Those met at least once: the ones at a place up to `count / all`, and of the rest
         // as many as are met at all.
         let often = (count / all).min(kinds).max(1.0);
         let met = often + (count / all) * (kinds / often).ln().max(0.0);
-        let reuse = (0..=BITS)
-            .map(|bits| {
-                let places = (1u64 << bits) as f64;
-                let again = harmonic(places.min(kinds)) / all - often.min(places) / count;
-                (
-                    again.clamp(0.0, 1.0),
-                    places * (1.0 - (-met / places).exp()),
-                )
-            })
-            .collect();
-        let mut units = Units {
-            count,
-            len,
-            tokens,
-            shape,
-            reuse,
-            fresh: Vec::new(),
-        };
-        // One that is not found is taken to be as any other.
-        units.fresh = vec![units.all(); BITS as usize + 1];
-        units
+        let places = (1u64 << bits) as f64;
+        let again = harmonic(places.min(kinds)) / all - often.min(places) / count;
+        Looked {
+            found: vec![again.clamp(0.0, 1.0); self.all.0.len()],
+            written: places * (1.0 - (-met / places).exp()),
+        }
     }
 
-    /// The units of a sample, each with how many tokens it has.
-    fn measured<'s>(units: &[&'s [u8]], tokens: &mut dyn FnMut(&'s [u8]) -> usize) -> Self {
-        let count = units.len().max(1) as f64;
-        let mut counted: HashMap<&[u8], usize> = HashMap::new();
-        let mut shape = vec![0.0; (LENS + 1) * (TOKENS + 1)];
-        let (mut bytes, mut all) = (0.0, 0.0);
-        let mut hashes = Vec::with_capacity(units.len());
-        let mut sizes = Vec::with_capacity(units.len());
-        for unit in units {
-            let many = *counted.entry(unit).or_insert_with(|| tokens(unit));
-            sizes.push((unit.len() as f64, many as f64));
-            shape[unit.len().min(LENS) * (TOKENS + 1) + many.min(TOKENS)] += 1.0 / count;
-            bytes += unit.len() as f64;
-            all += many as f64;
-            let hash = unit.iter().fold(0x9E37_79B9_7F4A_7C15u64, |hash, byte| {
-                (hash ^ *byte as u64).wrapping_mul(0x0000_0100_0000_01B3)
-            });
-            hashes.push(hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        }
-        // Each unit looked for at the place its bytes say, and put there if it is not. A
-        // tokenizer is given more text than a sample has, so what it finds is counted
-        // once the places hold what most of the sample put in them.
-        let settled = units.len() - units.len().div_ceil(SETTLED);
-        let (mut reuse, mut fresh) = (Vec::new(), Vec::new());
-        for bits in 0..=BITS {
-            let mut places = vec![0u64; 1 << bits];
-            let (mut found, mut written) = (0.0, 0.0);
-            let (mut missed, mut len, mut many, mut one) = (0.0f64, 0.0, 0.0, 0.0);
-            for (at, (hash, size)) in hashes.iter().zip(&sizes).enumerate() {
-                let place = &mut places[(*hash >> (63 - bits) >> 1) as usize];
-                written += (*place == 0) as u8 as f64;
-                if at < settled {
-                } else if *place == *hash {
-                    found += 1.0;
-                } else {
-                    missed += 1.0;
-                    len += size.0;
-                    many += size.1;
-                    one += (size.1 <= 1.0) as u8 as f64;
+    /// How likely one of `part` that `kept` has room for is found there.
+    pub fn found(&self, part: &Part, kept: Kept) -> f64 {
+        let looked = self.looked(kept.above, kept.bits);
+        let (mut all, mut found) = (0.0, 0.0);
+        for cell in &part.0 {
+            if cell.long > kept.above && cell.long <= kept.bytes {
+                all += cell.share;
+                if cell.many <= kept.tokens {
+                    found += cell.share * looked.found[cell.at as usize];
                 }
-                *place = *hash;
             }
-            let (looked, missed) = ((found + missed).max(1.0), missed.max(1.0));
-            reuse.push((found / looked, written));
-            fresh.push(Kind {
-                len: len / missed,
-                tokens: many / missed,
-                one: one / missed,
-            });
         }
+        if all > 0.0 { found / all } else { 0.0 }
+    }
+
+    /// Those of `part` that are not found where `kept` keeps them.
+    pub fn fresh(&self, part: &Part, kept: Kept) -> Part {
+        let looked = self.looked(kept.above, kept.bits);
+        let left = part.0.iter().map(|cell| {
+            let kept =
+                cell.long > kept.above && cell.long <= kept.bytes && cell.many <= kept.tokens;
+            let found = if kept {
+                looked.found[cell.at as usize]
+            } else {
+                0.0
+            };
+            Cell {
+                share: cell.share * (1.0 - found),
+                ..*cell
+            }
+        });
+        Part(left.filter(|cell| cell.share > 0.0).collect())
+    }
+
+    /// How many of its places a text writes where `kept` keeps units.
+    pub fn written(&self, kept: Kept) -> f64 {
+        self.looked(kept.above, kept.bits).written
+    }
+
+    fn of(count: f64, cells: Vec<Cell>, order: Vec<(u64, u32, u32)>, runs: Vec<usize>) -> Self {
+        let all = Part(cells);
         Units {
             count,
-            len: bytes / count,
-            tokens: all / count,
-            shape,
-            reuse,
-            fresh,
+            len: all.kind().len,
+            all,
+            order,
+            runs,
+            looked: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// `count` units of `len` bytes and `tokens` tokens each.
+    fn alike(count: f64, len: f64, tokens: f64) -> Self {
+        let cell = Cell {
+            at: 0,
+            long: (len as u32).min(LENS),
+            many: (tokens as u32).min(TOKENS),
+            share: 1.0,
+            len,
+            tokens,
+        };
+        Units::of(count, vec![cell], Vec::new(), Vec::new())
+    }
+
+    /// `count` units of `len` bytes and `tokens` tokens on average, of which nothing else
+    /// is known: as many of each length as fall off evenly.
+    fn assumed(count: f64, len: f64, tokens: f64) -> Self {
+        // How many are `at`, and what those are on average: all beyond `last` are as it.
+        let share = |mean: f64, at: u32, last: u32| {
+            let below = |bound: f64| 1.0 - (-bound / mean.max(0.01)).exp();
+            match at {
+                at if at == last => (1.0 - below(at as f64 - 1.0), at as f64 - 1.0 + mean),
+                at => (below(at as f64) - below(at as f64 - 1.0), at as f64),
+            }
+        };
+        let mut cells = Vec::new();
+        for long in 1..=LENS {
+            for many in 1..=TOKENS {
+                let ((of_len, len), (of_tokens, tokens)) =
+                    (share(len, long, LENS), share(tokens, many, TOKENS));
+                if of_len * of_tokens > 1e-9 {
+                    cells.push(Cell {
+                        at: cells.len() as u32,
+                        long,
+                        many,
+                        share: of_len * of_tokens,
+                        len,
+                        tokens,
+                    });
+                }
+            }
+        }
+        let all: f64 = cells.iter().map(|cell| cell.share).sum();
+        for cell in &mut cells {
+            cell.share /= all;
+        }
+        Units::of(count, cells, Vec::new(), Vec::new())
+    }
+
+    /// The units of a sample, each with how many tokens it has: one text, or as many as
+    /// `runs` says where each starts.
+    fn measured<'s>(
+        units: &[&'s [u8]],
+        runs: Vec<usize>,
+        tokens: &mut dyn FnMut(&'s [u8]) -> usize,
+    ) -> Self {
+        let count = units.len().max(1) as f64;
+        let mut counted: HashMap<&[u8], (usize, u64)> = HashMap::new();
+        let mut cells: Vec<Cell> = Vec::new();
+        let mut places: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut order = Vec::with_capacity(units.len());
+        for unit in units {
+            let (many, hash) = *counted.entry(unit).or_insert_with(|| {
+                let hash = unit.iter().fold(0x9E37_79B9_7F4A_7C15u64, |hash, byte| {
+                    (hash ^ *byte as u64).wrapping_mul(0x0000_0100_0000_01B3)
+                });
+                (tokens(unit), hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+            });
+            let key = ((unit.len() as u32).min(LENS), (many as u32).min(TOKENS));
+            let at = *places.entry(key).or_insert_with(|| {
+                cells.push(Cell {
+                    at: cells.len() as u32,
+                    long: key.0,
+                    many: key.1,
+                    share: 0.0,
+                    len: 0.0,
+                    tokens: 0.0,
+                });
+                cells.len() as u32 - 1
+            });
+            let cell = &mut cells[at as usize];
+            cell.share += 1.0;
+            cell.len += unit.len() as f64;
+            cell.tokens += many as f64;
+            order.push((hash, at, key.0));
+        }
+        for cell in &mut cells {
+            cell.len /= cell.share;
+            cell.tokens /= cell.share;
+            cell.share /= count;
+        }
+        Units::of(count / runs.len().max(1) as f64, cells, order, runs)
+    }
+}
+
+/// How often a read of a table is of what was read before, of the reads a text makes in
+/// the order it makes them: for each power of two, how many of them are of what was read
+/// within so many reads before.
+#[derive(Clone)]
+pub struct Reuse {
+    again: Vec<f64>,
+}
+
+impl Reuse {
+    /// Where no read is of what was read before.
+    fn never() -> Self {
+        Reuse {
+            again: vec![0.0; 33],
+        }
+    }
+
+    /// How many of the reads are of what was read within `reads` reads before.
+    pub fn again(&self, reads: f64) -> f64 {
+        if reads < 1.0 {
+            return self.again[0] * reads.max(0.0);
+        }
+        let (at, last) = (reads.log2(), self.again.len() - 1);
+        let (low, high) = ((at as usize).min(last), (at as usize + 1).min(last));
+        self.again[low] + (self.again[high] - self.again[low]) * at.fract()
+    }
+
+    /// How many different things `reads` reads in a row are of: the first, and each after
+    /// it that is not of what was read within as many reads as came before it.
+    pub fn window(&self, reads: f64) -> f64 {
+        let mut different = reads.min(1.0);
+        for power in 1..self.again.len() {
+            let (from, to) = ((1u64 << (power - 1)) as f64, (1u64 << power) as f64);
+            let within = reads.min(to) - from;
+            if within <= 0.0 {
+                break;
+            }
+            different += within * (1.0 - (self.again[power - 1] + self.again[power]) / 2.0);
+        }
+        different
+    }
+}
+
+/// A hash of one number, for a table of numbers that are well mixed already or are few.
+#[derive(Default)]
+struct Mixed(u64);
+
+impl Hasher for Mixed {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(self.0 ^ *byte as u64);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        let mixed = value.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = mixed ^ (mixed >> 29);
+    }
+}
+
+/// The reads of a table as they come: what each is of.
+#[derive(Default)]
+struct Stream {
+    /// The last read of each thing: how many reads there were before it.
+    last: HashMap<u64, u32, BuildHasherDefault<Mixed>>,
+    reads: u32,
+    /// For each power of two: the reads of what was read within so many reads before,
+    /// and not within half as many.
+    within: Vec<f64>,
+}
+
+impl Stream {
+    fn read(&mut self, key: u64) {
+        if let Some(before) = self.last.insert(key, self.reads) {
+            let apart = self.reads - before;
+            let power = (32 - (apart - 1).leading_zeros()) as usize;
+            self.within.resize(self.within.len().max(power + 1), 0.0);
+            self.within[power] += 1.0;
+        }
+        self.reads += 1;
+    }
+
+    fn reuse(&self) -> Reuse {
+        let mut sum = 0.0;
+        let again = (0..33).map(|power| {
+            sum += self.within.get(power).copied().unwrap_or(0.0);
+            sum / (self.reads as f64).max(1.0)
+        });
+        Reuse {
+            again: again.collect(),
         }
     }
 }
@@ -244,26 +526,85 @@ pub struct Text {
     /// that is known.
     pub stretches: Option<Units>,
     pub pairs: Pairs,
+    /// The same of a tokenizer that has only just started, where a sample says.
+    pub start: Option<Box<Text>>,
+    /// How often a read comes again, of the reads the new words of a sample make of what
+    /// is read at each kind of thing: a word that came before is not worked out again.
+    reuses: Vec<(Keys, Reuse)>,
+    steps: OnceCell<Reuse>,
+    /// How often a search of the new words of a sample decided each thing it decides, and
+    /// how often it had it to decide: for the words of each length [`PARTED`] tells apart,
+    /// and last for them all.
+    sought: OnceCell<Vec<[(f64, f64); Sought::COUNT]>>,
+    /// The words of a sample that are new, each as it first came.
+    fresh: Vec<Box<[u8]>>,
 }
 
 impl Text {
     /// A text of which every word is `len` bytes and `tokens` tokens, and is else as this
     /// one: what a program costs for such a word is what it costs for that text.
     pub fn of_words(&self, len: f64, tokens: f64) -> Self {
-        let mut words = Units::assumed(self.words.count, len, tokens);
-        words.fresh = vec![
-            Kind {
-                len,
-                tokens,
-                one: 0.0
-            };
-            BITS as usize + 1
-        ];
         Text {
-            words,
+            words: Units::alike(self.words.count, len, tokens),
             stretches: None,
             pairs: self.pairs.clone(),
+            start: None,
+            reuses: Vec::new(),
+            steps: OnceCell::new(),
+            sought: OnceCell::new(),
+            fresh: Vec::new(),
         }
+    }
+
+    /// How often a read comes again of what is read at `keys`, where a sample says.
+    pub fn reuse(&self, keys: Keys) -> Option<&Reuse> {
+        match keys {
+            Keys::Steps => self.steps.get(),
+            keys => (self.reuses.iter())
+                .find(|(of, _)| *of == keys)
+                .map(|(_, reuse)| reuse),
+        }
+    }
+
+    /// Takes what a search does from `search`, which is given each new word of the sample,
+    /// and says each step it takes for it and each thing it decides.
+    pub fn searched(
+        &self,
+        search: impl Fn(&[u8], &mut dyn FnMut(u64), &mut dyn FnMut(Sought, bool)),
+    ) {
+        if self.fresh.is_empty() {
+            return;
+        }
+        let mut stream = Stream::default();
+        let mut sought = vec![[(0.0, 0.0); Sought::COUNT]; PARTED.len() + 2];
+        let all = sought.len() - 1;
+        for word in &self.fresh {
+            let class = PARTED
+                .iter()
+                .filter(|bound| word.len() > **bound as usize)
+                .count();
+            search(word, &mut |step| stream.read(step), &mut |which, so| {
+                for row in [class, all] {
+                    let (times, of) = &mut sought[row][which as usize];
+                    *times += so as u8 as f64;
+                    *of += 1.0;
+                }
+            });
+        }
+        let _ = self.steps.set(stream.reuse());
+        let _ = self.sought.set(sought);
+    }
+
+    /// How often a search of a word of `len` bytes decides `which`, where a sample says:
+    /// of its words that long, or of all of them where it has none that long that had it
+    /// to decide.
+    pub fn sought(&self, len: f64, which: Sought) -> Option<f64> {
+        let sought = self.sought.get()?;
+        let class = PARTED.iter().filter(|bound| len > **bound as f64).count();
+        [class, sought.len() - 1].into_iter().find_map(|row| {
+            let (times, of) = sought[row][which as usize];
+            (of > 0.0).then(|| times / of)
+        })
     }
 
     /// What a model is run on when a word is cut into its stretches.
@@ -289,12 +630,31 @@ impl Text {
             words,
             stretches: (!grammar.splits).then(|| Units::assumed(count, len, 1.5)),
             pairs: Pairs::assumed(grammar),
+            start: None,
+            reuses: Vec::new(),
+            steps: OnceCell::new(),
+            sought: OnceCell::new(),
+            fresh: Vec::new(),
         }
     }
 
     /// What `words`, the words of a sample in the order they came, say of a text.
     pub fn measured(
         words: &[&str],
+        grammar: (&Grammar, &Derived, &Numbers),
+        joins: Option<&Joins>,
+    ) -> Self {
+        let mut text = Self::run(words, &[], grammar, joins);
+        if let Some((words, runs)) = starts(words) {
+            text.start = Some(Box::new(Self::run(&words, &runs, grammar, joins)));
+        }
+        text
+    }
+
+    /// What `words` say of a text: one text, or as many as `runs` says where each starts.
+    fn run(
+        words: &[&str],
+        runs: &[usize],
         (grammar, derived, numbers): (&Grammar, &Derived, &Numbers),
         joins: Option<&Joins>,
     ) -> Self {
@@ -303,7 +663,14 @@ impl Text {
         // and for each power of two, how many are below it and how many of the rest merge.
         let mut asked = 0.0f64;
         let mut sides = vec![(0.0f64, 0.0f64); 33];
+        // Whether the units being read are those a word that is new is worked out as.
+        let counted = cell::Cell::new(false);
+        let (mut paired, mut tokened) = (Stream::default(), Stream::default());
+        let mut fresh = Vec::new();
         let mut pair = |left: u32, right: u32, merges: bool| {
+            if counted.get() {
+                paired.read((left as u64) << 32 | right as u64);
+            }
             let number = |id: u32| match (id as usize) < grammar.ids {
                 true => numbers.of(id) as u64,
                 false => u64::MAX,
@@ -318,24 +685,100 @@ impl Text {
             }
         };
         let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
+        let mut starts = Vec::new();
         let stretches: Option<Vec<&[u8]>> = joins.map(|joins| {
-            (words.iter())
-                .flat_map(|word| joins.stretches(word, grammar.byte_level))
-                .collect()
+            let mut stretches = Vec::new();
+            for (at, word) in words.iter().enumerate() {
+                if runs.contains(&at) {
+                    starts.push(stretches.len());
+                }
+                stretches.extend(joins.stretches(word, grammar.byte_level));
+            }
+            stretches
         });
-        let mut tokens = |unit: &[u8]| merges.tokens(unit, &mut pair);
-        let stretches = stretches.map(|stretches| Units::measured(&stretches, &mut tokens));
-        let words = Units::measured(&words, &mut tokens);
+        let mut tokens = |unit: &[u8]| {
+            let (count, tokens) = merges.merged(unit, &mut pair);
+            if counted.get() && !tokens.is_empty() {
+                for (token, _) in &tokens {
+                    tokened.read(*token as u64);
+                }
+                fresh.push(unit.into());
+            }
+            count
+        };
+        // What is worked out is a stretch where the text is not split into words, and a
+        // word where it is.
+        let cut = stretches.is_some() && !grammar.splits;
+        counted.set(cut);
+        let stretches = stretches.map(|stretches| Units::measured(&stretches, starts, &mut tokens));
+        counted.set(!cut);
+        let words = Units::measured(&words, runs.to_vec(), &mut tokens);
         let sides = sides
             .iter()
             .map(|(near, apart)| (near / asked.max(1.0), apart / (asked - near).max(1.0)));
         let pairs = Pairs {
             sides: sides.collect(),
         };
+        let reuses = vec![
+            (Keys::Pairs, paired.reuse()),
+            (Keys::Tokens, tokened.reuse()),
+            (Keys::Units, Reuse::never()),
+        ];
         Text {
             words,
             stretches,
             pairs,
+            start: None,
+            reuses,
+            steps: OnceCell::new(),
+            sought: OnceCell::new(),
+            fresh,
         }
     }
+}
+
+/// The texts a tokenizer that has only just started is given, taken from `words`: their
+/// words, and where each starts among them. None where the sample is too short to tell
+/// such a text from itself.
+fn starts<'w>(words: &[&'w str]) -> Option<(Vec<&'w str>, Vec<usize>)> {
+    let all: usize = words.iter().map(|word| word.len()).sum();
+    let many = (all / START).min(STARTS);
+    if many < 2 {
+        return None;
+    }
+    let (mut picked, mut runs) = (Vec::new(), Vec::new());
+    // The word the next text starts in, and how many bytes come before it.
+    let (mut word, mut before) = (0, 0);
+    for start in 0..many {
+        let from = start * (all / many);
+        while word < words.len() && before + words[word].len() <= from {
+            before += words[word].len();
+            word += 1;
+        }
+        runs.push(picked.len());
+        // A word that is longer than such a text is cut to be one.
+        let boundary = |word: &str, mut at: usize| {
+            while !word.is_char_boundary(at) {
+                at += 1;
+            }
+            at
+        };
+        let (mut left, mut next) = (START, word);
+        while left > 0 && next < words.len() {
+            let whole = words[next];
+            let skip = if next == word && whole.len() > START {
+                from - before
+            } else {
+                0
+            };
+            let begin = boundary(whole, skip.min(whole.len()));
+            let end = boundary(whole, (begin + left).min(whole.len()));
+            if end > begin {
+                picked.push(&whole[begin..end]);
+            }
+            left = left.saturating_sub((end - begin).max(1));
+            next += 1;
+        }
+    }
+    Some((picked, runs))
 }

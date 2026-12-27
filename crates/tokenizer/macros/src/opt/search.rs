@@ -28,15 +28,22 @@
 //! search takes back nearly all it takes. So it is left for the program as it was once it
 //! has cost what that program would: how many tokens it may try for a word of a length is
 //! where [`crate::cost`] has the two cost the same.
+//!
+//! A short word's merges read little and a search reads the grammar's tokens wherever
+//! they lie, so which is cheaper depends on how long the word is: from what length words
+//! are searched is one program for each, and the cheapest is taken.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::cost;
 use crate::grammar::Grammar;
-use crate::ir::{Build, Expr, LEN, Life, Odds, Program, Stmt, byte, c, load, read, select, var};
+use crate::ir::{
+    Build, Expr, Given, Keys, LEN, Life, Odds, Program, Sought, Stmt, byte, c, load, read, select,
+    var,
+};
 use crate::lower::Merging;
 use crate::machine::Machine;
-use crate::maps::{NONE, Pairs, Probes, le32};
+use crate::maps::{NONE, Pairs, le32};
 use crate::passes::derive::Derived;
 use crate::passes::number::Numbers;
 use crate::text::Text;
@@ -147,34 +154,193 @@ fn tokens(grammar: &Grammar, derived: &Derived, numbers: &Numbers) -> Option<Tok
 /// The tables the search reads.
 struct Tables {
     first: usize,
-    /// The slots of the steps, how many there are, and what is known of reading them.
-    steps: (usize, u64, Probes),
+    /// The slots of the steps, and how many there are.
+    steps: (usize, u64),
     made: u64,
     lens: usize,
     shorter: usize,
     halves: usize,
 }
 
-impl Tables {
-    fn write(b: &mut Build, tokens: &Tokens, bytes: impl Fn(u32) -> Vec<u8>) -> Self {
-        // A step is in the first free slot from where the bytes of the longer start say,
-        // so where it is depends on nothing that is read on the way to it.
-        let count = (tokens.steps.len() * 2).next_power_of_two().max(2);
-        let mut slots = vec![u64::MAX; count];
-        let mut read = 0;
-        for (before, byte, node) in &tokens.steps {
-            let hash = (bytes(*node).iter())
-                .fold(MIX, |hash, byte| (hash ^ *byte as u64).wrapping_mul(FOLD));
-            let mut at = (hash >> (64 - count.trailing_zeros())) as usize;
-            read += 1;
-            while slots[at] != u64::MAX {
-                at = (at + 1) & (count - 1);
-                read += 1;
-            }
-            slots[at] = ((*before as u64) << 8 | *byte as u64) | (*node as u64) << 32;
+/// The slots of the steps. A step is in the first free slot from where the bytes of the
+/// longer start say, so where it is depends on nothing that is read on the way to it.
+fn slots(tokens: &Tokens, bytes: impl Fn(u32) -> Vec<u8>) -> Vec<u64> {
+    let count = (tokens.steps.len() * 2).next_power_of_two().max(2);
+    let mut slots = vec![u64::MAX; count];
+    for (before, byte, node) in &tokens.steps {
+        let hash =
+            (bytes(*node).iter()).fold(MIX, |hash, byte| (hash ^ *byte as u64).wrapping_mul(FOLD));
+        let mut at = (hash >> (64 - count.trailing_zeros())) as usize;
+        while slots[at] != u64::MAX {
+            at = (at + 1) & (count - 1);
         }
-        let free: Vec<bool> = slots.iter().map(|slot| *slot == u64::MAX).collect();
-        let probes = Probes::of(&free, tokens.steps.len(), read);
+        slots[at] = ((*before as u64) << 8 | *byte as u64) | (*node as u64) << 32;
+    }
+    slots
+}
+
+/// What a search of a word does, as the program [`seek`] writes does it: each step it
+/// takes, and each thing it decides. It reads what that program's tables are written from.
+struct Sample<'t> {
+    tokens: &'t Tokens,
+    slots: &'t [u64],
+    /// What each two tokens make.
+    made: HashMap<(u32, u32), u32>,
+    /// Below what number two tokens are both of a low number.
+    side: u32,
+    tries: u64,
+}
+
+impl Sample<'_> {
+    fn longest(
+        &self,
+        word: &[u8],
+        from: usize,
+        step: &mut dyn FnMut(u64),
+        say: &mut dyn FnMut(Sought, bool),
+    ) -> u32 {
+        let mut node = self.tokens.first[word[from] as usize];
+        let mut best = node;
+        let mut hash = (MIX ^ word[from] as u64).wrapping_mul(FOLD);
+        let mut at = from + 1;
+        loop {
+            let next = word.get(at).copied().unwrap_or(0) as u64;
+            hash = (hash ^ next).wrapping_mul(FOLD);
+            let key = (node as u64) << 8 | next;
+            let mut place = (hash >> (64 - self.slots.len().trailing_zeros())) as usize;
+            let mut longer = NONE as u32;
+            step(key);
+            loop {
+                let slot = self.slots[place];
+                say(Sought::Free, slot == u64::MAX);
+                if slot == u64::MAX {
+                    break;
+                }
+                say(Sought::Step, slot & 0xffff_ffff == key);
+                if slot & 0xffff_ffff == key {
+                    longer = (slot >> 32) as u32;
+                    break;
+                }
+                place = (place + 1) & (self.slots.len() - 1);
+            }
+            let ended = at >= word.len() || longer == NONE as u32;
+            say(Sought::Ended, ended);
+            if ended {
+                return best;
+            }
+            node = longer;
+            if longer < self.tokens.made {
+                best = longer;
+            }
+            at += 1;
+        }
+    }
+
+    fn apart(&self, (mut left, mut right): (u32, u32), say: &mut dyn FnMut(Sought, bool)) -> bool {
+        let halves = &self.tokens.halves;
+        let mut before = NONE;
+        loop {
+            let near = left < self.side && right < self.side;
+            let made = self.made.get(&(left, right));
+            say(Sought::Near, near);
+            if !near {
+                say(Sought::Made, made.is_some());
+            }
+            let merges = made.is_some_and(|made| (*made as u64) < before);
+            say(Sought::Merges, merges);
+            if merges {
+                return false;
+            }
+            let later = right < left;
+            say(Sought::Later, later);
+            let whole = if later {
+                before = left as u64;
+                left = halves[left as usize].1;
+                let one = left as u64 == before;
+                say(Sought::Both, one);
+                one && {
+                    before = right as u64 + 1;
+                    right = halves[right as usize].0;
+                    right as u64 + 1 == before
+                }
+            } else {
+                before = right as u64 + 1;
+                right = halves[right as usize].0;
+                let one = right as u64 + 1 == before;
+                say(Sought::Both, one);
+                one && {
+                    before = left as u64;
+                    left = halves[left as usize].1;
+                    left as u64 == before
+                }
+            };
+            say(Sought::Whole, whole);
+            if whole {
+                return true;
+            }
+        }
+    }
+
+    fn seek(&self, word: &[u8], step: &mut dyn FnMut(u64), say: &mut dyn FnMut(Sought, bool)) {
+        let tokens = self.tokens;
+        let len = word.len();
+        let mut found: Vec<u32> = Vec::new();
+        let mut ends = vec![false; len + 1];
+        let (mut at, mut token, mut taken) = (0, NONE as u32, true);
+        let mut left = ((len as u64 * len as u64) >> self.tries) + len as u64;
+        loop {
+            say(Sought::Done, at >= len);
+            if at >= len {
+                return;
+            }
+            say(Sought::Spent, left == 0);
+            if left == 0 {
+                return;
+            }
+            left -= 1;
+            say(Sought::Next, taken);
+            if taken {
+                token = self.longest(word, at, step, say);
+                taken = false;
+            }
+            say(Sought::Odd, tokens.odd[token as usize]);
+            if tokens.odd[token as usize] {
+                return;
+            }
+            let end = at + tokens.lens[token as usize] as usize;
+            let mut fits = !ends[end];
+            let meets = fits && !found.is_empty();
+            say(Sought::Meets, meets);
+            if meets {
+                fits = self.apart((found[found.len() - 1], token), say);
+            }
+            say(Sought::Fits, fits);
+            if fits {
+                found.push(token);
+                at = end;
+                taken = true;
+                continue;
+            }
+            let shorter = tokens.shorter[token as usize];
+            say(Sought::Shorter, shorter != NONE as u32);
+            if shorter != NONE as u32 {
+                token = shorter;
+                continue;
+            }
+            say(Sought::Stuck, found.is_empty());
+            let Some(last) = found.pop() else {
+                return;
+            };
+            ends[at] = true;
+            token = last;
+            at -= tokens.lens[token as usize] as usize;
+        }
+    }
+}
+
+impl Tables {
+    fn write(b: &mut Build, tokens: &Tokens, slots: &[u64]) -> Self {
+        let count = slots.len();
         // How long a token is, and above that a bit for one of which nothing is known.
         let lens: Vec<u32> = (tokens.lens.iter().zip(&tokens.odd))
             .map(|(len, odd)| len | (*odd as u32) << 31)
@@ -185,23 +351,23 @@ impl Tables {
         Tables {
             first: b.table(4, le32(&tokens.first)),
             steps: (
-                b.table(
+                b.keyed(
+                    Keys::Steps,
                     8,
                     slots.iter().flat_map(|slot| slot.to_le_bytes()).collect(),
                 ),
                 count as u64,
-                probes,
             ),
             made: tokens.made as u64,
-            lens: b.table(4, le32(&lens)),
-            shorter: b.table(4, le32(&tokens.shorter)),
-            halves: b.table(8, halves),
+            lens: b.keyed(Keys::Tokens, 4, le32(&lens)),
+            shorter: b.keyed(Keys::Tokens, 4, le32(&tokens.shorter)),
+            halves: b.keyed(Keys::Tokens, 8, halves),
         }
     }
 
     /// The longest token the word goes on with from `from`: a new local.
     fn longest(&self, b: &mut Build, from: &Expr) -> Expr {
-        let (steps, count, probes) = self.steps;
+        let (steps, count) = self.steps;
         let lead = b.local(byte(from.clone()));
         let node = b.local(load(self.first, lead.clone()));
         let best = b.local(node.clone());
@@ -215,9 +381,13 @@ impl Tables {
             let longer = b.local(c(NONE));
             b.repeat(|b| {
                 let slot = b.local(load(steps, place.clone()));
-                b.leave_if(slot.clone().is(c(u64::MAX)).odds(Odds::Bytes));
+                b.leave_if(
+                    slot.clone()
+                        .is(c(u64::MAX))
+                        .odds(Odds::Sought(Sought::Free)),
+                );
                 let same = (slot.clone() & c(0xffff_ffff)).is(key.clone());
-                b.when(same.likely(probes.hit()), |b| {
+                b.when(same.odds(Odds::Sought(Sought::Step)), |b| {
                     b.set(&longer, slot.clone() >> c(32));
                     b.push(Stmt::Break);
                 });
@@ -225,7 +395,7 @@ impl Tables {
             });
             // Past the word's end a byte reads as zero, which some token may go on with.
             let ended = at.clone().lt(var(LEN)).not() | longer.clone().is(c(NONE));
-            b.leave_if(ended.odds(Odds::Bytes));
+            b.leave_if(ended.odds(Odds::Sought(Sought::Ended)));
             b.set(&node, longer.clone());
             let token = longer.clone().lt(c(self.made));
             b.set(&best, select(token, longer, best.clone()));
@@ -242,11 +412,14 @@ impl Tables {
         // A pair merges across if what it makes is made before this.
         let before = b.local(c(NONE));
         b.repeat(|b| {
-            let made = pairs.get(b, left.clone(), right.clone());
-            b.when(made.lt(before.clone()).likely(0.1), |b| {
-                b.set(&apart, c(0));
-                b.push(Stmt::Break);
-            });
+            let made = pairs.asked(b, left.clone(), right.clone());
+            b.when(
+                made.lt(before.clone()).odds(Odds::Sought(Sought::Merges)),
+                |b| {
+                    b.set(&apart, c(0));
+                    b.push(Stmt::Break);
+                },
+            );
             // The one made later is taken apart: the left into its right half, the right
             // into its left. One of a single byte is its own halves.
             let whole = b.local(c(0));
@@ -259,23 +432,28 @@ impl Tables {
                 b.set(&right, load(halves, right.clone()) & c(0xffff_ffff));
             };
             b.either(
-                right.clone().lt(left.clone()).likely(0.5),
+                right
+                    .clone()
+                    .lt(left.clone())
+                    .odds(Odds::Sought(Sought::Later)),
                 |b| {
                     right_half(b);
-                    b.when(left.clone().is(before.clone()).likely(0.3), |b| {
+                    let one = left.clone().is(before.clone());
+                    b.when(one.odds(Odds::Sought(Sought::Both)), |b| {
                         left_half(b);
                         b.set(&whole, (right.clone() + c(1)).is(before.clone()));
                     });
                 },
                 |b| {
                     left_half(b);
-                    b.when((right.clone() + c(1)).is(before.clone()).likely(0.3), |b| {
+                    let one = (right.clone() + c(1)).is(before.clone());
+                    b.when(one.odds(Odds::Sought(Sought::Both)), |b| {
                         right_half(b);
                         b.set(&whole, left.clone().is(before.clone()));
                     });
                 },
             );
-            b.leave_if(whole.likely(0.3));
+            b.leave_if(whole.odds(Odds::Sought(Sought::Whole)));
         });
         apart
     }
@@ -283,17 +461,34 @@ impl Tables {
 
 /// The search for a word's tokens, and behind it `merging`, the block it stands for. Of a
 /// word of `len` bytes it tries `len * len >> tries` tokens and `len` more before it is
-/// left for that block.
+/// left for that block. A word of fewer than `from` bytes is not searched.
 fn write(
     b: &mut Build,
     tables: &Tables,
     merging: &Merging,
     (name, reference): (usize, &[Stmt]),
-    tries: u64,
+    (from, tries): (u32, u64),
 ) {
     let len = var(LEN);
-    let bit = |at: &Expr| (at.clone() >> c(6), c(1) << (at.clone() & c(63)));
     b.scope(|b, done| {
+        let short = len
+            .clone()
+            .lt(c(from as u64))
+            .odds(Odds::Within(from.max(1) - 1));
+        b.when(short.not(), |b| {
+            b.given(Given::Longer(from), |b| {
+                seek(b, tables, merging, tries, done)
+            });
+        });
+        b.again(name, |b| b.copy(reference, &mut |_, _| false));
+    });
+}
+
+/// The search itself: leaves the block `done` when it has given a word's tokens out.
+fn seek(b: &mut Build, tables: &Tables, merging: &Merging, tries: u64, done: usize) {
+    let len = var(LEN);
+    let bit = |at: &Expr| (at.clone() >> c(6), c(1) << (at.clone() & c(63)));
+    {
         b.scope(|b, lost| {
             let found = b.array("the tokens found so far", 4, Life::Scratch);
             // A bit for each place in the word no row of tokens goes on from.
@@ -307,30 +502,38 @@ fn write(
             let (token, taken) = (b.local(c(NONE)), b.local(c(1)));
             let left = b.local(((len.clone() * len.clone()) >> c(tries)) + len.clone());
             b.repeat(|b| {
-                b.leave_if(at.clone().lt(len.clone()).not().odds(Odds::Tokens));
-                b.when(left.clone().is(c(0)).likely(0.0), |b| {
-                    b.push(Stmt::Exit(lost))
-                });
+                b.leave_if(
+                    at.clone()
+                        .lt(len.clone())
+                        .not()
+                        .odds(Odds::Sought(Sought::Done)),
+                );
+                b.when(
+                    left.clone().is(c(0)).odds(Odds::Sought(Sought::Spent)),
+                    |b| b.push(Stmt::Exit(lost)),
+                );
                 b.set(&left, left.clone() - c(1));
-                b.when(taken.clone().likely(0.9), |b| {
+                b.when(taken.clone().odds(Odds::Sought(Sought::Next)), |b| {
                     let longest = tables.longest(b, &at);
                     b.set(&token, longest);
                     b.set(&taken, c(0));
                 });
                 let long = b.local(load(tables.lens, token.clone()));
-                b.when((long.clone() >> c(31)).likely(0.0), |b| {
-                    b.push(Stmt::Exit(lost))
-                });
+                b.when(
+                    (long.clone() >> c(31)).odds(Odds::Sought(Sought::Odd)),
+                    |b| b.push(Stmt::Exit(lost)),
+                );
                 let end = b.local(at.clone() + long);
                 let (word, mask) = bit(&end);
                 let fits = b.local((read(ends, word) & mask).is(c(0)));
-                b.when(fits.clone().and(c(0).lt(count.clone())).likely(0.7), |b| {
+                let meets = fits.clone().and(c(0).lt(count.clone()));
+                b.when(meets.odds(Odds::Sought(Sought::Meets)), |b| {
                     let before = read(found, count.clone() - c(1));
                     let apart = tables.apart(b, &merging.pairs, before, token.clone());
                     b.set(&fits, apart);
                 });
                 b.either(
-                    fits.likely(0.9),
+                    fits.odds(Odds::Sought(Sought::Fits)),
                     |b| {
                         b.store(found, count.clone(), token.clone());
                         b.set(&count, count.clone() + c(1));
@@ -340,10 +543,14 @@ fn write(
                     |b| {
                         let shorter = b.local(load(tables.shorter, token.clone()));
                         b.either(
-                            shorter.clone().differs(c(NONE)).likely(0.9),
+                            shorter
+                                .clone()
+                                .differs(c(NONE))
+                                .odds(Odds::Sought(Sought::Shorter)),
                             |b| b.set(&token, shorter.clone()),
                             |b| {
-                                b.when(count.clone().is(c(0)).likely(0.0), |b| {
+                                let none = count.clone().is(c(0));
+                                b.when(none.odds(Odds::Sought(Sought::Stuck)), |b| {
                                     b.push(Stmt::Exit(lost));
                                 });
                                 let (word, mask) = bit(&at);
@@ -361,41 +568,49 @@ fn write(
             });
             b.push(Stmt::Exit(done));
         });
-        b.again(name, |b| b.copy(reference, &mut |_, _| false));
-    });
+    }
 }
 
 /// The length of the words the two programs are told apart by, and how many tokens such a
 /// word is taken to have.
 const LONG: (f64, f64) = (64.0, 16.0);
 
-/// `program` with its merging searched for, where the grammar allows it.
+/// A program whose merging can be searched for: what the search reads is written, and
+/// what is left is from how long a word is searched.
+pub struct Search {
+    /// The program with what the search reads, and nothing it does.
+    tabled: Program,
+    body: Vec<Stmt>,
+    tables: Tables,
+    /// How many tries a search has, as a power of two.
+    tries: u64,
+}
+
+impl Search {
+    /// The program, with the words of `from` bytes or more searched.
+    pub fn from(&self, merging: &Merging, from: u32) -> Option<Program> {
+        let mut b = Build::on(self.tabled.clone());
+        let mut searched = false;
+        b.copy(&self.body, &mut |b, stmt| match stmt {
+            Stmt::Scope(name, reference) if *name == merging.block => {
+                let limits = (from, self.tries);
+                write(b, &self.tables, merging, (*name, reference), limits);
+                searched = true;
+                true
+            }
+            _ => false,
+        });
+        searched.then(|| b.finish())
+    }
+}
+
+/// `program` as one whose merging can be searched for, where the grammar allows it.
 pub fn search(
     program: &Program,
     merging: &Merging,
     (grammar, derived, numbers): (&Grammar, &Derived, &Numbers),
     (machine, text): (&Machine, &Text),
-) -> Option<Program> {
-    // What the program as it was costs for a long word grows as the square of its length,
-    // and what the search costs as the tokens it tries.
-    let long = text.of_words(LONG.0, LONG.1);
-    let merged = cost::estimate(program, machine, &long).cycles;
-    let searched = searched(program, merging, (grammar, derived, numbers), 0)?;
-    let tried = cost::estimate(&searched, machine, &long).cycles / (LONG.1 + 1.0);
-    // As many tries as cost what merging a word of that length does.
-    let tries = (LONG.0 * LONG.0 * tried / merged.max(1.0))
-        .log2()
-        .ceil()
-        .clamp(0.0, 32.0);
-    self::searched(program, merging, (grammar, derived, numbers), tries as u64)
-}
-
-fn searched(
-    program: &Program,
-    merging: &Merging,
-    (grammar, derived, numbers): (&Grammar, &Derived, &Numbers),
-    tries: u64,
-) -> Option<Program> {
+) -> Option<Search> {
     let tokens = tokens(grammar, derived, numbers)?;
     // The bytes of a start, which is a token or what one starts with.
     let mut starts: HashMap<u32, (u32, usize)> = HashMap::new();
@@ -423,17 +638,46 @@ fn searched(
         let (token, len) = starts[&node];
         piece(token)[..len].to_vec()
     };
+    let slots = slots(&tokens, bytes);
     let body = program.body.clone();
     let mut b = Build::on(program.clone());
-    let tables = Tables::write(&mut b, &tokens, bytes);
-    let mut searched = false;
-    b.copy(&body, &mut |b, stmt| match stmt {
-        Stmt::Scope(name, reference) if *name == merging.block => {
-            write(b, &tables, merging, (*name, reference), tries);
-            searched = true;
-            true
-        }
-        _ => false,
-    });
-    searched.then(|| b.finish())
+    let tables = Tables::write(&mut b, &tokens, &slots);
+    let mut search = Search {
+        tabled: b.finish(),
+        body,
+        tables,
+        tries: 0,
+    };
+    // What the program as it was costs for a long word grows as the square of its length,
+    // and what the search costs as the tokens it tries.
+    let long = text.of_words(LONG.0, LONG.1);
+    let merged = cost::estimate(program, machine, &long).cycles;
+    let tried = cost::estimate(&search.from(merging, 0)?, machine, &long).cycles / (LONG.1 + 1.0);
+    // As many tries as cost what merging a word of that length does.
+    let tries = (LONG.0 * LONG.0 * tried / merged.max(1.0)).log2().ceil();
+    search.tries = tries.clamp(0.0, 32.0) as u64;
+    // What a search of each word of the sample that is new does.
+    let made = (tokens.halves.iter().zip(0..))
+        .filter(|((left, right), number)| (left, right) != (number, number))
+        .map(|((left, right), number)| ((*left, *right), number));
+    let sample = Sample {
+        tokens: &tokens,
+        slots: &slots,
+        made: made.collect(),
+        side: merging.pairs.side() as u32,
+        tries: search.tries,
+    };
+    // A word that is a token is not searched where the grammar has it stand for itself.
+    let whole: HashSet<&[u8]> = (0..grammar.ids)
+        .filter(|id| grammar.ignore_merges && grammar.insertable[*id])
+        .map(|id| &grammar.pieces[id][..])
+        .collect();
+    for text in std::iter::once(text).chain(text.start.as_deref()) {
+        text.searched(|word, step, say| {
+            if !whole.contains(word) {
+                sample.seek(word, step, say);
+            }
+        });
+    }
+    Some(search)
 }

@@ -40,9 +40,21 @@ pub enum Op {
 /// When a block is reached.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Given {
-    /// When what the program is run on was not found among `1 << bits` places it is kept
-    /// in.
-    Fresh(u32),
+    /// When what the program is run on was not found where such are kept.
+    Fresh(Kept),
+    /// For a word of fewer bytes than this, and for one of as many or more.
+    Shorter(u32),
+    Longer(u32),
+}
+
+/// Where the words of more than `above` bytes, of no more than `bytes` bytes and `tokens`
+/// tokens, are kept with their tokens: each at the one of `1 << bits` places its bytes say.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Kept {
+    pub above: u32,
+    pub bits: u32,
+    pub bytes: u32,
+    pub tokens: u32,
 }
 
 /// How likely a value is not to be zero.
@@ -67,6 +79,13 @@ pub enum Odds {
     Bytes,
     /// As likely as what the program is run on is this many bytes or fewer.
     Within(u32),
+    /// Once in as many times as what the program is run on has eights of bytes, and once
+    /// more.
+    Eights,
+    /// As likely as what the program is run on is found where such are kept.
+    Found(Kept),
+    /// As likely as what the program is run on, having this many tokens or more, has more.
+    More(u32),
     /// As likely as two neighbouring symbols both have a number below this.
     Near(u32),
     /// Of two neighbouring symbols that do not both have a number below `side`: as likely
@@ -76,6 +95,72 @@ pub enum Odds {
         merge: f64,
         none: f64,
     },
+    /// As often as a search of a word decides so.
+    Sought(Sought),
+    /// Of two tokens a search asks after that do not both have a low number: as likely as
+    /// `merge` where some merge is of the two, and as `none` where none is.
+    Asked {
+        merge: f64,
+        none: f64,
+    },
+}
+
+/// What a search of a word decides. A sample says how often it decides so, of the words in
+/// it that are new; where none does, it is taken to be as often as [`Sought::assumed`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sought {
+    /// The word is at its end.
+    Done,
+    /// No tries are left.
+    Spent,
+    /// The token before was taken, and the longest from here is read.
+    Next,
+    /// Nothing is known of the token.
+    Odd,
+    /// A row can go on from where the token ends, and there is a token before it.
+    Meets,
+    /// The token is taken.
+    Fits,
+    /// A token that is not taken starts with a shorter one.
+    Shorter,
+    /// There is no token before to take back.
+    Stuck,
+    /// A slot read for a step is free.
+    Free,
+    /// A slot read for a step, and not free, is that step.
+    Step,
+    /// A start goes on to no longer one with the word's next byte.
+    Ended,
+    /// Two tokens asked after both have a low number.
+    Near,
+    /// Two tokens asked after, not both of a low number, are a merge's.
+    Made,
+    /// What two tokens make is made before the one of them last taken apart.
+    Merges,
+    /// Of two tokens, the left is the one made later.
+    Later,
+    /// A token taken apart is one byte, and the other is taken apart as well.
+    Both,
+    /// Both tokens are one byte.
+    Whole,
+}
+
+impl Sought {
+    pub const COUNT: usize = 17;
+
+    pub fn assumed(self) -> Odds {
+        match self {
+            Sought::Done => Odds::Tokens,
+            Sought::Free | Sought::Ended => Odds::Bytes,
+            Sought::Spent | Sought::Odd | Sought::Stuck => Odds::Is(0.0),
+            Sought::Next | Sought::Fits | Sought::Shorter => Odds::Is(0.9),
+            Sought::Meets | Sought::Step => Odds::Is(0.7),
+            Sought::Later => Odds::Is(0.5),
+            Sought::Both | Sought::Whole => Odds::Is(0.3),
+            Sought::Made => Odds::Is(0.2),
+            Sought::Near | Sought::Merges => Odds::Is(0.1),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -125,6 +210,20 @@ pub enum Stmt {
 pub struct Table {
     pub width: usize,
     pub bytes: Rc<Vec<u8>>,
+    pub keys: Keys,
+}
+
+/// What a table is read at, as far as it says how often a read is of what was read before:
+/// two symbols of a word that are neighbours, a token, the word itself, a step from the
+/// start of one token to the start of a longer one, or what nothing is known of.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Keys {
+    #[default]
+    Any,
+    Pairs,
+    Tokens,
+    Units,
+    Steps,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,9 +240,17 @@ pub struct Array {
     pub name: &'static str,
     pub width: usize,
     pub life: Life,
-    /// How many of its bytes a text is expected to reach, and in how many places apart.
-    pub used: usize,
-    pub apart: usize,
+    /// For what is kept of each word at the place its bytes say: what that is.
+    pub places: Option<Places>,
+}
+
+/// What an array keeps of words, each at the place its bytes say: which words, how many
+/// entries a place is, and whether a word is a stretch of the words the text has.
+#[derive(Clone, Copy, Debug)]
+pub struct Places {
+    pub kept: Kept,
+    pub entries: usize,
+    pub stretches: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -184,19 +291,22 @@ impl Build {
     }
 
     pub fn table(&mut self, width: usize, bytes: Vec<u8>) -> usize {
+        self.keyed(Keys::Any, width, bytes)
+    }
+
+    /// A table that is read at `keys`.
+    pub fn keyed(&mut self, keys: Keys, width: usize, bytes: Vec<u8>) -> usize {
         let bytes = Rc::new(bytes);
-        self.program.tables.push(Table { width, bytes });
+        self.program.tables.push(Table { width, bytes, keys });
         self.program.tables.len() - 1
     }
 
     pub fn array(&mut self, name: &'static str, width: usize, life: Life) -> usize {
-        let used = usize::MAX;
         self.program.arrays.push(Array {
             name,
             width,
             life,
-            used,
-            apart: 1,
+            places: None,
         });
         self.program.arrays.len() - 1
     }

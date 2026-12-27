@@ -9,11 +9,17 @@
 //! it was and what it gives out is kept. How many places, how long a word and how many
 //! tokens a place holds are each a different program, and the one [`crate::cost`] finds
 //! cheapest is taken, the program as it was among them.
+//!
+//! A place that has room for a long word is mostly empty for a short one, so the words
+//! longer than the places hold may be kept in places of their own, fewer and larger: that
+//! too is a program, taken where it is cheaper.
 
 use crate::cost;
-use crate::ir::{Build, Expr, Given, LEN, Life, Program, Stmt, c, eight, read, select, var};
+use crate::ir::{
+    Build, Expr, Given, Kept, LEN, Life, Odds, Places, Program, Stmt, c, eight, read, select, var,
+};
 use crate::machine::Machine;
-use crate::text::{Text, Units};
+use crate::text::Text;
 
 /// Whether what `region` gives out depends on its word alone.
 fn pure(program: &Program, region: &[Stmt]) -> bool {
@@ -60,10 +66,11 @@ fn region(block: &[Stmt]) -> Option<&[Stmt]> {
     })
 }
 
-/// What a place holds: `1 << bits` places, each `keys` eights of a word's bytes and room
-/// for `tokens` tokens.
-#[derive(Clone, Copy)]
+/// What a place holds: `1 << bits` places for the words of more than `above` bytes, each
+/// `keys` eights of a word's bytes and room for `tokens` tokens.
+#[derive(Clone, Copy, PartialEq)]
 struct Shape {
+    above: u64,
     bits: u32,
     keys: u64,
     tokens: u64,
@@ -75,35 +82,75 @@ impl Shape {
     fn entries(self) -> u64 {
         1 + self.keys + self.tokens / 2
     }
+
+    fn kept(self) -> Kept {
+        Kept {
+            above: self.above as u32,
+            bits: self.bits,
+            bytes: self.keys as u32 * 8,
+            tokens: self.tokens as u32,
+        }
+    }
+
+    /// The shapes of a place of `entries` entries, of which `keys` are the word's.
+    fn of(above: u64, bits: u32, entries: u64, keys: u64) -> Self {
+        Shape {
+            above,
+            bits,
+            keys,
+            tokens: (entries - 1 - keys) * 2,
+        }
+    }
 }
 
 const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 
-fn memoized(program: &Program, shape: Shape, text: &Text) -> Program {
+/// The places a word is looked for in, where the program is: whether the word is one they
+/// hold, which is its place, and what the place says of it besides its length and tokens.
+struct Open {
+    memo: usize,
+    shape: Shape,
+    fits: Expr,
+    place: Expr,
+    mark: Expr,
+}
+
+impl Open {
+    /// What the first entry of a word's place says once its `count` tokens are in it.
+    fn head(&self, count: &Expr) -> Expr {
+        (var(LEN) + c(1)) | (count.clone() << c(16)) | self.mark.clone()
+    }
+}
+
+fn memoized(program: &Program, shapes: &[Shape]) -> Program {
     let body = program.body.clone();
     let mut b = Build::on(program.clone());
-    let places = (shape.entries() as usize) << shape.bits;
-    let memo = b.array(
-        "the words worked out, each with its tokens",
-        8,
-        Life::Kept(places),
-    );
     // What the region is run on: the words, or the stretches a word was cut into.
-    let units = match region(&body) {
-        Some(_) => text.pieces(),
-        None => &text.words,
-    };
-    let written = units.written(shape.bits);
-    b.program.arrays[memo].used = (written * (shape.entries() * 8) as f64) as usize;
-    b.program.arrays[memo].apart = written as usize;
+    let stretches = region(&body).is_some();
+    let memos: Vec<(usize, Shape)> = (shapes.iter())
+        .map(|shape| {
+            let places = (shape.entries() as usize) << shape.bits;
+            let memo = b.array(
+                "the words worked out, each with its tokens",
+                8,
+                Life::Kept(places),
+            );
+            b.program.arrays[memo].places = Some(Places {
+                kept: shape.kept(),
+                entries: shape.entries() as usize,
+                stretches,
+            });
+            (memo, *shape)
+        })
+        .collect();
     if region(&body).is_none() {
-        b.scope(|b, done| write(b, &body, (memo, done), shape, units));
+        b.scope(|b, done| write(b, &body, &memos, done));
         return b.finish();
     }
     b.copy(&body, &mut |b, stmt| match stmt {
         Stmt::Within(from, to, inner) if region(inner).is_none() => {
             b.within(from.clone(), to.clone(), |b| {
-                b.scope(|b, done| write(b, inner, (memo, done), shape, units));
+                b.scope(|b, done| write(b, inner, &memos, done));
             });
             true
         }
@@ -112,73 +159,188 @@ fn memoized(program: &Program, shape: Shape, text: &Text) -> Program {
     b.finish()
 }
 
-/// `body`, memoized in `memo`: leaves the block `done` when the word's tokens are given.
-fn write(b: &mut Build, body: &[Stmt], (memo, done): (usize, usize), shape: Shape, units: &Units) {
-    let Shape { bits, keys, tokens } = shape;
+/// Looks for a short word: its bytes are so many eights, each a local.
+fn short(b: &mut Build, memo: usize, shape: Shape, done: usize) -> Open {
+    let Shape { bits, keys, .. } = shape;
     let len = var(LEN);
-    let fits = units.fits(keys as usize * 8);
-    let held = units.covered(keys as usize * 8, tokens as usize) / fits.max(1e-9);
-    let known = units.found(bits) * held;
-    let more = 1.0 - 1.0 / units.tokens.max(1.01);
-
-    let fits = b.local(len.clone().lt(c(keys * 8 + 1)).likely(fits));
+    let bytes = keys as u32 * 8;
+    let fits = b.local(len.clone().lt(c(keys * 8 + 1)).odds(Odds::Within(bytes)));
     let place = b.local(c(0));
-    let chunks: Vec<Expr> = (0..keys).map(|_| b.local(c(0))).collect();
     b.when(fits.clone(), |b| {
-        let mut hash = c(0);
-        for (at, chunk) in chunks.iter().enumerate() {
-            b.set(chunk, eight(c(at as u64 * 8)));
-            hash = hash ^ (chunk.clone() * c(MIX.rotate_left(at as u32 * 8) | 1));
-        }
-        b.set(&place, (hash >> c(64 - bits as u64)) * c(shape.entries()));
-        let head = b.local(read(memo, place.clone()));
-        let mut same = (head.clone() & c(0xff)).is(len.clone() + c(1));
-        for (at, chunk) in chunks.iter().enumerate() {
-            let kept = read(memo, place.clone() + c(1 + at as u64));
-            same = same.and(kept.is(chunk.clone()));
-        }
-        b.when(same.likely(known), |b| {
-            let count = b.local(head.clone() >> c(8));
-            // One token after another, for as many as there are.
-            fn give(
-                b: &mut Build,
-                at: u64,
-                (memo, place, count): (usize, &Expr, &Expr),
-                shape: Shape,
-                more: f64,
-            ) {
-                if at == shape.tokens {
-                    return;
-                }
-                let odds = if at == 0 { 1.0 - 1e-6 } else { more };
-                b.when(c(at).lt(count.clone()).likely(odds), |b| {
-                    let pair = read(memo, place.clone() + c(1 + shape.keys + at / 2));
-                    b.push(Stmt::Emit((pair >> c(32 * (at % 2))) & c(0xffff_ffff)));
-                    give(b, at + 1, (memo, place, count), shape, more);
-                });
+        b.given(Given::Shorter(bytes + 1), |b| {
+            let chunks: Vec<Expr> = (0..keys).map(|at| b.local(eight(c(at * 8)))).collect();
+            let mut hash = c(0);
+            for (at, chunk) in chunks.iter().enumerate() {
+                hash = hash ^ (chunk.clone() * c(MIX.rotate_left(at as u32 * 8) | 1));
             }
-            give(b, 0, (memo, &place, &count), shape, more);
-            b.push(Stmt::Exit(done));
+            b.set(&place, (hash >> c(64 - bits as u64)) * c(shape.entries()));
+            let head = b.local(read(memo, place.clone()));
+            let mut same = (head.clone() & c(0xffff)).is(len.clone() + c(1));
+            for (at, chunk) in chunks.iter().enumerate() {
+                let kept = read(memo, place.clone() + c(1 + at as u64));
+                same = same.and(kept.is(chunk.clone()));
+            }
+            b.when(same.odds(Odds::Found(shape.kept())), |b| {
+                let count = b.local(head.clone() >> c(16));
+                // One token after another, for as many as there are.
+                fn give(
+                    b: &mut Build,
+                    at: u64,
+                    (memo, place, count): (usize, &Expr, &Expr),
+                    shape: Shape,
+                ) {
+                    if at == shape.tokens {
+                        return;
+                    }
+                    let more = match at {
+                        0 => Odds::Is(1.0 - 1e-6),
+                        at => Odds::More(at as u32),
+                    };
+                    b.when(c(at).lt(count.clone()).odds(more), |b| {
+                        let pair = read(memo, place.clone() + c(1 + shape.keys + at / 2));
+                        b.push(Stmt::Emit((pair >> c(32 * (at % 2))) & c(0xffff_ffff)));
+                        give(b, at + 1, (memo, place, count), shape);
+                    });
+                }
+                give(b, 0, (memo, &place, &count), shape);
+                b.push(Stmt::Exit(done));
+            });
+            // The place is no word's until this one's tokens are all in it.
+            b.store(memo, place.clone(), c(0));
+            for (at, chunk) in chunks.iter().enumerate() {
+                b.store(memo, place.clone() + c(1 + at as u64), chunk.clone());
+            }
         });
-        // The place is no word's until this one's tokens are all in it.
-        b.store(memo, place.clone(), c(0));
-        for (at, chunk) in chunks.iter().enumerate() {
-            b.store(memo, place.clone() + c(1 + at as u64), chunk.clone());
-        }
     });
+    Open {
+        memo,
+        shape,
+        fits,
+        place,
+        mark: c(0),
+    }
+}
+
+/// Looks for a long word: its bytes are read eight at a time, for as many as it has.
+fn long(b: &mut Build, memo: usize, shape: Shape, done: usize) -> Open {
+    let Shape {
+        above, bits, keys, ..
+    } = shape;
+    let len = var(LEN);
+    let bytes = keys as u32 * 8;
+    let over = len
+        .clone()
+        .lt(c(above + 1))
+        .odds(Odds::Within(above as u32))
+        .not();
+    let under = len.clone().lt(c(keys * 8 + 1)).odds(Odds::Within(bytes));
+    let fits = b.local(over.and(under));
+    let (place, mark) = (b.local(c(0)), b.local(c(0)));
+    // The word's bytes eight at a time, from the first.
+    let eights = |b: &mut Build, each: &mut dyn FnMut(&mut Build, &Expr)| {
+        let at = b.local(c(0));
+        b.repeat(|b| {
+            each(b, &at);
+            b.set(&at, at.clone() + c(8));
+            b.leave_if(at.clone().lt(var(LEN)).not().odds(Odds::Eights));
+        });
+    };
+    let within = |b: &mut Build, body: &mut dyn FnMut(&mut Build)| {
+        b.given(Given::Longer(above as u32 + 1), |b| {
+            b.given(Given::Shorter(bytes + 1), |b| body(b));
+        });
+    };
+    b.when(fits.clone(), |b| {
+        within(b, &mut |b| {
+            let hash = b.local(c(0));
+            eights(b, &mut |b, at| {
+                b.set(&hash, (hash.clone() ^ eight(at.clone())) * c(MIX));
+            });
+            b.set(
+                &place,
+                (hash.clone() >> c(64 - bits as u64)) * c(shape.entries()),
+            );
+            b.set(&mark, hash.clone() << c(32));
+            let head = b.local(read(memo, place.clone()));
+            b.scope(|b, other| {
+                let same = (head.clone() & c(0xffff_ffff_0000_ffff))
+                    .is((len.clone() + c(1)) | mark.clone())
+                    .odds(Odds::Found(shape.kept()));
+                b.when(same.not(), |b| b.push(Stmt::Exit(other)));
+                eights(b, &mut |b, at| {
+                    let kept = read(memo, place.clone() + c(1) + (at.clone() >> c(3)));
+                    let differs = kept.differs(eight(at.clone())).likely(1e-6);
+                    b.when(differs, |b| b.push(Stmt::Exit(other)));
+                });
+                let count = b.local((head.clone() >> c(16)) & c(0xffff));
+                b.each_ending(c(0), count, Some(Odds::Tokens), |b, nth| {
+                    let pair = read(memo, place.clone() + c(1 + keys) + (nth.clone() >> c(1)));
+                    let token = (pair >> ((nth.clone() & c(1)) << c(5))) & c(0xffff_ffff);
+                    b.push(Stmt::Emit(token));
+                });
+                b.push(Stmt::Exit(done));
+            });
+            // The place is no word's until this one's tokens are all in it.
+            b.store(memo, place.clone(), c(0));
+            eights(b, &mut |b, at| {
+                b.store(
+                    memo,
+                    place.clone() + c(1) + (at.clone() >> c(3)),
+                    eight(at.clone()),
+                );
+            });
+        });
+    });
+    Open {
+        memo,
+        shape,
+        fits,
+        place,
+        mark,
+    }
+}
+
+/// `body`, memoized in `memos`: leaves the block `done` when the word's tokens are given.
+fn write(b: &mut Build, body: &[Stmt], memos: &[(usize, Shape)], done: usize) {
+    let open: Vec<Open> = (memos.iter())
+        .map(|(memo, shape)| match shape.above {
+            0 => short(b, *memo, *shape, done),
+            _ => long(b, *memo, *shape, done),
+        })
+        .collect();
     let count = b.local(c(0));
+    // What is run is run on the words that none of the places had.
+    fn fresh(b: &mut Build, open: &[Open], body: &mut dyn FnMut(&mut Build)) {
+        match open.split_first() {
+            None => body(b),
+            Some((first, rest)) => {
+                b.given(Given::Fresh(first.shape.kept()), |b| fresh(b, rest, body));
+            }
+        }
+    }
     b.scope(|b, scope| {
-        b.given(Given::Fresh(bits), |b| {
+        fresh(b, &open, &mut |b| {
             b.copy(body, &mut |b, stmt| match stmt {
                 Stmt::Emit(id) => {
                     let id = b.local(id.clone());
                     b.push(Stmt::Emit(id.clone()));
-                    b.when(fits.clone().and(count.clone().lt(c(tokens))), |b| {
-                        let at = b.local(place.clone() + c(1 + keys) + (count.clone() >> c(1)));
-                        let first = (count.clone() & c(1)).not();
-                        let both = read(memo, at.clone()) | (id.clone() << c(32));
-                        b.store(memo, at, select(first, id, both));
-                    });
+                    for Open {
+                        memo,
+                        shape,
+                        fits,
+                        place,
+                        ..
+                    } in &open
+                    {
+                        let room = count.clone().lt(c(shape.tokens));
+                        b.when(fits.clone().and(room), |b| {
+                            let at = place.clone() + c(1 + shape.keys) + (count.clone() >> c(1));
+                            let at = b.local(at);
+                            let first = (count.clone() & c(1)).not();
+                            let both = read(*memo, at.clone()) | (id.clone() << c(32));
+                            b.store(*memo, at, select(first, id.clone(), both));
+                        });
+                    }
                     b.set(&count, count.clone() + c(1));
                     true
                 }
@@ -190,9 +352,12 @@ fn write(b: &mut Build, body: &[Stmt], (memo, done): (usize, usize), shape: Shap
             })
         });
     });
-    b.when(fits.and(count.clone().lt(c(tokens + 1))), |b| {
-        b.store(memo, place, (len + c(1)) | (count << c(8)));
-    });
+    for open in &open {
+        let room = count.clone().lt(c(open.shape.tokens + 1));
+        b.when(open.fits.clone().and(room), |b| {
+            b.store(open.memo, open.place.clone(), open.head(&count));
+        });
+    }
 }
 
 /// `program` memoized as is cheapest, or as it was if that is: what it costs, and it.
@@ -202,18 +367,53 @@ pub fn memoize(program: Program, machine: &Machine, text: &Text) -> (f64, Progra
         return (plain, program);
     }
     let mut best = (plain, None);
-    for bits in 6..=24 {
-        for entries in [2u64, 4, 8, 16] {
-            for keys in 1..entries - 1 {
-                let tokens = (entries - 1 - keys) * 2;
-                let shape = Shape { bits, keys, tokens };
-                let candidate = memoized(&program, shape, text);
-                let cycles = cost::estimate(&candidate, machine, text).cycles;
-                if cycles < best.0 {
-                    best = (cycles, Some(candidate));
-                }
+    // The cheapest of `shapes`, each with the places `with` there are already, where it
+    // is cheaper than what there is.
+    let mut cheapest = |with: &[Shape], shapes: &mut dyn Iterator<Item = Shape>| {
+        let mut found = None;
+        for shape in shapes {
+            let all: Vec<Shape> = with.iter().copied().chain([shape]).collect();
+            let candidate = memoized(&program, &all);
+            let cycles = cost::estimate(&candidate, machine, text).cycles;
+            if cycles < best.0 {
+                best = (cycles, Some(candidate));
+                found = Some(shape);
             }
         }
+        found
+    };
+    // How many places and what one holds, each the cheapest for the other in turn, from
+    // `first`, until neither is other than it was: the shape, if any is cheaper than none.
+    let mut settle = |with: &[Shape], first: Shape, bits: (u32, u32), sizes: &[(u64, u64)]| {
+        let (mut shape, mut taken) = (first, None);
+        loop {
+            let before = shape;
+            let mut many = (bits.0..=bits.1).map(|bits| Shape { bits, ..shape });
+            if let Some(found) = cheapest(with, &mut many) {
+                (shape, taken) = (found, Some(found));
+            }
+            let mut sized = (sizes.iter())
+                .map(|(entries, keys)| Shape::of(shape.above, shape.bits, *entries, *keys));
+            if let Some(found) = cheapest(with, &mut sized) {
+                (shape, taken) = (found, Some(found));
+            }
+            if shape == before {
+                return taken;
+            }
+        }
+    };
+    let sizes = |entries: &[u64], keys: &dyn Fn(u64) -> Vec<u64>| -> Vec<(u64, u64)> {
+        (entries.iter())
+            .flat_map(|entries| keys(*entries).into_iter().map(move |keys| (*entries, keys)))
+            .collect()
+    };
+    let small = sizes(&[4, 8, 16], &|entries| (1..entries - 1).collect());
+    if let Some(shape) = settle(&[], Shape::of(0, 12, 8, 2), (6, 24), &small) {
+        let large = sizes(&[32, 64], &|entries| {
+            vec![entries / 4, entries / 2, entries * 3 / 4]
+        });
+        let above = shape.keys * 8;
+        settle(&[shape], Shape::of(above, 8, 32, 16), (4, 12), &large);
     }
     (best.0, best.1.unwrap_or(program))
 }
