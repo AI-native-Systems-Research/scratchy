@@ -109,6 +109,11 @@ impl Part {
         }
     }
 
+    /// Those of more than one token.
+    pub fn several(&self) -> Part {
+        self.only(|cell| cell.many > 1)
+    }
+
     /// How likely one of them that has `tokens` tokens or more has more.
     pub fn more(&self, tokens: u32) -> f64 {
         let of = |from: u32| self.only(|cell| cell.many >= from).share();
@@ -143,8 +148,9 @@ pub struct Units {
     /// Where in that order a text starts, of which there was nothing before: none where
     /// the sample is the one text, of a tokenizer that has run a while.
     runs: Vec<usize>,
-    /// What was found looking for those of more than so many bytes among so many places.
-    looked: RefCell<HashMap<(u32, u32), Rc<Looked>>>,
+    /// What was found looking for those of more than so many bytes and of so many tokens
+    /// or more among so many places.
+    looked: RefCell<HashMap<(u32, u32, u32), Rc<Looked>>>,
 }
 
 impl Units {
@@ -167,18 +173,16 @@ impl Units {
             .collect()
     }
 
-    fn looked(&self, above: u32, bits: u32) -> Rc<Looked> {
-        let bits = bits.min(BITS);
-        if let Some(looked) = self.looked.borrow().get(&(above, bits)) {
+    fn looked(&self, kept: Kept) -> Rc<Looked> {
+        let key = (kept.above, kept.bits.min(BITS), kept.least);
+        if let Some(looked) = self.looked.borrow().get(&key) {
             return looked.clone();
         }
         let looked = Rc::new(match self.order.is_empty() {
-            true => self.assumed_looked(above, bits),
-            false => self.measured_looked(above, bits),
+            true => self.assumed_looked(key),
+            false => self.measured_looked(key),
         });
-        self.looked
-            .borrow_mut()
-            .insert((above, bits), looked.clone());
+        self.looked.borrow_mut().insert(key, looked.clone());
         looked
     }
 
@@ -186,7 +190,7 @@ impl Units {
     /// not. Where the sample is one text, a tokenizer is given more than it has, so what
     /// it finds is counted once the places hold what most of the sample put in them. Where
     /// it is texts that each start with nothing, all of each is counted.
-    fn measured_looked(&self, above: u32, bits: u32) -> Looked {
+    fn measured_looked(&self, (above, bits, least): (u32, u32, u32)) -> Looked {
         let settled = match self.runs.is_empty() {
             true => self.order.len() - self.order.len().div_ceil(SETTLED),
             false => 0,
@@ -197,7 +201,7 @@ impl Units {
         let (mut written, mut run) = (0.0, 0);
         for (at, (hash, cell, long)) in self.order.iter().enumerate() {
             run += self.runs.get(run).is_some_and(|start| *start <= at) as usize;
-            if *long <= above {
+            if *long <= above || self.all.0[*cell as usize].many < least {
                 continue;
             }
             // What a place holds says which text put it there.
@@ -220,13 +224,14 @@ impl Units {
     }
 
     /// Where there is no sample: as frequent as Zipf's law has the words of a language.
-    fn assumed_looked(&self, above: u32, bits: u32) -> Looked {
+    fn assumed_looked(&self, (above, bits, least): (u32, u32, u32)) -> Looked {
         // How many different ones there are to meet, the one at place `r` among them met
         // `1 / r` as often as the first.
         let kinds = (1u64 << 22) as f64;
         let harmonic = |n: f64| n.max(1.0).ln() + 0.577;
         let all = harmonic(kinds);
-        let count = (self.count * self.all.longer(above + 1).share()).max(1.0);
+        let looked = (self.all).only(|cell| cell.long > above && cell.many >= least);
+        let count = (self.count * looked.share()).max(1.0);
         // Those met at least once: the ones at a place up to `count / all`, and of the rest
         // as many as are met at all.
         let often = (count / all).min(kinds).max(1.0);
@@ -241,10 +246,10 @@ impl Units {
 
     /// How likely one of `part` that `kept` has room for is found there.
     pub fn found(&self, part: &Part, kept: Kept) -> f64 {
-        let looked = self.looked(kept.above, kept.bits);
+        let looked = self.looked(kept);
         let (mut all, mut found) = (0.0, 0.0);
         for cell in &part.0 {
-            if cell.long > kept.above && cell.long <= kept.bytes {
+            if cell.long > kept.above && cell.long <= kept.bytes && cell.many >= kept.least {
                 all += cell.share;
                 if cell.many <= kept.tokens {
                     found += cell.share * looked.found[cell.at as usize];
@@ -256,10 +261,11 @@ impl Units {
 
     /// Those of `part` that are not found where `kept` keeps them.
     pub fn fresh(&self, part: &Part, kept: Kept) -> Part {
-        let looked = self.looked(kept.above, kept.bits);
+        let looked = self.looked(kept);
         let left = part.0.iter().map(|cell| {
-            let kept =
-                cell.long > kept.above && cell.long <= kept.bytes && cell.many <= kept.tokens;
+            let kept = cell.long > kept.above
+                && cell.long <= kept.bytes
+                && (kept.least..=kept.tokens).contains(&cell.many);
             let found = if kept {
                 looked.found[cell.at as usize]
             } else {
@@ -275,7 +281,7 @@ impl Units {
 
     /// How many of its places a text writes where `kept` keeps units.
     pub fn written(&self, kept: Kept) -> f64 {
-        self.looked(kept.above, kept.bits).written
+        self.looked(kept).written
     }
 
     fn of(count: f64, cells: Vec<Cell>, order: Vec<(u64, u32, u32)>, runs: Vec<usize>) -> Self {
@@ -393,13 +399,6 @@ pub struct Reuse {
 }
 
 impl Reuse {
-    /// Where no read is of what was read before.
-    fn never() -> Self {
-        Reuse {
-            again: vec![0.0; 33],
-        }
-    }
-
     /// How many of the reads are of what was read within `reads` reads before.
     pub fn again(&self, reads: f64) -> f64 {
         if reads < 1.0 {
@@ -452,6 +451,8 @@ impl Hasher for Mixed {
 struct Stream {
     /// The last read of each thing: how many reads there were before it.
     last: HashMap<u64, u32, BuildHasherDefault<Mixed>>,
+    /// How many reads there have been of anything, and how many are counted here.
+    clock: u32,
     reads: u32,
     /// For each power of two: the reads of what was read within so many reads before,
     /// and not within half as many.
@@ -459,14 +460,25 @@ struct Stream {
 }
 
 impl Stream {
-    fn read(&mut self, key: u64) {
-        if let Some(before) = self.last.insert(key, self.reads) {
-            let apart = self.reads - before;
-            let power = (32 - (apart - 1).leading_zeros()) as usize;
+    /// Reads `key`: within which power of two of reads it was read before, if it was.
+    fn ago(&mut self, key: u64) -> Option<usize> {
+        let before = self.last.insert(key, self.clock);
+        self.clock += 1;
+        before.map(|before| (32 - (self.clock - before - 2).leading_zeros()) as usize)
+    }
+
+    /// Counts a read of what was read so long `ago`.
+    fn count(&mut self, ago: Option<usize>) {
+        if let Some(power) = ago {
             self.within.resize(self.within.len().max(power + 1), 0.0);
             self.within[power] += 1.0;
         }
         self.reads += 1;
+    }
+
+    fn read(&mut self, key: u64) {
+        let ago = self.ago(key);
+        self.count(ago);
     }
 
     fn reuse(&self) -> Reuse {
@@ -530,7 +542,11 @@ pub struct Text {
     pub start: Option<Box<Text>>,
     /// How often a read comes again, of the reads the new words of a sample make of what
     /// is read at each kind of thing: a word that came before is not worked out again.
+    /// Of what is read at a word, of the reads every word of the sample makes.
     reuses: Vec<(Keys, Reuse)>,
+    /// The same of what is read at a word, of the words of each length [`PARTED`] tells
+    /// apart: none where the sample has no word that long.
+    met: Vec<Option<Reuse>>,
     steps: OnceCell<Reuse>,
     /// How often a search of the new words of a sample decided each thing it decides, and
     /// how often it had it to decide: for the words of each length [`PARTED`] tells apart,
@@ -550,10 +566,18 @@ impl Text {
             pairs: self.pairs.clone(),
             start: None,
             reuses: Vec::new(),
+            met: Vec::new(),
             steps: OnceCell::new(),
             sought: OnceCell::new(),
             fresh: Vec::new(),
         }
+    }
+
+    /// How often a read of what is read at a word comes again, of the words of `len`
+    /// bytes, where a sample has words that long.
+    pub fn met(&self, len: f64) -> Option<&Reuse> {
+        let class = PARTED.iter().filter(|bound| len > **bound as f64).count();
+        self.met.get(class)?.as_ref()
     }
 
     /// How often a read comes again of what is read at `keys`, where a sample says.
@@ -632,6 +656,7 @@ impl Text {
             pairs: Pairs::assumed(grammar),
             start: None,
             reuses: Vec::new(),
+            met: Vec::new(),
             steps: OnceCell::new(),
             sought: OnceCell::new(),
             fresh: Vec::new(),
@@ -685,6 +710,26 @@ impl Text {
             }
         };
         let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
+        // A text that starts with nothing has read nothing yet.
+        let mut met = Stream::default();
+        let mut classes: Vec<Stream> = (0..=PARTED.len()).map(|_| Stream::default()).collect();
+        for (at, word) in words.iter().enumerate() {
+            if runs.contains(&at) {
+                met.last.clear();
+            }
+            let mut mixed = Mixed::default();
+            mixed.write(word);
+            let ago = met.ago(mixed.finish() ^ word.len() as u64);
+            met.count(ago);
+            let class = PARTED
+                .iter()
+                .filter(|bound| word.len() > **bound as usize)
+                .count();
+            classes[class].count(ago);
+        }
+        let classes = (classes.iter())
+            .map(|class| (class.reads > 0).then(|| class.reuse()))
+            .collect();
         let mut starts = Vec::new();
         let stretches: Option<Vec<&[u8]>> = joins.map(|joins| {
             let mut stretches = Vec::new();
@@ -722,7 +767,7 @@ impl Text {
         let reuses = vec![
             (Keys::Pairs, paired.reuse()),
             (Keys::Tokens, tokened.reuse()),
-            (Keys::Units, Reuse::never()),
+            (Keys::Units, met.reuse()),
         ];
         Text {
             words,
@@ -730,6 +775,7 @@ impl Text {
             pairs,
             start: None,
             reuses,
+            met: classes,
             steps: OnceCell::new(),
             sought: OnceCell::new(),
             fresh,

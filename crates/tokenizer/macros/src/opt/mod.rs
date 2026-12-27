@@ -8,6 +8,7 @@ mod memoize;
 mod search;
 mod tabulate;
 
+use crate::cost;
 use crate::grammar::Grammar;
 use crate::ir::Program;
 use crate::lower::Merging;
@@ -23,27 +24,52 @@ pub fn optimize(
     machine: &Machine,
     text: &Text,
 ) -> Program {
-    let mut best: Option<(f64, Program)> = None;
     let grammar_of = (grammar, derived, numbers);
     // The program as it was, and with the words searched that are as long as each of these.
     let search = search::search(&program, &merging, grammar_of, (machine, text));
     let searched = (search.iter())
         .flat_map(|search| [0, 16, 32, 64, 128, 256].map(|from| search.from(&merging, from)))
         .flatten();
-    for base in std::iter::once(program.clone()).chain(searched) {
-        let cuts = [Some(base.clone()), cut::cut(&base, grammar, joins, text)];
-        for cut in cuts.into_iter().flatten() {
-            let tabulated = [
-                Some(cut.clone()),
-                tabulate::tabulate(&cut, grammar, derived),
-            ];
-            for tabulated in tabulated.into_iter().flatten() {
-                let (cycles, candidate) = memoize::memoize(tabulated, machine, text);
+    let bases: Vec<Program> = std::iter::once(program.clone()).chain(searched).collect();
+    // A word a program has worked out is kept, so how it works one out is what it does
+    // for the words that are new, and which those are depends on the places words are
+    // kept in. The places are shaped for the program as it was, with its words cut and
+    // not, and with the words the grammar knows tabulated and not; of the programs that
+    // work a word out otherwise, the cheapest with those places is taken, and then the
+    // places are shaped for it.
+    let cut = |base: &Program, cut: bool| match cut {
+        true => cut::cut(base, grammar, joins, text),
+        false => Some(base.clone()),
+    };
+    let mut best: Option<(f64, Program)> = None;
+    for cuts in [false, true] {
+        let Some(plain) = cut(&program, cuts) else {
+            continue;
+        };
+        let tabulated = |cut: &Program, tabulated: bool| match tabulated {
+            true => tabulate::tabulate(cut, grammar, derived),
+            false => Some(cut.clone()),
+        };
+        for tabulates in [false, true] {
+            let Some(plain) = tabulated(&plain, tabulates) else {
+                continue;
+            };
+            let (_, _, memo) = memoize::memoize(plain, machine, text);
+            for base in &bases {
+                let candidate = cut(base, cuts).and_then(|cut| tabulated(&cut, tabulates));
+                let Some(candidate) = candidate else {
+                    continue;
+                };
+                let kept = memoize::with(&candidate, &memo);
+                let cycles = cost::estimate(&kept, machine, text).cycles;
                 if best.as_ref().is_none_or(|(least, _)| cycles < *least) {
                     best = Some((cycles, candidate));
                 }
             }
         }
     }
-    best.map_or(program, |(_, program)| program)
+    match best {
+        Some((_, candidate)) => memoize::memoize(candidate, machine, text).1,
+        None => program,
+    }
 }

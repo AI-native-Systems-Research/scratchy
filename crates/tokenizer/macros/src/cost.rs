@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use crate::ir::{Expr, Given, Kept, LEN, Life, Odds, Op, Program, Sought, Stmt, Var};
+use crate::ir::{Expr, Given, Kept, Keys, LEN, Life, Odds, Op, Program, Sought, Stmt, Var};
 use crate::machine::Machine;
 use crate::text::{Kind, Part, Text, Units};
 
@@ -82,10 +82,17 @@ struct Held {
     first: Vec<f64>,
     /// How long a read takes that no cache holds the line of.
     uncached: f64,
+    /// For each cache: how many reads of each table there are while a line stays in it,
+    /// where it is not all of what is read that the cache holds.
+    reads: Vec<Vec<Option<f64>>>,
+    /// How many of the reads of each table are made for every word, and not for a word
+    /// that is new alone.
+    again: Vec<f64>,
 }
 
 /// How many of the reads of each table are of a line a cache still holds, for each cache,
-/// given how often a word reads each: `read`, the tables first and then the arrays.
+/// given how often a word reads each: `read`, the tables first and then the arrays, and
+/// then for each of them again how often it is read for a word that is new.
 ///
 /// A cache holds the lines read lately: what was read in as many words as fill it, of
 /// every table together. What a table is read at is a byte, a pair, a token or a word of
@@ -100,6 +107,17 @@ fn held(
     text: &Text,
 ) -> Held {
     let lines = |bytes: usize| (bytes as f64 / machine.line as f64).max(1.0);
+    let (read, new) = read.split_at(program.tables.len() + program.arrays.len());
+    // What is read at a word is read again when the word comes again, where it is read
+    // for every word; a word that is new has not come before.
+    let again: Vec<f64> = (program.tables.iter())
+        .zip(read.iter().zip(new))
+        .map(|(table, (read, new))| match table.keys {
+            Keys::Units if *read > 0.0 => 1.0 - new / read,
+            _ => 1.0,
+        })
+        .chain(program.arrays.iter().map(|_| 1.0))
+        .collect();
     let sizes: Vec<f64> = (program.tables.iter())
         .map(|table| lines(table.bytes.len()))
         .chain(
@@ -121,13 +139,17 @@ fn held(
     // Of `reads` reads of a table of `size` lines, where nothing says how they come again:
     // the lines read more than once among them.
     let often = |size: f64, reads: f64| (reads / harmonic(size)).min(size);
+    // How many different things `reads` reads of a table are of.
+    let different = |which: usize, reuse: &crate::text::Reuse, reads: f64| {
+        reuse.window(reads * again[which]) + reads * (1.0 - again[which])
+    };
     // How many lines `reads` reads of a table are of in all.
     let touched = |which: usize, reads: f64| {
         let size = sizes[which];
         let lines = match reuse[which] {
             // As many different things as the reads are of, each on a line as likely any
             // of the table's as another.
-            Some(reuse) => size * (1.0 - (-reuse.window(reads) / size).exp()),
+            Some(reuse) => size * (1.0 - (-different(which, reuse, reads) / size).exp()),
             None => {
                 let often = often(size, reads);
                 often * (1.0 + (size / often.max(1e-9)).max(1.0).ln())
@@ -136,10 +158,12 @@ fn held(
         lines.min(size).min(reads)
     };
     // How many of a table's reads are of a line among those `reads` reads were of.
-    let again = |which: usize, reads: f64| {
+    let held = |which: usize, reads: f64| {
         let size = sizes[which];
         match reuse[which] {
-            Some(reuse) if reuse.window(reads) < size => reuse.again(reads),
+            Some(reuse) if different(which, reuse, reads) < size => {
+                again[which] * reuse.again(reads * again[which])
+            }
             Some(_) => 1.0,
             None => {
                 let often = often(size, reads);
@@ -177,11 +201,21 @@ fn held(
         low
     });
     let words: Vec<f64> = levels.collect();
+    let reads = (sizes.iter().zip(read).enumerate())
+        .map(|(which, (size, read))| {
+            let reads = |words: &f64| {
+                let reads = read * words;
+                let all = reuse[which].is_none_or(|reuse| different(which, reuse, reads) >= *size);
+                (*size > 0.0 && words.is_finite() && !all).then_some(reads)
+            };
+            words.iter().map(reads).collect()
+        })
+        .collect();
     let levels = (sizes.iter().zip(read).enumerate())
         .map(|(which, (size, read))| {
             (words.iter())
                 .map(|words| match *size > 0.0 && words.is_finite() {
-                    true => again(which, read * words),
+                    true => held(which, read * words),
                     false => 1.0,
                 })
                 .collect()
@@ -212,6 +246,8 @@ fn held(
         levels,
         first,
         uncached: machine.uncached(all),
+        reads,
+        again,
     }
 }
 
@@ -227,7 +263,8 @@ fn walk(program: &Program, machine: &Machine, text: &Text, held: Option<&Held>) 
         rounds: Vec::new(),
         exits: HashMap::new(),
         held,
-        read: std::cell::RefCell::new(vec![0.0; program.tables.len() + program.arrays.len()]),
+        read: std::cell::RefCell::new(vec![0.0; 2 * (program.tables.len() + program.arrays.len())]),
+        new: false,
         walked: HashMap::new(),
     };
     let mut state = State {
@@ -427,8 +464,11 @@ struct Walk<'a> {
     exits: HashMap<usize, (f64, f64)>,
     /// How many of the reads of each table and array each cache holds, once that is known.
     held: Option<&'a Held>,
-    /// How often a word reads each table and array.
+    /// How often a word reads each table and array, and then for each of them again how
+    /// often it is read for a word that is new.
     read: std::cell::RefCell<Vec<f64>>,
+    /// Whether the walk is where only a word that was not found among those kept comes.
+    new: bool,
     /// What a block costs among the units it was walked for, for each such unit: the same
     /// wherever it is reached from.
     walked: HashMap<(usize, usize), Walked>,
@@ -497,7 +537,12 @@ impl<'a> Walk<'a> {
             }
             state.near.push(key);
         }
-        self.read.borrow_mut()[which] += state.live * often;
+        let mut read = self.read.borrow_mut();
+        read[which] += state.live * often;
+        if self.new {
+            let all = read.len() / 2;
+            read[all + which] += state.live * often;
+        }
         far
     }
 
@@ -508,23 +553,38 @@ impl<'a> Walk<'a> {
             return self.machine.read(bytes);
         };
         let levels = &self.machine.levels;
-        let lately = (self.machine).read_where(
-            &|level| {
-                let at = levels.iter().position(|other| other.bytes == level);
-                at.map_or(0.0, |at| held.levels[which][at])
-            },
-            held.uncached,
-        );
-        self.first(which, lately)
+        let level = |level: usize| levels.iter().position(|other| other.bytes == level);
+        // What is read at a word comes again as the words of its length do: a short word
+        // far more often than a long one.
+        let units = (self.program.tables.get(which)).filter(|table| table.keys == Keys::Units);
+        let met = units.and_then(|_| self.text.met(self.kind.len));
+        if let (Some(met), Some(all)) = (met, self.text.reuse(Keys::Units)) {
+            let never = |reuse: &crate::text::Reuse| 1.0 - reuse.again(f64::MAX);
+            let again = held.again[which];
+            let first = held.first[which] * never(met) / never(all).max(1e-9);
+            return self.lately(first.min(1.0), &|bytes| {
+                let reads = level(bytes).map(|at| held.reads[which][at]);
+                match reads {
+                    Some(Some(reads)) => again * met.again(reads * again),
+                    Some(None) => 1.0,
+                    None => 0.0,
+                }
+            });
+        }
+        self.lately(held.first[which], &|bytes| {
+            level(bytes).map_or(0.0, |at| held.levels[which][at])
+        })
     }
 
-    /// How long a read of a table or array takes that takes `lately` where its line was
-    /// read before in the text.
-    fn first(&self, which: usize, lately: f64) -> f64 {
-        let (first, uncached) = (self.held).map_or((0.0, self.machine.memory), |held| {
-            (held.first[which], held.uncached)
-        });
-        first * uncached + (1.0 - first) * lately
+    /// How long a read of a table or array takes, where `held` says how many of such
+    /// reads are of what was read lately enough to be found among so many bytes of
+    /// lines, and `first` of them are the first of their line in a text. Such a read is
+    /// of nothing read lately: it is one of those `held` does not count, and no cache
+    /// holds it.
+    fn lately(&self, first: f64, held: &dyn Fn(usize) -> f64) -> f64 {
+        let uncached = self.held.map_or(self.machine.memory, |held| held.uncached);
+        let again = |level: usize| (held(level) / (1.0 - first).max(1e-9)).min(1.0);
+        first * uncached + (1.0 - first) * self.machine.read_where(&again, uncached)
     }
 
     /// How long a read of an array takes, and how wide its entries are.
@@ -535,25 +595,22 @@ impl<'a> Walk<'a> {
             // A word that is found at its place was looked for there before: as lately
             // as it would be found among as many places as a cache holds.
             (Life::Kept(len), Some(places)) => {
-                let uncached = self.held.map_or(self.machine.memory, |held| held.uncached);
-                let lately = self.machine.read_where(
-                    &|level| {
-                        let held = (level / (places.entries * found.width).max(1)).max(1);
-                        let bits = places.kept.bits.min(held.ilog2());
-                        match len * found.width <= level {
-                            true => 1.0,
-                            false => (self.units).found(
-                                &self.part,
-                                Kept {
-                                    bits,
-                                    ..places.kept
-                                },
-                            ),
-                        }
-                    },
-                    uncached,
-                );
-                self.first(self.program.tables.len() + array, lately)
+                let which = self.program.tables.len() + array;
+                let first = self.held.map_or(0.0, |held| held.first[which]);
+                self.lately(first, &|level| {
+                    let held = (level / (places.entries * found.width).max(1)).max(1);
+                    let bits = places.kept.bits.min(held.ilog2());
+                    match len * found.width <= level {
+                        true => 1.0,
+                        false => (self.units).found(
+                            &self.part,
+                            Kept {
+                                bits,
+                                ..places.kept
+                            },
+                        ),
+                    }
+                })
             }
             (Life::Kept(len), None) => {
                 self.far(self.program.tables.len() + array, len * found.width)
@@ -762,6 +819,7 @@ impl<'a> Walk<'a> {
                     Given::Fresh(kept) => self.units.fresh(&self.part, kept),
                     Given::Longer(bytes) => self.part.longer(bytes),
                     Given::Shorter(bytes) => self.part.shorter(bytes),
+                    Given::Several => self.part.several(),
                 };
                 let outer = (
                     state.expect[LEN],
@@ -770,7 +828,10 @@ impl<'a> Walk<'a> {
                 );
                 self.kind = self.part.kind();
                 state.expect[LEN] = Some(self.kind.len);
+                let new = self.new;
+                self.new |= matches!(given, Given::Fresh(_));
                 self.block(body, state);
+                self.new = new;
                 (state.expect[LEN], self.kind, self.part) = outer;
             }
             Stmt::Exit(name) => {

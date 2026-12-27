@@ -45,15 +45,19 @@ pub enum Given {
     /// For a word of fewer bytes than this, and for one of as many or more.
     Shorter(u32),
     Longer(u32),
+    /// For a word of more than one token.
+    Several,
 }
 
-/// Where the words of more than `above` bytes, of no more than `bytes` bytes and `tokens`
-/// tokens, are kept with their tokens: each at the one of `1 << bits` places its bytes say.
+/// Where the words of more than `above` bytes, of no more than `bytes` bytes and of `least`
+/// to `tokens` tokens, are kept with their tokens: each at the one of `1 << bits` places
+/// its bytes say.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Kept {
     pub above: u32,
     pub bits: u32,
     pub bytes: u32,
+    pub least: u32,
     pub tokens: u32,
 }
 

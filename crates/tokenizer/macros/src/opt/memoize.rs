@@ -13,6 +13,11 @@
 //! A place that has room for a long word is mostly empty for a short one, so the words
 //! longer than the places hold may be kept in places of their own, fewer and larger: that
 //! too is a program, taken where it is cheaper.
+//!
+//! Where the program first looks a word up among the tokens and gives out the token it is,
+//! what it does after that is as much a function of the word, and is run on the words of
+//! more than one token alone. Keeping those words and no others is one more program: a
+//! word that is a token is then never looked for among the places, nor takes one.
 
 use crate::cost;
 use crate::ir::{
@@ -23,7 +28,7 @@ use crate::text::Text;
 
 /// Whether what `region` gives out depends on its word alone.
 fn pure(program: &Program, region: &[Stmt]) -> bool {
-    let kept = |array: &usize| program.arrays[*array].life != Life::Scratch;
+    let kept = |array: &usize| matches!(program.arrays[*array].life, Life::Kept(_));
     fn reads(expr: &Expr, kept: &dyn Fn(&usize) -> bool) -> bool {
         match expr {
             Expr::Const(_) | Expr::Var(_) => false,
@@ -66,14 +71,42 @@ fn region(block: &[Stmt]) -> Option<&[Stmt]> {
     })
 }
 
-/// What a place holds: `1 << bits` places for the words of more than `above` bytes, each
-/// `keys` eights of a word's bytes and room for `tokens` tokens.
+/// Where `body` gives out the token of a word that is one, and leaves.
+fn known(body: &[Stmt]) -> Option<usize> {
+    let one = |odds: &Odds| {
+        *odds
+            == Odds::Token {
+                one: 1.0,
+                more: 0.0,
+            }
+    };
+    body.iter().position(|stmt| match stmt {
+        Stmt::If(Expr::Likely(_, odds), then, otherwise) => {
+            let leaves = matches!(then.last(), Some(Stmt::Return | Stmt::Exit(_)));
+            one(odds) && leaves && otherwise.is_empty()
+        }
+        _ => false,
+    })
+}
+
+/// Whether what is run on a word, `body`, first gives out the token of a word that is one.
+fn looks(body: &[Stmt]) -> bool {
+    match body {
+        [Stmt::Scope(_, inner)] if known(body).is_none() => looks(inner),
+        body => known(body).is_some(),
+    }
+}
+
+/// What a place holds: `1 << bits` places for the words of more than `above` bytes and of
+/// `least` tokens or more, each `keys` eights of a word's bytes and room for `tokens`
+/// tokens.
 #[derive(Clone, Copy, PartialEq)]
 struct Shape {
     above: u64,
     bits: u32,
     keys: u64,
     tokens: u64,
+    least: u32,
 }
 
 impl Shape {
@@ -88,17 +121,17 @@ impl Shape {
             above: self.above as u32,
             bits: self.bits,
             bytes: self.keys as u32 * 8,
+            least: self.least,
             tokens: self.tokens as u32,
         }
     }
 
-    /// The shapes of a place of `entries` entries, of which `keys` are the word's.
-    fn of(above: u64, bits: u32, entries: u64, keys: u64) -> Self {
+    /// This shape, for a place of `entries` entries of which `keys` are the word's.
+    fn sized(self, entries: u64, keys: u64) -> Self {
         Shape {
-            above,
-            bits,
             keys,
             tokens: (entries - 1 - keys) * 2,
+            ..self
         }
     }
 }
@@ -127,7 +160,12 @@ fn memoized(program: &Program, shapes: &[Shape]) -> Program {
     let mut b = Build::on(program.clone());
     // What the region is run on: the words, or the stretches a word was cut into.
     let stretches = region(&body).is_some();
+    // The words of one token are kept too, unless the program gives them out first and
+    // the places are shaped for the others.
+    let all = !looks(region(&body).unwrap_or(&body)) || shapes.iter().all(|shape| shape.least <= 1);
+    let least = if all { 1 } else { 2 };
     let memos: Vec<(usize, Shape)> = (shapes.iter())
+        .map(|shape| Shape { least, ..*shape })
         .map(|shape| {
             let places = (shape.entries() as usize) << shape.bits;
             let memo = b.array(
@@ -140,23 +178,46 @@ fn memoized(program: &Program, shapes: &[Shape]) -> Program {
                 entries: shape.entries() as usize,
                 stretches,
             });
-            (memo, *shape)
+            (memo, shape)
         })
         .collect();
+    let place = |b: &mut Build, inner: &[Stmt]| match all {
+        true => b.scope(|b, done| write(b, inner, &memos, done)),
+        false => after(b, inner, &memos),
+    };
     if region(&body).is_none() {
-        b.scope(|b, done| write(b, &body, &memos, done));
+        place(&mut b, &body);
         return b.finish();
     }
     b.copy(&body, &mut |b, stmt| match stmt {
         Stmt::Within(from, to, inner) if region(inner).is_none() => {
-            b.within(from.clone(), to.clone(), |b| {
-                b.scope(|b, done| write(b, inner, &memos, done));
-            });
+            b.within(from.clone(), to.clone(), |b| place(b, inner));
             true
         }
         _ => false,
     });
     b.finish()
+}
+
+/// `body`, which [`looks`], memoized in `memos` from after it has given out the token of
+/// a word that is one.
+fn after(b: &mut Build, body: &[Stmt], memos: &[(usize, Shape)]) {
+    let Some(at) = known(body) else {
+        return match body {
+            [Stmt::Scope(name, inner)] => b.again(*name, |b| after(b, inner, memos)),
+            _ => b.scope(|b, done| write(b, body, memos, done)),
+        };
+    };
+    b.scope(|b, done| {
+        b.copy(&body[..=at], &mut |b, stmt| match stmt {
+            Stmt::Return => {
+                b.push(Stmt::Exit(done));
+                true
+            }
+            _ => false,
+        });
+        b.given(Given::Several, |b| write(b, &body[at + 1..], memos, done));
+    });
 }
 
 /// Looks for a short word: its bytes are so many eights, each a local.
@@ -360,12 +421,45 @@ fn write(b: &mut Build, body: &[Stmt], memos: &[(usize, Shape)], done: usize) {
     }
 }
 
-/// `program` memoized as is cheapest, or as it was if that is: what it costs, and it.
-pub fn memoize(program: Program, machine: &Machine, text: &Text) -> (f64, Program) {
-    let plain = cost::estimate(&program, machine, text).cycles;
-    if !pure(&program, region(&program.body).unwrap_or(&program.body)) {
-        return (plain, program);
+/// The places a program keeps the words it has worked out in: none, or those of one shape,
+/// or of two.
+pub struct Memo(Vec<Shape>);
+
+/// `program` with the words it works out kept in `memo`'s places.
+pub fn with(program: &Program, memo: &Memo) -> Program {
+    let pure = pure(program, region(&program.body).unwrap_or(&program.body));
+    match pure && !memo.0.is_empty() {
+        true => memoized(program, &memo.0),
+        false => program.clone(),
     }
+}
+
+/// `program` memoized as is cheapest, or as it was if that is: what it costs, it, and
+/// the places it keeps words in.
+pub fn memoize(program: Program, machine: &Machine, text: &Text) -> (f64, Program, Memo) {
+    let plain = cost::estimate(&program, machine, text).cycles;
+    let region = region(&program.body).unwrap_or(&program.body);
+    if !pure(&program, region) {
+        return (plain, program, Memo(Vec::new()));
+    }
+    // Every word kept, and where the program looks the tokens up first, those of more
+    // than one token alone.
+    let least = [1].into_iter().chain(looks(region).then_some(2));
+    let kept = least.map(|least| placed(&program, plain, least, (machine, text)));
+    let (cycles, kept, shapes) = kept
+        .min_by(|(one, ..), (other, ..)| one.total_cmp(other))
+        .unwrap_or((plain, None, Vec::new()));
+    (cycles, kept.unwrap_or(program), Memo(shapes))
+}
+
+/// `program` with the words of `least` tokens or more kept as is cheapest, if that is
+/// cheaper than `plain`, which it costs as it is: what it costs, it, and the places.
+fn placed(
+    program: &Program,
+    plain: f64,
+    least: u32,
+    (machine, text): (&Machine, &Text),
+) -> (f64, Option<Program>, Vec<Shape>) {
     let mut best = (plain, None);
     // The cheapest of `shapes`, each with the places `with` there are already, where it
     // is cheaper than what there is.
@@ -373,7 +467,7 @@ pub fn memoize(program: Program, machine: &Machine, text: &Text) -> (f64, Progra
         let mut found = None;
         for shape in shapes {
             let all: Vec<Shape> = with.iter().copied().chain([shape]).collect();
-            let candidate = memoized(&program, &all);
+            let candidate = memoized(program, &all);
             let cycles = cost::estimate(&candidate, machine, text).cycles;
             if cycles < best.0 {
                 best = (cycles, Some(candidate));
@@ -392,8 +486,7 @@ pub fn memoize(program: Program, machine: &Machine, text: &Text) -> (f64, Progra
             if let Some(found) = cheapest(with, &mut many) {
                 (shape, taken) = (found, Some(found));
             }
-            let mut sized = (sizes.iter())
-                .map(|(entries, keys)| Shape::of(shape.above, shape.bits, *entries, *keys));
+            let mut sized = (sizes.iter()).map(|(entries, keys)| shape.sized(*entries, *keys));
             if let Some(found) = cheapest(with, &mut sized) {
                 (shape, taken) = (found, Some(found));
             }
@@ -408,12 +501,26 @@ pub fn memoize(program: Program, machine: &Machine, text: &Text) -> (f64, Progra
             .collect()
     };
     let small = sizes(&[4, 8, 16], &|entries| (1..entries - 1).collect());
-    if let Some(shape) = settle(&[], Shape::of(0, 12, 8, 2), (6, 24), &small) {
+    let mut shapes = Vec::new();
+    let first = |above: u64, bits: u32| Shape {
+        above,
+        bits,
+        keys: 0,
+        tokens: 0,
+        least,
+    };
+    if let Some(shape) = settle(&[], first(0, 12).sized(8, 2), (6, 24), &small) {
+        shapes.push(shape);
         let large = sizes(&[32, 64], &|entries| {
             vec![entries / 4, entries / 2, entries * 3 / 4]
         });
         let above = shape.keys * 8;
-        settle(&[shape], Shape::of(above, 8, 32, 16), (4, 12), &large);
+        shapes.extend(settle(
+            &[shape],
+            first(above, 8).sized(32, 16),
+            (4, 12),
+            &large,
+        ));
     }
-    (best.0, best.1.unwrap_or(program))
+    (best.0, best.1, shapes)
 }
