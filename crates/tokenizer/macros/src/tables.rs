@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use scratchy_tokenizer_core::bpe::{
-    ASCII_SEAMS, Atoms, Bpe, Built, Bytes, Chars, Scratch, byte_seam, char_seam,
+    ASCII_SEAMS, Atoms, Bpe, Built, Bytes, CHAR_ROWS, Chars, Scratch, byte_seam, char_seam,
 };
 use scratchy_tokenizer_core::data::{EMPTY, Lookup, Pieces, U32s, hash_bytes, hash_pair, slot};
 use serde_json::Value;
@@ -490,6 +490,90 @@ fn prove_whole<A: Atoms>(atoms: A, model: &Model, insertable: &[bool]) -> Vec<u8
     whole
 }
 
+/// [`Bytes::chars`] and [`Bytes::ragged`].
+///
+/// While a character of a word is still in parts, one of its own merges is there to make, and
+/// it ranks no later than the character's last. So if every merge that could touch the
+/// character from outside ranks after that (one its token is a side of, or one that joins some
+/// of its bytes to what is beside it), the lowest merge the word has is inside a character
+/// until each is its token: merging the bytes passes through the characters' tokens, and goes
+/// on as merging those does.
+fn characters(
+    pieces: &[Vec<u8>],
+    insertable: &[bool],
+    ranks: &HashMap<(u32, u32), u32>,
+    merged: &[u32],
+) -> (Vec<u32>, Vec<u32>) {
+    let text = |id: u32| std::str::from_utf8(&pieces[id as usize]).ok();
+    let made = |pair: &(u32, u32)| insertable[pair.0 as usize] && insertable[pair.1 as usize];
+    let mut ragged = vec![EMPTY; 2 << 16];
+    let mut first_use = vec![EMPTY; pieces.len()];
+    for (pair, rank) in ranks.iter().filter(|(pair, _)| made(pair)) {
+        for side in [pair.0, pair.1] {
+            first_use[side as usize] = first_use[side as usize].min(*rank);
+        }
+        let (left, right) = (&pieces[pair.0 as usize], &pieces[pair.1 as usize]);
+        let (Some(last), Some(first)) = (left.last(), right.first()) else {
+            continue;
+        };
+        // Text that is whole characters is no part of one.
+        let junction = 2 * ((*last as usize) << 8 | *first as usize);
+        for (side, part) in [(junction, pair.1), (junction + 1, pair.0)] {
+            if text(part).is_none() {
+                ragged[side] = ragged[side].min(*rank);
+            }
+        }
+    }
+    let ids: HashMap<&[u8], u32> = (0..pieces.len())
+        .filter(|id| insertable[*id] && pieces[*id].len() == 1)
+        .map(|id| (&pieces[id][..], id as u32))
+        .collect();
+    let mut rows = vec![EMPTY; CHAR_ROWS + 512];
+    let mut row_of: HashMap<usize, usize> = HashMap::new();
+    for id in (0..pieces.len()).filter(|id| insertable[*id]) {
+        let Some(character) = text(id as u32).and_then(|text| {
+            let mut chars = text.chars();
+            chars
+                .next()
+                .filter(|c| chars.next().is_none() && !c.is_ascii())
+        }) else {
+            continue;
+        };
+        let Some(mut symbols) = pieces[id]
+            .chunks(1)
+            .map(|byte| ids.get(byte).copied())
+            .collect::<Option<Vec<u32>>>()
+        else {
+            continue;
+        };
+        let mut last = None;
+        while let Some((rank, at)) = symbols
+            .windows(2)
+            .enumerate()
+            .filter_map(|(at, pair)| Some((*ranks.get(&(pair[0], pair[1]))?, at)))
+            .min()
+        {
+            symbols[at] = merged[rank as usize];
+            symbols.remove(at + 1);
+            last = last.max(Some(rank));
+        }
+        let Some(last) = last.filter(|last| symbols == [id as u32] && first_use[id] > *last) else {
+            continue;
+        };
+        let character = character as usize;
+        let next = rows.len();
+        let row = *row_of.entry(character >> 8).or_insert(next);
+        if row == next {
+            rows.resize(next + 512, EMPTY);
+        }
+        rows[row + 2 * (character & 0xFF)..][..2].copy_from_slice(&[id as u32, last + 1]);
+    }
+    for (high, row) in rows[..CHAR_ROWS].iter_mut().enumerate() {
+        *row = row_of.get(&high).copied().unwrap_or(CHAR_ROWS) as u32;
+    }
+    (rows, ragged)
+}
+
 /// How many bits [`Bpe::seams`] has for a model of characters.
 const CHAR_SEAMS: usize = 1 << 22;
 
@@ -714,10 +798,20 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
     let home = format!("{HOME}::model");
     let (atoms_type, atoms, whole) = if byte_level {
         let ids: [u32; 256] = std::array::from_fn(|byte| id_of(&alphabet[byte].to_string()));
+        let (chars, ragged) = characters(&tables.pieces, &insertable, &ranks, &tables.merged);
+        let atoms = Bytes {
+            ids,
+            chars: U32s(leak(le(&chars))),
+            ragged: U32s(leak(le(&ragged))),
+        };
         (
             format!("{home}::Bytes"),
-            format!("{home}::Bytes {{ ids: {ids:?} }}"),
-            prove_whole(Bytes { ids }, &tables, &insertable),
+            format!(
+                "{home}::Bytes {{ ids: {ids:?}, chars: {}, ragged: {} }}",
+                blobs.u32s(&chars),
+                blobs.u32s(&ragged),
+            ),
+            prove_whole(atoms, &tables, &insertable),
         )
     } else {
         let ascii: [u32; 128] = std::array::from_fn(|c| match spelled_with {

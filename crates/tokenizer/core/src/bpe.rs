@@ -84,17 +84,62 @@ fn spread(before: u32, after: u32, bits: usize) -> u32 {
 pub struct Bytes {
     /// The token of each byte, or [`EMPTY`] for a byte no text holds.
     pub ids: [u32; 256],
+    /// For a character whose bytes alone merge into one token that no merge has for a side
+    /// until then: the token, and one more than the rank of the last of those merges. By the
+    /// character's high bits, where its row of 256 such pairs starts; [`EMPTY`] for the rest.
+    pub chars: U32s,
+    /// By the last byte of one character and the first byte of the next: the lowest merge that
+    /// has a right side starting there and ending inside a character, and the lowest that has
+    /// a left side ending there and starting inside one.
+    pub ragged: U32s,
+}
+
+/// How many rows of 256 characters there are.
+pub const CHAR_ROWS: usize = 0x1100;
+
+impl Bytes {
+    /// The token the character at the start of `bytes` is sure to become before any of its
+    /// bytes is merged with what is beside it: it has one in [`Self::chars`], and each merge
+    /// that would join part of it to the byte `before` it or the byte after it ranks later
+    /// than the character is whole.
+    #[inline(always)]
+    fn character(&self, before: Option<u8>, bytes: &[u8]) -> Option<(u32, usize)> {
+        let wide = width(bytes[0]);
+        let whole = bytes.get(..wide)?;
+        if wide == 1 || whole[1..].iter().any(|byte| byte & 0xC0 != 0x80) {
+            return None;
+        }
+        let character = character(whole) as usize;
+        let entry = self.chars.get(character >> 8) as usize + 2 * (character & 0xFF);
+        let (id, made) = (self.chars.get(entry), self.chars.get(entry + 1));
+        let left = before.map_or(EMPTY, |before| {
+            self.ragged
+                .get(2 * ((before as usize) << 8 | bytes[0] as usize))
+        });
+        let right = bytes.get(wide).map_or(EMPTY, |after| {
+            self.ragged
+                .get(2 * ((whole[wide - 1] as usize) << 8 | *after as usize) + 1)
+        });
+        (id != EMPTY && left >= made && right >= made).then_some((id, wide))
+    }
 }
 
 impl Atoms for Bytes {
     type Alphabet = pre::Bytes;
     #[inline]
     fn symbols(&self, _: &Lookup, word: &[u8], symbols: &mut Vec<u32>) {
-        symbols.extend(
-            word.iter()
-                .map(|byte| self.ids[*byte as usize])
-                .filter(|id| *id != EMPTY),
-        );
+        let (mut at, mut before) = (0, None);
+        while let Some(byte) = word.get(at).copied() {
+            let (id, wide) = (byte >= 0x80)
+                .then(|| self.character(before, &word[at..]))
+                .flatten()
+                .unwrap_or((self.ids[byte as usize], 1));
+            if id != EMPTY {
+                symbols.push(id);
+            }
+            before = Some(word[at + wide - 1]);
+            at += wide;
+        }
     }
 
     fn cuts(&self, seams: &Bits, word: &[u8], at: &mut usize, cuts: &mut [u32]) -> usize {
