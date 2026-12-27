@@ -57,6 +57,10 @@ harness = false
 name = "startup"
 harness = false
 
+[[bench]]
+name = "corpora"
+harness = false
+
 # A `tokenizer!` runs when the crate that invokes it is compiled, in the profile build scripts
 # and macros get: unoptimized unless said otherwise. It reads a file of tens of megabytes.
 [profile.dev.build-override]

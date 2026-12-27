@@ -105,6 +105,9 @@ cargo bench --features bench-gemma-4          # a real one, from your Hugging Fa
   first time, and decoding.
 - `startup`: a new process's way to its first ids. For this crate that is its first encode;
   for `tokenizers` it is loading the file, then its first encode.
+- `corpora`: text neither has seen, as [tokbench] measures it and over its corpora: encoding,
+  a first pass, decoding, one short text's latency, how much a word's coming back is worth,
+  and threads. `benches/corpora.rs` says how to get the corpora.
 
 The `bench-*` features name the files in `benches/models.rs`. `tokenizers` is a dependency of
 the benches alone.
@@ -126,6 +129,25 @@ and not of encoding. Text Gemma has not seen this crate encodes at about 770 MiB
 the last byte of a megabyte of English between passes and `tokenizers` encodes 20 MiB/s.
 Decoding is two to twelve times as fast.
 
+That table is of text that repeats. On text not seen before this crate is, for now, the slower
+of the two on three of the four. `corpora`'s `encode`, as times `tokenizers`' speed, over
+tokbench's 24 corpora (10 KiB texts, five passes each over text of its own, in a process that
+has just started):
+
+| tokenizer | median | least | English | chat |
+|---|---|---|---|---|
+| gpt-oss | 0.95 | 0.52 | 0.73 | 0.71 |
+| Qwen 3.6 | 0.86 | 0.71 | 0.72 | 0.74 |
+| GLM 4.7 | 0.90 | 0.56 | 0.65 | 0.67 |
+| Gemma 4 | 2.66 | 0.86 | 5.84 | 10.95 |
+
+A word this crate remembers costs it half what it costs `tokenizers`; a word it has not seen
+costs it half as much again, and a process that has just started reads its tables from the
+binary as it first needs them. [`Tokenizer::load`] reads them all at once, for a program that
+would rather wait before its first text than during it.
+
 [`bitcannon`]: https://docs.rs/bitcannon
 [`regex-automata`]: https://docs.rs/regex-automata
 [`tokenizers`]: https://docs.rs/tokenizers
+[tokbench]: https://github.com/huggingface/tokbench
+[`Tokenizer::load`]: https://docs.rs/scratchy-tokenizer/latest/scratchy_tokenizer/trait.Tokenizer.html#tymethod.load
