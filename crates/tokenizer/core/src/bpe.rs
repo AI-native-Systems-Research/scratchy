@@ -10,10 +10,11 @@ use bitcannon::Span;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use crate::data::{Bits, EMPTY, Lookup, U32s, hash_pair, slot};
+use crate::data::{Bits, EMPTY, Lookup, U32s, pair_place, slot};
 use crate::pre;
 
-/// What a word is made of before any merge.
+/// What a word is made of before any merge. Its symbols are tokens by the numbers the model
+/// merges in ([`Merges`]), which are not the vocabulary's ids.
 pub trait Atoms {
     type Alphabet;
     fn symbols(&self, vocab: &Lookup, word: &[u8], symbols: &mut Vec<u32>);
@@ -168,10 +169,14 @@ pub struct Chars {
     pub ascii: [u32; 128],
     /// `byte_fallback`: the token `<0xNN>` of each byte, or [`EMPTY`].
     pub bytes: Option<&'static [u32; 256]>,
-    /// `unk_token`, or [`EMPTY`].
+    /// `unk_token` as the vocabulary numbers it, or [`EMPTY`].
     pub unk: u32,
+    /// `unk_token` as the model numbers it, or [`EMPTY`].
+    pub unk_in: u32,
     /// `fuse_unk`: a run of unknown characters is one unknown token.
     pub fuse_unk: bool,
+    /// The model's number for each of the vocabulary's ids.
+    pub intern: U32s,
 }
 
 /// For each eight bits, which of them are set, the lowest first.
@@ -207,7 +212,10 @@ impl Atoms for Chars {
                     0xE0.. => 3,
                     _ => 2,
                 };
-                (vocab.find(&bytes[at..at + len]).unwrap_or(EMPTY), len)
+                let id = vocab
+                    .find(&bytes[at..at + len])
+                    .map_or(EMPTY, |id| self.intern.get(id as usize));
+                (id, len)
             };
             let character = &bytes[at..at + len];
             at += len;
@@ -222,9 +230,9 @@ impl Atoms for Chars {
             if let Some(ids) = spelled {
                 symbols.extend(character.iter().map(|byte| ids[*byte as usize]));
                 after_unk = false;
-            } else if self.unk != EMPTY {
+            } else if self.unk_in != EMPTY {
                 if !(self.fuse_unk && after_unk) {
-                    symbols.push(self.unk);
+                    symbols.push(self.unk_in);
                 }
                 after_unk = true;
             }
@@ -369,12 +377,14 @@ fn place(key: &[u64; 4]) -> usize {
     (hash >> 40) as usize
 }
 
-/// A word of no more than [`SHORT_WORD`] bytes and [`SHORT_IDS`] tokens, which most words
-/// are: its bytes in two parts, the second with its length and tag in its last byte, and then
-/// its tokens and how many there are. Half of [`Remembered`], so twice as many are near.
-type Short = [u64; 4];
+/// A word of no more than [`SHORT_WORD`] bytes that is several tokens, [`SHORT_IDS`] at the
+/// most: its bytes in two parts, the second with its length and tag in its last byte, then its
+/// tokens, and how many there are where a twelfth would be. One line of the cache, so a word
+/// is asked after, answered and remembered in the one line. A word that is one token is not
+/// here: the tables the macro wrote know it ([`Tables::words`]).
+type Short = [u64; 8];
 const SHORT_WORD: usize = 15;
-const SHORT_IDS: usize = 3;
+const SHORT_IDS: usize = 11;
 /// How many short words are remembered, a power of two.
 const SHORTS: usize = 1 << 17;
 /// How many ids [`Bpe::tokenize_parts`] makes room for at once.
@@ -418,7 +428,6 @@ pub struct Scratch {
     before: Vec<u32>,
     after: Vec<u32>,
     ranks: Vec<u32>,
-    made: Vec<u32>,
     first: Vec<u64>,
     due: BinaryHeap<Reverse<u64>>,
 }
@@ -458,27 +467,14 @@ pub trait Tables {
     /// The ids whose own text merges back into that one id: a word that is such a token is that
     /// token, with no merging to do. The macro proves each bit by merging the token's text.
     fn whole(&self) -> Bits;
-    /// The merge list as a table: `[left, right, rank]` per slot, `left` [`EMPTY`] in a free one.
-    fn pairs(&self) -> U32s;
-    /// The token each merge makes, by rank.
-    fn merged(&self) -> U32s;
+    /// The merge list, as the macro laid it out for this grammar.
+    fn merges(&self) -> Merges;
     /// `ignore_merges`: a word that is a token is that token, whatever its text merges into.
     fn ignore_merges(&self) -> bool;
     /// How many bytes the longest token is: a longer word is no token, and is not looked up.
     fn longest(&self) -> usize;
     /// The tokens of one to fifteen bytes, by their bytes.
     fn words(&self) -> Words;
-    /// A byte for each slot of [`Self::pairs`]: zero for a free one, and otherwise a mark of
-    /// the pair in it. Empty for a model that keeps none.
-    fn joins(&self) -> &'static [u8];
-    /// How each token is merged from its own text, sixteen numbers by id. The first eight are
-    /// of its last symbol as it merges: the four tokens that were its last symbol before it,
-    /// the latest first, and then for the token and the first three of those the rank and one
-    /// of the merge that made it, or zero for an atom, which no merge made. The other eight
-    /// are the same of its first symbol. Told only of a token marked so in [`Self::words`]:
-    /// one its own text merges into, by merges of ranks that never fall, whose last and first
-    /// symbols were no more than four tokens before it. Empty for a model that tells none.
-    fn trees(&self) -> U32s;
     /// Where a merge can happen: a bit for each end of a left token and start of a right one
     /// that the merge list joins ([`byte_seam`], [`char_seam`]). Between two symbols whose bit
     /// is clear no merge ever reaches, so a word merges as its two halves do.
@@ -489,8 +485,7 @@ pub trait Tables {
 pub struct Built<A> {
     pub atoms: A,
     pub vocab: Lookup,
-    pub pairs: U32s,
-    pub merged: U32s,
+    pub merges: Merges,
 }
 
 impl<A: Atoms> Tables for Built<A> {
@@ -504,11 +499,8 @@ impl<A: Atoms> Tables for Built<A> {
     fn whole(&self) -> Bits {
         Bits(&[])
     }
-    fn pairs(&self) -> U32s {
-        self.pairs
-    }
-    fn merged(&self) -> U32s {
-        self.merged
+    fn merges(&self) -> Merges {
+        self.merges
     }
     fn ignore_merges(&self) -> bool {
         false
@@ -519,14 +511,75 @@ impl<A: Atoms> Tables for Built<A> {
     fn words(&self) -> Words {
         Words(&[], &[])
     }
-    fn trees(&self) -> U32s {
-        U32s(&[])
-    }
-    fn joins(&self) -> &'static [u8] {
-        &[]
-    }
     fn seams(&self) -> Bits {
         Bits(&[])
+    }
+}
+
+/// The merge list of one grammar, as the macro laid it out.
+///
+/// The model merges in numbers of its own: the tokens in the order the merge list first has a
+/// use for them, so that the pairs a text is full of are pairs of small numbers. Those are read
+/// from a grid, one read each. Every other pair is in a table of slots, a pair and its rank
+/// packed into one `u64` by how many bits this grammar's numbers need, with a byte beside each
+/// slot that says, for most pairs that are no merge, that the slot need not be read.
+#[derive(Clone, Copy)]
+pub struct Merges {
+    /// The side of the grid: a pair of two tokens numbered below it is read there, at
+    /// `left * side + right`, its rank or [`EMPTY`].
+    pub side: u32,
+    pub grid: U32s,
+    /// A byte for each slot: zero for a free one, and else [`pair_place`]'s mark of its pair.
+    pub marks: &'static [u8],
+    /// `left | right << id_bits | rank << 2 * id_bits`, as many slots as a power of two.
+    pub slots: &'static [u8],
+    pub id_bits: u32,
+    /// The token each merge makes, by rank, in the model's numbers.
+    pub made: U32s,
+    /// The vocabulary's id of each of the model's numbers.
+    pub unmap: U32s,
+}
+
+impl Merges {
+    /// The rank of the merge of `left` and `right`, which is its place in the merge list, or
+    /// [`EMPTY`] if they do not merge.
+    #[inline(always)]
+    pub fn rank(&self, left: u32, right: u32) -> u32 {
+        if (left | right) < self.side {
+            let at = (left * self.side + right) as usize * 4;
+            return match self
+                .grid
+                .0
+                .get(at..)
+                .and_then(|cell| cell.first_chunk::<4>())
+            {
+                Some(cell) => u32::from_le_bytes(*cell),
+                None => EMPTY,
+            };
+        }
+        let Some(last) = self.marks.len().checked_sub(1) else {
+            return EMPTY;
+        };
+        let (place, mark) = pair_place(left, right);
+        let key = left as u64 | (right as u64) << self.id_bits;
+        let mut at = place & last;
+        loop {
+            match self.marks.get(at) {
+                None | Some(0) => return EMPTY,
+                Some(other) if *other != mark => {}
+                _ => {
+                    let slot = self.slots.get(at * 8..).and_then(|slot| slot.first_chunk());
+                    let Some(slot) = slot else {
+                        return EMPTY;
+                    };
+                    let slot = u64::from_le_bytes(*slot);
+                    if slot & ((1 << (2 * self.id_bits)) - 1) == key {
+                        return (slot >> (2 * self.id_bits)) as u32;
+                    }
+                }
+            }
+            at = (at + 1) & last;
+        }
     }
 }
 
@@ -547,21 +600,7 @@ impl Words {
 
     /// The id of the token that is the word of `key`, and whether its text merges into it.
     #[inline(always)]
-    pub fn find(&self, key: ([u64; 2], usize)) -> Option<(u32, bool)> {
-        self.token(key).map(|(id, whole, _)| (id, whole))
-    }
-
-    /// The mark of the word of `key` in the table's second part, which has a byte for each
-    /// slot: zero for an empty one. A word is in no slot whose mark is not its own, so most
-    /// words that are no token are known without their slot being read.
-    #[inline(always)]
-    pub fn mark(key: [u64; 2]) -> u8 {
-        ((key[0] ^ key[1].rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57) as u8 + 1
-    }
-
-    /// [`Self::find`], and whether the token's own merging is told in [`Tables::trees`].
-    #[inline(always)]
-    pub fn token(&self, (key, _): ([u64; 2], usize)) -> Option<(u32, bool, bool)> {
+    pub fn find(&self, (key, _): ([u64; 2], usize)) -> Option<(u32, bool)> {
         let last = (self.0.len() / 24).checked_sub(1)?;
         let mut at = Self::place(key) & last;
         let mark = Self::mark(key);
@@ -580,11 +619,7 @@ impl Words {
                 u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
             };
             if part(1) == key[1] && part(0) == key[0] {
-                return Some((
-                    part(2) as u32 & !(3 << 30),
-                    part(2) >> 31 & 1 == 1,
-                    part(2) >> 30 & 1 == 1,
-                ));
+                return Some((part(2) as u32 & !(1 << 31), part(2) >> 31 & 1 == 1));
             }
             if part(1) == 0 {
                 return None;
@@ -592,171 +627,20 @@ impl Words {
             at = (at + 1) & last;
         }
     }
+
+    /// The mark of the word of `key` in the table's second part, which has a byte for each
+    /// slot: zero for an empty one. A word is in no slot whose mark is not its own, so most
+    /// words that are no token are known without their slot being read.
+    #[inline(always)]
+    pub fn mark(key: [u64; 2]) -> u8 {
+        ((key[0] ^ key[1].rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57) as u8 + 1
+    }
 }
 
 /// The model of the tables `T`.
 pub struct Bpe<T>(pub T);
 
 impl<T: Tables> Bpe<T> {
-    /// The merge of `left` and `right`: its rank, which is its place in the merge list, and the
-    /// token it makes. No merge has the rank [`EMPTY`].
-    #[inline(always)]
-    fn pair(&self, left: u32, right: u32) -> (u32, u32) {
-        let pairs = self.0.pairs().0;
-        let slots = pairs.len() / 16;
-        if slots == 0 {
-            return (EMPTY, EMPTY);
-        }
-        // Most pairs are no merge, which a byte for each slot says without the slot being
-        // read: zero for an empty one, and else what the pair in it would have of its own.
-        let (marks, hash) = (self.0.joins(), hash_pair(left, right));
-        let (mut at, mark) = (slot(hash, slots), (hash & 0x7F) as u8 + 1);
-        loop {
-            match marks.get(at) {
-                Some(0) => return (EMPTY, EMPTY),
-                Some(other) if *other != mark => {
-                    at = if at + 1 == slots { 0 } else { at + 1 };
-                    continue;
-                }
-                _ => {}
-            }
-            let Some(found) = pairs[at * 16..].first_chunk::<16>() else {
-                return (EMPTY, EMPTY);
-            };
-            let part = |part: usize| {
-                u32::from_le_bytes([
-                    found[part * 4],
-                    found[part * 4 + 1],
-                    found[part * 4 + 2],
-                    found[part * 4 + 3],
-                ])
-            };
-            if part(0) == EMPTY {
-                return (EMPTY, EMPTY);
-            }
-            if part(0) == left && part(1) == right {
-                return (part(2), part(3));
-            }
-            at = if at + 1 == slots { 0 } else { at + 1 };
-        }
-    }
-
-    /// Whether `left` then `right` is what their two texts as one merge into: no merge joins
-    /// a symbol of one to a symbol of the other. Both are tokens [`Tables::trees`] tells of.
-    ///
-    /// Each merges as it does alone until a merge joins the two, and the one of the lower rank
-    /// goes first. So the last symbol of `left` and the first of `right` are walked back from
-    /// the two tokens to their atoms, the later made undone first, and the pair of them is
-    /// joined if its merge ranks below the merges that would take either away.
-    #[inline]
-    fn apart(&self, left: u32, right: u32) -> bool {
-        let trees = self.0.trees().0;
-        let row = |token: u32, half: usize| -> [u32; 8] {
-            let from = token as usize * 64 + half * 32;
-            let row = trees[from..]
-                .first_chunk::<32>()
-                .copied()
-                .unwrap_or([0; 32]);
-            std::array::from_fn(|at| {
-                u32::from_le_bytes([
-                    row[at * 4],
-                    row[at * 4 + 1],
-                    row[at * 4 + 2],
-                    row[at * 4 + 3],
-                ])
-            })
-        };
-        let (lefts, rights) = (row(left, 0), row(right, 1));
-        let (mut left, mut right) = (left, right);
-        let (mut left_at, mut right_at) = (0, 0);
-        let (mut left_until, mut right_until) = (u32::MAX, u32::MAX);
-        loop {
-            let rank = self.joined(left, right);
-            // Of equal ranks the leftmost merge is made: the one in `left` before this one, and
-            // this one before the one in `right`.
-            if rank < left_until.wrapping_sub(1) && rank < right_until {
-                return false;
-            }
-            let left_made = if left_at < 4 { lefts[4 + left_at] } else { 0 };
-            let right_made = if right_at < 4 {
-                rights[4 + right_at]
-            } else {
-                0
-            };
-            if left_made == 0 && right_made == 0 {
-                return true;
-            }
-            if left_made > right_made {
-                (left, left_until) = (lefts[left_at], left_made);
-                left_at += 1;
-            } else {
-                (right, right_until) = (rights[right_at], right_made);
-                right_at += 1;
-            }
-        }
-    }
-
-    /// The tokens of the `len` bytes at `at`, which are followed by sixteen more, into
-    /// `tokens`, and how many: the one run of tokens [`Tables::trees`] tells of that is the
-    /// text and whose every two neighbours are [`Self::apart`]. That run is what the text
-    /// merges into. None if there is no such run: a token of it is one the trees do not tell.
-    #[inline]
-    fn compiled(&self, bytes: &[u8], at: usize, len: usize, tokens: &mut [u32; 16]) -> usize {
-        let words = self.0.words();
-        let mut lens = [0usize; 16];
-        // A place no run of tokens reaches the end from, whatever came before it: the token
-        // that ends at a place is one alone.
-        let mut dead = 0u32;
-        let (mut count, mut from, mut take) = (0, 0, len - 1);
-        loop {
-            let mut took = false;
-            while take >= 1 {
-                if dead >> (from + take) & 1 == 0
-                    && let Some((id, _, true)) = words.token(short_key(bytes, at + from, take, 0))
-                    && (count == 0 || self.apart(tokens[count - 1], id))
-                {
-                    (tokens[count], lens[count]) = (id, take);
-                    count += 1;
-                    from += take;
-                    took = true;
-                    break;
-                }
-                take -= 1;
-            }
-            if took {
-                if from == len {
-                    return count;
-                }
-                take = len - from;
-                continue;
-            }
-            if count == 0 {
-                return 0;
-            }
-            dead |= 1 << from;
-            count -= 1;
-            from -= lens[count];
-            take = lens[count] - 1;
-        }
-    }
-
-    /// [`Self::pair`]'s rank where most pairs are no merge: [`Tables::joins`] is asked first.
-    #[inline(always)]
-    fn joined(&self, left: u32, right: u32) -> u32 {
-        let marks = self.0.joins();
-        let hash = hash_pair(left, right);
-        let (mut at, mark) = (slot(hash, marks.len()), (hash & 0x7F) as u8 + 1);
-        loop {
-            match marks.get(at) {
-                Some(0) => return EMPTY,
-                Some(other) if *other != mark => {
-                    at = if at + 1 == marks.len() { 0 } else { at + 1 }
-                }
-                _ => return self.pair(left, right).0,
-            }
-        }
-    }
-
     /// Ready `scratch` for a text by this model. What one model remembers is nothing to
     /// another: a scratch that last served another forgets.
     #[inline]
@@ -765,18 +649,18 @@ impl<T: Tables> Bpe<T> {
             std::ptr::from_ref(self.0.atoms()).addr(),
             self.0.vocab().slots.0.as_ptr().addr(),
             self.0.vocab().pieces.pool.as_ptr().addr(),
-            self.0.pairs().0.as_ptr().addr(),
+            self.0.merges().made.0.as_ptr().addr(),
         ];
         if scratch.of != of {
             scratch.of = of;
             scratch.remembered.fill([0; 8]);
-            scratch.short.fill([0; 4]);
+            scratch.short.fill([0; 8]);
             scratch.remembered_long.fill(0);
             scratch.longer.places.clear();
         }
         if scratch.remembered.is_empty() {
             scratch.remembered = vec![[0; 8]; REMEMBERED];
-            scratch.short = vec![[0; 4]; SHORTS];
+            scratch.short = vec![[0; 8]; SHORTS];
         }
     }
 
@@ -833,86 +717,54 @@ impl<T: Tables> Bpe<T> {
         let (mut at, mut found) = (from, ids.len());
         for end in ends {
             let len = end.saturating_sub(at);
-            if !MEMORY && (1..=SHORT_WORD).contains(&len) && at + 16 <= bytes.len() {
-                let token = self.0.words().find(short_key(bytes, at, len, 0));
-                if let Some((id, whole)) = token
-                    && (whole || (self.0.ignore_merges() && tag == 0))
-                    && id != fused
-                {
+            if (1..=SHORT_WORD).contains(&len) && at + 16 <= bytes.len() {
+                // A word that is one token is known to the tables the macro wrote: it is
+                // found there, and nothing of it is remembered. What is remembered is what
+                // had to be worked out, the words of several tokens.
+                let token = match self.0.words().find(short_key(bytes, at, len, 0)) {
+                    Some((id, whole)) if whole || (self.0.ignore_merges() && tag == 0) => id,
+                    _ => EMPTY,
+                };
+                if token != EMPTY && token != fused {
                     if ids.len() <= found {
                         ids.resize(found + AHEAD, 0);
                     }
-                    ids[found] = id;
+                    ids[found] = token;
                     found += 1;
                     at = end;
                     continue;
                 }
-                let mut tokens = [0; 16];
-                let count = match self.0.trees().len() {
-                    0 => 0,
-                    _ if len < 2 || end + 16 > bytes.len() => 0,
-                    _ => self.compiled(bytes, at, len, &mut tokens),
-                };
-                if count > 0 {
-                    if ids.len() < found + 16 {
+                let (key, place) = short_key(bytes, at, len, kept_as);
+                if token == EMPTY
+                    && let Some(kept) = scratch.short.get(place)
+                    && (kept[0] ^ key[0]) | (kept[1] ^ key[1]) == 0
+                    && kept[2] as u32 != fused
+                {
+                    if ids.len() < found + SHORT_IDS + 1 {
                         ids.resize(found + AHEAD, 0);
                     }
-                    ids[found..found + 16].copy_from_slice(&tokens);
-                    found += count;
+                    for (to, two) in ids[found..found + SHORT_IDS + 1]
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .zip(&kept[2..])
+                    {
+                        *to = [*two as u32, (*two >> 32) as u32];
+                    }
+                    found += (kept[7] >> 32) as usize;
                     at = end;
                     continue;
                 }
-                let mut merged = self.merge(&bytes[at..end], scratch);
+                ids.truncate(found);
+                self.short_apart(bytes, at..end, token, (key, place), scratch, ids);
                 // An unknown character that ends one part and one that starts the next are one
                 // run.
-                if found > start && merged.first() == Some(&fused) && ids[found - 1] == fused {
-                    merged = &merged[1..];
-                }
-                if ids.len() < found + merged.len() {
-                    ids.resize(found + merged.len() + AHEAD, 0);
-                }
-                ids[found..found + merged.len()].copy_from_slice(merged);
-                found += merged.len();
-                at = end;
-                continue;
-            }
-            if !MEMORY && (1..=KEPT).contains(&len) {
-                let word = &bytes[at..end];
-                ids.truncate(found);
-                match self.0.vocab().find(word) {
-                    Some(id) if (self.0.ignore_merges() && tag == 0) || self.0.whole().get(id) => {
-                        ids.push(id)
-                    }
-                    _ => {
-                        self.merge(word, scratch);
-                        ids.extend_from_slice(&scratch.symbols);
-                    }
-                }
                 if found > start && ids.get(found) == Some(&fused) && ids[found - 1] == fused {
                     ids.remove(found);
                 }
                 found = ids.len();
                 at = end;
                 continue;
-            }
-            if (1..=SHORT_WORD).contains(&len) && at + 16 <= bytes.len() {
-                let (key, place) = short_key(bytes, at, len, kept_as);
-                if let Some(kept) = scratch.short.get(place)
-                    && (kept[0] ^ key[0]) | (kept[1] ^ key[1]) == 0
-                    && kept[2] as u32 != fused
-                {
-                    if ids.len() < found + SHORT_IDS {
-                        ids.resize(found + AHEAD, 0);
-                    }
-                    ids[found..found + SHORT_IDS].copy_from_slice(&[
-                        kept[2] as u32,
-                        (kept[2] >> 32) as u32,
-                        kept[3] as u32,
-                    ]);
-                    found += (kept[3] >> 32) as usize;
-                    at = end;
-                    continue;
-                }
             }
             ids.truncate(found);
             self.word_apart(bytes, at..end.max(at), tag, scratch, ids);
@@ -1127,45 +979,82 @@ impl<T: Tables> Bpe<T> {
         if len == 0 || len > SHORT_WORD || at + 16 > text.len() {
             return self.recall_kept(text, at, len, tag, scratch, ids);
         }
+        let token = match self.0.words().find(short_key(text, at, len, 0)) {
+            Some((id, whole)) if whole || (self.0.ignore_merges() && tag == 0) => id,
+            _ => EMPTY,
+        };
         let tag = if self.0.ignore_merges() { tag } else { 0 };
-        let (key, place) = short_key(text, at, len, tag);
+        self.short_apart(
+            text,
+            at..at + len,
+            token,
+            short_key(text, at, len, tag),
+            scratch,
+            ids,
+        )
+    }
+
+    /// The tokens of a short word that is `token`, if that is one, and else is looked for
+    /// among the short words: from there if it has been seen, and worked out if not.
+    #[inline(always)]
+    fn short_apart(
+        &self,
+        text: &[u8],
+        word: std::ops::Range<usize>,
+        token: u32,
+        (key, place): ([u64; 2], usize),
+        scratch: &mut Scratch,
+        ids: &mut Vec<u32>,
+    ) {
+        if token != EMPTY {
+            return ids.push(token);
+        }
         if let Some(kept) = scratch.short.get(place)
             && (kept[0] ^ key[0]) | (kept[1] ^ key[1]) == 0
         {
-            // All three and then back to as many as there are, which is not asked.
-            let from = ids.len();
-            ids.extend_from_slice(&[kept[2] as u32, (kept[2] >> 32) as u32, kept[3] as u32]);
-            return ids.truncate(from + (kept[3] >> 32) as usize);
+            let count = (kept[7] >> 32) as usize;
+            return ids.extend(
+                kept[2..]
+                    .iter()
+                    .flat_map(|two| [*two as u32, (*two >> 32) as u32])
+                    .take(count),
+            );
         }
-        self.learn_short(text, at..at + len, tag, (key, place), scratch, ids)
+        self.learn_short(text, word, (key, place), scratch, ids)
     }
 
-    /// The tokens of a short word that is not among the short words, which then is, if it
-    /// is of few enough tokens.
+    /// The tokens of a short word that is no token and not among the short words, which then
+    /// is, if it is of few enough tokens. It is merged: every token as short as it is among
+    /// [`Tables::words`], which did not know it.
     #[cold]
     #[inline(never)]
     fn learn_short(
         &self,
         text: &[u8],
         word: std::ops::Range<usize>,
-        tag: u8,
         (key, place): ([u64; 2], usize),
         scratch: &mut Scratch,
         ids: &mut Vec<u32>,
     ) {
-        let from = ids.len();
-        self.recall_kept(text, word.start, word.len(), tag, scratch, ids);
-        let found = &ids[from..];
+        self.merge(&text[word], scratch);
+        let found = &scratch.symbols[..];
+        ids.extend_from_slice(found);
         if let Some(kept) = scratch.short.get_mut(place)
             && found.len() <= SHORT_IDS
         {
-            let mut tokens = [0u32; SHORT_IDS];
+            let mut tokens = [0u32; SHORT_IDS + 1];
             tokens[..found.len()].copy_from_slice(found);
+            tokens[SHORT_IDS] = found.len() as u32;
+            let both = |pair: usize| tokens[2 * pair] as u64 | (tokens[2 * pair + 1] as u64) << 32;
             *kept = [
                 key[0],
                 key[1],
-                tokens[0] as u64 | (tokens[1] as u64) << 32,
-                tokens[2] as u64 | (found.len() as u64) << 32,
+                both(0),
+                both(1),
+                both(2),
+                both(3),
+                both(4),
+                both(5),
             ];
         }
     }
@@ -1350,12 +1239,15 @@ impl<T: Tables> Bpe<T> {
         &scratch.symbols
     }
 
+    /// Merges the symbols in `scratch`, which are few, and leaves the vocabulary's ids of what
+    /// they merge into.
     fn merge_short(&self, scratch: &mut Scratch) {
+        let merges = self.0.merges();
         let mut count = scratch.symbols.len();
-        let (mut symbols, mut ranks, mut made) = ([EMPTY; SHORT], [EMPTY; SHORT], [EMPTY; SHORT]);
+        let (mut symbols, mut ranks) = ([EMPTY; SHORT], [EMPTY; SHORT]);
         symbols[..count].copy_from_slice(&scratch.symbols);
         for at in 1..count {
-            (ranks[at - 1], made[at - 1]) = self.pair(symbols[at - 1], symbols[at]);
+            ranks[at - 1] = merges.rank(symbols[at - 1], symbols[at]);
         }
         while count > 1 {
             // The lowest rank, and of equals the leftmost.
@@ -1370,33 +1262,37 @@ impl<T: Tables> Bpe<T> {
             if rank == EMPTY {
                 break;
             }
-            symbols[at] = made[at];
+            symbols[at] = merges.made.get(rank as usize);
             symbols.copy_within(at + 2..count, at + 1);
             ranks.copy_within(at + 1..count - 1, at);
-            made.copy_within(at + 1..count - 1, at);
             count -= 1;
+            ranks[at] = EMPTY;
             if at + 1 < count {
-                (ranks[at], made[at]) = self.pair(symbols[at], symbols[at + 1]);
+                ranks[at] = merges.rank(symbols[at], symbols[at + 1]);
             }
             if at > 0 {
-                (ranks[at - 1], made[at - 1]) = self.pair(symbols[at - 1], symbols[at]);
+                ranks[at - 1] = merges.rank(symbols[at - 1], symbols[at]);
             }
         }
         scratch.symbols.clear();
-        scratch.symbols.extend_from_slice(&symbols[..count]);
+        let merged = symbols[..count].iter();
+        scratch
+            .symbols
+            .extend(merged.map(|symbol| merges.unmap.get(*symbol as usize)));
     }
 
+    /// [`Self::merge_short`] for any number of symbols.
     fn merge_long(&self, scratch: &mut Scratch) {
         let Scratch {
             symbols,
             before,
             after,
             ranks,
-            made,
             first,
             due,
             ..
         } = scratch;
+        let merges = self.0.merges();
         let len = symbols.len() as u32;
         // The symbols as a list: a merged-away symbol is [`EMPTY`], and its neighbours skip it.
         before.clear();
@@ -1409,12 +1305,10 @@ impl<T: Tables> Bpe<T> {
         // heaped.
         ranks.clear();
         ranks.resize(len as usize, EMPTY);
-        made.clear();
-        made.resize(len as usize, EMPTY);
         first.clear();
         due.clear();
         for at in 0..len as usize - 1 {
-            (ranks[at], made[at]) = self.pair(symbols[at], symbols[at + 1]);
+            ranks[at] = merges.rank(symbols[at], symbols[at + 1]);
             if ranks[at] != EMPTY {
                 first.push((ranks[at] as u64) << 32 | at as u64);
             }
@@ -1441,14 +1335,14 @@ impl<T: Tables> Bpe<T> {
                 continue;
             }
             let right = after[left] as usize;
-            symbols[left] = made[left];
+            symbols[left] = merges.made.get(rank as usize);
             symbols[right] = EMPTY;
             let next = after[right];
             after[left] = next;
-            (ranks[left], made[left]) = (EMPTY, EMPTY);
+            ranks[left] = EMPTY;
             if next < len {
                 before[next as usize] = at;
-                (ranks[left], made[left]) = self.pair(symbols[left], symbols[next as usize]);
+                ranks[left] = merges.rank(symbols[left], symbols[next as usize]);
                 if ranks[left] != EMPTY {
                     due.push(Reverse((ranks[left] as u64) << 32 | at as u64));
                 }
@@ -1456,15 +1350,18 @@ impl<T: Tables> Bpe<T> {
             let previous = before[left];
             if previous != EMPTY {
                 let to = previous as usize;
-                (ranks[to], made[to]) = self.pair(symbols[to], symbols[left]);
+                ranks[to] = merges.rank(symbols[to], symbols[left]);
                 if ranks[to] != EMPTY {
                     due.push(Reverse((ranks[to] as u64) << 32 | previous as u64));
                 }
             }
         }
-        symbols.retain(|symbol| *symbol != EMPTY);
+        symbols.retain_mut(|symbol| {
+            let merged = *symbol != EMPTY;
+            if merged {
+                *symbol = merges.unmap.get(*symbol as usize);
+            }
+            merged
+        });
     }
 }
-
-/// While the memory is being replaced: whether words are still remembered.
-const MEMORY: bool = true;

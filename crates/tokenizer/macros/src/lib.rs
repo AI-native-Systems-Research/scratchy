@@ -3,6 +3,7 @@
 //! a `static` of the stages it names and the tables they read. See `scratchy-tokenizer`.
 
 mod dfa;
+mod merges;
 mod scanner;
 mod source;
 mod tables;

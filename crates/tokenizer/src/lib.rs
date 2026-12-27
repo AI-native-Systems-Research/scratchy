@@ -30,7 +30,9 @@ pub mod pre_tokenizer {
 /// `"model"`.
 pub mod model {
     pub use scratchy_tokenizer_core::Model;
-    pub use scratchy_tokenizer_core::bpe::{Atoms, Bpe as BPE, Bytes, Chars, Tables, Words};
+    pub use scratchy_tokenizer_core::bpe::{
+        Atoms, Bpe as BPE, Bytes, Chars, Merges, Tables, Words,
+    };
 }
 
 /// `"post_processor"`.

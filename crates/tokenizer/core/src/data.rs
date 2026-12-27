@@ -114,11 +114,12 @@ pub fn hash_bytes(bytes: &[u8]) -> u64 {
     hash ^ (hash >> 29)
 }
 
-/// The hash the merge table is laid out by.
+/// Where the merge of `left` and `right` is looked for first in [`crate::bpe::Merges`], before
+/// that is cut to the table, and the mark of the pair: never zero.
 #[inline(always)]
-pub fn hash_pair(left: u32, right: u32) -> u64 {
+pub fn pair_place(left: u32, right: u32) -> (usize, u8) {
     let hash = ((left as u64) << 32 | right as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (hash ^ (hash >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    ((hash >> 36) as usize, (hash >> 29 & 0x7F) as u8 + 1)
 }
 
 /// Token bytes to token id, exactly: an open-addressed table of ids, each confirmed against the
