@@ -39,7 +39,7 @@ const SINGLE: ${RT}::Single = ${SINGLE};
 
 impl ${RT}::Pairs for Model {
     #[inline(always)]
-    fn rank(&self, left: u32, right: u32) -> u32 {
+    fn pair(&self, left: u32, right: u32) -> u32 {
         if (left | right) < ${SIDE} {
             let cell = (left as usize * ${SIDE} + right as usize) & ${GRID_MASK};
             return ${DATA}::u32_at(&${GRID}, cell);
@@ -55,17 +55,12 @@ impl ${RT}::Pairs for Model {
 //#SLOTS             if other == mark {
 //#SLOTS                 let slot = ${DATA}::u64_at(&${SLOTS}, at);
 //#SLOTS                 if slot & ${PAIR_MASK} == pair {
-//#SLOTS                     return (slot >> ${RANK_SHIFT}) as u32;
+//#SLOTS                     return (slot >> ${MADE_SHIFT}) as u32;
 //#SLOTS                 }
 //#SLOTS             }
 //#SLOTS             at = (at + 1) & ${SLOT_MASK};
 //#SLOTS         }
 //#!SLOTS         ${DATA}::EMPTY
-    }
-
-    #[inline(always)]
-    fn made(&self, rank: u32) -> u32 {
-        ${DATA}::u32_at(&${MADE}, rank as usize)
     }
 
     #[inline(always)]
@@ -219,8 +214,9 @@ impl Model {
             let len = end.saturating_sub(at);
             let word = len as u64 | kept_as << 8;
             let rest = bytes.get(at..).unwrap_or(&[]);
-            // Whether the word was asked after and is not kept: it is then worked out.
-            let mut new = false;
+            // Whether the word was asked after and is not kept, and whether it was also asked
+            // after among the tokens and is none: it is then worked out, from there on.
+            let (mut new, mut no_token) = (false, false);
             if len.wrapping_sub(1) < ${NEAR_KEY} {
                 if let Some(window) = rest.first_chunk::<${NEAR_KEY}>() {
                     let key = ${RT}::key_near(window, len);
@@ -246,7 +242,7 @@ impl Model {
                                 }
 //#FUSE                                 }
                             }
-                            _ => new = true,
+                            _ => (new, no_token) = (true, true),
                         },
 //#FUSE                         Some((tokens, _)) if tokens[0] as u32 == fused => {}
                         Some((tokens, count)) if count <= ${NEAR_IDS} => {
@@ -292,7 +288,7 @@ impl Model {
             }
             out.set(found);
             if new {
-                Self::learn(bytes, at..end, tag, memory, out);
+                Self::learn(bytes, at..end, (tag, no_token), memory, out);
             } else {
                 Self::apart(bytes, at..end.max(at), tag, memory, out);
             }
@@ -348,16 +344,17 @@ impl Model {
                 }
             }
         }
-        Self::learn(bytes, word, tag, memory, out)
+        Self::learn(bytes, word, (tag, false), memory, out)
     }
 
     /// A word of no more bytes than are read as registers that is not kept: it is worked
-    /// out, and then it is kept.
+    /// out, and then it is kept. `no_token` is that it has been asked after among the tokens
+    /// and is none.
     #[inline(never)]
     fn learn(
         bytes: &[u8],
         word: ::core::ops::Range<usize>,
-        tag: u64,
+        (tag, no_token): (u64, bool),
         memory: &mut Memory,
         out: &mut ${RT}::Out<'_>,
     ) {
@@ -368,7 +365,11 @@ impl Model {
         let window = ${RT}::padded(text);
         let key = ${RT}::key(&window, len);
         let mut tokens = [${DATA}::EMPTY; ${RT}::FEW];
-        let count = match Self::token(text, &window, tag) {
+        let token = match no_token {
+            true => None,
+            false => Self::token(text, &window, tag),
+        };
+        let count = match token {
             Some(id) => {
                 tokens[0] = id;
                 1

@@ -11,7 +11,7 @@ use crate::dfa;
 use crate::emit::model::{Compiled, model as emit_model};
 use crate::emit::{Blobs, le, quote, set};
 use crate::grammar::Grammar;
-use crate::passes::{layout, memo, number, prove};
+use crate::passes::{derive, layout, memo, number, prove};
 
 /// Why there is no tokenizer.
 pub enum Fail {
@@ -423,16 +423,12 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
     let splits = !pre_type.ends_with("::Whole");
     let ids = added.iter().map(|token| token.id);
     let grammar = Grammar::read(model, ids, (byte_level, splits), spelled_with)?;
-    let numbers = number::number(&grammar);
-    let merges = layout::merges(&grammar, &numbers)?;
+    let derived = derive::derive(&grammar);
+    let numbers = number::number(&grammar, &derived);
+    let merges = layout::merges(&grammar, &derived, &numbers)?;
     let vocabulary = layout::vocabulary(&grammar);
     let alphabet = prove::alphabet(&grammar, &numbers);
-    let whole = prove::whole(
-        &grammar,
-        &numbers,
-        &alphabet,
-        (&vocabulary.0, &vocabulary.1),
-    );
+    let whole = derived.whole();
     let seams = prove::seams(&grammar);
     let singles = layout::singles(&grammar, &whole)?;
     let memo = memo::memo(&grammar);

@@ -104,7 +104,7 @@ pub const CHAR_ROWS: usize = 0x1100;
 impl Bytes {
     /// The token the character at the start of `bytes` is sure to become before any of its
     /// bytes is merged with what is beside it: it has one in [`Self::chars`], and each merge
-    /// that would join part of it to the byte `before` it or the byte after it ranks later
+    /// that would join part of it to the byte `before` it or the byte after it made later
     /// than the character is whole.
     #[inline(always)]
     fn character(&self, before: Option<u8>, bytes: &[u8]) -> Option<(u32, usize)> {
@@ -304,14 +304,13 @@ impl Atoms for Chars {
     }
 }
 
-/// The merge list of one grammar, as the code the compiler wrote for it answers: tokens are
-/// the model's own numbers, which the compiler chose.
+/// The merges of one grammar that a word can make, as the code the compiler wrote for it
+/// answers. Tokens are the model's own numbers, which the compiler chose so that a number
+/// says when its token is made: of two merges, the one that makes the lower number is the
+/// one the merge list names first.
 pub trait Pairs {
-    /// The rank of the merge of `left` and `right`, which is its place in the merge list, or
-    /// [`EMPTY`] if they do not merge.
-    fn rank(&self, left: u32, right: u32) -> u32;
-    /// The token the merge of that rank makes.
-    fn made(&self, rank: u32) -> u32;
+    /// The token the merge of `left` and `right` makes, or [`EMPTY`] if they do not merge.
+    fn pair(&self, left: u32, right: u32) -> u32;
     /// The vocabulary's id of a token.
     fn unmap(&self, number: u32) -> u32;
 }
@@ -598,7 +597,7 @@ pub struct Work {
     symbols: Vec<u32>,
     before: Vec<u32>,
     after: Vec<u32>,
-    ranks: Vec<u32>,
+    made: Vec<u32>,
     first: Vec<u64>,
     due: BinaryHeap<Reverse<u64>>,
 }
@@ -654,36 +653,37 @@ pub fn merge<'w, P: Pairs, A: Atoms>(
 }
 
 /// Merges the first `count` of `symbols` where they are, and says how many they then are.
-/// The lowest merge is found by looking at every pair, which few symbols make quick.
+/// The merge named first is found by looking at every pair, which few symbols make quick.
 #[inline]
 fn merge_few<P: Pairs>(pairs: &P, symbols: &mut [u32; FEW], mut count: usize) -> usize {
-    let mut ranks = [EMPTY; FEW];
+    // What each symbol and the one after it make, if they merge.
+    let mut made = [EMPTY; FEW];
     for at in 1..count {
-        ranks[at - 1] = pairs.rank(symbols[at - 1], symbols[at]);
+        made[at - 1] = pairs.pair(symbols[at - 1], symbols[at]);
     }
     while count > 1 {
-        // The lowest rank, and of equals the leftmost.
-        let (mut at, mut rank) = (0, EMPTY);
-        for (place, found) in ranks[..count - 1].iter().enumerate() {
-            (at, rank) = if *found < rank {
+        // The lowest, and of equals the leftmost.
+        let (mut at, mut least) = (0, EMPTY);
+        for (place, found) in made[..count - 1].iter().enumerate() {
+            (at, least) = if *found < least {
                 (place, *found)
             } else {
-                (at, rank)
+                (at, least)
             };
         }
-        if rank == EMPTY {
+        if least == EMPTY {
             break;
         }
-        symbols[at] = pairs.made(rank);
+        symbols[at] = least;
         symbols.copy_within(at + 2..count, at + 1);
-        ranks.copy_within(at + 1..count - 1, at);
+        made.copy_within(at + 1..count - 1, at);
         count -= 1;
-        ranks[at] = EMPTY;
+        made[at] = EMPTY;
         if at + 1 < count {
-            ranks[at] = pairs.rank(symbols[at], symbols[at + 1]);
+            made[at] = pairs.pair(symbols[at], symbols[at + 1]);
         }
         if at > 0 {
-            ranks[at - 1] = pairs.rank(symbols[at - 1], symbols[at]);
+            made[at - 1] = pairs.pair(symbols[at - 1], symbols[at]);
         }
     }
     count
@@ -696,7 +696,7 @@ fn merge_long<P: Pairs>(pairs: &P, work: &mut Work) {
         symbols,
         before,
         after,
-        ranks,
+        made,
         first,
         due,
     } = work;
@@ -706,18 +706,18 @@ fn merge_long<P: Pairs>(pairs: &P, work: &mut Work) {
     before.extend((0..len).map(|at| at.wrapping_sub(1)));
     after.clear();
     after.extend(1..=len);
-    // The merge of each symbol and the one after it, as they are now. A pair that is due
-    // is its rank and then its place, so the lowest is the next merge; the pairs the word
+    // What each symbol and the one after it make, as they are now. A pair that is due is
+    // what it makes and then its place, so the lowest is the next merge; the pairs the word
     // starts with are sorted once and read in turn, and only those merging makes are
     // heaped.
-    ranks.clear();
-    ranks.resize(len as usize, EMPTY);
+    made.clear();
+    made.resize(len as usize, EMPTY);
     first.clear();
     due.clear();
     for at in 0..len as usize - 1 {
-        ranks[at] = pairs.rank(symbols[at], symbols[at + 1]);
-        if ranks[at] != EMPTY {
-            first.push((ranks[at] as u64) << 32 | at as u64);
+        made[at] = pairs.pair(symbols[at], symbols[at + 1]);
+        if made[at] != EMPTY {
+            first.push((made[at] as u64) << 32 | at as u64);
         }
     }
     first.sort_unstable();
@@ -735,31 +735,31 @@ fn merge_long<P: Pairs>(pairs: &P, work: &mut Work) {
             (_, Some(_)) => due.pop().map_or(0, |Reverse(heaped)| heaped),
             (None, None) => break,
         };
-        let (rank, at) = ((next >> 32) as u32, next as u32);
+        let (token, at) = ((next >> 32) as u32, next as u32);
         let left = at as usize;
         // A pair that was due may be gone: one of its symbols merged since.
-        if symbols[left] == EMPTY || ranks[left] != rank {
+        if symbols[left] == EMPTY || made[left] != token {
             continue;
         }
         let right = after[left] as usize;
-        symbols[left] = pairs.made(rank);
+        symbols[left] = token;
         symbols[right] = EMPTY;
         let next = after[right];
         after[left] = next;
-        ranks[left] = EMPTY;
+        made[left] = EMPTY;
         if next < len {
             before[next as usize] = at;
-            ranks[left] = pairs.rank(symbols[left], symbols[next as usize]);
-            if ranks[left] != EMPTY {
-                due.push(Reverse((ranks[left] as u64) << 32 | at as u64));
+            made[left] = pairs.pair(symbols[left], symbols[next as usize]);
+            if made[left] != EMPTY {
+                due.push(Reverse((made[left] as u64) << 32 | at as u64));
             }
         }
         let previous = before[left];
         if previous != EMPTY {
             let to = previous as usize;
-            ranks[to] = pairs.rank(symbols[to], symbols[left]);
-            if ranks[to] != EMPTY {
-                due.push(Reverse((ranks[to] as u64) << 32 | previous as u64));
+            made[to] = pairs.pair(symbols[to], symbols[left]);
+            if made[to] != EMPTY {
+                due.push(Reverse((made[to] as u64) << 32 | previous as u64));
             }
         }
     }

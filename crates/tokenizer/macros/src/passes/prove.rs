@@ -1,37 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-//! What holds of every word, proved once from the grammar: the model's code reads a bit where
-//! it would otherwise merge.
+//! What holds of every word, proved once from the grammar: what a word is before any merge,
+//! and where no merge joins two symbols.
 
 use std::collections::HashMap;
 
-use scratchy_tokenizer_core::bpe::{
-    ASCII_SEAMS, Atoms, Bytes, CHAR_ROWS, Chars, Pairs, Work, byte_seam, char_seam, merge,
-};
-use scratchy_tokenizer_core::data::{EMPTY, Lookup, Pieces, U32s};
+use scratchy_tokenizer_core::bpe::{ASCII_SEAMS, CHAR_ROWS, byte_seam, char_seam};
+use scratchy_tokenizer_core::data::EMPTY;
 
 use super::number::Numbers;
-use crate::emit::{le, leak, pack, set};
+use crate::emit::set;
 use crate::grammar::{Grammar, byte_alphabet};
-
-/// The merge list as the grammar gives it, in the model's numbers: what the proofs merge by.
-/// The model's own code answers the same from the tables [`super::layout`] lays out.
-struct Reference<'n> {
-    ranks: HashMap<(u32, u32), u32>,
-    made: Vec<u32>,
-    numbers: &'n Numbers,
-}
-
-impl Pairs for Reference<'_> {
-    fn rank(&self, left: u32, right: u32) -> u32 {
-        self.ranks.get(&(left, right)).copied().unwrap_or(EMPTY)
-    }
-    fn made(&self, rank: u32) -> u32 {
-        self.made[rank as usize]
-    }
-    fn unmap(&self, number: u32) -> u32 {
-        self.numbers.unmap[number as usize]
-    }
-}
 
 /// What a word is before any merge, in the model's numbers.
 pub enum Alphabet {
@@ -84,81 +62,6 @@ pub fn alphabet(grammar: &Grammar, numbers: &Numbers) -> Alphabet {
         fuse_unk: grammar.fuse_unk,
         intern: numbers.intern.clone(),
     }
-}
-
-/// Which tokens are themselves when their own text is merged: a word that is such a token is
-/// that token, with no merging to do. Each bit is proved by merging the token's text.
-pub fn whole(
-    grammar: &Grammar,
-    numbers: &Numbers,
-    alphabet: &Alphabet,
-    (slots, marks): (&[u32], &[u8]),
-) -> Vec<u8> {
-    let (ends, pool) = pack(&grammar.pieces);
-    let vocab = Lookup {
-        slots: U32s(leak(le(slots))),
-        marks: leak(marks.to_vec()),
-        pieces: Pieces {
-            ends: U32s(leak(le(&ends))),
-            pool: leak(pool),
-        },
-    };
-    let reference = Reference {
-        ranks: grammar
-            .ranks
-            .iter()
-            .map(|((left, right), rank)| ((numbers.of(*left), numbers.of(*right)), *rank))
-            .collect(),
-        made: grammar.merged.iter().map(|id| numbers.of(*id)).collect(),
-        numbers,
-    };
-    match alphabet {
-        Alphabet::Bytes { ids, chars, ragged } => {
-            let atoms = Bytes {
-                ids: **ids,
-                chars: U32s(leak(le(chars))),
-                ragged: U32s(leak(le(ragged))),
-            };
-            prove_whole(grammar, &reference, &atoms, &vocab)
-        }
-        Alphabet::Chars {
-            ascii,
-            bytes,
-            unk,
-            unk_in,
-            fuse_unk,
-            intern,
-        } => {
-            let atoms = Chars {
-                ascii: **ascii,
-                bytes: bytes.clone().map(|table| &*Box::leak(table)),
-                unk: *unk,
-                unk_in: *unk_in,
-                fuse_unk: *fuse_unk,
-                intern: U32s(leak(le(intern))),
-            };
-            prove_whole(grammar, &reference, &atoms, &vocab)
-        }
-    }
-}
-
-fn prove_whole<A: Atoms>(
-    grammar: &Grammar,
-    reference: &Reference,
-    atoms: &A,
-    vocab: &Lookup,
-) -> Vec<u8> {
-    let mut whole = vec![0u8; grammar.ids.div_ceil(8)];
-    let mut work = Work::default();
-    for (id, piece) in grammar.pieces.iter().enumerate() {
-        if grammar.insertable[id]
-            && std::str::from_utf8(piece).is_ok()
-            && merge(reference, atoms, vocab, piece, &mut work) == [id as u32]
-        {
-            set(&mut whole, id as u32);
-        }
-    }
-    whole
 }
 
 /// [`Bytes::chars`] and [`Bytes::ragged`], in the vocabulary's ids.

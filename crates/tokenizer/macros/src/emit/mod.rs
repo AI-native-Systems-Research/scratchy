@@ -83,10 +83,6 @@ pub fn pack(pieces: &[Vec<u8>]) -> (Vec<u32>, Vec<u8>) {
     (ends, pool)
 }
 
-pub fn leak(bytes: Vec<u8>) -> &'static [u8] {
-    Box::leak(bytes.into_boxed_slice())
-}
-
 pub fn set(bits: &mut [u8], id: u32) {
     bits[id as usize >> 3] |= 1 << (id & 7);
 }
