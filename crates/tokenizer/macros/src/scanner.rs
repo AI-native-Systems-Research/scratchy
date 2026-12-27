@@ -450,6 +450,29 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
             }
         }
     }
+    // The first bytes whose characters are all of one kind, each kind's as a test of a byte:
+    // those are told apart sixty-four at a time, with no table.
+    let uniform: Vec<String> = (0..4u8)
+        .map(|kind| {
+            let is = |lead: u32| {
+                (0xC2..=0xF4).contains(&lead)
+                    && kind_quick[((lead & 0x3F) << 6) as usize..][..64]
+                        .iter()
+                        .all(|quick| *quick == kind)
+            };
+            let tests: Vec<String> = (0xC2..=0xF5u32)
+                .filter(|lead| is(*lead) && !is(lead - 1))
+                .map(|start| {
+                    let span = (start..).take_while(|lead| is(*lead)).count() - 1;
+                    format!("b.wrapping_sub({start}) <= {span}")
+                })
+                .collect();
+            match tests.is_empty() {
+                true => "false".to_string(),
+                false => tests.join(" || "),
+            }
+        })
+        .collect();
     let kind_quick = written(&kind_quick);
     let (kind_at, kind_blocks) = (written(&kind_at), written(&kind_blocks.concat()));
     // The literals, in the order they are tried: a first byte among the others, then letters.
@@ -578,6 +601,20 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
             // Where each kind of character starts: none waits on the one before it.
             let mut first = [0u64; 4];
             let mut leads = masks[6] & !cont;
+            if leads.count_ones() > 8 {{
+                // Many of them: first those whose first byte alone says what they are, all
+                // sixty-four bytes at once.
+                let mut same = [[0u8; 64]; 4];
+                for at in 0..64 {{
+                    let b = block[at];
+                    same[0][at] = ({same0}) as u8;
+                    same[1][at] = ({same1}) as u8;
+                    same[2][at] = ({same2}) as u8;
+                    same[3][at] = ({same3}) as u8;
+                }}
+                first = [bits(&same[0]), bits(&same[1]), bits(&same[2]), bits(&same[3])];
+                leads &= !(first[0] | first[1] | first[2] | first[3]);
+            }}
             while leads != 0 {{
                 let at = leads.trailing_zeros() as usize;
                 leads &= leads - 1;
@@ -737,6 +774,10 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
         l = member(l),
         kind_at = kind_at,
         kind_quick = kind_quick,
+        same0 = uniform[0],
+        same1 = uniform[1],
+        same2 = uniform[2],
+        same3 = uniform[3],
         kind_blocks = kind_blocks,
         n = member(n),
         w = member(w),
