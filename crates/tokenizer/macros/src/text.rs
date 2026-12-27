@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 use crate::grammar::Grammar;
 use crate::passes::derive::{self, Derived};
+use crate::passes::number::Numbers;
 use crate::passes::prove::Joins;
 
 /// The longest and the most tokens a unit is told apart by: all beyond are as one.
@@ -19,6 +20,18 @@ const LENS: usize = 128;
 const TOKENS: usize = 64;
 /// The most places, as a power of two, a unit is looked for among.
 const BITS: u32 = 24;
+/// The part of a sample, as one in so many, that is looked for among what the rest put in
+/// those places.
+const SETTLED: usize = 4;
+
+/// What is known of the units a block is run on: how many bytes one is, how many tokens it
+/// has, and how likely it has just the one.
+#[derive(Clone, Copy)]
+pub struct Kind {
+    pub len: f64,
+    pub tokens: f64,
+    pub one: f64,
+}
 
 /// What a model is run on, one after another: the words of a text, or the stretches of its
 /// words.
@@ -33,6 +46,8 @@ pub struct Units {
     /// For each power of two of places: how likely one is found at the place its bytes say,
     /// having been put there before, and how many of the places are written in a text.
     reuse: Vec<(f64, f64)>,
+    /// For each power of two of places: what those that are not found there are.
+    fresh: Vec<Kind>,
 }
 
 impl Units {
@@ -48,6 +63,20 @@ impl Units {
     /// How likely one has `bytes` bytes or fewer.
     pub fn fits(&self, bytes: usize) -> f64 {
         self.covered(bytes, TOKENS)
+    }
+
+    /// All of them.
+    pub fn all(&self) -> Kind {
+        Kind {
+            len: self.len,
+            tokens: self.tokens,
+            one: self.covered(LENS, 1),
+        }
+    }
+
+    /// Those that are not found among `1 << bits` places.
+    pub fn fresh(&self, bits: u32) -> Kind {
+        self.fresh[bits.min(BITS) as usize]
     }
 
     /// How likely one is found among `1 << bits` places.
@@ -96,13 +125,17 @@ impl Units {
                 )
             })
             .collect();
-        Units {
+        let mut units = Units {
             count,
             len,
             tokens,
             shape,
             reuse,
-        }
+            fresh: Vec::new(),
+        };
+        // One that is not found is taken to be as any other.
+        units.fresh = vec![units.all(); BITS as usize + 1];
+        units
     }
 
     /// The units of a sample, each with how many tokens it has.
@@ -112,8 +145,10 @@ impl Units {
         let mut shape = vec![0.0; (LENS + 1) * (TOKENS + 1)];
         let (mut bytes, mut all) = (0.0, 0.0);
         let mut hashes = Vec::with_capacity(units.len());
+        let mut sizes = Vec::with_capacity(units.len());
         for unit in units {
             let many = *counted.entry(unit).or_insert_with(|| tokens(unit));
+            sizes.push((unit.len() as f64, many as f64));
             shape[unit.len().min(LENS) * (TOKENS + 1) + many.min(TOKENS)] += 1.0 / count;
             bytes += unit.len() as f64;
             all += many as f64;
@@ -122,26 +157,82 @@ impl Units {
             });
             hashes.push(hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         }
-        // Each unit looked for at the place its bytes say, and put there if it is not.
-        let reuse = (0..=BITS)
-            .map(|bits| {
-                let mut places = vec![0u64; 1 << bits];
-                let (mut found, mut written) = (0.0, 0.0);
-                for hash in &hashes {
-                    let place = &mut places[(*hash >> (63 - bits) >> 1) as usize];
-                    found += (*place == *hash) as u8 as f64;
-                    written += (*place == 0) as u8 as f64;
-                    *place = *hash;
+        // Each unit looked for at the place its bytes say, and put there if it is not. A
+        // tokenizer is given more text than a sample has, so what it finds is counted
+        // once the places hold what most of the sample put in them.
+        let settled = units.len() - units.len().div_ceil(SETTLED);
+        let (mut reuse, mut fresh) = (Vec::new(), Vec::new());
+        for bits in 0..=BITS {
+            let mut places = vec![0u64; 1 << bits];
+            let (mut found, mut written) = (0.0, 0.0);
+            let (mut missed, mut len, mut many, mut one) = (0.0f64, 0.0, 0.0, 0.0);
+            for (at, (hash, size)) in hashes.iter().zip(&sizes).enumerate() {
+                let place = &mut places[(*hash >> (63 - bits) >> 1) as usize];
+                written += (*place == 0) as u8 as f64;
+                if at < settled {
+                } else if *place == *hash {
+                    found += 1.0;
+                } else {
+                    missed += 1.0;
+                    len += size.0;
+                    many += size.1;
+                    one += (size.1 <= 1.0) as u8 as f64;
                 }
-                (found / count, written)
-            })
-            .collect();
+                *place = *hash;
+            }
+            let (looked, missed) = ((found + missed).max(1.0), missed.max(1.0));
+            reuse.push((found / looked, written));
+            fresh.push(Kind {
+                len: len / missed,
+                tokens: many / missed,
+                one: one / missed,
+            });
+        }
         Units {
             count,
             len: bytes / count,
             tokens: all / count,
             shape,
             reuse,
+            fresh,
+        }
+    }
+}
+
+/// What is known of two symbols of a word that are neighbours while it merges.
+#[derive(Clone)]
+pub struct Pairs {
+    /// For each power of two: how likely both have a number below it, and how likely two
+    /// that do not both have one merge.
+    sides: Vec<(f64, f64)>,
+}
+
+impl Pairs {
+    fn side(&self, side: u32) -> (f64, f64) {
+        self.sides[(side.max(1).ilog2() as usize).min(self.sides.len() - 1)]
+    }
+
+    /// How likely two both have a number below `side`.
+    pub fn near(&self, side: u32) -> f64 {
+        self.side(side).0
+    }
+
+    /// How likely two that do not both have a number below `side` merge.
+    pub fn apart(&self, side: u32) -> f64 {
+        self.side(side).1
+    }
+
+    /// Where nothing is known but the grammar: a token is taken to be as frequent as its
+    /// number is low, two neighbours to be what each is on its own, and to merge as often
+    /// as not.
+    fn assumed(grammar: &Grammar) -> Self {
+        let all = (grammar.ids.max(2) as f64).log2();
+        let sides = (0..=32).map(|power| {
+            let one = (power as f64 / all).min(1.0);
+            (one * one, 0.5)
+        });
+        Pairs {
+            sides: sides.collect(),
         }
     }
 }
@@ -152,11 +243,29 @@ pub struct Text {
     /// The stretches of those words between the places no merge reaches across, where
     /// that is known.
     pub stretches: Option<Units>,
-    /// How likely a word is a token of the vocabulary.
-    pub whole: f64,
+    pub pairs: Pairs,
 }
 
 impl Text {
+    /// A text of which every word is `len` bytes and `tokens` tokens, and is else as this
+    /// one: what a program costs for such a word is what it costs for that text.
+    pub fn of_words(&self, len: f64, tokens: f64) -> Self {
+        let mut words = Units::assumed(self.words.count, len, tokens);
+        words.fresh = vec![
+            Kind {
+                len,
+                tokens,
+                one: 0.0
+            };
+            BITS as usize + 1
+        ];
+        Text {
+            words,
+            stretches: None,
+            pairs: self.pairs.clone(),
+        }
+    }
+
     /// What a model is run on when a word is cut into its stretches.
     pub fn pieces(&self) -> &Units {
         self.stretches.as_ref().unwrap_or(&self.words)
@@ -179,41 +288,54 @@ impl Text {
         Text {
             words,
             stretches: (!grammar.splits).then(|| Units::assumed(count, len, 1.5)),
-            whole: 0.5,
+            pairs: Pairs::assumed(grammar),
         }
     }
 
     /// What `words`, the words of a sample in the order they came, say of a text.
     pub fn measured(
         words: &[&str],
-        (grammar, derived): (&Grammar, &Derived),
+        (grammar, derived, numbers): (&Grammar, &Derived, &Numbers),
         joins: Option<&Joins>,
     ) -> Self {
         let merges = derive::Merges::of(grammar, derived);
+        // Each pair of neighbours merging asks after, of every different unit: how many,
+        // and for each power of two, how many are below it and how many of the rest merge.
+        let mut asked = 0.0f64;
+        let mut sides = vec![(0.0f64, 0.0f64); 33];
+        let mut pair = |left: u32, right: u32, merges: bool| {
+            let number = |id: u32| match (id as usize) < grammar.ids {
+                true => numbers.of(id) as u64,
+                false => u64::MAX,
+            };
+            let highest = number(left).max(number(right));
+            asked += 1.0;
+            for (power, (near, apart)) in sides.iter_mut().enumerate() {
+                match highest < 1 << power {
+                    true => *near += 1.0,
+                    false => *apart += merges as u8 as f64,
+                }
+            }
+        };
         let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
         let stretches: Option<Vec<&[u8]>> = joins.map(|joins| {
             (words.iter())
                 .flat_map(|word| joins.stretches(word, grammar.byte_level))
                 .collect()
         });
-        let mut tokens = |unit: &[u8]| merges.tokens(unit);
+        let mut tokens = |unit: &[u8]| merges.tokens(unit, &mut pair);
         let stretches = stretches.map(|stretches| Units::measured(&stretches, &mut tokens));
-        // The tokens of a word are those of its stretches, where it has them.
-        let words = match (&stretches, grammar.splits) {
-            (Some(pieces), false) => {
-                let count = words.len().max(1) as f64;
-                let mut whole = Units::assumed(count, 1.0, 1.0);
-                whole.len = pieces.len * pieces.count / count;
-                whole.tokens = pieces.tokens * pieces.count / count;
-                whole
-            }
-            _ => Units::measured(&words, &mut tokens),
+        let words = Units::measured(&words, &mut tokens);
+        let sides = sides
+            .iter()
+            .map(|(near, apart)| (near / asked.max(1.0), apart / (asked - near).max(1.0)));
+        let pairs = Pairs {
+            sides: sides.collect(),
         };
-        let whole = words.covered(LENS, 1);
         Text {
             words,
             stretches,
-            whole,
+            pairs,
         }
     }
 }

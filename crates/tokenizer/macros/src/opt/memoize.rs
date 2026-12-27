@@ -11,7 +11,7 @@
 //! cheapest is taken, the program as it was among them.
 
 use crate::cost;
-use crate::ir::{Build, Expr, LEN, Life, Program, Stmt, c, eight, read, select, var};
+use crate::ir::{Build, Expr, Given, LEN, Life, Program, Stmt, c, eight, read, select, var};
 use crate::machine::Machine;
 use crate::text::{Text, Units};
 
@@ -40,7 +40,7 @@ fn pure(program: &Program, region: &[Stmt]) -> bool {
             Stmt::If(condition, then, otherwise) => {
                 reads(condition, kept) || block(then, kept) || block(otherwise, kept)
             }
-            Stmt::Loop(body) | Stmt::Scope(_, body) => block(body, kept),
+            Stmt::Loop(body) | Stmt::Scope(_, body) | Stmt::Given(_, body) => block(body, kept),
             Stmt::Within(from, to, body) => {
                 reads(from, kept) || reads(to, kept) || block(body, kept)
             }
@@ -55,7 +55,7 @@ fn region(block: &[Stmt]) -> Option<&[Stmt]> {
     block.iter().find_map(|stmt| match stmt {
         Stmt::Within(_, _, body) => Some(region(body).unwrap_or(body)),
         Stmt::If(_, then, otherwise) => region(then).or_else(|| region(otherwise)),
-        Stmt::Loop(body) | Stmt::Scope(_, body) => region(body),
+        Stmt::Loop(body) | Stmt::Scope(_, body) | Stmt::Given(_, body) => region(body),
         _ => None,
     })
 }
@@ -168,24 +168,26 @@ fn write(b: &mut Build, body: &[Stmt], (memo, done): (usize, usize), shape: Shap
     });
     let count = b.local(c(0));
     b.scope(|b, scope| {
-        b.copy(body, &mut |b, stmt| match stmt {
-            Stmt::Emit(id) => {
-                let id = b.local(id.clone());
-                b.push(Stmt::Emit(id.clone()));
-                b.when(fits.clone().and(count.clone().lt(c(tokens))), |b| {
-                    let at = b.local(place.clone() + c(1 + keys) + (count.clone() >> c(1)));
-                    let first = (count.clone() & c(1)).not();
-                    let both = read(memo, at.clone()) | (id.clone() << c(32));
-                    b.store(memo, at, select(first, id, both));
-                });
-                b.set(&count, count.clone() + c(1));
-                true
-            }
-            Stmt::Return => {
-                b.push(Stmt::Exit(scope));
-                true
-            }
-            _ => false,
+        b.given(Given::Fresh(bits), |b| {
+            b.copy(body, &mut |b, stmt| match stmt {
+                Stmt::Emit(id) => {
+                    let id = b.local(id.clone());
+                    b.push(Stmt::Emit(id.clone()));
+                    b.when(fits.clone().and(count.clone().lt(c(tokens))), |b| {
+                        let at = b.local(place.clone() + c(1 + keys) + (count.clone() >> c(1)));
+                        let first = (count.clone() & c(1)).not();
+                        let both = read(memo, at.clone()) | (id.clone() << c(32));
+                        b.store(memo, at, select(first, id, both));
+                    });
+                    b.set(&count, count.clone() + c(1));
+                    true
+                }
+                Stmt::Return => {
+                    b.push(Stmt::Exit(scope));
+                    true
+                }
+                _ => false,
+            })
         });
     });
     b.when(fits.and(count.clone().lt(c(tokens + 1))), |b| {
@@ -193,12 +195,13 @@ fn write(b: &mut Build, body: &[Stmt], (memo, done): (usize, usize), shape: Shap
     });
 }
 
-pub fn memoize(program: Program, machine: &Machine, text: &Text) -> Program {
+/// `program` memoized as is cheapest, or as it was if that is: what it costs, and it.
+pub fn memoize(program: Program, machine: &Machine, text: &Text) -> (f64, Program) {
+    let plain = cost::estimate(&program, machine, text).cycles;
     if !pure(&program, region(&program.body).unwrap_or(&program.body)) {
-        return program;
+        return (plain, program);
     }
-    let plain = cost::estimate(&program, machine, text);
-    let mut best = (plain.cycles, None);
+    let mut best = (plain, None);
     for bits in 6..=24 {
         for entries in [2u64, 4, 8, 16] {
             for keys in 1..entries - 1 {
@@ -212,5 +215,5 @@ pub fn memoize(program: Program, machine: &Machine, text: &Text) -> Program {
             }
         }
     }
-    best.1.unwrap_or(program)
+    (best.0, best.1.unwrap_or(program))
 }

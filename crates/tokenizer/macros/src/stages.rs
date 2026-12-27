@@ -430,12 +430,17 @@ pub fn stages(doc: &Value, profile: Option<&str>, blobs: &mut Blobs) -> Result<S
     let text = match profile {
         Some(sample) => {
             let words = profile::words(pre_stanza, sample)?;
-            Text::measured(&words, (&grammar, &derived), joins.as_ref())
+            Text::measured(&words, (&grammar, &derived, &numbers), joins.as_ref())
         }
         None => Text::assumed(&grammar, &derived),
     };
-    let program = lower::lower(&grammar, &derived, &numbers);
-    let program = opt::optimize(program, (&grammar, joins.as_ref()), &machine::host(), &text);
+    let lowered = lower::lower(&grammar, &derived, &numbers);
+    let program = opt::optimize(
+        lowered,
+        (&grammar, &derived, &numbers, joins.as_ref()),
+        &machine::host(),
+        &text,
+    );
     let items = print::model(&program, grammar.byte_level, blobs);
     blobs.1 += &items;
     let (model_type, model) = ("Model".to_string(), "Model".to_string());

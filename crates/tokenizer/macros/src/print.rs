@@ -132,9 +132,10 @@ impl Printer<'_> {
                     self.count(then);
                     self.count(otherwise);
                 }
-                Stmt::Loop(body) | Stmt::Scope(_, body) | Stmt::Within(_, _, body) => {
-                    self.count(body)
-                }
+                Stmt::Loop(body)
+                | Stmt::Scope(_, body)
+                | Stmt::Within(_, _, body)
+                | Stmt::Given(_, body) => self.count(body),
                 _ => {}
             }
         }
@@ -210,6 +211,7 @@ impl Printer<'_> {
                 self.block(body);
                 self.code += "}\n";
             }
+            Stmt::Given(_, body) => self.block(body),
             Stmt::Exit(name) => {
                 let _ = writeln!(self.code, "break 's{name};");
             }

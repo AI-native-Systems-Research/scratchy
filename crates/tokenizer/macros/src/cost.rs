@@ -9,9 +9,9 @@
 
 use std::collections::HashMap;
 
-use crate::ir::{Expr, LEN, Life, Odds, Op, Program, Stmt, Var};
+use crate::ir::{Expr, Given, LEN, Life, Odds, Op, Program, Stmt, Var};
 use crate::machine::Machine;
-use crate::text::{Text, Units};
+use crate::text::{Kind, Text, Units};
 
 /// How many times a loop goes round when nothing says.
 const ROUNDS: f64 = 4.0;
@@ -29,6 +29,7 @@ pub fn estimate(program: &Program, machine: &Machine, text: &Text) -> Estimate {
         machine,
         text,
         units: &text.words,
+        kind: text.words.all(),
         rounds: Vec::new(),
         exits: HashMap::new(),
     };
@@ -110,6 +111,7 @@ struct Walk<'a> {
     text: &'a Text,
     /// What the program is run on, where the walk is.
     units: &'a Units,
+    kind: Kind,
     /// How many times each loop that is open goes round.
     rounds: Vec<f64>,
     /// How likely each named block is left from inside.
@@ -303,9 +305,18 @@ impl Walk<'_> {
                 let (from, to) = (Self::expected(from, state), Self::expected(to, state));
                 let _ = (from, to);
                 let units = std::mem::replace(&mut self.units, self.text.pieces());
-                state.expect[LEN] = Some(self.units.len);
+                let kind = std::mem::replace(&mut self.kind, self.units.all());
+                state.expect[LEN] = Some(self.kind.len);
                 self.block(body, state);
-                self.units = units;
+                (self.units, self.kind) = (units, kind);
+                state.expect[LEN] = outer;
+            }
+            Stmt::Given(Given::Fresh(bits), body) => {
+                let outer = state.expect[LEN];
+                let kind = std::mem::replace(&mut self.kind, self.units.fresh(*bits));
+                state.expect[LEN] = Some(self.kind.len);
+                self.block(body, state);
+                self.kind = kind;
                 state.expect[LEN] = outer;
             }
             Stmt::Exit(name) => {
@@ -340,39 +351,73 @@ impl Walk<'_> {
     }
 
     fn odds(&self, odds: Odds) -> f64 {
+        let Kind { len, tokens, one } = self.kind;
         match odds {
             Odds::Is(odds) => odds,
-            Odds::Whole => self.text.whole,
-            Odds::Merged => 1.0 / ((self.units.len - self.units.tokens).max(0.0) + 1.0),
+            Odds::Token { one: this, more } => one * this + (1.0 - one) * more,
+            Odds::Merged => 1.0 / ((len - tokens).max(0.0) + 1.0),
+            Odds::Shifted => 1.0 / ((len + tokens) / 4.0 + 1.0),
+            Odds::Tokens => 1.0 / (tokens + 1.0),
+            Odds::Bytes => 1.0 / (len / tokens.max(1.0) + 1.0),
+            // As many of each length as fall off evenly from how long one is.
+            Odds::Within(bytes) => 1.0 - (-(bytes as f64) / len.max(0.01)).exp(),
+            Odds::Near(side) => self.text.pairs.near(side),
+            Odds::Apart { side, merge, none } => {
+                let merges = self.text.pairs.apart(side);
+                merges * merge + (1.0 - merges) * none
+            }
         }
+    }
+
+    /// How likely `block` is left for outside the loop it is the body of, where the
+    /// program says. `inside` are the named blocks open in that body: leaving for the end
+    /// of one is not leaving the loop.
+    fn left(&self, block: &[Stmt], state: &State, inside: &mut Vec<usize>) -> Option<f64> {
+        let mut stays = 1.0;
+        for stmt in block {
+            let leaves = match stmt {
+                Stmt::Exit(name) if inside.contains(name) => 0.0,
+                Stmt::Break | Stmt::Return | Stmt::Exit(_) => 1.0,
+                Stmt::If(condition, then, otherwise) => {
+                    let then = self.left(then, state, inside)?;
+                    let otherwise = self.left(otherwise, state, inside)?;
+                    if then == 0.0 && otherwise == 0.0 {
+                        continue;
+                    }
+                    let odds = self.chance(condition, state)?;
+                    odds * then + (1.0 - odds) * otherwise
+                }
+                Stmt::Scope(name, body) => {
+                    inside.push(*name);
+                    let left = self.left(body, state, inside);
+                    inside.pop();
+                    left?
+                }
+                Stmt::Within(_, _, body) | Stmt::Given(_, body) => {
+                    self.left(body, state, inside)?
+                }
+                _ => 0.0,
+            };
+            stays *= 1.0 - leaves;
+        }
+        Some(1.0 - stays)
     }
 
     /// How many times `body` is started: once more than it goes round in full.
     fn rounds(&self, body: &[Stmt], state: &State) -> f64 {
-        for stmt in body {
-            let Stmt::If(condition, then, otherwise) = stmt else {
-                continue;
-            };
-            let (odds, leaves) = match (leaves(then), leaves(otherwise)) {
-                (Some(Stmt::Break), _) => (1.0, true),
-                (_, Some(Stmt::Break)) => (-1.0, true),
-                _ => (0.0, false),
-            };
-            if !leaves {
-                continue;
-            }
-            if let Some(likely) = self.chance(condition, state) {
-                let leaving = if odds > 0.0 { likely } else { 1.0 - likely };
-                return 1.0 / leaving.max(1e-9);
-            }
-            // Until a local that goes up by one reaches a bound.
-            if let Expr::Bin(Op::Eq, test, zero) = condition
-                && let (Expr::Bin(Op::Lt, at, bound), Expr::Const(0)) = (&**test, &**zero)
-                && let (Some(at), Some(bound)) =
-                    (Self::expected(at, state), Self::expected(bound, state))
-            {
-                return (bound - at).max(0.0) + 1.0;
-            }
+        if let Some(left) = self.left(body, state, &mut Vec::new()) {
+            return 1.0 / left.max(1e-9);
+        }
+        // Until a local that goes up by one reaches a bound.
+        if let Some(Stmt::If(Expr::Bin(Op::Eq, test, zero), then, _)) = body.first()
+            && let (Expr::Bin(Op::Lt, at, bound), Expr::Const(0)) = (&**test, &**zero)
+            && let (Some(Stmt::Break), Some(at), Some(bound)) = (
+                leaves(then),
+                Self::expected(at, state),
+                Self::expected(bound, state),
+            )
+        {
+            return (bound - at).max(0.0) + 1.0;
         }
         ROUNDS + 1.0
     }

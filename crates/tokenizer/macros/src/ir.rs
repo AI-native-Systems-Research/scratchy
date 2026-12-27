@@ -37,14 +37,45 @@ pub enum Op {
     Ne,
 }
 
+/// When a block is reached.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Given {
+    /// When what the program is run on was not found among `1 << bits` places it is kept
+    /// in.
+    Fresh(u32),
+}
+
 /// How likely a value is not to be zero.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Odds {
     Is(f64),
-    /// As likely as what the program is run on is a token of the vocabulary.
-    Whole,
+    /// As likely as `one` where what the program is run on is one token, and as `more`
+    /// where it is more than one.
+    Token {
+        one: f64,
+        more: f64,
+    },
     /// Once in as many times as what the program is run on has merges, and once more.
     Merged,
+    /// Once in as many times as a quarter of the bytes and tokens of what the program is
+    /// run on, and once more: half the symbols it has while it merges.
+    Shifted,
+    /// Once in as many times as what the program is run on has tokens, and once more.
+    Tokens,
+    /// Once in as many times as a token of what the program is run on has bytes, and once
+    /// more.
+    Bytes,
+    /// As likely as what the program is run on is this many bytes or fewer.
+    Within(u32),
+    /// As likely as two neighbouring symbols both have a number below this.
+    Near(u32),
+    /// Of two neighbouring symbols that do not both have a number below `side`: as likely
+    /// as `merge` where they merge, and as `none` where they do not.
+    Apart {
+        side: u32,
+        merge: f64,
+        none: f64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +113,8 @@ pub enum Stmt {
     /// The block, for which the word is the bytes of this one from the first index up to the
     /// second.
     Within(Expr, Expr, Vec<Stmt>),
+    /// The block, of which it is known when it is reached.
+    Given(Given, Vec<Stmt>),
     /// Gives out a token: its id in the vocabulary.
     Emit(Expr),
     Return,
@@ -225,6 +258,12 @@ impl Build {
         self.push(Stmt::Scope(name, body));
     }
 
+    /// `body` as the block of a name there already is, which this one is written for.
+    pub fn again(&mut self, name: usize, body: impl FnOnce(&mut Self)) {
+        let body = self.block(body);
+        self.push(Stmt::Scope(name, body));
+    }
+
     /// Writes `block` again, with every block in it, but for the statements `with` writes
     /// something else for: it says of each whether it did.
     pub fn copy(&mut self, block: &[Stmt], with: &mut dyn FnMut(&mut Build, &Stmt) -> bool) {
@@ -250,9 +289,19 @@ impl Build {
                     let body = self.block(|b| b.copy(body, with));
                     self.push(Stmt::Within(from.clone(), to.clone(), body));
                 }
+                Stmt::Given(given, body) => {
+                    let body = self.block(|b| b.copy(body, with));
+                    self.push(Stmt::Given(*given, body));
+                }
                 other => self.push(other.clone()),
             }
         }
+    }
+
+    /// `body`, of which it is known when it is reached.
+    pub fn given(&mut self, given: Given, body: impl FnOnce(&mut Self)) {
+        let body = self.block(body);
+        self.push(Stmt::Given(given, body));
     }
 
     /// `body`, for which the word is the bytes of this one from `from` up to `to`.
@@ -268,9 +317,24 @@ impl Build {
 
     /// `body` for each value of a new local from `from` up to, not including, `to`.
     pub fn each(&mut self, from: Expr, to: Expr, body: impl FnOnce(&mut Self, &Expr)) {
+        self.each_ending(from, to, None, body)
+    }
+
+    /// [`Self::each`], of which it may be known how often a round is the last.
+    pub fn each_ending(
+        &mut self,
+        from: Expr,
+        to: Expr,
+        ends: Option<Odds>,
+        body: impl FnOnce(&mut Self, &Expr),
+    ) {
         let at = self.local(from);
         self.repeat(|b| {
-            b.leave_if(at.clone().lt(to).not());
+            let done = at.clone().lt(to).not();
+            b.leave_if(match ends {
+                Some(ends) => done.odds(ends),
+                None => done,
+            });
             body(b, &at);
             b.set(&at, at.clone() + c(1));
         });

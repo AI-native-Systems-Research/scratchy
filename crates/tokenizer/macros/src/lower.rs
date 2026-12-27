@@ -25,7 +25,20 @@ use crate::passes::number::Numbers;
 /// transformation chooses one.
 const SIDE: usize = 256;
 
-pub fn lower(grammar: &Grammar, derived: &Derived, numbers: &Numbers) -> Program {
+/// How likely a character of a text is one the grammar has a token for.
+const KNOWN: f64 = 1.0 - 1e-3;
+
+/// The block of a program that merges a word's symbols and gives out what is left, and
+/// the tables it reads.
+pub struct Merging {
+    /// The name of the block.
+    pub block: usize,
+    pub pairs: Pairs,
+    /// The vocabulary's id of each number.
+    pub unmap: usize,
+}
+
+pub fn lower(grammar: &Grammar, derived: &Derived, numbers: &Numbers) -> (Program, Merging) {
     let mut b = Build::default();
     let len = var(LEN);
     // A word that is a token is that token, where the grammar says so.
@@ -34,11 +47,17 @@ pub fn lower(grammar: &Grammar, derived: &Derived, numbers: &Numbers) -> Program
             .map(|id| grammar.insertable[id].then(|| &grammar.pieces[id][..]))
             .collect();
         let words = Words::write(&mut b, &pieces);
-        let id = words.get(&mut b, len.clone());
-        b.when(id.clone().differs(c(NONE)).odds(Odds::Whole), |b| {
-            b.push(Stmt::Emit(id));
-            b.push(Stmt::Return);
-        });
+        let id = words.get(&mut b);
+        b.when(
+            id.clone().differs(c(NONE)).odds(Odds::Token {
+                one: 1.0,
+                more: 0.0,
+            }),
+            |b| {
+                b.push(Stmt::Emit(id));
+                b.push(Stmt::Return);
+            },
+        );
     }
 
     // What a word is before any merge: the token of each byte, or of each character.
@@ -62,73 +81,92 @@ pub fn lower(grammar: &Grammar, derived: &Derived, numbers: &Numbers) -> Program
     made.sort_unstable_by_key(|(_, _, made)| *made);
     let pairs = Pairs::write(&mut b, &made, numbers.made as usize, SIDE);
 
-    let symbols = b.array("the word's symbols", 4, Life::Scratch);
-    let makes = b.array("what each symbol and the next make", 4, Life::Scratch);
-    b.push(Stmt::Grow(symbols, len.clone()));
-    b.push(Stmt::Grow(makes, len.clone()));
-    let count = b.local(c(0));
-    let push = |b: &mut Build, token: Expr| {
-        b.store(symbols, count.clone(), token);
-        b.set(&count, count.clone() + c(1));
-    };
-    if grammar.byte_level {
-        // A byte that is no token is no symbol.
-        b.each(c(0), len, |b, i| {
-            let atom = b.local(load(atoms, byte(i.clone())));
-            b.when(atom.clone().differs(c(NONE)).likely(1.0 - 1e-6), |b| {
-                push(b, atom)
+    let mut block = 0;
+    b.scope(|b, name| {
+        block = name;
+        let symbols = b.array("the word's symbols", 4, Life::Scratch);
+        let makes = b.array("what each symbol and the next make", 4, Life::Scratch);
+        b.push(Stmt::Grow(symbols, len.clone()));
+        b.push(Stmt::Grow(makes, len.clone()));
+        let count = b.local(c(0));
+        let push = |b: &mut Build, token: Expr| {
+            b.store(symbols, count.clone(), token);
+            b.set(&count, count.clone() + c(1));
+        };
+        if grammar.byte_level {
+            // A byte that is no token is no symbol.
+            b.each(c(0), len, |b, i| {
+                let atom = b.local(load(atoms, byte(i.clone())));
+                b.when(atom.clone().differs(c(NONE)).likely(KNOWN), |b| {
+                    push(b, atom)
+                });
             });
-        });
-    } else {
-        characters(&mut b, grammar, numbers, (&atom, atoms), &push);
-    }
-    b.each(c(1), count.clone(), |b, i| {
-        let before = i.clone() - c(1);
-        let made = pairs.get(b, read(symbols, before.clone()), read(symbols, i.clone()));
-        b.store(makes, before, made);
-    });
-    b.repeat(|b| {
-        // The merge named first, and of equals the leftmost.
-        let least = b.local(c(NONE));
-        let place = b.local(c(0));
+        } else {
+            characters(b, grammar, numbers, (&atom, atoms), &push);
+        }
         b.each(c(1), count.clone(), |b, i| {
             let before = i.clone() - c(1);
-            let made = b.local(read(makes, before.clone()));
-            let lower = b.local(made.clone().lt(least.clone()));
-            b.set(&least, select(lower.clone(), made, least.clone()));
-            b.set(&place, select(lower, before, place.clone()));
-        });
-        b.leave_if(least.clone().is(c(NONE)).odds(Odds::Merged));
-        b.store(symbols, place.clone(), least);
-        // What came after the symbol that is gone moves up.
-        b.each(place.clone() + c(1), count.clone() - c(1), |b, i| {
-            b.store(symbols, i.clone(), read(symbols, i.clone() + c(1)));
-            b.store(makes, i.clone(), read(makes, i.clone() + c(1)));
-        });
-        b.set(&count, count.clone() - c(1));
-        b.store(makes, place.clone(), c(NONE));
-        b.when((place.clone() + c(1)).lt(count.clone()), |b| {
-            let (left, right) = (
-                read(symbols, place.clone()),
-                read(symbols, place.clone() + c(1)),
-            );
-            let made = pairs.get(b, left, right);
-            b.store(makes, place.clone(), made);
-        });
-        b.when(c(0).lt(place.clone()), |b| {
-            let before = place.clone() - c(1);
-            let made = pairs.get(
-                b,
-                read(symbols, before.clone()),
-                read(symbols, place.clone()),
-            );
+            let made = pairs.get(b, read(symbols, before.clone()), read(symbols, i.clone()));
             b.store(makes, before, made);
         });
+        b.repeat(|b| {
+            // The merge named first, and of equals the leftmost.
+            let least = b.local(c(NONE));
+            let place = b.local(c(0));
+            b.each(c(1), count.clone(), |b, i| {
+                let before = i.clone() - c(1);
+                let made = b.local(read(makes, before.clone()));
+                let lower = b.local(made.clone().lt(least.clone()));
+                b.set(&least, select(lower.clone(), made, least.clone()));
+                b.set(&place, select(lower, before, place.clone()));
+            });
+            b.leave_if(least.clone().is(c(NONE)).odds(Odds::Merged));
+            b.store(symbols, place.clone(), least);
+            // What came after the symbol that is gone moves up.
+            let (from, to) = (place.clone() + c(1), count.clone() - c(1));
+            b.each_ending(from, to, Some(Odds::Shifted), |b, i| {
+                b.store(symbols, i.clone(), read(symbols, i.clone() + c(1)));
+                b.store(makes, i.clone(), read(makes, i.clone() + c(1)));
+            });
+            b.set(&count, count.clone() - c(1));
+            b.store(makes, place.clone(), c(NONE));
+            // The merge is as likely anywhere in the word.
+            let (first, last) = (Odds::Shifted, Odds::Shifted);
+            b.when(
+                (place.clone() + c(1))
+                    .lt(count.clone())
+                    .not()
+                    .odds(last)
+                    .not(),
+                |b| {
+                    let (left, right) = (
+                        read(symbols, place.clone()),
+                        read(symbols, place.clone() + c(1)),
+                    );
+                    let made = pairs.get(b, left, right);
+                    b.store(makes, place.clone(), made);
+                },
+            );
+            b.when(c(0).lt(place.clone()).not().odds(first).not(), |b| {
+                let before = place.clone() - c(1);
+                let made = pairs.get(
+                    b,
+                    read(symbols, before.clone()),
+                    read(symbols, place.clone()),
+                );
+                b.store(makes, before, made);
+            });
+        });
+        b.each(c(0), count, |b, i| {
+            b.push(Stmt::Emit(load(unmap, read(symbols, i.clone()))));
+        });
     });
-    b.each(c(0), count, |b, i| {
-        b.push(Stmt::Emit(load(unmap, read(symbols, i.clone()))));
-    });
-    b.finish()
+    let merging = Merging {
+        block,
+        pairs,
+        unmap,
+    };
+    (b.finish(), merging)
 }
 
 /// The symbols of a word of a model of characters. A character that is a token is that
@@ -176,7 +214,7 @@ fn characters(
             |b| {
                 let character = eight(at.clone()) & ((c(1) << (bytes.clone() << c(3))) - c(1));
                 let character = b.local(character);
-                let found = wide.get(b, character);
+                let found = wide.get(b, character, KNOWN);
                 b.set(&token, found);
             },
         );
@@ -191,7 +229,7 @@ fn characters(
             b.set(&after_unknown, c(1));
         };
         b.either(
-            token.clone().differs(c(NONE)).likely(1.0 - 1e-3),
+            token.clone().differs(c(NONE)).likely(KNOWN),
             |b| {
                 push(b, token.clone());
                 b.set(&after_unknown, c(0));

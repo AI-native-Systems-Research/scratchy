@@ -8,10 +8,8 @@
 //! joins. A program that looks at more than its symbols (a word that is a token being that
 //! token) is left as it was.
 
-use crate::cost;
 use crate::grammar::Grammar;
 use crate::ir::{Build, Expr, LEN, Program, Stmt, byte, c, eight, load, select, var};
-use crate::machine::Machine;
 use crate::passes::prove::Joins;
 use crate::text::Text;
 
@@ -114,27 +112,23 @@ fn returns(block: &[Stmt]) -> bool {
     block.iter().any(|stmt| match stmt {
         Stmt::Return => true,
         Stmt::If(_, then, otherwise) => returns(then) || returns(otherwise),
-        Stmt::Loop(body) | Stmt::Scope(_, body) | Stmt::Within(_, _, body) => returns(body),
+        Stmt::Loop(body)
+        | Stmt::Scope(_, body)
+        | Stmt::Within(_, _, body)
+        | Stmt::Given(_, body) => returns(body),
         _ => false,
     })
 }
 
+/// `program` cut, where the grammar allows it.
 pub fn cut(
-    program: Program,
-    (grammar, joins): (&Grammar, Option<&Joins>),
-    machine: &Machine,
+    program: &Program,
+    grammar: &Grammar,
+    joins: Option<&Joins>,
     text: &Text,
-) -> Program {
+) -> Option<Program> {
     if grammar.ignore_merges || returns(&program.body) {
-        return program;
+        return None;
     }
-    let Some(joins) = joins else {
-        return program;
-    };
-    let candidate = cut_program(&program, grammar, joins, text);
-    let (plain, cut) = (
-        cost::estimate(&program, machine, text).cycles,
-        cost::estimate(&candidate, machine, text).cycles,
-    );
-    if cut < plain { candidate } else { program }
+    Some(cut_program(program, grammar, joins?, text))
 }
