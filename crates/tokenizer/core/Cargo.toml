@@ -9,8 +9,8 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-nfc = ["dep:unicode-normalization"]
+nfc = ["dep:unicode-normalization-alignments"]
 
 [dependencies]
 bitcannon = "0.1.1"
-unicode-normalization = { version = "0.1", optional = true, default-features = false }
+unicode-normalization-alignments = { version = "0.1", optional = true }

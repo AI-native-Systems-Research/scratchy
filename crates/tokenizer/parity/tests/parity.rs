@@ -199,6 +199,33 @@ fn texts(case: &Case) -> Vec<String> {
         }
         texts.push(text);
     }
+    // Characters at random, side by side: every script's bytes beside every other's.
+    const RANGES: &[(u32, u32)] = &[
+        (0x20, 0x7F),
+        (0xA0, 0x250),
+        (0x370, 0x530),
+        (0x590, 0x700),
+        (0x900, 0xE00),
+        (0x2000, 0x2100),
+        (0x3000, 0x3100),
+        (0x4E00, 0xA000),
+        (0xAC00, 0xD7A4),
+        (0xFF00, 0xFFF0),
+        (0x1F300, 0x1F700),
+        (0x20000, 0x20100),
+    ];
+    for _ in 0..1500 {
+        let mut text = String::new();
+        let narrow = RANGES[random.below(RANGES.len())];
+        for _ in 0..1 + random.below(60) {
+            let (from, to) = match random.below(3) {
+                0 => RANGES[random.below(RANGES.len())],
+                _ => narrow,
+            };
+            text.extend(char::from_u32(from + random.below((to - from) as usize) as u32));
+        }
+        texts.push(text);
+    }
     texts
 }
 

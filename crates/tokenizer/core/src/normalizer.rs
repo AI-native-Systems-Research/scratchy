@@ -108,7 +108,7 @@ fn other(bytes: &[u8]) -> Option<usize> {
 /// Which characters are composed whatever is beside them: a bit for each, the characters two
 /// hundred and fifty-six to a block, the blocks that are alike kept once. First each block's
 /// place among the blocks kept, two bytes each, and then those blocks. What the test
-/// `the_composed_alone_are_the_crates` makes of `unicode-normalization`'s own tables, and
+/// `the_composed_alone_are_the_crates` makes of `unicode-normalization-alignments`'s own tables, and
 /// holds to them.
 #[cfg(feature = "nfc")]
 static COMPOSED_ALONE: &[u8] = include_bytes!("composed_alone.bin");
@@ -129,10 +129,10 @@ fn composed_alone(character: char) -> bool {
 #[cfg(all(test, feature = "nfc"))]
 mod tests {
     use super::*;
-    use unicode_normalization::char::canonical_combining_class;
-    use unicode_normalization::{IsNormalized, is_nfc_quick};
+    use unicode_normalization_alignments::char::canonical_combining_class;
+    use unicode_normalization_alignments::{IsNormalized, is_nfc_quick};
 
-    /// The table as `unicode-normalization` has it. Where the kept one differs, the new one
+    /// The table as `unicode-normalization-alignments` has it. Where the kept one differs, the new one
     /// is written beside it, to be moved over it.
     #[test]
     fn the_composed_alone_are_the_crates() {
@@ -160,7 +160,7 @@ mod tests {
         if places != COMPOSED_ALONE {
             let new = concat!(env!("CARGO_MANIFEST_DIR"), "/src/composed_alone.bin.new");
             std::fs::write(new, &places).expect("the new table is written");
-            panic!("the table differs from unicode-normalization's: see {new}");
+            panic!("the table differs from unicode-normalization-alignments's: see {new}");
         }
     }
 }
@@ -172,7 +172,7 @@ pub struct NFC;
 #[cfg(feature = "nfc")]
 impl Normalize for NFC {
     fn normalize<'a>(&self, text: &'a str, scratch: &'a mut String) -> &'a str {
-        use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
+        use unicode_normalization_alignments::{IsNormalized, UnicodeNormalization, is_nfc_quick};
         // Nothing composes with what is before an ASCII character, and nothing in ASCII needs
         // composing. So the text is composed a stretch at a time, a stretch being a run of other
         // characters and the ASCII character before it, which a mark may compose with; and
@@ -197,7 +197,7 @@ impl Normalize for NFC {
                     0
                 });
                 scratch.push_str(&text[kept..start]);
-                scratch.extend(stretch.nfc());
+                scratch.extend(stretch.nfc().map(|(character, _)| character));
                 composed = Some(end);
             }
             at = end;

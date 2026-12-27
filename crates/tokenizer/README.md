@@ -46,7 +46,7 @@ The digest is the name of the blob the snapshot's `tokenizer.json` links to:
 - **Code for your pattern.** A GPT-style split pattern is written out by the macro as the Rust
   that finds every word of sixty-four bytes at once, in any script; what it cannot write out
   that way it compiles to an automaton. There is no regex engine at run time.
-- **No `unsafe`, and two small dependencies**: [`bitcannon`], and `unicode-normalization` for
+- **No `unsafe`, and two small dependencies**: [`bitcannon`], and `unicode-normalization-alignments` (the tables `tokenizers` composes by) for
   `NFC`, behind the `nfc` feature.
 
 ## What a `tokenizer.json` may name
