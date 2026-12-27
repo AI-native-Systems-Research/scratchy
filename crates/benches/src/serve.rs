@@ -77,7 +77,7 @@ impl RequestResult {
     /// Output tokens per text chunk: 1 where the server sends a token a chunk, more where a
     /// chunk carries several (speculative decoding, a server holding tokens back).
     fn tokens_per_chunk(&self) -> Option<f64> {
-        (self.chunks > 0).then(|| self.output_tokens as f64 / self.chunks as f64)
+        (self.chunks > 0).then_some(self.output_tokens as f64 / self.chunks as f64)
     }
 }
 

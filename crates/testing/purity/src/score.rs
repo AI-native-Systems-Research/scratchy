@@ -41,7 +41,7 @@ pub(crate) struct LeafScore {
 impl LeafScore {
     /// The clean share of what the leaf read, out of 100; `None` when it read nothing.
     pub(crate) fn score(&self) -> Option<f64> {
-        (self.read > 0).then(|| 100.0 * self.clean / self.read as f64)
+        (self.read > 0).then_some(100.0 * self.clean / self.read as f64)
     }
 
     /// What it read and how much of it holds a site, as the effect block states it.
