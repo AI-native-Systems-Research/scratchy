@@ -114,10 +114,10 @@ README and `tests/data/sample.txt`, which is a fifth text in every script, over 
 
 | tokenizer | 64 B | 1 KiB | 16 KiB | 1 MiB | first pass |
 |---|---|---|---|---|---|
-| gpt-oss | 459 / 231 | 697 / 536 | 781 / 615 | 782 / 631 | 691 / 454 |
-| Qwen 3.6 | 461 / 224 | 616 / 512 | 729 / 664 | 752 / 658 | 668 / 477 |
-| GLM 4.7 | 530 / 260 | 766 / 679 | 826 / 778 | 828 / 782 | 723 / 551 |
-| Gemma 4 | 2064 / 222 | 1680 / 633 | 4808 / 767 | 10016 / 815 | 4009 / 360 |
+| gpt-oss | 451 / 240 | 761 / 573 | 794 / 603 | 796 / 626 | 717 / 466 |
+| Qwen 3.6 | 471 / 244 | 724 / 627 | 780 / 668 | 788 / 673 | 713 / 502 |
+| GLM 4.7 | 514 / 262 | 784 / 701 | 834 / 795 | 837 / 820 | 751 / 570 |
+| Gemma 4 | 1129 / 215 | 1957 / 635 | 5195 / 787 | 9973 / 826 | 3963 / 367 |
 
 Both remember the words they have seen, so a text that repeats flatters both. Gemma's
 tokenizer takes a text as one word, and both remember such a word whole, this crate up to a
