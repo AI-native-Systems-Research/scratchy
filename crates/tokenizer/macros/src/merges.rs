@@ -15,15 +15,21 @@ pub struct Numbers {
     pub unmap: Vec<u32>,
 }
 
-/// Numbers `tokens` tokens by the lowest rank of a merge that makes or joins each, and those
-/// no merge names after the rest.
+/// Numbers `tokens` tokens: first the `atoms`, which a word is before any merge, and then the
+/// rest, each kind by the lowest rank of a merge that makes or joins a token, with those no
+/// merge names last.
 ///
-/// A merge list is in the order its pairs were found most often in the text it was learned
-/// from: a token the list names early is one a text is full of. Numbered so, the pairs a word
-/// is looked up by are mostly pairs of small numbers, which is what the grid holds, and the
-/// rows of every table that is read by a token's number are near each other for the tokens
-/// that are read most.
-pub fn number(tokens: usize, ranks: &HashMap<(u32, u32), u32>, merged: &[u32]) -> Numbers {
+/// Every word that is merged starts as atoms, so the pairs looked up most are pairs of atoms,
+/// whatever the text; and a merge list is in the order its pairs were found most often in the
+/// text it was learned from, so a token the list names early is one a text is full of.
+/// Numbered so, the pairs a word is looked up by are mostly pairs of small numbers, which is
+/// what the grid holds.
+pub fn number(
+    tokens: usize,
+    atoms: &[bool],
+    ranks: &HashMap<(u32, u32), u32>,
+    merged: &[u32],
+) -> Numbers {
     let mut first = vec![EMPTY; tokens];
     for ((left, right), rank) in ranks {
         for token in [*left, *right, merged[*rank as usize]] {
@@ -31,7 +37,7 @@ pub fn number(tokens: usize, ranks: &HashMap<(u32, u32), u32>, merged: &[u32]) -
         }
     }
     let mut unmap: Vec<u32> = (0..tokens as u32).collect();
-    unmap.sort_by_key(|token| (first[*token as usize], *token));
+    unmap.sort_by_key(|token| (!atoms[*token as usize], first[*token as usize], *token));
     let mut intern = vec![EMPTY; tokens];
     for (number, token) in unmap.iter().enumerate() {
         intern[*token as usize] = number as u32;

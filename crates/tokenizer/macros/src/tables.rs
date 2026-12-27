@@ -457,6 +457,7 @@ fn added_tokens(doc: &Value, normalized_is_raw: bool) -> Result<Vec<AddedToken>,
 /// The model's tables, before the proof of `whole`.
 struct Model {
     slots: Vec<u32>,
+    marks: Vec<u8>,
     pieces: Vec<Vec<u8>>,
     merges: Laid,
     ignore_merges: bool,
@@ -469,6 +470,7 @@ fn prove_whole<A: Atoms>(atoms: A, model: &Model, insertable: &[bool]) -> Vec<u8
         atoms,
         vocab: Lookup {
             slots: U32s(leak(le(&model.slots))),
+            marks: leak(model.marks.clone()),
             pieces: Pieces {
                 ends: U32s(leak(le(&ends))),
                 pool: leak(pool),
@@ -729,13 +731,14 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
         }
     }
     let slot_count = insertable.iter().filter(|i| **i).count() * 3 / 2 + 1;
-    let mut slots = vec![EMPTY; slot_count];
+    let (mut slots, mut marks) = (vec![EMPTY; slot_count], vec![0u8; slot_count]);
     for id in (0..ids).filter(|id| insertable[*id]) {
-        let mut at = slot(hash_bytes(&pieces[id]), slot_count);
+        let hash = hash_bytes(&pieces[id]);
+        let mut at = slot(hash, slot_count);
         while slots[at] != EMPTY {
             at = if at + 1 == slot_count { 0 } else { at + 1 };
         }
-        slots[at] = id as u32;
+        (slots[at], marks[at]) = (id as u32, Lookup::mark(hash));
     }
 
     // The merge list. A pair named twice is the later of the two, as it is for `tokenizers`.
@@ -757,7 +760,18 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
         merged.push(id(&format!("{left}{right}"))?);
     }
     // The merge list, compiled: numbered, and laid out by those numbers.
-    let numbers = merges::number(ids, &ranks, &merged);
+    // What a word is before any merge: its bytes, or its characters.
+    let atoms: Vec<bool> = (0..ids)
+        .map(|id| {
+            let piece = &pieces[id];
+            let one = match byte_level {
+                true => piece.len() == 1,
+                false => std::str::from_utf8(piece).is_ok_and(|text| text.chars().count() == 1),
+            };
+            insertable[id] && one
+        })
+        .collect();
+    let numbers = merges::number(ids, &atoms, &ranks, &merged);
     let laid = merges::lay_out(&numbers, &ranks, &merged)?;
     let number = |id: u32| match id {
         EMPTY => EMPTY,
@@ -782,6 +796,7 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
     });
     let tables = Model {
         slots,
+        marks,
         pieces,
         merges: laid,
         ignore_merges: flag(model, "ignore_merges"),
@@ -851,7 +866,7 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
             }}
             #[inline(always)]
             fn vocab(&self) -> {HOME}::tables::Lookup {{
-                {HOME}::tables::Lookup {{ slots: {}, pieces: {} }}
+                {HOME}::tables::Lookup {{ slots: {}, marks: {}, pieces: {} }}
             }}
             #[inline(always)]
             fn whole(&self) -> {HOME}::tables::Bits {{ {} }}
@@ -872,6 +887,7 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
         }}
         ",
         blobs.u32s(&tables.slots),
+        blobs.bytes(tables.marks.clone()),
         blobs.pieces(&tables.pieces),
         blobs.bits(&whole),
         tables.merges.side,

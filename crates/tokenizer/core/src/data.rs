@@ -128,24 +128,37 @@ pub fn pair_place(left: u32, right: u32) -> (usize, u8) {
 pub struct Lookup {
     /// An id, or [`EMPTY`].
     pub slots: U32s,
+    /// A byte for each slot: zero for a free one, and else [`Self::mark`] of the token in it.
+    /// A word that is no token is mostly told so by this byte, and no token's bytes are read.
+    pub marks: &'static [u8],
     pub pieces: Pieces,
 }
 
 impl Lookup {
+    /// The mark of the token whose bytes hash to `hash` ([`hash_bytes`]): never zero.
+    #[inline(always)]
+    pub fn mark(hash: u64) -> u8 {
+        (hash & 0x7F) as u8 + 1
+    }
+
     #[inline]
     pub fn find(&self, bytes: &[u8]) -> Option<u32> {
         let slots = self.slots.len();
         if slots == 0 {
             return None;
         }
-        let mut at = slot(hash_bytes(bytes), slots);
+        let hash = hash_bytes(bytes);
+        let (mut at, mark) = (slot(hash, slots), Self::mark(hash));
         loop {
-            let id = self.slots.get(at);
-            if id == EMPTY {
-                return None;
-            }
-            if self.pieces.get(id) == Some(bytes) {
-                return Some(id);
+            match self.marks.get(at) {
+                None | Some(0) => return None,
+                Some(other) if *other != mark => {}
+                _ => {
+                    let id = self.slots.get(at);
+                    if self.pieces.get(id) == Some(bytes) {
+                        return Some(id);
+                    }
+                }
             }
             at = if at + 1 == slots { 0 } else { at + 1 };
         }
