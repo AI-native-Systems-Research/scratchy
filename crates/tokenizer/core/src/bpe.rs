@@ -297,6 +297,9 @@ const KEPT: usize = 24;
 const KEPT_IDS: usize = 7;
 /// How many words are remembered, a power of two.
 const REMEMBERED: usize = 1 << 17;
+/// What says, where a word's count of tokens would be, that it has more than [`KEPT_IDS`] and
+/// is among the longer words.
+const ELSEWHERE: u32 = 0xFF;
 
 /// A word and its tokens: the word as its [`key`], then its tokens two to a part, and how many
 /// there are where an eighth would be. The word is all of its bytes, and its length: a word is
@@ -1198,6 +1201,9 @@ impl<T: Tables> Bpe<T> {
             let other =
                 (kept[0] ^ key[0]) | (kept[1] ^ key[1]) | (kept[2] ^ key[2]) | (kept[3] ^ key[3]);
             if other == 0 {
+                if (kept[7] >> 32) as u32 == ELSEWHERE {
+                    return self.recall_long(bytes, tag, scratch, ids);
+                }
                 // All seven and then back to as many as there are: how many is as hard to
                 // predict as the text, and this does not ask.
                 let halves = |part: u64| [part as u32, (part >> 32) as u32];
@@ -1233,25 +1239,38 @@ impl<T: Tables> Bpe<T> {
             let halves = |part: u64| [part as u32, (part >> 32) as u32];
             let [[a, b], [c, d], [e, f], [g, len]] =
                 [first[4], first[5], first[6], first[7]].map(halves);
+            if len == ELSEWHERE {
+                return self.recall_long(bytes, tag, scratch, ids);
+            }
             return ids.extend_from_slice(&[a, b, c, d, e, f, g][..len as usize]);
         }
         match self.0.vocab().find(bytes) {
             Some(id) if (self.0.ignore_merges() && tag == 0) || self.0.whole().get(id) => {
                 ids.push(id)
             }
-            // Merged, unless it is remembered among the longer words: a word of many tokens
-            // is, and so is one that another word took the place of here.
-            _ => self.recall_long(bytes, tag, scratch, ids),
+            _ => {
+                self.merge(bytes, scratch);
+                // A word of more tokens than are kept here is kept among the longer words,
+                // and what is kept here says so.
+                if scratch.symbols.len() > KEPT_IDS {
+                    self.keep_long(bytes, tag, scratch);
+                }
+                ids.extend_from_slice(&scratch.symbols);
+            }
         }
         let found = &ids[from..];
         // A scratch that was not begun has no memory.
-        if let Some([kept, before]) = scratch.remembered.get_mut(place..place + 2)
-            && found.len() <= KEPT_IDS
-        {
+        if let Some([kept, before]) = scratch.remembered.get_mut(place..place + 2) {
             *before = *kept;
             let mut tokens = [0u32; 8];
-            tokens[..found.len()].copy_from_slice(found);
-            tokens[KEPT_IDS] = found.len() as u32;
+            if found.len() <= KEPT_IDS {
+                tokens[..found.len()].copy_from_slice(found);
+            }
+            tokens[KEPT_IDS] = if found.len() <= KEPT_IDS {
+                found.len() as u32
+            } else {
+                ELSEWHERE
+            };
             let both = |pair: usize| tokens[2 * pair] as u64 | (tokens[2 * pair + 1] as u64) << 32;
             *kept = [
                 key[0],
@@ -1288,11 +1307,21 @@ impl<T: Tables> Bpe<T> {
             return ids.extend(tokens.iter().map(|token| u32::from_le_bytes(*token)));
         }
         self.merge(bytes, scratch);
+        self.keep_long(bytes, tag, scratch);
+        ids.extend_from_slice(&scratch.symbols);
+    }
+
+    /// Remembers among the longer words that `bytes`, of no more than [`KEPT_LONG`], merge
+    /// into the symbols `scratch` holds, if they are few enough.
+    fn keep_long(&self, bytes: &[u8], tag: u8, scratch: &mut Scratch) {
+        if scratch.remembered_long.is_empty() {
+            scratch.remembered_long = vec![0; REMEMBERED_LONG * LONG];
+        }
+        let at = slot(crate::data::hash_bytes(bytes), REMEMBERED_LONG) * LONG;
         let found = &scratch.symbols[..];
-        ids.extend_from_slice(found);
         if found.len() <= KEPT_LONG_IDS {
             let kept = &mut scratch.remembered_long[at..at + LONG];
-            kept[..3].copy_from_slice(&len);
+            kept[..3].copy_from_slice(&[bytes.len() as u8, (bytes.len() >> 8) as u8, tag]);
             kept[3] = found.len() as u8;
             kept[LONG_WORD..LONG_WORD + bytes.len()].copy_from_slice(bytes);
             for (to, token) in kept[LONG_IDS..]
