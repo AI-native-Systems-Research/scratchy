@@ -90,6 +90,31 @@ impl Pieces {
     }
 }
 
+/// The `u32` at `index` of a table of them whose size the compiler wrote down: an index it
+/// also cut to the table is read with nothing asked.
+#[inline(always)]
+pub fn u32_at<const N: usize>(table: &[u8; N], index: usize) -> u32 {
+    match table
+        .get(index * 4..)
+        .and_then(|rest| rest.first_chunk::<4>())
+    {
+        Some(bytes) => u32::from_le_bytes(*bytes),
+        None => EMPTY,
+    }
+}
+
+/// [`u32_at`] for a table of `u64`s; one past its end is every bit set.
+#[inline(always)]
+pub fn u64_at<const N: usize>(table: &[u8; N], index: usize) -> u64 {
+    match table
+        .get(index * 8..)
+        .and_then(|rest| rest.first_chunk::<8>())
+    {
+        Some(bytes) => u64::from_le_bytes(*bytes),
+        None => u64::MAX,
+    }
+}
+
 /// Where a hash lands in a table of `slots`.
 #[inline(always)]
 pub fn slot(hash: u64, slots: usize) -> usize {
@@ -114,8 +139,8 @@ pub fn hash_bytes(bytes: &[u8]) -> u64 {
     hash ^ (hash >> 29)
 }
 
-/// Where the merge of `left` and `right` is looked for first in [`crate::bpe::Merges`], before
-/// that is cut to the table, and the mark of the pair: never zero.
+/// Where the merge of `left` and `right` is looked for first among the slots the compiler laid
+/// the merge list out in, before that is cut to the table, and the mark of the pair: never zero.
 #[inline(always)]
 pub fn pair_place(left: u32, right: u32) -> (usize, u8) {
     let hash = ((left as u64) << 32 | right as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);

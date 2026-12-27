@@ -1,17 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `tokenizer!`: one `tokenizer.json`, read when the invoking crate is compiled, written out as
-//! a `static` of the stages it names and the tables they read. See `scratchy-tokenizer`.
+//! `tokenizer!`: a compiler for tokenizer grammars. One `tokenizer.json`, read when the
+//! invoking crate is compiled, is written out as the Rust that is its tokenizer. See
+//! `scratchy-tokenizer`.
+//!
+//! - The front end ([`grammar`]) reads the file's model as a grammar: a vocabulary and a
+//!   merge list.
+//! - The passes ([`passes`]) decide, from the grammar and the machine ([`machine`]), the
+//!   numbers the model merges in, how its tables are laid out, what is proved of every word
+//!   so that it need not be asked of any, and what the model keeps of the words it has seen.
+//! - The back end ([`emit`]) writes the model's code by that plan, over those tables; a split
+//!   pattern is compiled to its own code likewise ([`scanner`], [`dfa`]).
 
 mod dfa;
-mod merges;
+mod emit;
+mod grammar;
+mod machine;
+mod passes;
 mod scanner;
 mod source;
-mod tables;
+mod stages;
 
 use proc_macro::{Group, Literal, TokenStream, TokenTree};
 use serde_json::Value;
 
-use tables::{Blobs, Fail};
+use emit::Blobs;
+use stages::Fail;
 
 /// The stages' home, as the generated code names it.
 const HOME: &str = "::scratchy_tokenizer";
@@ -55,7 +68,7 @@ fn build(declaration: &str, source: &source::Source) -> Result<TokenStream, Fail
     drop(text);
 
     let mut blobs = Blobs::default();
-    let stages = tables::stages(&doc, &mut blobs)?;
+    let stages = stages::stages(&doc, &mut blobs)?;
     let statics: String = blobs
         .0
         .iter()

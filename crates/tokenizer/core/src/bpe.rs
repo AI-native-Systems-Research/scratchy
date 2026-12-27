@@ -3,14 +3,17 @@
 //!
 //! A word starts as its atoms (its bytes, or its characters) and is merged pair by pair: of all
 //! the adjacent pairs the merge list names, the one named first is merged, leftmost first, until
-//! none is left. That is the whole algorithm, and the only thing that varies is how the next pair
-//! is found: by looking, in a short word, and from a heap in a long one.
+//! none is left. That is the whole algorithm.
+//!
+//! Nothing here is a model. `tokenizer!` compiles one grammar into the code that is its model:
+//! which words are looked for where, in what order, in tables laid out for that grammar. This
+//! is what that code is written in terms of: how a word is read as registers, how the symbols
+//! of a word are merged once the code has found it must be, and where ids are written.
 
-use bitcannon::Span;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use crate::data::{Bits, EMPTY, Lookup, U32s, pair_place, slot};
+use crate::data::{Bits, EMPTY, Lookup, U32s, hash_bytes};
 use crate::pre;
 
 /// What a word is made of before any merge. Its symbols are tokens by the numbers the model
@@ -301,21 +304,17 @@ impl Atoms for Chars {
     }
 }
 
-/// A word no longer than this is remembered.
-const KEPT: usize = 24;
-/// A word of no more tokens than this is remembered.
-const KEPT_IDS: usize = 23;
-/// How many words are remembered, a power of two.
-const REMEMBERED: usize = 1 << 15;
-
-/// A word and its tokens: the word as its [`key`], then its tokens two to a part, and how many
-/// there are where a twenty-fourth would be. The word is all of its bytes, and its length: a
-/// word is found here when it is this word, never when it only hashes like it.
-///
-/// All zeros is no word, so that the memory is asked for as zeros: the system hands out such
-/// memory a page at a time, as each page is first touched, and a text of ten words pays for
-/// ten places and not for all of them.
-type Remembered = [u64; 16];
+/// The merge list of one grammar, as the code the compiler wrote for it answers: tokens are
+/// the model's own numbers, which the compiler chose.
+pub trait Pairs {
+    /// The rank of the merge of `left` and `right`, which is its place in the merge list, or
+    /// [`EMPTY`] if they do not merge.
+    fn rank(&self, left: u32, right: u32) -> u32;
+    /// The token the merge of that rank makes.
+    fn made(&self, rank: u32) -> u32;
+    /// The vocabulary's id of a token.
+    fn unmap(&self, number: u32) -> u32;
+}
 
 #[inline(always)]
 fn eight(bytes: &[u8], at: usize) -> u64 {
@@ -323,124 +322,253 @@ fn eight(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
-/// A word of 1 to [`KEPT`] bytes as [`Remembered::word`]: its bytes, zeros after them, and
-/// then its length and its tag. Two words with one key are one word.
-#[inline(always)]
-fn key(word: &[u8], tag: u8) -> [u64; 4] {
-    let mut bytes = [0u8; KEPT];
-    bytes[..word.len()].copy_from_slice(word);
-    [
-        eight(&bytes, 0),
-        eight(&bytes, 8),
-        eight(&bytes, 16),
-        word.len() as u64 | (tag as u64) << 8,
-    ]
-}
+/// How many bytes of a word are read as registers, at the most: a longer word is read a byte
+/// at a time.
+pub const KEYED: usize = 32;
 
-/// The first `bytes` (8 at the most) of eight.
-#[inline(always)]
-fn first(bytes: usize, of: u64) -> u64 {
-    of & FIRST[bytes & 15]
-}
-
-/// What keeps the first so many bytes of eight, read from a table so that no step is taken
-/// or not by how many they are.
-const FIRST: [u64; 16] = {
-    let mut first = [0; 16];
-    let mut bytes = 1;
-    while bytes <= 8 {
-        first[bytes] = u64::MAX >> (64 - 8 * bytes);
-        bytes += 1;
+/// For a word of each length up to [`KEYED`], what of four registers is the word: read from a
+/// table, so that no step is taken or not by how long a word is.
+const MASKS: [[u64; 4]; 64] = {
+    let mut masks = [[u64::MAX; 4]; 64];
+    let mut len = 0;
+    while len <= KEYED {
+        let mut register = 0;
+        while register < 4 {
+            let bytes = len.saturating_sub(8 * register);
+            masks[len][register] = match bytes {
+                0 => 0,
+                1..8 => u64::MAX >> (64 - 8 * bytes),
+                _ => u64::MAX,
+            };
+            register += 1;
+        }
+        len += 1;
     }
-    first
+    masks
 };
 
-/// [`key`] for a word of 1 to 16 bytes that is `len` bytes at `at` in a text with 16 bytes to
-/// read from there: the same key, with no step that depends on how long the word is.
+/// The word that is the first `len` bytes of `window`, [`KEYED`] at the most, as four
+/// registers: its bytes, and zeros after them. Two words of one length with one key are one
+/// word.
 #[inline(always)]
-fn key_in(text: &[u8], at: usize, len: usize, tag: u8) -> [u64; 4] {
+pub fn key(window: &[u8; KEYED], len: usize) -> [u64; 4] {
+    let masks = &MASKS[len & 63];
     [
-        first(len.min(8), eight(text, at)),
-        first(len.saturating_sub(8), eight(text, at + 8)),
-        0,
-        len as u64 | (tag as u64) << 8,
+        eight(window, 0) & masks[0],
+        eight(window, 8) & masks[1],
+        eight(window, 16) & masks[2],
+        eight(window, 24) & masks[3],
     ]
 }
 
-/// Where a key is kept, and its mark there, which is never zero. One multiplication: a word
+/// [`key`] for a word of 16 bytes at the most, as two registers: the first two of its [`key`],
+/// of which the other two are zero.
+#[inline(always)]
+pub fn key_near(window: &[u8; 16], len: usize) -> [u64; 2] {
+    let masks = &MASKS[len & 63];
+    [eight(window, 0) & masks[0], eight(window, 8) & masks[1]]
+}
+
+/// A word of no more than [`KEYED`] bytes with zeros after it, for [`key`] to read where the
+/// text it is in ends too soon after it.
+#[inline]
+pub fn padded(word: &[u8]) -> [u8; KEYED] {
+    let mut bytes = [0u8; KEYED];
+    if let Some(to) = bytes.get_mut(..word.len()) {
+        to.copy_from_slice(word);
+    }
+    bytes
+}
+
+/// Where a key is looked for, before that is cut to a table: the high bits say most. A word
 /// is found by its bytes, so two words that land in one place cost a merge and never an answer.
 #[inline(always)]
-fn place(key: &[u64; 4]) -> (usize, u8) {
-    let mixed = key[0] ^ key[1].rotate_left(29) ^ key[2].rotate_left(47) ^ key[3] << 40;
-    let hash = mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (
-        (hash >> 40) as usize & (REMEMBERED - 1),
-        (hash >> 57) as u8 + 1,
-    )
+pub fn hash(key: &[u64; 4]) -> u64 {
+    let far = (key[2] ^ key[3].rotate_left(29)).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    hash_near(&[key[0], key[1]]) ^ far
 }
 
-/// Where a longer word is kept, and its mark there, which is never zero.
+/// [`hash`] of the key whose first two registers are `key` and whose others are zero.
 #[inline(always)]
-fn long_place(word: &[u8]) -> (usize, u8) {
-    let hash = crate::data::hash_bytes(word);
-    (slot(hash, REMEMBERED_LONG), (hash & 0x7F) as u8 + 1)
+pub fn hash_near(key: &[u64; 2]) -> u64 {
+    (key[0] ^ key[1].rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
-/// A word of no more than [`SHORT_WORD`] bytes that is several tokens, [`SHORT_IDS`] at the
-/// most: its bytes in two parts, the second with its length and tag in its last byte, then its
-/// tokens, and how many there are where a twelfth would be. One line of the cache, so a word
-/// is asked after, answered and remembered in the one line. A word that is one token is not
-/// here: the tables the macro wrote know it ([`Tables::words`]).
-type Short = [u64; 8];
-const SHORT_WORD: usize = 15;
-const SHORT_IDS: usize = 11;
-/// How many short words are remembered, a power of two.
-const SHORTS: usize = 1 << 16;
-/// How many ids [`Bpe::tokenize_parts`] makes room for at once.
-const AHEAD: usize = 128;
-
-/// A short word of `text` as it is kept, and where: its bytes, zeros after them, and then its
-/// length and its tag.
-#[inline(always)]
-pub fn short_key(text: &[u8], at: usize, len: usize, tag: u8) -> ([u64; 2], usize) {
-    let key = [
-        first(len.min(8), eight(text, at)),
-        first(len.saturating_sub(8), eight(text, at + 8)) | (len as u64 | (tag as u64) << 7) << 56,
-    ];
-    let hash = (key[0] ^ key[1].rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (key, (hash >> 40) as usize & (SHORTS - 1))
+/// As many zeros as a memory is: asked of the system as zeros, which hands such memory out a
+/// page at a time as each page is first written, so a text of ten words pays for ten places.
+pub fn zeroed<const N: usize>() -> Box<[u64; N]> {
+    match vec![0u64; N].into_boxed_slice().try_into() {
+        Ok(zeros) => zeros,
+        Err(_) => unreachable!("a vector of N is N long"),
+    }
 }
 
-/// A longer word no longer than this is remembered too.
-const KEPT_LONG: usize = 250;
-/// A longer word of no more tokens than this is remembered.
-const KEPT_LONG_IDS: usize = 63;
-/// How many longer words are remembered, a power of two.
-const REMEMBERED_LONG: usize = 1 << 12;
-/// The bytes a longer word is remembered in: its length in two, its tag, how many tokens it
-/// has, its bytes, and from [`LONG_IDS`] its tokens. All zeros is no word, as in [`Remembered`].
-const LONG: usize = 512;
-const LONG_WORD: usize = 4;
-const LONG_IDS: usize = LONG - 4 * KEPT_LONG_IDS;
+/// Where ids are written: a `Vec` whose length is kept ahead of what has been written to it,
+/// so that the ids of a word are stored where they belong with nothing asked of the `Vec`, and
+/// how many there are is counted in a register. [`Self::finish`] cuts it to what was written.
+pub struct Out<'v> {
+    ids: &'v mut Vec<u32>,
+    at: usize,
+}
 
-/// What a model needs between two words, kept so one text allocates it once: the word being
-/// merged, and the words it has merged before with their tokens.
+impl<'v> Out<'v> {
+    pub fn new(ids: &'v mut Vec<u32>) -> Self {
+        let at = ids.len();
+        Out { ids, at }
+    }
+
+    /// How many ids have been written.
+    #[inline(always)]
+    pub fn at(&self) -> usize {
+        self.at
+    }
+
+    /// `at` ids have been written: what [`Self::room`] gave has been written to that far.
+    #[inline(always)]
+    pub fn set(&mut self, at: usize) {
+        self.at = at;
+    }
+
+    /// Room for `N` ids after the first `at`: more than the ids of one word may be written
+    /// there, and those past its last are written over by the next.
+    #[inline(always)]
+    pub fn room<const N: usize>(&mut self, at: usize) -> Option<&mut [u32; N]> {
+        if self.ids.len() < at + N {
+            self.grow(at + N);
+        }
+        self.ids.get_mut(at..)?.first_chunk_mut::<N>()
+    }
+
+    /// Makes the `Vec` at least `to` long, and as much longer as it has been written to: it
+    /// is seldom asked. A `Vec` that has the room already is not made to find more.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, to: usize) {
+        let more = to + to.max(1024);
+        let room = self.ids.capacity();
+        self.ids
+            .resize(if room >= to { more.min(room) } else { more }, 0);
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, id: u32) {
+        if let Some([to]) = self.room::<1>(self.at) {
+            *to = id;
+            self.at += 1;
+        }
+    }
+
+    pub fn extend(&mut self, ids: &[u32]) {
+        if self.ids.len() < self.at + ids.len() {
+            self.grow(self.at + ids.len());
+        }
+        if let Some(to) = self.ids.get_mut(self.at..self.at + ids.len()) {
+            to.copy_from_slice(ids);
+            self.at += ids.len();
+        }
+    }
+
+    /// The first `count` of the ids `tokens` holds two to a register, as a word is kept.
+    pub fn extend_two(&mut self, tokens: &[u64], count: usize) {
+        let ids = tokens
+            .iter()
+            .flat_map(|two| [*two as u32, (*two >> 32) as u32]);
+        for id in ids.take(count) {
+            self.push(id);
+        }
+    }
+
+    /// The ids written after the first `from`.
+    pub fn since(&self, from: usize) -> &[u32] {
+        self.ids.get(from..self.at).unwrap_or(&[])
+    }
+
+    /// If the id at `at` and the one before it are both `fused`, they are one: a run of
+    /// unknown characters that two parts of a word share.
+    pub fn fuse(&mut self, at: usize, fused: u32) {
+        if at < self.at && at > 0 && self.ids[at] == fused && self.ids[at - 1] == fused {
+            self.ids.copy_within(at + 1..self.at, at);
+            self.at -= 1;
+        }
+    }
+
+    /// Cuts the `Vec` to the ids that were written.
+    pub fn finish(self) {
+        self.ids.truncate(self.at);
+    }
+}
+
+/// The words too long to be kept by their registers, each with its tokens: `PLACES` of them
+/// at the most, in `BYTES` bytes of text between them. A word is looked for by all of its
+/// bytes and is the word kept there only if every byte is that word's. When the text is full,
+/// all of it is forgotten.
+pub struct Arena<const PLACES: usize, const BYTES: usize> {
+    /// Where a word's bytes are, its length and tag, where its tokens are, and how many.
+    places: Vec<[u32; 4]>,
+    text: Vec<u8>,
+    ids: Vec<u32>,
+}
+
+impl<const PLACES: usize, const BYTES: usize> Default for Arena<PLACES, BYTES> {
+    fn default() -> Self {
+        Arena {
+            places: Vec::new(),
+            text: Vec::new(),
+            ids: Vec::new(),
+        }
+    }
+}
+
+impl<const PLACES: usize, const BYTES: usize> Arena<PLACES, BYTES> {
+    /// A longer word is not kept: one word is no more than a small part of what is kept.
+    const LONGEST: usize = BYTES / 64;
+
+    #[inline]
+    fn place(word: &[u8], tag: u64) -> usize {
+        (hash_bytes(word) ^ tag).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize >> 32 & (PLACES - 1)
+    }
+
+    /// The tokens of `word` under `tag`, if it is kept.
+    pub fn find(&self, word: &[u8], tag: u64) -> Option<&[u32]> {
+        if word.len() > Self::LONGEST {
+            return None;
+        }
+        let [at, len, tokens, count] = *self.places.get(Self::place(word, tag))?;
+        let (at, tokens) = (at as usize, tokens as usize);
+        (len as u64 == word.len() as u64 | tag << 31 && self.text.get(at..at + word.len())? == word)
+            .then(|| self.ids.get(tokens..tokens + count as usize))
+            .flatten()
+    }
+
+    /// Keeps that `word` under `tag` is the tokens `found`.
+    pub fn keep(&mut self, word: &[u8], tag: u64, found: &[u32]) {
+        if word.len() > Self::LONGEST {
+            return;
+        }
+        if self.text.len() + word.len() > BYTES || self.places.is_empty() {
+            self.places.clear();
+            self.places.resize(PLACES, [0; 4]);
+            self.text.clear();
+            self.ids.clear();
+        }
+        self.places[Self::place(word, tag)] = [
+            self.text.len() as u32,
+            word.len() as u32 | (tag as u32) << 31,
+            self.ids.len() as u32,
+            found.len() as u32,
+        ];
+        self.text.extend_from_slice(word);
+        self.ids.extend_from_slice(found);
+    }
+}
+
+/// A word of no more symbols than this is merged where it is.
+pub const FEW: usize = 32;
+
+/// What merging a word of more than [`FEW`] symbols works in, kept so that it is allocated
+/// once.
 #[derive(Default)]
-pub struct Scratch {
-    short: Vec<Short>,
-    /// A byte for each of the short words: zero where none is, and else the mark of the one
-    /// there ([`Words::mark`]). A word not seen before is known not to be there by this byte,
-    /// which is near, and the word's place, which is not, is left unread.
-    marks: Vec<u8>,
-    remembered: Vec<Remembered>,
-    /// A byte for each of [`Self::remembered`], as [`Self::marks`] is of the short words.
-    kept_marks: Vec<u8>,
-    remembered_long: Vec<u8>,
-    /// A byte for each of [`Self::remembered_long`].
-    long_marks: Vec<u8>,
-    longer: Longer,
-    /// Whose words are remembered: where that model and its tables are.
-    of: [usize; 4],
+pub struct Work {
     symbols: Vec<u32>,
     before: Vec<u32>,
     after: Vec<u32>,
@@ -449,162 +577,195 @@ pub struct Scratch {
     due: BinaryHeap<Reverse<u64>>,
 }
 
-/// The words longer than [`KEPT_LONG`] that are remembered: where each one's bytes and
-/// tokens are, its length and how many tokens, and then those, one word after another.
-#[derive(Default)]
-struct Longer {
-    places: Vec<[u32; 4]>,
-    text: Vec<u8>,
-    ids: Vec<u32>,
+/// The tokens of a word of no more than [`FEW`] bytes, by merging alone: into `tokens`, and
+/// how many. A word is no more symbols than it is bytes.
+#[inline]
+pub fn work_out<P: Pairs, A: Atoms>(
+    pairs: &P,
+    atoms: &A,
+    vocab: &Lookup,
+    word: &[u8],
+    tokens: &mut [u32; FEW],
+) -> usize {
+    let mut count = 0;
+    atoms.symbols(vocab, word, &mut |symbol| {
+        if let Some(to) = tokens.get_mut(count) {
+            *to = symbol;
+            count += 1;
+        }
+    });
+    let count = merge_few(pairs, tokens, count);
+    for token in &mut tokens[..count] {
+        *token = pairs.unmap(*token);
+    }
+    count
 }
 
-/// How many words longer than [`KEPT_LONG`] are remembered, the longest that is, and how many
-/// bytes they are between them.
-const LONGER: usize = 1 << 10;
-const LONGER_WORD: usize = 1 << 20;
-const LONGER_TEXT: usize = 1 << 23;
-
-/// The tag of a word that is part of a longer one.
-const PART: u8 = 1;
-
-/// The tag of a whole word longer than [`KEPT`].
-const WHOLE: u8 = 2;
-
-/// A word no longer than this finds its next merge by looking at every pair.
-const SHORT: usize = 24;
-
-/// What one model is: its atoms and its tables. The macro writes a type whose every answer is
-/// a constant, and the merging below is compiled around them; the macro itself, which merges
-/// while it builds those tables, answers from what it has built so far ([`Built`]).
-pub trait Tables {
-    type Atoms: Atoms;
-    fn atoms(&self) -> &Self::Atoms;
-    /// Token bytes to id, for a whole word and for a character.
-    fn vocab(&self) -> Lookup;
-    /// The ids whose own text merges back into that one id: a word that is such a token is that
-    /// token, with no merging to do. The macro proves each bit by merging the token's text.
-    fn whole(&self) -> Bits;
-    /// The merge list, as the macro laid it out for this grammar.
-    fn merges(&self) -> Merges;
-    /// `ignore_merges`: a word that is a token is that token, whatever its text merges into.
-    fn ignore_merges(&self) -> bool;
-    /// How many bytes the longest token is: a longer word is no token, and is not looked up.
-    fn longest(&self) -> usize;
-    /// The tokens of one to fifteen bytes, by their bytes.
-    fn words(&self) -> Words;
-    /// Where a merge can happen: a bit for each end of a left token and start of a right one
-    /// that the merge list joins ([`byte_seam`], [`char_seam`]). Between two symbols whose bit
-    /// is clear no merge ever reaches, so a word merges as its two halves do.
-    fn seams(&self) -> Bits;
+/// The tokens of one word of any length by merging alone, left in `work`.
+pub fn merge<'w, P: Pairs, A: Atoms>(
+    pairs: &P,
+    atoms: &A,
+    vocab: &Lookup,
+    word: &[u8],
+    work: &'w mut Work,
+) -> &'w [u32] {
+    let symbols = &mut work.symbols;
+    symbols.clear();
+    atoms.symbols(vocab, word, &mut |symbol| symbols.push(symbol));
+    if work.symbols.len() <= FEW {
+        let mut tokens = [EMPTY; FEW];
+        let count = work.symbols.len();
+        tokens[..count].copy_from_slice(&work.symbols);
+        let count = merge_few(pairs, &mut tokens, count);
+        work.symbols.clear();
+        let merged = tokens[..count].iter();
+        work.symbols
+            .extend(merged.map(|symbol| pairs.unmap(*symbol)));
+    } else {
+        merge_long(pairs, work);
+    }
+    &work.symbols
 }
 
-/// A model's tables while the macro builds them: enough to [`Bpe::merge`] with.
-pub struct Built<A> {
-    pub atoms: A,
-    pub vocab: Lookup,
-    pub merges: Merges,
-}
-
-impl<A: Atoms> Tables for Built<A> {
-    type Atoms = A;
-    fn atoms(&self) -> &A {
-        &self.atoms
+/// Merges the first `count` of `symbols` where they are, and says how many they then are.
+/// The lowest merge is found by looking at every pair, which few symbols make quick.
+#[inline]
+fn merge_few<P: Pairs>(pairs: &P, symbols: &mut [u32; FEW], mut count: usize) -> usize {
+    let mut ranks = [EMPTY; FEW];
+    for at in 1..count {
+        ranks[at - 1] = pairs.rank(symbols[at - 1], symbols[at]);
     }
-    fn vocab(&self) -> Lookup {
-        self.vocab
-    }
-    fn whole(&self) -> Bits {
-        Bits(&[])
-    }
-    fn merges(&self) -> Merges {
-        self.merges
-    }
-    fn ignore_merges(&self) -> bool {
-        false
-    }
-    fn longest(&self) -> usize {
-        usize::MAX
-    }
-    fn words(&self) -> Words {
-        Words(&[], &[])
-    }
-    fn seams(&self) -> Bits {
-        Bits(&[])
-    }
-}
-
-/// The merge list of one grammar, as the macro laid it out.
-///
-/// The model merges in numbers of its own: the tokens in the order the merge list first has a
-/// use for them, so that the pairs a text is full of are pairs of small numbers. Those are read
-/// from a grid, one read each. Every other pair is in a table of slots, a pair and its rank
-/// packed into one `u64` by how many bits this grammar's numbers need, with a byte beside each
-/// slot that says, for most pairs that are no merge, that the slot need not be read.
-#[derive(Clone, Copy)]
-pub struct Merges {
-    /// The side of the grid: a pair of two tokens numbered below it is read there, at
-    /// `left * side + right`, its rank or [`EMPTY`].
-    pub side: u32,
-    pub grid: U32s,
-    /// A byte for each slot: zero for a free one, and else [`pair_place`]'s mark of its pair.
-    pub marks: &'static [u8],
-    /// `left | right << id_bits | rank << 2 * id_bits`, as many slots as a power of two.
-    pub slots: &'static [u8],
-    pub id_bits: u32,
-    /// The token each merge makes, by rank, in the model's numbers.
-    pub made: U32s,
-    /// The vocabulary's id of each of the model's numbers.
-    pub unmap: U32s,
-}
-
-impl Merges {
-    /// The rank of the merge of `left` and `right`, which is its place in the merge list, or
-    /// [`EMPTY`] if they do not merge.
-    #[inline(always)]
-    pub fn rank(&self, left: u32, right: u32) -> u32 {
-        if (left | right) < self.side {
-            let at = (left * self.side + right) as usize * 4;
-            return match self
-                .grid
-                .0
-                .get(at..)
-                .and_then(|cell| cell.first_chunk::<4>())
-            {
-                Some(cell) => u32::from_le_bytes(*cell),
-                None => EMPTY,
+    while count > 1 {
+        // The lowest rank, and of equals the leftmost.
+        let (mut at, mut rank) = (0, EMPTY);
+        for (place, found) in ranks[..count - 1].iter().enumerate() {
+            (at, rank) = if *found < rank {
+                (place, *found)
+            } else {
+                (at, rank)
             };
         }
-        let Some(last) = self.marks.len().checked_sub(1) else {
-            return EMPTY;
-        };
-        let (place, mark) = pair_place(left, right);
-        let key = left as u64 | (right as u64) << self.id_bits;
-        let mut at = place & last;
-        loop {
-            match self.marks.get(at) {
-                None | Some(0) => return EMPTY,
-                Some(other) if *other != mark => {}
-                _ => {
-                    let slot = self.slots.get(at * 8..).and_then(|slot| slot.first_chunk());
-                    let Some(slot) = slot else {
-                        return EMPTY;
-                    };
-                    let slot = u64::from_le_bytes(*slot);
-                    if slot & ((1 << (2 * self.id_bits)) - 1) == key {
-                        return (slot >> (2 * self.id_bits)) as u32;
-                    }
-                }
-            }
-            at = (at + 1) & last;
+        if rank == EMPTY {
+            break;
+        }
+        symbols[at] = pairs.made(rank);
+        symbols.copy_within(at + 2..count, at + 1);
+        ranks.copy_within(at + 1..count - 1, at);
+        count -= 1;
+        ranks[at] = EMPTY;
+        if at + 1 < count {
+            ranks[at] = pairs.rank(symbols[at], symbols[at + 1]);
+        }
+        if at > 0 {
+            ranks[at - 1] = pairs.rank(symbols[at - 1], symbols[at]);
         }
     }
+    count
 }
 
-/// Every token of one to fifteen bytes by its bytes, as the macro lays them out: slots of
-/// three `u64`s, a token as a word of text is read ([`short_key`]) and then its id, with the
-/// top bit of the id's half set if the token is what its own text merges into. A token is
-/// found in the slot its bytes say or in one soon after; a slot of length zero ends the
-/// looking.
+/// [`merge_few`] for any number of symbols: those in `work`, which are left as the
+/// vocabulary's ids of what they merge into.
+fn merge_long<P: Pairs>(pairs: &P, work: &mut Work) {
+    let Work {
+        symbols,
+        before,
+        after,
+        ranks,
+        first,
+        due,
+    } = work;
+    let len = symbols.len() as u32;
+    // The symbols as a list: a merged-away symbol is [`EMPTY`], and its neighbours skip it.
+    before.clear();
+    before.extend((0..len).map(|at| at.wrapping_sub(1)));
+    after.clear();
+    after.extend(1..=len);
+    // The merge of each symbol and the one after it, as they are now. A pair that is due
+    // is its rank and then its place, so the lowest is the next merge; the pairs the word
+    // starts with are sorted once and read in turn, and only those merging makes are
+    // heaped.
+    ranks.clear();
+    ranks.resize(len as usize, EMPTY);
+    first.clear();
+    due.clear();
+    for at in 0..len as usize - 1 {
+        ranks[at] = pairs.rank(symbols[at], symbols[at + 1]);
+        if ranks[at] != EMPTY {
+            first.push((ranks[at] as u64) << 32 | at as u64);
+        }
+    }
+    first.sort_unstable();
+    let mut read = 0;
+    loop {
+        let next = match (first.get(read), due.peek()) {
+            (Some(sorted), Some(Reverse(heaped))) if sorted <= heaped => {
+                read += 1;
+                *sorted
+            }
+            (Some(sorted), None) => {
+                read += 1;
+                *sorted
+            }
+            (_, Some(_)) => due.pop().map_or(0, |Reverse(heaped)| heaped),
+            (None, None) => break,
+        };
+        let (rank, at) = ((next >> 32) as u32, next as u32);
+        let left = at as usize;
+        // A pair that was due may be gone: one of its symbols merged since.
+        if symbols[left] == EMPTY || ranks[left] != rank {
+            continue;
+        }
+        let right = after[left] as usize;
+        symbols[left] = pairs.made(rank);
+        symbols[right] = EMPTY;
+        let next = after[right];
+        after[left] = next;
+        ranks[left] = EMPTY;
+        if next < len {
+            before[next as usize] = at;
+            ranks[left] = pairs.rank(symbols[left], symbols[next as usize]);
+            if ranks[left] != EMPTY {
+                due.push(Reverse((ranks[left] as u64) << 32 | at as u64));
+            }
+        }
+        let previous = before[left];
+        if previous != EMPTY {
+            let to = previous as usize;
+            ranks[to] = pairs.rank(symbols[to], symbols[left]);
+            if ranks[to] != EMPTY {
+                due.push(Reverse((ranks[to] as u64) << 32 | previous as u64));
+            }
+        }
+    }
+    symbols.retain_mut(|symbol| {
+        let merged = *symbol != EMPTY;
+        if merged {
+            *symbol = pairs.unmap(*symbol);
+        }
+        merged
+    });
+}
+
+/// The first `bytes` (8 at the most) of eight.
+#[inline(always)]
+fn first(bytes: usize, of: u64) -> u64 {
+    MASKS[bytes & 15][0] & of
+}
+
+/// A token of one to fifteen bytes as [`Words`] has it, and where: its bytes, zeros after
+/// them, and then its length. `text` has 16 bytes to read from `at`.
+#[inline(always)]
+pub fn short_key(text: &[u8], at: usize, len: usize) -> [u64; 2] {
+    [
+        first(len.min(8), eight(text, at)),
+        first(len.saturating_sub(8), eight(text, at + 8)) | (len as u64) << 56,
+    ]
+}
+
+/// Every token of one to fifteen bytes by its bytes, as the compiler lays them out: slots of
+/// three `u64`s, a token as [`short_key`] reads it and then its id, with the top bit of the
+/// id's half set if the token is what its own text merges into. A token is found in the slot
+/// its bytes say or in one soon after; a slot of length zero ends the looking.
 #[derive(Clone, Copy)]
 pub struct Words(pub &'static [u8], pub &'static [u8]);
 
@@ -617,7 +778,7 @@ impl Words {
 
     /// The id of the token that is the word of `key`, and whether its text merges into it.
     #[inline(always)]
-    pub fn find(&self, (key, _): ([u64; 2], usize)) -> Option<(u32, bool)> {
+    pub fn find(&self, key: [u64; 2]) -> Option<(u32, bool)> {
         let last = (self.0.len() / 24).checked_sub(1)?;
         let mut at = Self::place(key) & last;
         let mark = Self::mark(key);
@@ -651,743 +812,5 @@ impl Words {
     #[inline(always)]
     pub fn mark(key: [u64; 2]) -> u8 {
         ((key[0] ^ key[1].rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57) as u8 + 1
-    }
-}
-
-/// The model of the tables `T`.
-pub struct Bpe<T>(pub T);
-
-impl<T: Tables> Bpe<T> {
-    /// Ready `scratch` for a text by this model. What one model remembers is nothing to
-    /// another: a scratch that last served another forgets.
-    #[inline]
-    pub fn begin(&self, scratch: &mut Scratch) {
-        let of = [
-            std::ptr::from_ref(self.0.atoms()).addr(),
-            self.0.vocab().slots.0.as_ptr().addr(),
-            self.0.vocab().pieces.pool.as_ptr().addr(),
-            self.0.merges().made.0.as_ptr().addr(),
-        ];
-        if scratch.of != of {
-            scratch.of = of;
-            scratch.remembered.fill([0; 16]);
-            scratch.kept_marks.fill(0);
-            scratch.short.fill([0; 8]);
-            scratch.marks.fill(0);
-            scratch.remembered_long.fill(0);
-            scratch.long_marks.fill(0);
-            scratch.longer.places.clear();
-        }
-        if scratch.remembered.is_empty() {
-            scratch.remembered = vec![[0; 16]; REMEMBERED];
-            scratch.kept_marks = vec![0; REMEMBERED];
-            scratch.short = vec![[0; 8]; SHORTS];
-            scratch.marks = vec![0; SHORTS];
-        }
-    }
-
-    /// [`Self::tokenize`] the words of `text` that start at `from` and end, one after another,
-    /// `from` and each of `ends`, after [`Self::begin`].
-    ///
-    /// A word found among the short words is written where the ids end, which is counted here
-    /// and not by `ids`, whose length is then not read and written again for every word.
-    #[inline]
-    pub fn tokenize_parts(
-        &self,
-        text: &str,
-        from: usize,
-        ends: &[Span],
-        scratch: &mut Scratch,
-        ids: &mut Vec<u32>,
-    ) {
-        let ends = ends.iter().map(|span| from + span.end as usize);
-        self.parts(text.as_bytes(), from, ends, (0, EMPTY, 0), scratch, ids)
-    }
-
-    /// [`Self::tokenize`] the words of `text` that end at each byte from `base` on that has
-    /// its bit in `starts`, the first of them starting at `from`, after [`Self::begin`].
-    #[inline]
-    pub fn tokenize_between(
-        &self,
-        text: &str,
-        (from, base): (usize, usize),
-        mut starts: u64,
-        scratch: &mut Scratch,
-        ids: &mut Vec<u32>,
-    ) {
-        let ends = std::iter::from_fn(|| {
-            let end = (starts != 0).then(|| base + starts.trailing_zeros() as usize);
-            starts &= starts.wrapping_sub(1);
-            end
-        });
-        self.parts(text.as_bytes(), from, ends, (0, EMPTY, 0), scratch, ids)
-    }
-
-    /// The tokens of the words of `bytes` that start at `from` and end, one after another,
-    /// `from` and each of `ends`.
-    #[inline(always)]
-    fn parts(
-        &self,
-        bytes: &[u8],
-        from: usize,
-        ends: impl Iterator<Item = usize>,
-        (tag, fused, start): (u8, u32, usize),
-        scratch: &mut Scratch,
-        ids: &mut Vec<u32>,
-    ) {
-        let kept_as = if self.0.ignore_merges() { tag } else { 0 };
-        let (mut at, mut found) = (from, ids.len());
-        for end in ends {
-            let len = end.saturating_sub(at);
-            if (1..=SHORT_WORD).contains(&len) && at + 16 <= bytes.len() {
-                // A word that is one token is known to the tables the macro wrote: it is
-                // found there, and nothing of it is remembered. What is remembered is what
-                // had to be worked out, the words of several tokens.
-                let token = match self.0.words().find(short_key(bytes, at, len, 0)) {
-                    Some((id, whole)) if whole || (self.0.ignore_merges() && tag == 0) => id,
-                    _ => EMPTY,
-                };
-                if token != EMPTY && token != fused {
-                    if ids.len() <= found {
-                        ids.resize(found + AHEAD, 0);
-                    }
-                    ids[found] = token;
-                    found += 1;
-                    at = end;
-                    continue;
-                }
-                let (key, place) = short_key(bytes, at, len, kept_as);
-                if token == EMPTY
-                    && scratch.marks.get(place) == Some(&Words::mark(key))
-                    && let Some(kept) = scratch.short.get(place)
-                    && (kept[0] ^ key[0]) | (kept[1] ^ key[1]) == 0
-                    && kept[2] as u32 != fused
-                {
-                    if ids.len() < found + SHORT_IDS + 1 {
-                        ids.resize(found + AHEAD, 0);
-                    }
-                    for (to, two) in ids[found..found + SHORT_IDS + 1]
-                        .as_chunks_mut::<2>()
-                        .0
-                        .iter_mut()
-                        .zip(&kept[2..])
-                    {
-                        *to = [*two as u32, (*two >> 32) as u32];
-                    }
-                    found += (kept[7] >> 32) as usize;
-                    at = end;
-                    continue;
-                }
-                ids.truncate(found);
-                self.short_apart(bytes, at..end, token, (kept_as, key, place), scratch, ids);
-                // An unknown character that ends one part and one that starts the next are one
-                // run.
-                if found > start && ids.get(found) == Some(&fused) && ids[found - 1] == fused {
-                    ids.remove(found);
-                }
-                found = ids.len();
-                at = end;
-                continue;
-            }
-            ids.truncate(found);
-            self.word_apart(bytes, at..end.max(at), tag, scratch, ids);
-            // An unknown character that ends one part and one that starts the next are one run.
-            if found > start && ids.get(found) == Some(&fused) && ids[found - 1] == fused {
-                ids.remove(found);
-            }
-            found = ids.len();
-            at = end;
-        }
-        ids.truncate(found);
-    }
-
-    /// [`Self::word`], for a word [`Self::tokenize_parts`] did not find.
-    #[inline(never)]
-    fn word_apart(
-        &self,
-        text: &[u8],
-        word: std::ops::Range<usize>,
-        tag: u8,
-        scratch: &mut Scratch,
-        ids: &mut Vec<u32>,
-    ) {
-        if tag == 0 {
-            self.word(text, word.start, word.len(), scratch, ids)
-        } else {
-            self.recall(text, word.start, word.len(), tag, scratch, ids)
-        }
-    }
-
-    /// The tokens of one word.
-    #[inline]
-    pub fn tokenize(&self, word: &str, scratch: &mut Scratch, ids: &mut Vec<u32>) {
-        self.begin(scratch);
-        self.word(word.as_bytes(), 0, word.len(), scratch, ids);
-    }
-
-    /// [`Self::tokenize`] a word of `text`, after [`Self::begin`]. Where the word lies in the
-    /// text, it is read there, which is quicker than reading it alone.
-    #[inline(always)]
-    pub fn tokenize_in(&self, text: &str, word: &str, scratch: &mut Scratch, ids: &mut Vec<u32>) {
-        let (text, word) = (text.as_bytes(), word.as_bytes());
-        let at = word.as_ptr().addr().wrapping_sub(text.as_ptr().addr());
-        // `len` bytes at `at` of the text are at the word's own address: they are the word.
-        match at.checked_add(word.len()) {
-            Some(end) if end <= text.len() => self.word(text, at, word.len(), scratch, ids),
-            _ => self.word(word, 0, word.len(), scratch, ids),
-        }
-    }
-
-    /// [`Self::tokenize`] the word that is `text[from..to]`, after [`Self::begin`].
-    #[inline(always)]
-    pub fn tokenize_part(
-        &self,
-        text: &str,
-        from: usize,
-        to: usize,
-        scratch: &mut Scratch,
-        ids: &mut Vec<u32>,
-    ) {
-        debug_assert!(text.is_char_boundary(from) && text.is_char_boundary(to));
-        self.word(text.as_bytes(), from, to.saturating_sub(from), scratch, ids)
-    }
-
-    /// The tokens of the word that is `len` bytes at `at` of `text`.
-    #[inline(always)]
-    fn word(&self, text: &[u8], at: usize, len: usize, scratch: &mut Scratch, ids: &mut Vec<u32>) {
-        if len <= KEPT {
-            self.recall(text, at, len, 0, scratch, ids)
-        } else {
-            self.long_word(&text[at..at + len], scratch, ids)
-        }
-    }
-
-    /// The tokens of a word longer than [`KEPT`], from memory if it is one that is remembered
-    /// and has been seen: such a word is long in bytes more often than in characters.
-    #[cold]
-    #[inline(never)]
-    fn long_word(&self, word: &[u8], scratch: &mut Scratch, ids: &mut Vec<u32>) {
-        if word.len() > KEPT_LONG {
-            return self.longer_word(word, scratch, ids);
-        }
-        if self.said_long(word, WHOLE, scratch, ids) {
-            return;
-        }
-        let before = ids.len();
-        self.cut_word(word, scratch, ids);
-        Self::keep_long(word, WHOLE, &ids[before..], scratch);
-    }
-
-    /// Whether `word`, of no more than [`KEPT_LONG`] bytes, is among the longer words under
-    /// `tag`: its tokens are then added to `ids`.
-    fn said_long(&self, word: &[u8], tag: u8, scratch: &mut Scratch, ids: &mut Vec<u32>) -> bool {
-        if scratch.remembered_long.is_empty() {
-            scratch.remembered_long = vec![0; REMEMBERED_LONG * LONG];
-            scratch.long_marks = vec![0; REMEMBERED_LONG];
-        }
-        let (place, mark) = long_place(word);
-        if scratch.long_marks.get(place) != Some(&mark) {
-            return false;
-        }
-        let kept = &scratch.remembered_long[place * LONG..(place + 1) * LONG];
-        let len = [word.len() as u8, (word.len() >> 8) as u8, tag];
-        let said = kept[..3] == len && kept[LONG_WORD..LONG_WORD + word.len()] == *word;
-        if said {
-            let tokens = kept[LONG_IDS..LONG_IDS + 4 * kept[3] as usize]
-                .as_chunks::<4>()
-                .0;
-            ids.extend(tokens.iter().map(|token| u32::from_le_bytes(*token)));
-        }
-        said
-    }
-
-    /// Remembers among the longer words that `word`, of no more than [`KEPT_LONG`] bytes, is
-    /// the tokens `found` under `tag`, if they are few enough. After [`Self::said_long`].
-    fn keep_long(word: &[u8], tag: u8, found: &[u32], scratch: &mut Scratch) {
-        let (place, mark) = long_place(word);
-        if found.len() > KEPT_LONG_IDS || scratch.long_marks.len() <= place {
-            return;
-        }
-        scratch.long_marks[place] = mark;
-        let kept = &mut scratch.remembered_long[place * LONG..(place + 1) * LONG];
-        kept[..3].copy_from_slice(&[word.len() as u8, (word.len() >> 8) as u8, tag]);
-        kept[3] = found.len() as u8;
-        kept[LONG_WORD..LONG_WORD + word.len()].copy_from_slice(word);
-        for (to, token) in kept[LONG_IDS..]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(found)
-        {
-            *to = token.to_le_bytes();
-        }
-    }
-
-    /// The tokens of a word longer than [`KEPT_LONG`], from memory if it has been seen: a
-    /// text that is one word to its model (a model of characters with nothing to split it),
-    /// or a long run of white space, said again as a conversation says its earlier turns
-    /// again. It is looked for by its length and a few of its bytes, and is the word
-    /// remembered there if all its bytes are that word's.
-    fn longer_word(&self, word: &[u8], scratch: &mut Scratch, ids: &mut Vec<u32>) {
-        if word.len() > LONGER_WORD {
-            return self.cut_word(word, scratch, ids);
-        }
-        let eight = |at: usize| {
-            word[at..]
-                .first_chunk::<8>()
-                .map_or(0, |b| u64::from_le_bytes(*b))
-        };
-        let said = (eight(0) ^ word.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ eight(word.len() / 2).wrapping_mul(0xFF51_AFD7_ED55_8CCD)
-            ^ eight(word.len() - 8).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        let place = (said ^ said >> 29) as usize & (LONGER - 1);
-        let longer = &mut scratch.longer;
-        if let Some([at, len, tokens, count]) = longer.places.get(place).copied()
-            && len as usize == word.len()
-            && longer.text[at as usize..at as usize + word.len()] == *word
-        {
-            let tokens = tokens as usize;
-            return ids.extend_from_slice(&longer.ids[tokens..tokens + count as usize]);
-        }
-        let before = ids.len();
-        self.cut_word(word, scratch, ids);
-        let (longer, found) = (&mut scratch.longer, &ids[before..]);
-        // What is remembered is no more than so much: past that, all of it is forgotten.
-        if longer.text.len() + word.len() > LONGER_TEXT || longer.places.is_empty() {
-            longer.places.clear();
-            longer.places.resize(LONGER, [0; 4]);
-            longer.text.clear();
-            longer.ids.clear();
-        }
-        longer.places[place] = [
-            longer.text.len() as u32,
-            word.len() as u32,
-            longer.ids.len() as u32,
-            found.len() as u32,
-        ];
-        longer.text.extend_from_slice(word);
-        longer.ids.extend_from_slice(found);
-    }
-
-    /// The tokens of a word longer than [`KEPT`], by its parts.
-    fn cut_word(&self, word: &[u8], scratch: &mut Scratch, ids: &mut Vec<u32>) {
-        if word.len() <= self.0.longest()
-            && let Some(id) = self.0.vocab().find(word)
-            && (self.0.ignore_merges() || self.0.whole().get(id))
-        {
-            return ids.push(id);
-        }
-        // A word of few symbols, as a word of characters of several bytes is, is merged as it is:
-        // its parts would be as new as it is.
-        if word.len() <= 4 * SHORT && !word.is_ascii() {
-            let symbols = &mut scratch.symbols;
-            symbols.clear();
-            let atoms = self.0.atoms();
-            atoms.symbols(&self.0.vocab(), word, &mut |symbol| symbols.push(symbol));
-            if scratch.symbols.len() <= SHORT {
-                self.merge_short(scratch);
-                return ids.extend_from_slice(&scratch.symbols);
-            }
-        }
-        // As the words no merge joins.
-        let as_parts = (PART, self.0.atoms().fused(), ids.len());
-        let (mut from, mut at) = (0, 0);
-        let mut cuts = [0u32; 256];
-        while at < word.len() {
-            let base = at;
-            let found = self
-                .0
-                .atoms()
-                .cuts(&self.0.seams(), word, &mut at, &mut cuts);
-            let ends = cuts[..found].iter().map(|cut| base + *cut as usize);
-            self.parts(word, from, ends, as_parts, scratch, ids);
-            from = cuts[..found]
-                .last()
-                .map_or(from, |cut| base + *cut as usize);
-        }
-        self.parts(word, from, [word.len()].into_iter(), as_parts, scratch, ids);
-    }
-
-    /// The tokens of the word that is `len` bytes at `at` of `text`, from memory if it has been
-    /// seen. A word that is a `PART` of a longer one is merged whatever `ignore_merges` says,
-    /// so it is remembered apart.
-    #[inline(always)]
-    fn recall(
-        &self,
-        text: &[u8],
-        at: usize,
-        len: usize,
-        tag: u8,
-        scratch: &mut Scratch,
-        ids: &mut Vec<u32>,
-    ) {
-        if len == 0 || len > SHORT_WORD || at + 16 > text.len() {
-            return self.recall_kept(text, at, len, tag, scratch, ids);
-        }
-        let token = match self.0.words().find(short_key(text, at, len, 0)) {
-            Some((id, whole)) if whole || (self.0.ignore_merges() && tag == 0) => id,
-            _ => EMPTY,
-        };
-        let tag = if self.0.ignore_merges() { tag } else { 0 };
-        let (key, place) = short_key(text, at, len, tag);
-        self.short_apart(text, at..at + len, token, (tag, key, place), scratch, ids)
-    }
-
-    /// The tokens of a short word that is `token`, if that is one, and else is looked for
-    /// among the words that are remembered: from there if it has been seen, and worked out if
-    /// not.
-    #[inline(always)]
-    fn short_apart(
-        &self,
-        text: &[u8],
-        word: std::ops::Range<usize>,
-        token: u32,
-        (tag, key, place): (u8, [u64; 2], usize),
-        scratch: &mut Scratch,
-        ids: &mut Vec<u32>,
-    ) {
-        if token != EMPTY {
-            return ids.push(token);
-        }
-        if scratch.marks.get(place) == Some(&Words::mark(key))
-            && let Some(kept) = scratch.short.get(place)
-            && (kept[0] ^ key[0]) | (kept[1] ^ key[1]) == 0
-        {
-            let count = (kept[7] >> 32) as usize;
-            return ids.extend(
-                kept[2..]
-                    .iter()
-                    .flat_map(|two| [*two as u32, (*two >> 32) as u32])
-                    .take(count),
-            );
-        }
-        self.learn_short(text, word, tag, (key, place), scratch, ids)
-    }
-
-    /// The tokens of a short word that is no token and not among the short words. It may be
-    /// of more tokens than a short word is remembered with, and is then among the others that
-    /// are remembered; if it is not, it is merged (every token as short as it is among
-    /// [`Tables::words`], which did not know it) and from then on is remembered.
-    #[cold]
-    #[inline(never)]
-    fn learn_short(
-        &self,
-        text: &[u8],
-        word: std::ops::Range<usize>,
-        tag: u8,
-        (key, place): ([u64; 2], usize),
-        scratch: &mut Scratch,
-        ids: &mut Vec<u32>,
-    ) {
-        let long = key_in(text, word.start, word.len(), tag);
-        if Self::said(&long, scratch, ids) {
-            return;
-        }
-        let mut tokens = [EMPTY; SHORT];
-        let count = self.work_out(&text[word], &mut tokens);
-        ids.extend_from_slice(&tokens[..count]);
-        if count > SHORT_IDS {
-            return Self::keep(&long, &tokens, count, scratch);
-        }
-        if let (Some(kept), Some(mark)) =
-            (scratch.short.get_mut(place), scratch.marks.get_mut(place))
-        {
-            tokens[SHORT_IDS] = count as u32;
-            let both = |pair: usize| tokens[2 * pair] as u64 | (tokens[2 * pair + 1] as u64) << 32;
-            *kept = [
-                key[0],
-                key[1],
-                both(0),
-                both(1),
-                both(2),
-                both(3),
-                both(4),
-                both(5),
-            ];
-            *mark = Words::mark(key);
-        }
-    }
-
-    /// Whether the word of `key` is remembered: its tokens are then added to `ids`. A word
-    /// not seen before is told so by its mark, and its place is not read.
-    #[inline(always)]
-    fn said(key: &[u64; 4], scratch: &Scratch, ids: &mut Vec<u32>) -> bool {
-        let (place, mark) = place(key);
-        if scratch.kept_marks.get(place) == Some(&mark)
-            && let Some(kept) = scratch.remembered.get(place)
-            && kept[..4] == *key
-        {
-            let count = (kept[15] >> 32) as usize;
-            let tokens = kept[4..].iter();
-            ids.extend(
-                tokens
-                    .flat_map(|two| [*two as u32, (*two >> 32) as u32])
-                    .take(count),
-            );
-            return true;
-        }
-        false
-    }
-
-    /// Remembers that the word of `key` is the first `count` of `tokens`, if they are few
-    /// enough.
-    fn keep(key: &[u64; 4], tokens: &[u32; SHORT], count: usize, scratch: &mut Scratch) {
-        let (place, mark) = place(key);
-        if let (Some(kept), Some(at), true) = (
-            scratch.remembered.get_mut(place),
-            scratch.kept_marks.get_mut(place),
-            count <= KEPT_IDS,
-        ) {
-            kept[..4].copy_from_slice(key);
-            for (to, two) in kept[4..].iter_mut().zip(tokens.as_chunks::<2>().0) {
-                *to = two[0] as u64 | (two[1] as u64) << 32;
-            }
-            kept[15] = kept[15] & 0xFFFF_FFFF | (count as u64) << 32;
-            *at = mark;
-        }
-    }
-
-    /// [`Self::recall`] for a word that is not short, or is at the end of its text.
-    #[inline]
-    fn recall_kept(
-        &self,
-        text: &[u8],
-        at: usize,
-        len: usize,
-        tag: u8,
-        scratch: &mut Scratch,
-        ids: &mut Vec<u32>,
-    ) {
-        if len == 0 {
-            return;
-        }
-        let bytes = &text[at..at + len];
-        if len > KEPT {
-            return self.recall_long(bytes, tag, scratch, ids);
-        }
-        let kept_as = if self.0.ignore_merges() { tag } else { 0 };
-        let key = if len <= 16 && at + 16 <= text.len() {
-            key_in(text, at, len, kept_as)
-        } else {
-            key(bytes, kept_as)
-        };
-        if !Self::said(&key, scratch, ids) {
-            self.learn(bytes, &key, tag, scratch, ids)
-        }
-    }
-
-    /// The tokens of a word that is not remembered, which then is. Apart from
-    /// [`Self::recall`], so that a word that is remembered pays for none of this.
-    #[cold]
-    #[inline(never)]
-    fn learn(
-        &self,
-        bytes: &[u8],
-        key: &[u64; 4],
-        tag: u8,
-        scratch: &mut Scratch,
-        ids: &mut Vec<u32>,
-    ) {
-        let mut tokens = [EMPTY; SHORT];
-        let count = match self.0.vocab().find(bytes) {
-            Some(id) if (self.0.ignore_merges() && tag == 0) || self.0.whole().get(id) => {
-                tokens[0] = id;
-                1
-            }
-            _ => self.work_out(bytes, &mut tokens),
-        };
-        ids.extend_from_slice(&tokens[..count]);
-        Self::keep(key, &tokens, count, scratch);
-    }
-
-    /// [`Self::recall`] for a word longer than [`KEPT`], which is only ever part of a word: a
-    /// whole one that long is cut first.
-    #[cold]
-    #[inline(never)]
-    fn recall_long(&self, bytes: &[u8], tag: u8, scratch: &mut Scratch, ids: &mut Vec<u32>) {
-        if bytes.len() > KEPT_LONG {
-            self.merge(bytes, scratch);
-            return ids.extend_from_slice(&scratch.symbols);
-        }
-        if self.said_long(bytes, tag, scratch, ids) {
-            return;
-        }
-        self.merge(bytes, scratch);
-        ids.extend_from_slice(&scratch.symbols);
-        let found = std::mem::take(&mut scratch.symbols);
-        Self::keep_long(bytes, tag, &found, scratch);
-        scratch.symbols = found;
-    }
-
-    /// The tokens of a word of no more than [`SHORT`] bytes, by merging alone: into `tokens`,
-    /// and how many. A word is no more symbols than it is bytes.
-    #[inline]
-    fn work_out(&self, word: &[u8], tokens: &mut [u32; SHORT]) -> usize {
-        let mut count = 0;
-        self.0
-            .atoms()
-            .symbols(&self.0.vocab(), word, &mut |symbol| {
-                if let Some(to) = tokens.get_mut(count) {
-                    *to = symbol;
-                    count += 1;
-                }
-            });
-        let count = self.merge_few(tokens, count);
-        let merges = self.0.merges();
-        for token in &mut tokens[..count] {
-            *token = merges.unmap.get(*token as usize);
-        }
-        count
-    }
-
-    /// The tokens of one word by merging alone, left in `scratch`: what [`Self::tokenize`] does
-    /// for a word that is not known to be a token, and what the macro proves `whole` with.
-    pub fn merge<'s>(&self, word: &[u8], scratch: &'s mut Scratch) -> &'s [u32] {
-        let symbols = &mut scratch.symbols;
-        symbols.clear();
-        let atoms = self.0.atoms();
-        atoms.symbols(&self.0.vocab(), word, &mut |symbol| symbols.push(symbol));
-        if scratch.symbols.len() <= SHORT {
-            self.merge_short(scratch);
-        } else {
-            self.merge_long(scratch);
-        }
-        &scratch.symbols
-    }
-
-    /// Merges the symbols in `scratch`, which are few, and leaves the vocabulary's ids of what
-    /// they merge into.
-    fn merge_short(&self, scratch: &mut Scratch) {
-        let mut tokens = [EMPTY; SHORT];
-        let count = scratch.symbols.len();
-        tokens[..count].copy_from_slice(&scratch.symbols);
-        let count = self.merge_few(&mut tokens, count);
-        let unmap = self.0.merges().unmap;
-        scratch.symbols.clear();
-        let merged = tokens[..count].iter();
-        scratch
-            .symbols
-            .extend(merged.map(|symbol| unmap.get(*symbol as usize)));
-    }
-
-    /// Merges the first `count` of `symbols` where they are, and says how many they then are.
-    /// The lowest merge is found by looking at every pair, which few symbols make quick.
-    #[inline]
-    fn merge_few(&self, symbols: &mut [u32; SHORT], mut count: usize) -> usize {
-        let merges = self.0.merges();
-        let mut ranks = [EMPTY; SHORT];
-        for at in 1..count {
-            ranks[at - 1] = merges.rank(symbols[at - 1], symbols[at]);
-        }
-        while count > 1 {
-            // The lowest rank, and of equals the leftmost.
-            let (mut at, mut rank) = (0, EMPTY);
-            for (place, found) in ranks[..count - 1].iter().enumerate() {
-                (at, rank) = if *found < rank {
-                    (place, *found)
-                } else {
-                    (at, rank)
-                };
-            }
-            if rank == EMPTY {
-                break;
-            }
-            symbols[at] = merges.made.get(rank as usize);
-            symbols.copy_within(at + 2..count, at + 1);
-            ranks.copy_within(at + 1..count - 1, at);
-            count -= 1;
-            ranks[at] = EMPTY;
-            if at + 1 < count {
-                ranks[at] = merges.rank(symbols[at], symbols[at + 1]);
-            }
-            if at > 0 {
-                ranks[at - 1] = merges.rank(symbols[at - 1], symbols[at]);
-            }
-        }
-        count
-    }
-
-    /// [`Self::merge_short`] for any number of symbols.
-    fn merge_long(&self, scratch: &mut Scratch) {
-        let Scratch {
-            symbols,
-            before,
-            after,
-            ranks,
-            first,
-            due,
-            ..
-        } = scratch;
-        let merges = self.0.merges();
-        let len = symbols.len() as u32;
-        // The symbols as a list: a merged-away symbol is [`EMPTY`], and its neighbours skip it.
-        before.clear();
-        before.extend((0..len).map(|at| at.wrapping_sub(1)));
-        after.clear();
-        after.extend(1..=len);
-        // The merge of each symbol and the one after it, as they are now. A pair that is due
-        // is its rank and then its place, so the lowest is the next merge; the pairs the word
-        // starts with are sorted once and read in turn, and only those merging makes are
-        // heaped.
-        ranks.clear();
-        ranks.resize(len as usize, EMPTY);
-        first.clear();
-        due.clear();
-        for at in 0..len as usize - 1 {
-            ranks[at] = merges.rank(symbols[at], symbols[at + 1]);
-            if ranks[at] != EMPTY {
-                first.push((ranks[at] as u64) << 32 | at as u64);
-            }
-        }
-        first.sort_unstable();
-        let mut read = 0;
-        loop {
-            let next = match (first.get(read), due.peek()) {
-                (Some(sorted), Some(Reverse(heaped))) if sorted <= heaped => {
-                    read += 1;
-                    *sorted
-                }
-                (Some(sorted), None) => {
-                    read += 1;
-                    *sorted
-                }
-                (_, Some(_)) => due.pop().map_or(0, |Reverse(heaped)| heaped),
-                (None, None) => break,
-            };
-            let (rank, at) = ((next >> 32) as u32, next as u32);
-            let left = at as usize;
-            // A pair that was due may be gone: one of its symbols merged since.
-            if symbols[left] == EMPTY || ranks[left] != rank {
-                continue;
-            }
-            let right = after[left] as usize;
-            symbols[left] = merges.made.get(rank as usize);
-            symbols[right] = EMPTY;
-            let next = after[right];
-            after[left] = next;
-            ranks[left] = EMPTY;
-            if next < len {
-                before[next as usize] = at;
-                ranks[left] = merges.rank(symbols[left], symbols[next as usize]);
-                if ranks[left] != EMPTY {
-                    due.push(Reverse((ranks[left] as u64) << 32 | at as u64));
-                }
-            }
-            let previous = before[left];
-            if previous != EMPTY {
-                let to = previous as usize;
-                ranks[to] = merges.rank(symbols[to], symbols[left]);
-                if ranks[to] != EMPTY {
-                    due.push(Reverse((ranks[to] as u64) << 32 | previous as u64));
-                }
-            }
-        }
-        symbols.retain_mut(|symbol| {
-            let merged = *symbol != EMPTY;
-            if merged {
-                *symbol = merges.unmap.get(*symbol as usize);
-            }
-            merged
-        });
     }
 }

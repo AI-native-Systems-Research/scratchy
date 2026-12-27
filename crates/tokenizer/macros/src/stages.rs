@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-//! A `tokenizer.json` as the stages it names, each with the tables it reads.
+//! The compiler's driver for one `tokenizer.json`: the stages around the model, each written
+//! as the type that is that stage, and the model, which is compiled: read as a grammar
+//! ([`crate::grammar`]), taken through the passes ([`crate::passes`]), and written out
+//! ([`crate::emit`]).
 
-use std::collections::HashMap;
-
-use scratchy_tokenizer_core::bpe::{
-    ASCII_SEAMS, Atoms, Bpe, Built, Bytes, CHAR_ROWS, Chars, Scratch, byte_seam, char_seam,
-};
-use scratchy_tokenizer_core::data::{EMPTY, Lookup, Pieces, U32s, hash_bytes, slot};
 use serde_json::Value;
 
 use crate::HOME;
 use crate::dfa;
-use crate::merges::{self, Laid};
+use crate::emit::model::{Compiled, model as emit_model};
+use crate::emit::{Blobs, le, quote, set};
+use crate::grammar::Grammar;
+use crate::passes::{layout, memo, number, prove};
 
 /// Why there is no tokenizer.
 pub enum Fail {
@@ -35,96 +35,12 @@ impl From<&str> for Fail {
 }
 
 /// A stage this crate does not have, as the path it would be at.
-fn missing(stanza: &str, name: &str) -> Fail {
+pub fn missing(stanza: &str, name: &str) -> Fail {
     let name: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
     Fail::Stage(format!("{HOME}::{stanza}::{name}"))
-}
-
-/// The tables of one expansion, each written into the binary once, and the items written
-/// beside them: the types that are this tokenizer's own.
-#[derive(Default)]
-pub struct Blobs(pub Vec<Vec<u8>>, pub String);
-
-impl Blobs {
-    const PLACEHOLDER: &'static str = "__scratchy_tokenizer_table_";
-
-    /// What stands for table `index` in the generated source until the literal takes its place.
-    pub fn name(index: usize) -> String {
-        format!("{}{index}", Self::PLACEHOLDER)
-    }
-
-    pub fn index(ident: &str) -> Option<usize> {
-        ident.strip_prefix(Self::PLACEHOLDER)?.parse().ok()
-    }
-
-    /// The name of the static holding `bytes`. Equal tables are one static.
-    fn bytes(&mut self, bytes: Vec<u8>) -> String {
-        let index = self.0.iter().position(|b| *b == bytes).unwrap_or_else(|| {
-            self.0.push(bytes);
-            self.0.len() - 1
-        });
-        format!("&B{index}")
-    }
-
-    fn u32s(&mut self, values: &[u32]) -> String {
-        let table = self.bytes(le(values));
-        format!("{HOME}::tables::U32s({table})")
-    }
-
-    fn bits(&mut self, bits: &[u8]) -> String {
-        let table = self.bytes(bits.to_vec());
-        format!("{HOME}::tables::Bits({table})")
-    }
-
-    fn pieces(&mut self, pieces: &[Vec<u8>]) -> String {
-        let (ends, pool) = pack(pieces);
-        let (ends, pool) = (self.u32s(&ends), self.bytes(pool));
-        format!("{HOME}::tables::Pieces {{ ends: {ends}, pool: {pool} }}")
-    }
-
-    fn dfa(&mut self, table: &dfa::Table) -> String {
-        format!(
-            "{HOME}::tables::Dfa {{ classes: {:?}, stride: {}, start: {}, last_match: {}, \
-             transitions: {}, patterns: {} }}",
-            table.classes,
-            table.stride,
-            table.start,
-            table.last_match,
-            self.u32s(&table.transitions),
-            self.u32s(&table.patterns),
-        )
-    }
-}
-
-fn le(values: &[u32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-/// Pieces as [`Pieces`] reads them: where each ends, and all of them end to end.
-fn pack(pieces: &[Vec<u8>]) -> (Vec<u32>, Vec<u8>) {
-    let mut ends = vec![0u32];
-    let mut pool = Vec::new();
-    for piece in pieces {
-        pool.extend_from_slice(piece);
-        ends.push(pool.len() as u32);
-    }
-    (ends, pool)
-}
-
-fn leak(bytes: Vec<u8>) -> &'static [u8] {
-    Box::leak(bytes.into_boxed_slice())
-}
-
-fn set(bits: &mut [u8], id: u32) {
-    bits[id as usize >> 3] |= 1 << (id & 7);
-}
-
-/// A Rust string literal.
-fn quote(text: &str) -> String {
-    format!("{text:?}")
 }
 
 pub struct Stages {
@@ -134,18 +50,6 @@ pub struct Stages {
     pub decoder: String,
     /// The fields of the `Pipeline`.
     pub fields: String,
-}
-
-/// The character the byte-level alphabet writes each byte as: itself where that is a printable
-/// character, and the characters from U+0100 on, in order, where it is not.
-fn byte_alphabet() -> [char; 256] {
-    let mut next = 256u32;
-    std::array::from_fn(|byte| {
-        let printable = matches!(byte, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF);
-        let code = if printable { byte as u32 } else { next };
-        next += !printable as u32;
-        char::from_u32(code).expect("below U+0200")
-    })
 }
 
 /// What a `ByteLevel` pre-tokenizer splits on when it splits (`use_regex`).
@@ -167,11 +71,11 @@ fn program(pattern: &str) -> &'static str {
     }
 }
 
-fn kind(stanza: &Value) -> &str {
+pub fn kind(stanza: &Value) -> &str {
     stanza["type"].as_str().unwrap_or("None")
 }
 
-fn flag(stanza: &Value, key: &str) -> bool {
+pub fn flag(stanza: &Value, key: &str) -> bool {
     stanza[key].as_bool().unwrap_or(false)
 }
 
@@ -454,181 +358,8 @@ fn added_tokens(doc: &Value, normalized_is_raw: bool) -> Result<Vec<AddedToken>,
     Ok(tokens)
 }
 
-/// The model's tables, before the proof of `whole`.
-struct Model {
-    slots: Vec<u32>,
-    marks: Vec<u8>,
-    pieces: Vec<Vec<u8>>,
-    merges: Laid,
-    ignore_merges: bool,
-}
-
-/// Which tokens are themselves when their own text is merged ([`Bpe::whole`]).
-fn prove_whole<A: Atoms>(atoms: A, model: &Model, insertable: &[bool]) -> Vec<u8> {
-    let (ends, pool) = pack(&model.pieces);
-    let bpe = Bpe(Built {
-        atoms,
-        vocab: Lookup {
-            slots: U32s(leak(le(&model.slots))),
-            marks: leak(model.marks.clone()),
-            pieces: Pieces {
-                ends: U32s(leak(le(&ends))),
-                pool: leak(pool),
-            },
-        },
-        merges: model.merges.built(),
-    });
-    let mut whole = vec![0u8; model.pieces.len().div_ceil(8)];
-    let mut scratch = Scratch::default();
-    for (id, piece) in model.pieces.iter().enumerate() {
-        let Ok(word) = std::str::from_utf8(piece) else {
-            continue;
-        };
-        if insertable[id] && bpe.merge(word.as_bytes(), &mut scratch) == [id as u32] {
-            set(&mut whole, id as u32);
-        }
-    }
-    whole
-}
-
-/// [`Bytes::chars`] and [`Bytes::ragged`].
-///
-/// While a character of a word is still in parts, one of its own merges is there to make, and
-/// it ranks no later than the character's last. So if every merge that could touch the
-/// character from outside ranks after that (one its token is a side of, or one that joins some
-/// of its bytes to what is beside it), the lowest merge the word has is inside a character
-/// until each is its token: merging the bytes passes through the characters' tokens, and goes
-/// on as merging those does.
-fn characters(
-    pieces: &[Vec<u8>],
-    insertable: &[bool],
-    ranks: &HashMap<(u32, u32), u32>,
-    merged: &[u32],
-) -> (Vec<u32>, Vec<u32>) {
-    let text = |id: u32| std::str::from_utf8(&pieces[id as usize]).ok();
-    let made = |pair: &(u32, u32)| insertable[pair.0 as usize] && insertable[pair.1 as usize];
-    let mut ragged = vec![EMPTY; 2 << 16];
-    let mut first_use = vec![EMPTY; pieces.len()];
-    for (pair, rank) in ranks.iter().filter(|(pair, _)| made(pair)) {
-        for side in [pair.0, pair.1] {
-            first_use[side as usize] = first_use[side as usize].min(*rank);
-        }
-        let (left, right) = (&pieces[pair.0 as usize], &pieces[pair.1 as usize]);
-        let (Some(last), Some(first)) = (left.last(), right.first()) else {
-            continue;
-        };
-        // Text that is whole characters is no part of one.
-        let junction = 2 * ((*last as usize) << 8 | *first as usize);
-        for (side, part) in [(junction, pair.1), (junction + 1, pair.0)] {
-            if text(part).is_none() {
-                ragged[side] = ragged[side].min(*rank);
-            }
-        }
-    }
-    let ids: HashMap<&[u8], u32> = (0..pieces.len())
-        .filter(|id| insertable[*id] && pieces[*id].len() == 1)
-        .map(|id| (&pieces[id][..], id as u32))
-        .collect();
-    let mut rows = vec![EMPTY; CHAR_ROWS + 512];
-    let mut row_of: HashMap<usize, usize> = HashMap::new();
-    for id in (0..pieces.len()).filter(|id| insertable[*id]) {
-        let Some(character) = text(id as u32).and_then(|text| {
-            let mut chars = text.chars();
-            chars
-                .next()
-                .filter(|c| chars.next().is_none() && !c.is_ascii())
-        }) else {
-            continue;
-        };
-        let Some(mut symbols) = pieces[id]
-            .chunks(1)
-            .map(|byte| ids.get(byte).copied())
-            .collect::<Option<Vec<u32>>>()
-        else {
-            continue;
-        };
-        let mut last = None;
-        while let Some((rank, at)) = symbols
-            .windows(2)
-            .enumerate()
-            .filter_map(|(at, pair)| Some((*ranks.get(&(pair[0], pair[1]))?, at)))
-            .min()
-        {
-            symbols[at] = merged[rank as usize];
-            symbols.remove(at + 1);
-            last = last.max(Some(rank));
-        }
-        let Some(last) = last.filter(|last| symbols == [id as u32] && first_use[id] > *last) else {
-            continue;
-        };
-        let character = character as usize;
-        let next = rows.len();
-        let row = *row_of.entry(character >> 8).or_insert(next);
-        if row == next {
-            rows.resize(next + 512, EMPTY);
-        }
-        rows[row + 2 * (character & 0xFF)..][..2].copy_from_slice(&[id as u32, last + 1]);
-    }
-    for (high, row) in rows[..CHAR_ROWS].iter_mut().enumerate() {
-        *row = row_of.get(&high).copied().unwrap_or(CHAR_ROWS) as u32;
-    }
-    (rows, ragged)
-}
-
-/// How many bits [`Bpe::seams`] has for a model of characters.
-const CHAR_SEAMS: usize = 1 << 22;
-
-/// [`Bpe::seams`]: a bit for each end of a left token and start of a right one that some merge
-/// joins. If a merge names a token that stands for other text, every bit: no word is cut.
-fn seams(
-    byte_level: bool,
-    pieces: &[Vec<u8>],
-    merges: impl Iterator<Item = (u32, u32)>,
-    stand_ins: &[u32],
-) -> Vec<u8> {
-    let bits = if byte_level { 1 << 16 } else { CHAR_SEAMS };
-    let mut seams = vec![0u8; bits / 8];
-    for (left, right) in merges {
-        let (before, after) = (&pieces[left as usize], &pieces[right as usize]);
-        let bit = if stand_ins.contains(&left) || stand_ins.contains(&right) {
-            None
-        } else if byte_level {
-            before
-                .last()
-                .zip(after.first())
-                .map(|(before, after)| byte_seam(*before, *after))
-        } else {
-            let before = std::str::from_utf8(before)
-                .ok()
-                .and_then(|text| text.chars().next_back());
-            let after = std::str::from_utf8(after)
-                .ok()
-                .and_then(|text| text.chars().next());
-            before
-                .zip(after)
-                .map(|(before, after)| char_seam(before as u32, after as u32, bits))
-        };
-        match bit {
-            Some(bit) => set(&mut seams, bit),
-            None => return vec![0xFF; if byte_level { bits } else { 2 * ASCII_SEAMS } / 8],
-        }
-    }
-    seams
-}
-
 pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
     let model = &doc["model"];
-    if kind(model) != "BPE" {
-        return Err(missing("model", kind(model)));
-    }
-    if model["dropout"].as_f64().is_some_and(|p| p != 0.0) {
-        return Err(missing("model", "BPEWithDropout"));
-    }
-    let affix = |key: &str| model[key].as_str().is_some_and(|s| !s.is_empty());
-    if affix("continuing_subword_prefix") || affix("end_of_word_suffix") {
-        return Err(missing("model", "BPEWithAffixes"));
-    }
-
     let (normalizer_type, normalizer) = normalizer(&doc["normalizer"])?;
     // A split on what the normalizer has just replaced with something else finds nothing:
     // the text is one word, as it is with no pre-tokenizer.
@@ -688,228 +419,45 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
     let (prefix, suffix) = frame(&doc["post_processor"])?;
     let added = added_tokens(doc, doc["normalizer"].is_null())?;
 
-    let vocab: HashMap<&str, u32> = model["vocab"]
-        .as_object()
-        .ok_or("the model has no vocab")?
-        .iter()
-        .map(|(token, id)| Some((token.as_str(), u32::try_from(id.as_u64()?).ok()?)))
-        .collect::<Option<_>>()
-        .ok_or("a vocab id that is not a u32")?;
-    let ids = vocab
-        .values()
-        .chain(added.iter().map(|token| &token.id))
-        .max()
-        .map_or(0, |id| *id as usize + 1);
-
-    // What the model reads each token as: its bytes, for a byte-level model, and its text
-    // otherwise. A token the byte-level alphabet cannot spell is one no word can be.
-    let alphabet = byte_alphabet();
-    let byte_of: HashMap<char, u8> = alphabet
-        .iter()
-        .zip(0..=255u8)
-        .map(|(c, b)| (*c, b))
-        .collect();
-    let spell = |token: &str| -> Option<Vec<u8>> {
-        if byte_level {
-            token.chars().map(|c| byte_of.get(&c).copied()).collect()
-        } else if let Some((from, to)) = spelled_with {
-            (!token.contains(from)).then(|| {
-                token
-                    .replace(to, from.encode_utf8(&mut [0; 4]))
-                    .into_bytes()
-            })
-        } else {
-            Some(token.as_bytes().to_vec())
-        }
-    };
-    let mut pieces = vec![Vec::new(); ids];
-    let mut insertable = vec![false; ids];
-    for (token, id) in &vocab {
-        if let Some(bytes) = spell(token) {
-            pieces[*id as usize] = bytes;
-            insertable[*id as usize] = true;
-        }
-    }
-    let slot_count = insertable.iter().filter(|i| **i).count() * 3 / 2 + 1;
-    let (mut slots, mut marks) = (vec![EMPTY; slot_count], vec![0u8; slot_count]);
-    for id in (0..ids).filter(|id| insertable[*id]) {
-        let hash = hash_bytes(&pieces[id]);
-        let mut at = slot(hash, slot_count);
-        while slots[at] != EMPTY {
-            at = if at + 1 == slot_count { 0 } else { at + 1 };
-        }
-        (slots[at], marks[at]) = (id as u32, Lookup::mark(hash));
-    }
-
-    // The merge list. A pair named twice is the later of the two, as it is for `tokenizers`.
-    let mut ranks: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut merged = Vec::new();
-    for (rank, merge) in model["merges"].as_array().into_iter().flatten().enumerate() {
-        let (left, right) = match merge {
-            Value::String(both) => both.split_once(' '),
-            _ => merge[0].as_str().zip(merge[1].as_str()),
-        }
-        .ok_or_else(|| format!("merge {rank} is not a pair of tokens"))?;
-        let id = |token: &str| {
-            vocab
-                .get(token)
-                .copied()
-                .ok_or_else(|| format!("merge {rank} names {token:?}, which is no token"))
-        };
-        ranks.insert((id(left)?, id(right)?), rank as u32);
-        merged.push(id(&format!("{left}{right}"))?);
-    }
-    // The merge list, compiled: numbered, and laid out by those numbers.
-    // What a word is before any merge: its bytes, or its characters.
-    let atoms: Vec<bool> = (0..ids)
-        .map(|id| {
-            let piece = &pieces[id];
-            let one = match byte_level {
-                true => piece.len() == 1,
-                false => std::str::from_utf8(piece).is_ok_and(|text| text.chars().count() == 1),
-            };
-            insertable[id] && one
-        })
-        .collect();
-    let numbers = merges::number(ids, &atoms, &ranks, &merged);
-    let laid = merges::lay_out(&numbers, &ranks, &merged)?;
-    let number = |id: u32| match id {
-        EMPTY => EMPTY,
-        id => numbers.intern[id as usize],
-    };
-    // A merge of a token no word can be is never made.
-    let made = ranks
-        .keys()
-        .copied()
-        .filter(|(left, right)| insertable[*left as usize] && insertable[*right as usize]);
-    let seams = seams(byte_level, &pieces, made, &{
-        // The tokens that stand for text other than their own: no seam can be read off them.
-        let mut stand_ins: Vec<&str> = model["unk_token"].as_str().into_iter().collect();
-        let fallback: Vec<String> = (0..256).map(|byte| format!("<0x{byte:02X}>")).collect();
-        if !byte_level && flag(model, "byte_fallback") {
-            stand_ins.extend(fallback.iter().map(String::as_str));
-        }
-        stand_ins
-            .iter()
-            .filter_map(|token| vocab.get(*token).copied())
-            .collect::<Vec<u32>>()
-    });
-    let tables = Model {
-        slots,
-        marks,
-        pieces,
-        merges: laid,
-        ignore_merges: flag(model, "ignore_merges"),
-    };
-
-    let id_of = |token: &str| vocab.get(token).copied().unwrap_or(EMPTY);
-    let home = format!("{HOME}::model");
-    let (atoms_type, atoms, whole) = if byte_level {
-        let ids: [u32; 256] =
-            std::array::from_fn(|byte| number(id_of(&alphabet[byte].to_string())));
-        let (mut chars, ragged) = characters(&tables.pieces, &insertable, &ranks, &merged);
-        for entry in chars[CHAR_ROWS..].chunks_mut(2) {
-            entry[0] = number(entry[0]);
-        }
-        let atoms = Bytes {
-            ids,
-            chars: U32s(leak(le(&chars))),
-            ragged: U32s(leak(le(&ragged))),
-        };
-        (
-            format!("{home}::Bytes"),
-            format!(
-                "{home}::Bytes {{ ids: {ids:?}, chars: {}, ragged: {} }}",
-                blobs.u32s(&chars),
-                blobs.u32s(&ragged),
-            ),
-            prove_whole(atoms, &tables, &insertable),
-        )
-    } else {
-        let ascii: [u32; 128] = std::array::from_fn(|c| match spelled_with {
-            Some((from, to)) if from == c as u8 as char => number(id_of(&to.to_string())),
-            _ => number(id_of(&(c as u8 as char).to_string())),
-        });
-        let bytes: Option<[u32; 256]> = flag(model, "byte_fallback")
-            .then(|| std::array::from_fn(|byte| number(id_of(&format!("<0x{byte:02X}>")))));
-        let unk = model["unk_token"].as_str().map_or(EMPTY, id_of);
-        let fuse_unk = flag(model, "fuse_unk");
-        let chars = Chars {
-            ascii,
-            bytes: bytes.map(|table| &*Box::leak(Box::new(table))),
-            unk,
-            unk_in: number(unk),
-            fuse_unk,
-            intern: U32s(leak(le(&numbers.intern))),
-        };
-        (
-            format!("{home}::Chars"),
-            format!(
-                "{home}::Chars {{ ascii: {ascii:?}, bytes: {}, unk: {unk}, unk_in: {}, fuse_unk: {fuse_unk}, intern: {} }}",
-                bytes.map_or("None".to_string(), |table| format!("Some(&{table:?})")),
-                number(unk),
-                blobs.u32s(&numbers.intern),
-            ),
-            prove_whole(chars, &tables, &insertable),
-        )
-    };
-    let (word_slots, word_marks) = words(&tables.pieces, &insertable, &whole);
-    let model_type = format!("{home}::BPE<Model>");
-    let tables = format!(
-        "pub struct Model;
-        impl {home}::Tables for Model {{
-            type Atoms = {atoms_type};
-            #[inline(always)]
-            fn atoms(&self) -> &{atoms_type} {{
-                const ATOMS: &{atoms_type} = &{atoms};
-                ATOMS
-            }}
-            #[inline(always)]
-            fn vocab(&self) -> {HOME}::tables::Lookup {{
-                {HOME}::tables::Lookup {{ slots: {}, marks: {}, pieces: {} }}
-            }}
-            #[inline(always)]
-            fn whole(&self) -> {HOME}::tables::Bits {{ {} }}
-            #[inline(always)]
-            fn merges(&self) -> {home}::Merges {{
-                {home}::Merges {{
-                    side: {}, grid: {}, marks: {}, slots: {}, id_bits: {}, made: {}, unmap: {},
-                }}
-            }}
-            #[inline(always)]
-            fn ignore_merges(&self) -> bool {{ {} }}
-            #[inline(always)]
-            fn longest(&self) -> usize {{ {} }}
-            #[inline(always)]
-            fn seams(&self) -> {HOME}::tables::Bits {{ {} }}
-            #[inline(always)]
-            fn words(&self) -> {home}::Words {{ {home}::Words({}, {}) }}
-        }}
-        ",
-        blobs.u32s(&tables.slots),
-        blobs.bytes(tables.marks.clone()),
-        blobs.pieces(&tables.pieces),
-        blobs.bits(&whole),
-        tables.merges.side,
-        blobs.u32s(&tables.merges.grid),
-        blobs.bytes(tables.merges.marks.clone()),
-        blobs.bytes(tables.merges.slot_bytes()),
-        tables.merges.id_bits,
-        blobs.u32s(&tables.merges.made),
-        blobs.u32s(&tables.merges.unmap),
-        tables.ignore_merges,
-        tables.pieces.iter().map(Vec::len).max().unwrap_or(0),
-        blobs.bits(&seams),
-        blobs.bytes(word_slots),
-        blobs.bytes(word_marks),
+    // The model: its grammar, through the passes, to its code.
+    let splits = !pre_type.ends_with("::Whole");
+    let ids = added.iter().map(|token| token.id);
+    let grammar = Grammar::read(model, ids, (byte_level, splits), spelled_with)?;
+    let numbers = number::number(&grammar);
+    let merges = layout::merges(&grammar, &numbers)?;
+    let vocabulary = layout::vocabulary(&grammar);
+    let alphabet = prove::alphabet(&grammar, &numbers);
+    let whole = prove::whole(
+        &grammar,
+        &numbers,
+        &alphabet,
+        (&vocabulary.0, &vocabulary.1),
     );
-    blobs.1 += &tables;
-    let model = format!("{home}::BPE(Model)");
+    let seams = prove::seams(&grammar);
+    let words = layout::words(&grammar, &whole);
+    let memo = memo::memo(&grammar);
+    let items = emit_model(
+        &Compiled {
+            grammar: &grammar,
+            numbers: &numbers,
+            merges: &merges,
+            alphabet: &alphabet,
+            vocabulary: &vocabulary,
+            whole: &whole,
+            seams: &seams,
+            words: &words,
+            memo: &memo,
+        },
+        blobs,
+    );
+    blobs.1 += &items;
+    let (model_type, model) = ("Model".to_string(), "Model".to_string());
+    let (ids, vocab) = (grammar.ids, &grammar.vocab);
 
     // What each id decodes to. An added token's text is its own, whatever the vocab says of
     // its id; a byte-level token that is not in the alphabet is its text as it is written.
     let mut names: Vec<Option<&str>> = vec![None; ids];
-    for (token, id) in &vocab {
+    for (token, id) in vocab {
         names[*id as usize] = Some(token);
     }
     for token in &added {
@@ -924,7 +472,11 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
             continue;
         };
         if byte_level {
-            decoded.push(spell(name).unwrap_or_else(|| name.as_bytes().to_vec()));
+            decoded.push(
+                grammar
+                    .spell(name)
+                    .unwrap_or_else(|| name.as_bytes().to_vec()),
+            );
             continue;
         }
         let mut text = name.to_string();
@@ -1039,42 +591,4 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
         decoder: decoder_type,
         fields,
     })
-}
-
-/// Every token of one to fifteen bytes by its bytes, for [`bpe::Words`]: slots of three `u64`s,
-/// a token's bytes and length as a word of text is read ([`bpe::short_key`]), then its id,
-/// with the top bit set if the token is what its own text merges into. A slot whose length is
-/// zero is empty, and half of them are.
-fn words(pieces: &[Vec<u8>], insertable: &[bool], whole: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let short: Vec<usize> = (0..pieces.len())
-        .filter(|id| insertable[*id] && (1..=15).contains(&pieces[*id].len()))
-        .collect();
-    let slots = (short.len() * 2).next_power_of_two().max(2);
-    let mut table = vec![[0u64; 3]; slots];
-    for id in short {
-        let mut text = pieces[id].clone();
-        text.resize(16, 0);
-        let (key, _) = scratchy_tokenizer_core::bpe::short_key(&text, 0, pieces[id].len(), 0);
-        let mut at = scratchy_tokenizer_core::bpe::Words::place(key) & (slots - 1);
-        while table[at][1] != 0 {
-            at = (at + 1) & (slots - 1);
-        }
-        let is_whole = whole
-            .get(id / 8)
-            .is_some_and(|byte| byte >> (id % 8) & 1 == 1);
-        table[at] = [key[0], key[1], id as u64 | (is_whole as u64) << 31];
-    }
-    let marks = table
-        .iter()
-        .map(|slot| match *slot {
-            [_, 0, _] => 0,
-            [first, second, _] => scratchy_tokenizer_core::bpe::Words::mark([first, second]),
-        })
-        .collect();
-    let slots = table
-        .iter()
-        .flatten()
-        .flat_map(|part| part.to_le_bytes())
-        .collect();
-    (slots, marks)
 }

@@ -14,113 +14,54 @@ pub mod dfa;
 pub mod normalizer;
 pub mod pre;
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::marker::PhantomData;
 
 use added::{Added, AddedToken, AddedTokens, Segment};
 use data::{Bits, Pieces};
 
-/// A model: the tokens of one word.
+/// A model: the tokens of words. The compiler writes one for each grammar.
 pub trait Model {
     type Alphabet;
-    fn tokenize(&self, word: &str, scratch: &mut bpe::Scratch, ids: &mut Vec<u32>);
-    /// Ready `scratch` for a text.
-    fn begin(&self, scratch: &mut bpe::Scratch);
-    /// [`Self::tokenize`] a word of `text`.
-    fn tokenize_in(&self, text: &str, word: &str, scratch: &mut bpe::Scratch, ids: &mut Vec<u32>);
-    /// [`Self::tokenize`] the word that is `text[from..to]`.
-    fn tokenize_part(
-        &self,
-        text: &str,
-        from: usize,
-        to: usize,
-        scratch: &mut bpe::Scratch,
-        ids: &mut Vec<u32>,
-    );
-    /// [`Self::tokenize`] the words of `text` that end at each byte from `base` on that has
-    /// its bit in `starts`, the first of them starting at `from`.
-    fn tokenize_between(
-        &self,
-        text: &str,
-        from: (usize, usize),
-        starts: u64,
-        scratch: &mut bpe::Scratch,
-        ids: &mut Vec<u32>,
-    );
-    /// [`Self::tokenize`] the words of `text` that start at `from` and end, one after another,
+    /// What the model keeps between words, and between texts.
+    type Memory: Default + Send + 'static;
+    /// The tokens of the words of `text` that start at `from` and end, one after another,
     /// `from` and each of `ends`.
-    fn tokenize_parts(
+    fn words(
         &self,
-        text: &str,
+        text: &[u8],
         from: usize,
-        ends: &[bitcannon::Span],
-        scratch: &mut bpe::Scratch,
-        ids: &mut Vec<u32>,
+        ends: impl Iterator<Item = usize>,
+        memory: &mut Self::Memory,
+        out: &mut bpe::Out<'_>,
     );
 }
 
 /// Everything encoding needs besides the text and the ids: the normalized text, where a
-/// normalizer changes it, and the word being merged.
+/// normalizer changes it, and what the model keeps.
 ///
-/// It also remembers words and their tokens, for the tokenizer that last used it: a word seen
-/// again is not merged again. A word is remembered as its bytes, so remembering changes no
-/// answer, only how soon it comes. That memory is about fourteen megabytes of address space, of which
-/// the system gives only the pages that words land on.
+/// A model keeps the words it has worked out, each with its tokens, for the tokenizer that
+/// last used this: a word seen again is not worked out again. A word is kept as its bytes, so
+/// keeping changes no answer, only how soon it comes. That is some megabytes of address space,
+/// of which the system gives only the pages that words land on.
 ///
 /// Encoding allocates nothing else, and this only grows, up to a bound: keep one (per thread)
 /// and, once it has seen your longest text, [`Tokenizer::encode_with`] does not allocate at all.
 #[derive(Default)]
 pub struct Scratch {
     normalized: String,
-    model: bpe::Scratch,
+    memory: Option<Box<dyn Any + Send>>,
 }
 
-impl<T: bpe::Tables> Model for bpe::Bpe<T> {
-    type Alphabet = <T::Atoms as bpe::Atoms>::Alphabet;
-    #[inline]
-    fn tokenize(&self, word: &str, scratch: &mut bpe::Scratch, ids: &mut Vec<u32>) {
-        bpe::Bpe::tokenize(self, word, scratch, ids)
+/// What a model of memory `M` keeps in `memory`: what another model kept there is forgotten.
+fn kept<M: Default + Send + 'static>(memory: &mut Option<Box<dyn Any + Send>>) -> &mut M {
+    if !memory.as_ref().is_some_and(|kept| kept.is::<M>()) {
+        *memory = Some(Box::new(M::default()));
     }
-    #[inline]
-    fn begin(&self, scratch: &mut bpe::Scratch) {
-        bpe::Bpe::begin(self, scratch)
-    }
-    #[inline(always)]
-    fn tokenize_in(&self, text: &str, word: &str, scratch: &mut bpe::Scratch, ids: &mut Vec<u32>) {
-        bpe::Bpe::tokenize_in(self, text, word, scratch, ids)
-    }
-    #[inline(always)]
-    fn tokenize_between(
-        &self,
-        text: &str,
-        from: (usize, usize),
-        starts: u64,
-        scratch: &mut bpe::Scratch,
-        ids: &mut Vec<u32>,
-    ) {
-        bpe::Bpe::tokenize_between(self, text, from, starts, scratch, ids)
-    }
-    #[inline(always)]
-    fn tokenize_parts(
-        &self,
-        text: &str,
-        from: usize,
-        ends: &[bitcannon::Span],
-        scratch: &mut bpe::Scratch,
-        ids: &mut Vec<u32>,
-    ) {
-        bpe::Bpe::tokenize_parts(self, text, from, ends, scratch, ids)
-    }
-    #[inline(always)]
-    fn tokenize_part(
-        &self,
-        text: &str,
-        from: usize,
-        to: usize,
-        scratch: &mut bpe::Scratch,
-        ids: &mut Vec<u32>,
-    ) {
-        bpe::Bpe::tokenize_part(self, text, from, to, scratch, ids)
+    match memory.as_mut().and_then(|kept| kept.downcast_mut()) {
+        Some(kept) => kept,
+        None => unreachable!("it was just put there"),
     }
 }
 
@@ -250,21 +191,23 @@ where
         if specials == Specials::With {
             ids.extend_from_slice(V::PREFIX);
         }
-        let Scratch { normalized, model } = scratch;
-        self.model.begin(model);
+        let Scratch { normalized, memory } = scratch;
+        let memory = kept::<M::Memory>(memory);
+        let mut out = bpe::Out::new(ids);
         self.added.split(text, &mut |segment| match segment {
-            Segment::Token(id) => ids.push(id),
+            Segment::Token(id) => out.push(id),
             Segment::Text(text) => {
                 let text = self.normalizer.normalize(text, normalized);
                 let mut words = Tokenized {
                     model: &self.model,
                     text,
-                    scratch: &mut *model,
-                    ids: &mut *ids,
+                    memory: &mut *memory,
+                    out: &mut out,
                 };
                 self.pre.split(text, &mut words);
             }
         });
+        out.finish();
         if specials == Specials::With {
             ids.extend_from_slice(V::SUFFIX);
         }
@@ -312,35 +255,51 @@ where
 }
 
 /// The words of a text, each turned into its tokens as it is found.
-struct Tokenized<'s, 'a, M> {
+struct Tokenized<'s, 'a, 'v, M: Model> {
     model: &'s M,
     text: &'a str,
-    scratch: &'s mut bpe::Scratch,
-    ids: &'s mut Vec<u32>,
+    memory: &'s mut M::Memory,
+    out: &'s mut bpe::Out<'v>,
 }
 
-impl<'a, M: Model> pre::Words<'a> for Tokenized<'_, 'a, M> {
+impl<'a, M: Model> pre::Words<'a> for Tokenized<'_, 'a, '_, M> {
     #[inline(always)]
     fn word(&mut self, word: &'a str) {
-        self.model
-            .tokenize_in(self.text, word, self.scratch, self.ids)
+        let (text, word) = (self.text.as_bytes(), word.as_bytes());
+        let at = word.as_ptr().addr().wrapping_sub(text.as_ptr().addr());
+        // `len` bytes at `at` of the text are at the word's own address: they are the word,
+        // and where the word lies in the text it is read there, which is quicker.
+        let (text, at) = match at.checked_add(word.len()) {
+            Some(end) if end <= text.len() => (text, at),
+            _ => (word, 0),
+        };
+        let ends = std::iter::once(at + word.len());
+        self.model.words(text, at, ends, self.memory, self.out)
     }
 
     #[inline(always)]
     fn part(&mut self, text: &'a str, from: usize, to: usize) {
+        debug_assert!(text.is_char_boundary(from) && text.is_char_boundary(to));
+        let ends = std::iter::once(to.max(from));
         self.model
-            .tokenize_part(text, from, to, self.scratch, self.ids)
+            .words(text.as_bytes(), from, ends, self.memory, self.out)
     }
 
     #[inline(always)]
-    fn between(&mut self, text: &'a str, from: usize, base: usize, starts: u64) {
+    fn between(&mut self, text: &'a str, from: usize, base: usize, mut starts: u64) {
+        let ends = std::iter::from_fn(|| {
+            let end = (starts != 0).then(|| base + starts.trailing_zeros() as usize);
+            starts &= starts.wrapping_sub(1);
+            end
+        });
         self.model
-            .tokenize_between(text, (from, base), starts, self.scratch, self.ids)
+            .words(text.as_bytes(), from, ends, self.memory, self.out)
     }
 
     #[inline(always)]
     fn parts(&mut self, text: &'a str, from: usize, ends: &[bitcannon::Span]) {
+        let ends = ends.iter().map(|span| from + span.end as usize);
         self.model
-            .tokenize_parts(text, from, ends, self.scratch, self.ids)
+            .words(text.as_bytes(), from, ends, self.memory, self.out)
     }
 }
