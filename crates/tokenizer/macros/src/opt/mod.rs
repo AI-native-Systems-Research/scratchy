@@ -8,12 +8,12 @@ mod memoize;
 use crate::grammar::Grammar;
 use crate::ir::Program;
 use crate::machine::Machine;
-use crate::passes::derive::Derived;
+use crate::passes::prove::Joins;
 use crate::text::Text;
 
 pub fn optimize(
     program: Program,
-    grammar: (&Grammar, &Derived),
+    grammar: (&Grammar, Option<&Joins>),
     machine: &Machine,
     text: &Text,
 ) -> Program {

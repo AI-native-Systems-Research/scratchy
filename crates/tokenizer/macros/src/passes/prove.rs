@@ -33,6 +33,41 @@ pub struct Joins {
     pub wide_firm: bool,
 }
 
+impl Joins {
+    /// Whether a merge may reach across where `before` and `after` meet.
+    pub fn joined(&self, before: &[u8], after: &[u8]) -> bool {
+        let firm = |bytes: &[u8]| match bytes {
+            [byte] => self.firm[*byte as usize],
+            _ => self.wide_firm,
+        };
+        let pair = (character(before), character(after));
+        self.pairs.contains(&pair) || !firm(before) || !firm(after)
+    }
+
+    /// `word` as the stretches no merge reaches out of.
+    pub fn stretches<'w>(&self, word: &'w [u8], byte_level: bool) -> Vec<&'w [u8]> {
+        let wide = |at: usize| match (byte_level, word[at]) {
+            (true, _) | (_, ..0x80) => 1,
+            (_, ..0xE0) => 2,
+            (_, ..0xF0) => 3,
+            _ => 4,
+        };
+        let mut stretches = Vec::new();
+        let (mut from, mut at) = (0, 0);
+        while at < word.len() {
+            let next = (at + wide(at)).min(word.len());
+            let after = next < word.len();
+            let end = (next + if after { wide(next) } else { 0 }).min(word.len());
+            if !after || !self.joined(&word[at..next], &word[next..end]) {
+                stretches.push(&word[from..next]);
+                from = next;
+            }
+            at = next;
+        }
+        stretches
+    }
+}
+
 /// The grammar's joins, unless a merge names a token that stands for text other than its
 /// own: then nothing is known of where it reaches.
 pub fn joins(grammar: &Grammar, derived: &Derived) -> Option<Joins> {

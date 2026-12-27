@@ -12,8 +12,7 @@ use crate::cost;
 use crate::grammar::Grammar;
 use crate::ir::{Build, Expr, LEN, Program, Stmt, byte, c, eight, load, select, var};
 use crate::machine::Machine;
-use crate::passes::derive::Derived;
-use crate::passes::prove::{self, Joins};
+use crate::passes::prove::Joins;
 use crate::text::Text;
 
 const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -71,7 +70,6 @@ fn cut_program(program: &Program, grammar: &Grammar, joins: &Joins, text: &Text)
         }
     };
     let (start, at) = (b.local(c(0)), b.local(c(0)));
-    let characters = (text.span / text.len.max(1.0)).max(1.0);
     b.repeat(|b| {
         let lead = b.local(byte(at.clone()));
         let bytes = b.local(wide_of(&lead));
@@ -98,13 +96,15 @@ fn cut_program(program: &Program, grammar: &Grammar, joins: &Joins, text: &Text)
                 },
             );
         });
-        let joins = 1.0 - 1.0 / text.len.max(1.01);
-        b.when(joined.not().likely(1.0 - joins), |b| {
-            let end = select(last.clone(), len.clone(), next.clone());
-            b.within(start.clone(), end, |b| b.copy(&body, &mut |_, _| false));
-            b.set(&start, next.clone());
-        });
-        b.leave_if(last.likely(1.0 / (characters * text.len.max(1.0))));
+        b.when(
+            joined.not().likely(1.0 / text.pieces().len.max(1.01)),
+            |b| {
+                let end = select(last.clone(), len.clone(), next.clone());
+                b.within(start.clone(), end, |b| b.copy(&body, &mut |_, _| false));
+                b.set(&start, next.clone());
+            },
+        );
+        b.leave_if(last.likely(1.0 / text.words.len.max(1.0)));
         b.set(&at, next);
     });
     b.finish()
@@ -121,17 +121,17 @@ fn returns(block: &[Stmt]) -> bool {
 
 pub fn cut(
     program: Program,
-    (grammar, derived): (&Grammar, &Derived),
+    (grammar, joins): (&Grammar, Option<&Joins>),
     machine: &Machine,
     text: &Text,
 ) -> Program {
     if grammar.ignore_merges || returns(&program.body) {
         return program;
     }
-    let Some(joins) = prove::joins(grammar, derived) else {
+    let Some(joins) = joins else {
         return program;
     };
-    let candidate = cut_program(&program, grammar, &joins, text);
+    let candidate = cut_program(&program, grammar, joins, text);
     let (plain, cut) = (
         cost::estimate(&program, machine, text).cycles,
         cost::estimate(&candidate, machine, text).cycles,

@@ -14,26 +14,20 @@ use std::collections::HashMap;
 use scratchy_tokenizer_core::data::EMPTY;
 
 use crate::grammar::Grammar;
-use crate::ir::{Build, Expr, LEN, Life, Program, Stmt, byte, c, eight, load, read, select, var};
+use crate::ir::{
+    Build, Expr, LEN, Life, Odds, Program, Stmt, byte, c, eight, load, read, select, var,
+};
 use crate::maps::{Characters, NONE, Pairs, Words, le32};
 use crate::passes::derive::Derived;
 use crate::passes::number::Numbers;
-use crate::text::Text;
 
 /// The side of the grid the merges of the earliest tokens are read from, until a
 /// transformation chooses one.
 const SIDE: usize = 256;
 
-pub fn lower(
-    grammar: &Grammar,
-    derived: &Derived,
-    numbers: &Numbers,
-    text: &Text,
-) -> Result<Program, String> {
+pub fn lower(grammar: &Grammar, derived: &Derived, numbers: &Numbers) -> Program {
     let mut b = Build::default();
     let len = var(LEN);
-    b.program.expect.push((LEN, text.span));
-
     // A word that is a token is that token, where the grammar says so.
     if grammar.ignore_merges {
         let pieces: Vec<Option<&[u8]>> = (0..grammar.ids)
@@ -41,7 +35,7 @@ pub fn lower(
             .collect();
         let words = Words::write(&mut b, &pieces);
         let id = words.get(&mut b, len.clone());
-        b.when(id.clone().differs(c(NONE)).likely(text.whole), |b| {
+        b.when(id.clone().differs(c(NONE)).odds(Odds::Whole), |b| {
             b.push(Stmt::Emit(id));
             b.push(Stmt::Return);
         });
@@ -104,9 +98,7 @@ pub fn lower(
             b.set(&least, select(lower.clone(), made, least.clone()));
             b.set(&place, select(lower, before, place.clone()));
         });
-        // A word of so many bytes and so many tokens is merged the difference of times.
-        let merges = (text.len - text.tokens).max(0.0);
-        b.leave_if(least.clone().is(c(NONE)).likely(1.0 / (merges + 1.0)));
+        b.leave_if(least.clone().is(c(NONE)).odds(Odds::Merged));
         b.store(symbols, place.clone(), least);
         // What came after the symbol that is gone moves up.
         b.each(place.clone() + c(1), count.clone() - c(1), |b, i| {
@@ -136,7 +128,7 @@ pub fn lower(
     b.each(c(0), count, |b, i| {
         b.push(Stmt::Emit(load(unmap, read(symbols, i.clone()))));
     });
-    Ok(b.finish())
+    b.finish()
 }
 
 /// The symbols of a word of a model of characters. A character that is a token is that

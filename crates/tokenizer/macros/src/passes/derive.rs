@@ -65,3 +65,68 @@ pub fn derive(grammar: &Grammar) -> Derived {
     }
     Derived { atoms, split }
 }
+
+/// The merges a word can make, to be run on any text.
+pub struct Merges<'g> {
+    grammar: &'g Grammar<'g>,
+    atom: HashMap<&'g [u8], u32>,
+    /// What two tokens make, and the rank of the merge.
+    made: HashMap<(u32, u32), (u32, u32)>,
+}
+
+impl<'g> Merges<'g> {
+    pub fn of(grammar: &'g Grammar<'g>, derived: &Derived) -> Self {
+        let atom = (0..grammar.ids)
+            .filter(|id| derived.atoms[*id])
+            .map(|id| (&grammar.pieces[id][..], id as u32))
+            .collect();
+        let made = (derived.split.iter().enumerate())
+            .filter_map(|(id, split)| {
+                let (left, right, rank) = (*split)?;
+                Some(((left, right), (rank, id as u32)))
+            })
+            .collect();
+        Merges {
+            grammar,
+            atom,
+            made,
+        }
+    }
+
+    /// How many tokens `text` has: a character that is no token is counted as one.
+    pub fn tokens(&self, text: &[u8]) -> usize {
+        /// More symbols than this are not merged, only counted: three to a token.
+        const MANY: usize = 512;
+        let mut symbols: Vec<u32> = Vec::new();
+        let mut at = 0;
+        while at < text.len() {
+            let bytes = match (self.grammar.byte_level, text[at]) {
+                (true, _) | (_, ..0x80) => 1,
+                (_, ..0xE0) => 2,
+                (_, ..0xF0) => 3,
+                _ => 4,
+            };
+            let character = text.get(at..at + bytes).unwrap_or(&text[at..]);
+            // A token that is none merges with nothing.
+            let none = u32::MAX - symbols.len() as u32;
+            symbols.push(self.atom.get(character).copied().unwrap_or(none));
+            at += bytes;
+        }
+        if symbols.len() > MANY {
+            return symbols.len() / 3;
+        }
+        while let Some((_, at, made)) = symbols
+            .windows(2)
+            .enumerate()
+            .filter_map(|(at, pair)| {
+                let (rank, made) = *self.made.get(&(pair[0], pair[1]))?;
+                Some((rank, at, made))
+            })
+            .min()
+        {
+            symbols[at] = made;
+            symbols.remove(at + 1);
+        }
+        symbols.len()
+    }
+}

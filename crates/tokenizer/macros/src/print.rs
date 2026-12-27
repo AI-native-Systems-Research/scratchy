@@ -47,7 +47,7 @@ pub fn model(program: &Program, byte_level: bool, blobs: &mut Blobs) -> String {
         code: String::new(),
     };
     printer.count(&program.body);
-    printer.code += "let v0: u64 = bytes.len() as u64;\n";
+    printer.code += "let v0: u64 = end.saturating_sub(at) as u64;\n";
     printer.declared[0] = true;
     printer.block(&program.body);
     let body = printer.code;
@@ -68,10 +68,12 @@ pub fn model(program: &Program, byte_level: bool, blobs: &mut Blobs) -> String {
         }}
 
         impl Model {{
-            /// The tokens of the word `bytes`.
+            /// The tokens of the word `text[at..end]`.
             #[inline]
             fn word(
-                bytes: &[u8],
+                text: &[u8],
+                at: usize,
+                end: usize,
                 memory: &mut Memory,
                 out: &mut {rt}::Out<'_>,
             ) {{
@@ -94,7 +96,7 @@ pub fn model(program: &Program, byte_level: bool, blobs: &mut Blobs) -> String {
             ) {{
                 let mut at = from;
                 for end in ends {{
-                    Self::word(text.get(at..end).unwrap_or(&[]), memory, out);
+                    Self::word(text, at, end.min(text.len()), memory, out);
                     at = end;
                 }}
             }}
@@ -201,8 +203,9 @@ impl Printer<'_> {
                 let (from, to) = (self.expr(from), self.expr(to));
                 let _ = writeln!(
                     self.code,
-                    "{{ let bytes = bytes.get({from} as usize..{to} as usize).unwrap_or(&[]);\n\
-                     let v0: u64 = bytes.len() as u64;"
+                    "{{ let (at, end) = (at.saturating_add({from} as usize).min(end), \
+                     at.saturating_add({to} as usize).min(end));\n\
+                     let v0: u64 = end.saturating_sub(at) as u64;"
                 );
                 self.block(body);
                 self.code += "}\n";
@@ -246,12 +249,13 @@ impl Printer<'_> {
             ),
             Expr::Likely(value, _) => self.expr(value),
             Expr::Byte(index) => format!(
-                "(bytes.get({} as usize).copied().unwrap_or(0) as u64)",
+                "{HOME}::model::byte(text, at, end, {} as usize)",
                 self.expr(index)
             ),
-            Expr::Eight(index) => {
-                format!("{HOME}::model::ahead(bytes, {} as usize)", self.expr(index))
-            }
+            Expr::Eight(index) => format!(
+                "{HOME}::model::eight(text, at, end, {} as usize)",
+                self.expr(index)
+            ),
             Expr::Load(table, index) => {
                 let (name, index) = (&self.tables[*table], self.expr(index));
                 match self.program.tables[*table].width {

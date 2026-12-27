@@ -5,11 +5,25 @@
 //! Nothing here is a model. The compiler writes one for each grammar, as the code that is
 //! its tokenizer.
 
-/// The eight bytes of `bytes` from `at`, as a register: zeros for those past its end.
+/// Byte `index` of the word `text[at..end]`: zero past its end.
 #[inline(always)]
-pub fn ahead(bytes: &[u8], at: usize) -> u64 {
-    let rest = bytes.get(at..).unwrap_or(&[]);
-    match rest.first_chunk::<8>() {
+pub fn byte(text: &[u8], at: usize, end: usize, index: usize) -> u64 {
+    match at.checked_add(index) {
+        Some(place) if place < end => text.get(place).copied().unwrap_or(0) as u64,
+        _ => 0,
+    }
+}
+
+/// The eight bytes of the word `text[at..end]` from `index`, as a register, the first the
+/// lowest: zeros for those past its end. They are read from the text, which mostly goes on
+/// past the word, and those that are not the word's are cut off.
+#[inline(always)]
+pub fn eight(text: &[u8], at: usize, end: usize, index: usize) -> u64 {
+    let Some(place) = at.checked_add(index).filter(|place| *place < end) else {
+        return 0;
+    };
+    let rest = text.get(place..).unwrap_or(&[]);
+    let read = match rest.first_chunk::<8>() {
         Some(eight) => u64::from_le_bytes(*eight),
         None => {
             let mut eight = [0u8; 8];
@@ -18,6 +32,10 @@ pub fn ahead(bytes: &[u8], at: usize) -> u64 {
             }
             u64::from_le_bytes(eight)
         }
+    };
+    match end - place {
+        8.. => read,
+        bytes => read & ((1u64 << (8 * bytes)) - 1),
     }
 }
 

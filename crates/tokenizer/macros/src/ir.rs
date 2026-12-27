@@ -37,6 +37,16 @@ pub enum Op {
     Ne,
 }
 
+/// How likely a value is not to be zero.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Odds {
+    Is(f64),
+    /// As likely as what the program is run on is a token of the vocabulary.
+    Whole,
+    /// Once in as many times as what the program is run on has merges, and once more.
+    Merged,
+}
+
 #[derive(Clone, Debug)]
 pub enum Expr {
     Const(u64),
@@ -49,7 +59,7 @@ pub enum Expr {
     /// The eight bytes of the word from an index, the first the lowest; zeros past its end.
     Eight(Box<Expr>),
     /// The value, of which it is known how likely it is not to be zero.
-    Likely(Box<Expr>, f64),
+    Likely(Box<Expr>, Odds),
     /// An entry of a table.
     Load(usize, Box<Expr>),
     /// An entry of an array; zero outside it.
@@ -111,8 +121,6 @@ pub struct Program {
     pub vars: usize,
     /// How many named blocks there are.
     pub scopes: usize,
-    /// What a local is expected to be, where that is known.
-    pub expect: Vec<(Var, f64)>,
     pub body: Vec<Stmt>,
 }
 
@@ -322,6 +330,11 @@ impl Expr {
 
     /// This, known to be other than zero this often.
     pub fn likely(self, odds: f64) -> Expr {
+        Expr::Likely(Box::new(self), Odds::Is(odds))
+    }
+
+    /// This, other than zero as often as `odds` says.
+    pub fn odds(self, odds: Odds) -> Expr {
         Expr::Likely(Box::new(self), odds)
     }
 

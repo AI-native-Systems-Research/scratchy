@@ -13,7 +13,7 @@
 use crate::cost;
 use crate::ir::{Build, Expr, LEN, Life, Program, Stmt, c, eight, read, select, var};
 use crate::machine::Machine;
-use crate::text::Text;
+use crate::text::{Text, Units};
 
 /// Whether what `region` gives out depends on its word alone.
 fn pure(program: &Program, region: &[Stmt]) -> bool {
@@ -88,17 +88,22 @@ fn memoized(program: &Program, shape: Shape, text: &Text) -> Program {
         8,
         Life::Kept(places),
     );
-    let written = text.written((1u64 << shape.bits) as f64);
+    // What the region is run on: the words, or the stretches a word was cut into.
+    let units = match region(&body) {
+        Some(_) => text.pieces(),
+        None => &text.words,
+    };
+    let written = units.written(shape.bits);
     b.program.arrays[memo].used = (written * (shape.entries() * 8) as f64) as usize;
     b.program.arrays[memo].apart = written as usize;
     if region(&body).is_none() {
-        b.scope(|b, done| write(b, &body, (memo, done), shape, text));
+        b.scope(|b, done| write(b, &body, (memo, done), shape, units));
         return b.finish();
     }
     b.copy(&body, &mut |b, stmt| match stmt {
         Stmt::Within(from, to, inner) if region(inner).is_none() => {
             b.within(from.clone(), to.clone(), |b| {
-                b.scope(|b, done| write(b, inner, (memo, done), shape, text));
+                b.scope(|b, done| write(b, inner, (memo, done), shape, units));
             });
             true
         }
@@ -108,12 +113,13 @@ fn memoized(program: &Program, shape: Shape, text: &Text) -> Program {
 }
 
 /// `body`, memoized in `memo`: leaves the block `done` when the word's tokens are given.
-fn write(b: &mut Build, body: &[Stmt], (memo, done): (usize, usize), shape: Shape, text: &Text) {
+fn write(b: &mut Build, body: &[Stmt], (memo, done): (usize, usize), shape: Shape, units: &Units) {
     let Shape { bits, keys, tokens } = shape;
     let len = var(LEN);
-    let fits = Text::within(text.len, (keys * 8) as f64);
-    let known = text.reuse((1u64 << bits) as f64) * Text::within(text.tokens, tokens as f64);
-    let more = 1.0 - 1.0 / text.tokens.max(1.01);
+    let fits = units.fits(keys as usize * 8);
+    let held = units.covered(keys as usize * 8, tokens as usize) / fits.max(1e-9);
+    let known = units.found(bits) * held;
+    let more = 1.0 - 1.0 / units.tokens.max(1.01);
 
     let fits = b.local(len.clone().lt(c(keys * 8 + 1)).likely(fits));
     let place = b.local(c(0));

@@ -9,9 +9,9 @@
 
 use std::collections::HashMap;
 
-use crate::ir::{Expr, LEN, Life, Op, Program, Stmt, Var};
+use crate::ir::{Expr, LEN, Life, Odds, Op, Program, Stmt, Var};
 use crate::machine::Machine;
-use crate::text::Text;
+use crate::text::{Text, Units};
 
 /// How many times a loop goes round when nothing says.
 const ROUNDS: f64 = 4.0;
@@ -23,13 +23,12 @@ pub struct Estimate {
 
 pub fn estimate(program: &Program, machine: &Machine, text: &Text) -> Estimate {
     let mut expect = vec![None; program.vars];
-    for (var, value) in &program.expect {
-        expect[*var] = Some(*value);
-    }
+    expect[LEN] = Some(text.words.len);
     let mut walk = Walk {
         program,
         machine,
         text,
+        units: &text.words,
         rounds: Vec::new(),
         exits: HashMap::new(),
     };
@@ -39,6 +38,7 @@ pub fn estimate(program: &Program, machine: &Machine, text: &Text) -> Estimate {
         vars: vec![0.0; program.vars],
         arrays: vec![0.0; program.arrays.len()],
         expect,
+        chance: vec![None; program.vars],
         near: Vec::new(),
     };
     walk.block(&program.body, &mut state);
@@ -56,7 +56,7 @@ pub fn estimate(program: &Program, machine: &Machine, text: &Text) -> Estimate {
     };
     let faults: f64 = program.arrays.iter().map(pages).sum::<f64>() * machine.fault;
     Estimate {
-        cycles: state.now + faults / text.words,
+        cycles: state.now + faults / text.words.count,
     }
 }
 
@@ -72,6 +72,8 @@ struct State {
     arrays: Vec<f64>,
     /// What each local is expected to be, where that is known.
     expect: Vec<Option<f64>>,
+    /// How likely each local is not to be zero, where that is known.
+    chance: Vec<Option<f64>>,
     /// The lines read a moment ago: of which table or array, from which local, how far on.
     near: Vec<(bool, usize, Option<Var>, u64)>,
 }
@@ -94,6 +96,9 @@ impl State {
             expect: (this.expect.iter().zip(&other.expect))
                 .map(|(a, b)| Some(mix((*a)?, (*b)?)))
                 .collect(),
+            chance: (this.chance.iter().zip(&other.chance))
+                .map(|(a, b)| a.filter(|_| a == b))
+                .collect(),
             near,
         }
     }
@@ -103,6 +108,8 @@ struct Walk<'a> {
     program: &'a Program,
     machine: &'a Machine,
     text: &'a Text,
+    /// What the program is run on, where the walk is.
+    units: &'a Units,
     /// How many times each loop that is open goes round.
     rounds: Vec<f64>,
     /// How likely each named block is left from inside.
@@ -240,6 +247,7 @@ impl Walk<'_> {
             Stmt::Set(var, value) => {
                 state.vars[*var] = self.expr(value, state);
                 state.expect[*var] = Self::expected(value, state);
+                state.chance[*var] = self.chance(value, state);
                 state.near.retain(|(_, _, base, _)| *base != Some(*var));
             }
             Stmt::Store(array, index, value) => {
@@ -259,9 +267,9 @@ impl Walk<'_> {
             }
             Stmt::If(condition, then, otherwise) => {
                 let known = self.expr(condition, state);
-                let odds = match condition {
-                    Expr::Likely(_, odds) => *odds,
-                    _ => match (leaves(then), leaves(otherwise), self.rounds.last()) {
+                let odds = match self.chance(condition, state) {
+                    Some(odds) => odds,
+                    None => match (leaves(then), leaves(otherwise), self.rounds.last()) {
                         (Some(Stmt::Break), _, Some(rounds)) => 1.0 / rounds,
                         (_, Some(Stmt::Break), Some(rounds)) => 1.0 - 1.0 / rounds,
                         _ => 0.5,
@@ -293,10 +301,11 @@ impl Walk<'_> {
                 self.spend(state, 2.0);
                 let outer = state.expect[LEN];
                 let (from, to) = (Self::expected(from, state), Self::expected(to, state));
-                // A stretch of a word is taken to be as long as a word, where nothing says.
-                let stretch = from.zip(to).map(|(from, to)| (to - from).max(0.0));
-                state.expect[LEN] = Some(stretch.unwrap_or(self.text.len));
+                let _ = (from, to);
+                let units = std::mem::replace(&mut self.units, self.text.pieces());
+                state.expect[LEN] = Some(self.units.len);
                 self.block(body, state);
+                self.units = units;
                 state.expect[LEN] = outer;
             }
             Stmt::Exit(name) => {
@@ -310,8 +319,36 @@ impl Walk<'_> {
         }
     }
 
+    /// How likely `expr` is not to be zero, where the program says: of two things that
+    /// must both hold, one is taken to hold no less often for the other holding.
+    fn chance(&self, expr: &Expr, state: &State) -> Option<f64> {
+        match expr {
+            Expr::Likely(_, odds) => Some(self.odds(*odds)),
+            Expr::Var(var) => state.chance[*var],
+            Expr::Const(value) => Some((*value != 0) as u8 as f64),
+            Expr::Bin(Op::Eq, value, zero) if matches!(**zero, Expr::Const(0)) => {
+                Some(1.0 - self.chance(value, state)?)
+            }
+            Expr::Bin(Op::And, left, right) => {
+                match (self.chance(left, state), self.chance(right, state)) {
+                    (Some(left), Some(right)) => Some(left * right),
+                    (one, other) => one.or(other),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn odds(&self, odds: Odds) -> f64 {
+        match odds {
+            Odds::Is(odds) => odds,
+            Odds::Whole => self.text.whole,
+            Odds::Merged => 1.0 / ((self.units.len - self.units.tokens).max(0.0) + 1.0),
+        }
+    }
+
     /// How many times `body` is started: once more than it goes round in full.
-    fn rounds(body: &[Stmt], state: &State) -> f64 {
+    fn rounds(&self, body: &[Stmt], state: &State) -> f64 {
         for stmt in body {
             let Stmt::If(condition, then, otherwise) = stmt else {
                 continue;
@@ -324,8 +361,8 @@ impl Walk<'_> {
             if !leaves {
                 continue;
             }
-            if let Expr::Likely(_, likely) = condition {
-                let leaving = if odds > 0.0 { *likely } else { 1.0 - likely };
+            if let Some(likely) = self.chance(condition, state) {
+                let leaving = if odds > 0.0 { likely } else { 1.0 - likely };
                 return 1.0 / leaving.max(1e-9);
             }
             // Until a local that goes up by one reaches a bound.
@@ -341,7 +378,7 @@ impl Walk<'_> {
     }
 
     fn repeat(&mut self, body: &[Stmt], state: &mut State) {
-        let rounds = Self::rounds(body, state);
+        let rounds = self.rounds(body, state);
         let (live, near) = (state.live, state.near.clone());
         self.rounds.push(rounds);
         // Once for what it does, and once more for what one more round takes.

@@ -12,11 +12,13 @@ pub enum Source {
     File(String),
 }
 
-/// `<visibility> static NAME = hub("repo", "digest")` or `… = file("path")`: the declaration
-/// up to its name, and the source.
-pub fn parse(input: TokenStream) -> Result<(String, Source), String> {
+/// `<visibility> static NAME = hub("repo", "digest")` or `… = file("path")`, and then, if
+/// there is one, `, profile("path")`: the declaration up to its name, the source, and the
+/// path of the profile.
+pub fn parse(input: TokenStream) -> Result<(String, Source, Option<String>), String> {
     const FORM: &str = "expected `[pub] static NAME = hub(\"org/repo\", \"digest\")` \
-                        or `[pub] static NAME = file(\"path\")`";
+                        or `[pub] static NAME = file(\"path\")`, \
+                        and then `, profile(\"path\")` or nothing";
     let mut declaration = String::new();
     let mut trees = input.into_iter();
     for tree in trees.by_ref() {
@@ -26,10 +28,22 @@ pub fn parse(input: TokenStream) -> Result<(String, Source), String> {
         declaration += &tree.to_string();
         declaration.push(' ');
     }
-    let (Some(TokenTree::Ident(kind)), Some(TokenTree::Group(arguments)), None) =
-        (trees.next(), trees.next(), trees.next())
+    let (Some(TokenTree::Ident(kind)), Some(TokenTree::Group(arguments))) =
+        (trees.next(), trees.next())
     else {
         return Err(FORM.into());
+    };
+    let profile = match (trees.next(), trees.next(), trees.next(), trees.next()) {
+        (None, ..) => None,
+        (
+            Some(TokenTree::Punct(comma)),
+            Some(TokenTree::Ident(name)),
+            Some(TokenTree::Group(path)),
+            None,
+        ) if comma.as_char() == ',' && name.to_string() == "profile" => {
+            Some(string(&path.stream().to_string()).ok_or(FORM)?)
+        }
+        _ => return Err(FORM.into()),
     };
     if arguments.delimiter() != Delimiter::Parenthesis || !declaration.contains("static") {
         return Err(FORM.into());
@@ -49,7 +63,7 @@ pub fn parse(input: TokenStream) -> Result<(String, Source), String> {
         ("file", [path]) => Source::File(path.clone()),
         _ => return Err(FORM.into()),
     };
-    Ok((declaration, source))
+    Ok((declaration, source, profile))
 }
 
 /// The text of a plain string literal.

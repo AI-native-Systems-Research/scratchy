@@ -10,9 +10,9 @@ use crate::HOME;
 use crate::dfa;
 use crate::emit::{Blobs, le, quote, set};
 use crate::grammar::Grammar;
-use crate::passes::{derive, number};
+use crate::passes::{derive, number, prove};
 use crate::text::Text;
-use crate::{lower, machine, opt, print};
+use crate::{lower, machine, opt, print, profile};
 
 /// Why there is no tokenizer.
 pub enum Fail {
@@ -359,7 +359,7 @@ fn added_tokens(doc: &Value, normalized_is_raw: bool) -> Result<Vec<AddedToken>,
     Ok(tokens)
 }
 
-pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
+pub fn stages(doc: &Value, profile: Option<&str>, blobs: &mut Blobs) -> Result<Stages, Fail> {
     let model = &doc["model"];
     let (normalizer_type, normalizer) = normalizer(&doc["normalizer"])?;
     // A split on what the normalizer has just replaced with something else finds nothing:
@@ -426,9 +426,16 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
     let grammar = Grammar::read(model, ids, (byte_level, splits), spelled_with)?;
     let derived = derive::derive(&grammar);
     let numbers = number::number(&grammar, &derived);
-    let text = Text::assumed(&grammar, &derived);
-    let program = lower::lower(&grammar, &derived, &numbers, &text)?;
-    let program = opt::optimize(program, (&grammar, &derived), &machine::host(), &text);
+    let joins = prove::joins(&grammar, &derived);
+    let text = match profile {
+        Some(sample) => {
+            let words = profile::words(pre_stanza, sample)?;
+            Text::measured(&words, (&grammar, &derived), joins.as_ref())
+        }
+        None => Text::assumed(&grammar, &derived),
+    };
+    let program = lower::lower(&grammar, &derived, &numbers);
+    let program = opt::optimize(program, (&grammar, joins.as_ref()), &machine::host(), &text);
     let items = print::model(&program, grammar.byte_level, blobs);
     blobs.1 += &items;
     let (model_type, model) = ("Model".to_string(), "Model".to_string());
