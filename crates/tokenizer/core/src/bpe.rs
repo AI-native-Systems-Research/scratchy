@@ -386,7 +386,7 @@ type Short = [u64; 8];
 const SHORT_WORD: usize = 15;
 const SHORT_IDS: usize = 11;
 /// How many short words are remembered, a power of two.
-const SHORTS: usize = 1 << 17;
+const SHORTS: usize = 1 << 16;
 /// How many ids [`Bpe::tokenize_parts`] makes room for at once.
 const AHEAD: usize = 128;
 
@@ -419,6 +419,10 @@ const LONG_IDS: usize = LONG - 4 * KEPT_LONG_IDS;
 #[derive(Default)]
 pub struct Scratch {
     short: Vec<Short>,
+    /// A byte for each of the short words: zero where none is, and else the mark of the one
+    /// there ([`Words::mark`]). A word not seen before is known not to be there by this byte,
+    /// which is near, and the word's place, which is not, is left unread.
+    marks: Vec<u8>,
     remembered: Vec<Remembered>,
     remembered_long: Vec<u8>,
     longer: Longer,
@@ -655,12 +659,14 @@ impl<T: Tables> Bpe<T> {
             scratch.of = of;
             scratch.remembered.fill([0; 8]);
             scratch.short.fill([0; 8]);
+            scratch.marks.fill(0);
             scratch.remembered_long.fill(0);
             scratch.longer.places.clear();
         }
         if scratch.remembered.is_empty() {
             scratch.remembered = vec![[0; 8]; REMEMBERED];
             scratch.short = vec![[0; 8]; SHORTS];
+            scratch.marks = vec![0; SHORTS];
         }
     }
 
@@ -736,6 +742,7 @@ impl<T: Tables> Bpe<T> {
                 }
                 let (key, place) = short_key(bytes, at, len, kept_as);
                 if token == EMPTY
+                    && scratch.marks.get(place) == Some(&Words::mark(key))
                     && let Some(kept) = scratch.short.get(place)
                     && (kept[0] ^ key[0]) | (kept[1] ^ key[1]) == 0
                     && kept[2] as u32 != fused
@@ -1009,7 +1016,8 @@ impl<T: Tables> Bpe<T> {
         if token != EMPTY {
             return ids.push(token);
         }
-        if let Some(kept) = scratch.short.get(place)
+        if scratch.marks.get(place) == Some(&Words::mark(key))
+            && let Some(kept) = scratch.short.get(place)
             && (kept[0] ^ key[0]) | (kept[1] ^ key[1]) == 0
         {
             let count = (kept[7] >> 32) as usize;
@@ -1039,7 +1047,8 @@ impl<T: Tables> Bpe<T> {
         self.merge(&text[word], scratch);
         let found = &scratch.symbols[..];
         ids.extend_from_slice(found);
-        if let Some(kept) = scratch.short.get_mut(place)
+        if let (Some(kept), Some(mark)) =
+            (scratch.short.get_mut(place), scratch.marks.get_mut(place))
             && found.len() <= SHORT_IDS
         {
             let mut tokens = [0u32; SHORT_IDS + 1];
@@ -1056,6 +1065,7 @@ impl<T: Tables> Bpe<T> {
                 both(4),
                 both(5),
             ];
+            *mark = Words::mark(key);
         }
     }
 
