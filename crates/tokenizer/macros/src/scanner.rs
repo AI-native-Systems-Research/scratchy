@@ -474,6 +474,8 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
         })
         .collect();
     let kind_quick = written(&kind_quick);
+    // What each character of fewer than four bytes is, a byte each.
+    let kind_low = written(&kinds[..0x1_0000]);
     let (kind_at, kind_blocks) = (written(&kind_at), written(&kind_blocks.concat()));
     // The literals, in the order they are tried: a first byte among the others, then letters.
     let lits = regex_syntax::hir::literal::Extractor::new().extract(&parse(lits)?);
@@ -569,6 +571,7 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
         static KIND_AT: &[u8] = {kind_at};
         static KINDS: &[u8] = {kind_blocks};
         static KIND_QUICK: &[u8; 4096] = {kind_quick};
+        static KIND_LOW: &[u8; 0x1_0000] = {kind_low};
         /// What the character `cp`, which is not ASCII, is: one of the others (0), a letter
         /// (1), a digit (2) or white space (3).
         #[inline(always)]
@@ -621,7 +624,15 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
                 // Its first two bytes say what most are.
                 let second = text.get(base + at + 1).map_or(0, |byte| *byte as usize & 0x3F);
                 let quick = KIND_QUICK[(block[at] as usize & 0x3F) << 6 | second] as usize;
-                let kind = if quick < 4 {{ quick }} else {{ kind_at(base + at) }};
+                let kind = if quick < 4 {{
+                    quick
+                }} else if block[at] < 0xF0 {{
+                    // One of three bytes is looked up as the character it is.
+                    let third = text.get(base + at + 2).map_or(0, |byte| *byte as usize & 0x3F);
+                    KIND_LOW[(block[at] as usize & 0x0F) << 12 | second << 6 | third] as usize
+                }} else {{
+                    kind_at(base + at)
+                }};
                 // Each kept apart, so that none waits on a store of the one before.
                 first[1] |= ((kind == 1) as u64) << at;
                 first[2] |= ((kind == 2) as u64) << at;
@@ -774,6 +785,7 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
         l = member(l),
         kind_at = kind_at,
         kind_quick = kind_quick,
+        kind_low = kind_low,
         same0 = uniform[0],
         same1 = uniform[1],
         same2 = uniform[2],
