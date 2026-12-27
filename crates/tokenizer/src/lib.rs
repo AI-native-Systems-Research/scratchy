@@ -30,10 +30,8 @@ pub mod pre_tokenizer {
 /// `"model"`: what the code `tokenizer!` writes for a model is written in terms of.
 pub mod model {
     pub use scratchy_tokenizer_core::Model;
-    pub use scratchy_tokenizer_core::bpe::{
-        Arena, Atoms, Bytes, Chars, FEW, Out, Pairs, Single, Work, hash, hash_near, key, key_near,
-        merge, padded, work_out, zeroed,
-    };
+    pub use scratchy_tokenizer_core::bpe::{Out, ahead, zeroed};
+    pub use scratchy_tokenizer_core::pre::{Bytes, Text};
 }
 
 /// `"post_processor"`.
@@ -54,9 +52,7 @@ pub mod added_tokens {
 /// The tables the macro writes.
 #[doc(hidden)]
 pub mod tables {
-    pub use scratchy_tokenizer_core::data::{
-        Bits, EMPTY, Lookup, Pieces, U32s, pair_place, u32_at, u64_at,
-    };
+    pub use scratchy_tokenizer_core::data::{Bits, EMPTY, Pieces, U32s, u16_at, u32_at, u64_at};
     pub use scratchy_tokenizer_core::dfa::Dfa;
 }
 

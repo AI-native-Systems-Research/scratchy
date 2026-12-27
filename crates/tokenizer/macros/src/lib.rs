@@ -3,22 +3,35 @@
 //! invoking crate is compiled, is written out as the Rust that is its tokenizer. See
 //! `scratchy-tokenizer`.
 //!
-//! - The front end ([`grammar`]) reads the file's model as a grammar: a vocabulary and a
-//!   merge list.
-//! - The passes ([`passes`]) decide, from the grammar and the machine ([`machine`]), the
-//!   numbers the model merges in, how its tables are laid out, what is proved of every word
-//!   so that it need not be asked of any, and what the model keeps of the words it has seen.
-//! - The back end ([`emit`]) writes the model's code by that plan, over those tables; a split
-//!   pattern is compiled to its own code likewise ([`scanner`], [`dfa`]).
+//! The model is compiled as a program is:
+//!
+//! - The front end ([`grammar`], [`passes`], [`lower`]) reads the file's model as a grammar,
+//!   a vocabulary and a merge list, and writes what the grammar means as a program in the
+//!   intermediate representation ([`ir`]): the plainest program that gives its tokens.
+//! - The transformations ([`opt`]) rewrite that program into ones that give the same tokens
+//!   and cost less: each is an analysis that proves a fact and a rewrite the fact allows,
+//!   taken where the cost model ([`cost`]) says the program is cheaper for it, on the
+//!   machine ([`machine`]) and the text ([`text`]) it is compiled for.
+//! - The back end ([`print`]) writes the program out as Rust.
+//!
+//! The stages around the model are each written as the type that is that stage
+//! ([`stages`]); a split pattern is compiled to its own code ([`scanner`], [`dfa`]).
 
+mod cost;
 mod dfa;
 mod emit;
 mod grammar;
+mod ir;
+mod lower;
 mod machine;
+mod maps;
+mod opt;
 mod passes;
+mod print;
 mod scanner;
 mod source;
 mod stages;
+mod text;
 
 use proc_macro::{Group, Literal, TokenStream, TokenTree};
 use serde_json::Value;

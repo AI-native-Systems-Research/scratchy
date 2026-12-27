@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The compiler's driver for one `tokenizer.json`: the stages around the model, each written
 //! as the type that is that stage, and the model, which is compiled: read as a grammar
-//! ([`crate::grammar`]), taken through the passes ([`crate::passes`]), and written out
-//! ([`crate::emit`]).
+//! ([`crate::grammar`]), written as a program ([`crate::lower`]), transformed
+//! ([`crate::opt`]) and printed ([`crate::print`]).
 
 use serde_json::Value;
 
 use crate::HOME;
 use crate::dfa;
-use crate::emit::model::{Compiled, model as emit_model};
 use crate::emit::{Blobs, le, quote, set};
 use crate::grammar::Grammar;
-use crate::passes::{derive, layout, memo, number, prove};
+use crate::passes::{derive, number};
+use crate::text::Text;
+use crate::{lower, machine, opt, print};
 
 /// Why there is no tokenizer.
 pub enum Fail {
@@ -425,27 +426,10 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
     let grammar = Grammar::read(model, ids, (byte_level, splits), spelled_with)?;
     let derived = derive::derive(&grammar);
     let numbers = number::number(&grammar, &derived);
-    let merges = layout::merges(&grammar, &derived, &numbers)?;
-    let vocabulary = layout::vocabulary(&grammar);
-    let alphabet = prove::alphabet(&grammar, &numbers);
-    let whole = derived.whole();
-    let seams = prove::seams(&grammar);
-    let singles = layout::singles(&grammar, &whole)?;
-    let memo = memo::memo(&grammar);
-    let items = emit_model(
-        &Compiled {
-            grammar: &grammar,
-            numbers: &numbers,
-            merges: &merges,
-            alphabet: &alphabet,
-            vocabulary: &vocabulary,
-            whole: &whole,
-            seams: &seams,
-            singles: &singles,
-            memo: &memo,
-        },
-        blobs,
-    );
+    let text = Text::assumed(&grammar, &derived);
+    let program = lower::lower(&grammar, &derived, &numbers, &text)?;
+    let program = opt::optimize(program, (&grammar, &derived), &machine::host(), &text);
+    let items = print::model(&program, grammar.byte_level, blobs);
     blobs.1 += &items;
     let (model_type, model) = ("Model".to_string(), "Model".to_string());
     let (ids, vocab) = (grammar.ids, &grammar.vocab);

@@ -173,13 +173,6 @@ impl<'d> Grammar<'d> {
             .collect()
     }
 
-    /// The merges a word can make: one of a token no word can hold is never made.
-    pub fn made(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.ranks.keys().copied().filter(|(left, right)| {
-            self.insertable[*left as usize] && self.insertable[*right as usize]
-        })
-    }
-
     /// The tokens that stand for text other than their own: the unknown token, and the
     /// tokens of bytes a model of characters falls back to.
     pub fn stand_ins(&self) -> Vec<u32> {
@@ -195,10 +188,5 @@ impl<'d> Grammar<'d> {
             );
         }
         stand_ins
-    }
-
-    /// How many bytes the longest token is: a longer word is no token.
-    pub fn longest(&self) -> usize {
-        self.pieces.iter().map(Vec::len).max().unwrap_or(0)
     }
 }

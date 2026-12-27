@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The back end: the Rust that is one tokenizer, and the tables it reads.
-
-pub mod model;
+//! What one expansion writes into the binary: its tables, and the items beside them.
 
 use crate::HOME;
 use crate::dfa;
@@ -90,32 +88,4 @@ pub fn set(bits: &mut [u8], id: u32) {
 /// A Rust string literal.
 pub fn quote(text: &str) -> String {
     format!("{text:?}")
-}
-
-/// `template` with each `${NAME}` written as its value, and each line that starts `//#FLAG`
-/// kept, without that, if the flag is set (`//#!FLAG`: if it is not), and left out otherwise.
-pub fn fill(template: &str, values: &[(&str, String)], flags: &[(&str, bool)]) -> String {
-    let mut code = String::new();
-    for line in template.lines() {
-        let kept = match line.trim_start().strip_prefix("//#") {
-            None => Some(line),
-            Some(rest) => {
-                let (name, rest) = rest.split_once(' ').unwrap_or((rest, ""));
-                let (name, wanted) = match name.strip_prefix('!') {
-                    Some(name) => (name, false),
-                    None => (name, true),
-                };
-                let set = flags.iter().any(|(flag, set)| *flag == name && *set);
-                (set == wanted).then_some(rest)
-            }
-        };
-        if let Some(line) = kept {
-            code += line;
-            code.push('\n');
-        }
-    }
-    for (name, value) in values {
-        code = code.replace(&format!("${{{name}}}"), value);
-    }
-    code
 }

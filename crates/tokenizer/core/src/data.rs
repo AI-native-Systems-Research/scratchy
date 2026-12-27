@@ -103,6 +103,18 @@ pub fn u32_at<const N: usize>(table: &[u8; N], index: usize) -> u32 {
     }
 }
 
+/// The `u16` at `index` of a table of them.
+#[inline(always)]
+pub fn u16_at<const N: usize>(table: &[u8; N], index: usize) -> u16 {
+    match table
+        .get(index * 2..)
+        .and_then(|rest| rest.first_chunk::<2>())
+    {
+        Some(bytes) => u16::from_le_bytes(*bytes),
+        None => 0,
+    }
+}
+
 /// [`u32_at`] for a table of `u64`s; one past its end is every bit set.
 #[inline(always)]
 pub fn u64_at<const N: usize>(table: &[u8; N], index: usize) -> u64 {
@@ -112,80 +124,5 @@ pub fn u64_at<const N: usize>(table: &[u8; N], index: usize) -> u64 {
     {
         Some(bytes) => u64::from_le_bytes(*bytes),
         None => u64::MAX,
-    }
-}
-
-/// Where a hash lands in a table of `slots`.
-#[inline(always)]
-pub fn slot(hash: u64, slots: usize) -> usize {
-    (((hash >> 32) * slots as u64) >> 32) as usize
-}
-
-/// The hash a vocabulary is laid out by. It decides where a token is looked for, never whether it
-/// is found: a lookup compares the token's bytes.
-#[inline]
-pub fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut hash = 0x9E37_79B9_7F4A_7C15 ^ bytes.len() as u64;
-    let (chunks, rest) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        hash = (hash ^ u64::from_le_bytes(*chunk)).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-        hash ^= hash >> 32;
-    }
-    let mut tail = 0u64;
-    for (at, byte) in rest.iter().enumerate() {
-        tail |= (*byte as u64) << (8 * at);
-    }
-    hash = (hash ^ tail).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    hash ^ (hash >> 29)
-}
-
-/// Where the merge of `left` and `right` is looked for first among the slots the compiler laid
-/// the merge list out in, before that is cut to the table, and the mark of the pair: never zero.
-#[inline(always)]
-pub fn pair_place(left: u32, right: u32) -> (usize, u8) {
-    let hash = ((left as u64) << 32 | right as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    ((hash >> 36) as usize, (hash >> 29 & 0x7F) as u8 + 1)
-}
-
-/// Token bytes to token id, exactly: an open-addressed table of ids, each confirmed against the
-/// token's own bytes.
-#[derive(Clone, Copy)]
-pub struct Lookup {
-    /// An id, or [`EMPTY`].
-    pub slots: U32s,
-    /// A byte for each slot: zero for a free one, and else [`Self::mark`] of the token in it.
-    /// A word that is no token is mostly told so by this byte, and no token's bytes are read.
-    pub marks: &'static [u8],
-    pub pieces: Pieces,
-}
-
-impl Lookup {
-    /// The mark of the token whose bytes hash to `hash` ([`hash_bytes`]): never zero.
-    #[inline(always)]
-    pub fn mark(hash: u64) -> u8 {
-        (hash & 0x7F) as u8 + 1
-    }
-
-    #[inline]
-    pub fn find(&self, bytes: &[u8]) -> Option<u32> {
-        let slots = self.slots.len();
-        if slots == 0 {
-            return None;
-        }
-        let hash = hash_bytes(bytes);
-        let (mut at, mark) = (slot(hash, slots), Self::mark(hash));
-        loop {
-            match self.marks.get(at) {
-                None | Some(0) => return None,
-                Some(other) if *other != mark => {}
-                _ => {
-                    let id = self.slots.get(at);
-                    if self.pieces.get(id) == Some(bytes) {
-                        return Some(id);
-                    }
-                }
-            }
-            at = if at + 1 == slots { 0 } else { at + 1 };
-        }
     }
 }

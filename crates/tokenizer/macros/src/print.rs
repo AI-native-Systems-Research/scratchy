@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The back end: a [`Program`] as Rust. Each operation of the program is one expression or
+//! statement here, and this is all the Rust of a model the compiler can write.
+
+use std::fmt::Write;
+
+use crate::HOME;
+use crate::emit::Blobs;
+use crate::ir::{Expr, Life, Op, Program, Stmt};
+
+/// The items of the model whose words' tokens `program` finds: its tables go to `blobs`.
+pub fn model(program: &Program, byte_level: bool, blobs: &mut Blobs) -> String {
+    let rt = format!("{HOME}::model");
+    let tables: Vec<String> = program
+        .tables
+        .iter()
+        .map(|table| blobs.table(table.bytes.to_vec()))
+        .collect();
+    let mut fields = String::new();
+    let mut zeros = String::new();
+    for (index, array) in program.arrays.iter().enumerate() {
+        let entry = entry(array.width);
+        match array.life {
+            Life::Scratch => {
+                let _ = writeln!(
+                    fields,
+                    "/// {}\na{index}: ::std::vec::Vec<{entry}>,",
+                    array.name
+                );
+                let _ = writeln!(zeros, "a{index}: ::std::vec::Vec::new(),");
+            }
+            Life::Kept(len) => {
+                let _ = writeln!(
+                    fields,
+                    "/// {}\na{index}: ::std::boxed::Box<[{entry}; {len}]>,",
+                    array.name
+                );
+                let _ = writeln!(zeros, "a{index}: {rt}::zeroed(),");
+            }
+        }
+    }
+    let mut printer = Printer {
+        program,
+        tables: &tables,
+        declared: vec![false; program.vars],
+        sets: vec![0; program.vars],
+        code: String::new(),
+    };
+    printer.count(&program.body);
+    printer.code += "let v0: u64 = bytes.len() as u64;\n";
+    printer.declared[0] = true;
+    printer.block(&program.body);
+    let body = printer.code;
+    let alphabet = if byte_level { "Bytes" } else { "Text" };
+    format!(
+        "/// The model of this grammar: the code the compiler wrote for it.
+        pub struct Model;
+
+        /// What the model reads and writes besides the text.
+        pub struct Memory {{
+            {fields}
+        }}
+
+        impl ::core::default::Default for Memory {{
+            fn default() -> Self {{
+                Memory {{ {zeros} }}
+            }}
+        }}
+
+        impl Model {{
+            /// The tokens of the word `bytes`.
+            #[inline]
+            fn word(
+                bytes: &[u8],
+                memory: &mut Memory,
+                out: &mut {rt}::Out<'_>,
+            ) {{
+                {body}
+            }}
+        }}
+
+        impl {HOME}::model::Model for Model {{
+            type Alphabet = {rt}::{alphabet};
+            type Memory = Memory;
+
+            #[inline(always)]
+            fn words(
+                &self,
+                text: &[u8],
+                from: usize,
+                ends: impl ::core::iter::Iterator<Item = usize>,
+                memory: &mut Memory,
+                out: &mut {rt}::Out<'_>,
+            ) {{
+                let mut at = from;
+                for end in ends {{
+                    Self::word(text.get(at..end).unwrap_or(&[]), memory, out);
+                    at = end;
+                }}
+            }}
+        }}
+        "
+    )
+}
+
+fn entry(width: usize) -> &'static str {
+    match width {
+        1 => "u8",
+        2 => "u16",
+        4 => "u32",
+        _ => "u64",
+    }
+}
+
+struct Printer<'p> {
+    program: &'p Program,
+    tables: &'p [String],
+    declared: Vec<bool>,
+    sets: Vec<usize>,
+    code: String,
+}
+
+impl Printer<'_> {
+    /// How often each local is set: one set once is not mutable.
+    fn count(&mut self, block: &[Stmt]) {
+        for stmt in block {
+            match stmt {
+                Stmt::Set(var, _) => self.sets[*var] += 1,
+                Stmt::If(_, then, otherwise) => {
+                    self.count(then);
+                    self.count(otherwise);
+                }
+                Stmt::Loop(body) | Stmt::Scope(_, body) | Stmt::Within(_, _, body) => {
+                    self.count(body)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn block(&mut self, block: &[Stmt]) {
+        for stmt in block {
+            self.stmt(stmt);
+        }
+    }
+
+    fn stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Set(var, value) => {
+                let value = self.expr(value);
+                // A local is declared where it is first set, which is before every use of it.
+                let declares = !std::mem::replace(&mut self.declared[*var], true);
+                let keyword = match (declares, self.sets[*var] > 1) {
+                    (false, _) => "",
+                    (true, false) => "let ",
+                    (true, true) => "let mut ",
+                };
+                let kind = if declares { ": u64" } else { "" };
+                let _ = writeln!(self.code, "{keyword}v{var}{kind} = {value};");
+            }
+            Stmt::Store(array, index, value) => {
+                let (index, value) = (self.expr(index), self.expr(value));
+                let entry = entry(self.program.arrays[*array].width);
+                let _ = writeln!(
+                    self.code,
+                    "{{ let (index, value) = ({index} as usize, {value}); \
+                     if let Some(entry) = memory.a{array}.get_mut(index) {{ \
+                     *entry = value as {entry}; }} }}"
+                );
+            }
+            Stmt::Grow(array, len) => {
+                let len = self.expr(len);
+                let _ = writeln!(
+                    self.code,
+                    "if memory.a{array}.len() < {len} as usize {{ \
+                     memory.a{array}.resize({len} as usize, 0); }}"
+                );
+            }
+            Stmt::If(condition, then, otherwise) => {
+                let condition = self.expr(condition);
+                let _ = writeln!(self.code, "if {condition} != 0 {{");
+                self.block(then);
+                if !otherwise.is_empty() {
+                    self.code += "} else {\n";
+                    self.block(otherwise);
+                }
+                self.code += "}\n";
+            }
+            Stmt::Loop(body) => {
+                self.code += "loop {\n";
+                self.block(body);
+                self.code += "}\n";
+            }
+            Stmt::Break => self.code += "break;\n",
+            Stmt::Scope(name, body) => {
+                let _ = writeln!(self.code, "'s{name}: {{");
+                self.block(body);
+                self.code += "}\n";
+            }
+            Stmt::Within(from, to, body) => {
+                let (from, to) = (self.expr(from), self.expr(to));
+                let _ = writeln!(
+                    self.code,
+                    "{{ let bytes = bytes.get({from} as usize..{to} as usize).unwrap_or(&[]);\n\
+                     let v0: u64 = bytes.len() as u64;"
+                );
+                self.block(body);
+                self.code += "}\n";
+            }
+            Stmt::Exit(name) => {
+                let _ = writeln!(self.code, "break 's{name};");
+            }
+            Stmt::Emit(id) => {
+                let id = self.expr(id);
+                let _ = writeln!(self.code, "out.push({id} as u32);");
+            }
+            Stmt::Return => self.code += "return;\n",
+        }
+    }
+
+    fn expr(&self, expr: &Expr) -> String {
+        match expr {
+            Expr::Const(value) => format!("{value:#x}u64"),
+            Expr::Var(var) => format!("v{var}"),
+            Expr::Bin(op, left, right) => {
+                let (left, right) = (self.expr(left), self.expr(right));
+                match op {
+                    Op::Add => format!("{left}.wrapping_add({right})"),
+                    Op::Sub => format!("{left}.wrapping_sub({right})"),
+                    Op::Mul => format!("{left}.wrapping_mul({right})"),
+                    Op::And => format!("::core::ops::BitAnd::bitand({left}, {right})"),
+                    Op::Or => format!("::core::ops::BitOr::bitor({left}, {right})"),
+                    Op::Xor => format!("::core::ops::BitXor::bitxor({left}, {right})"),
+                    Op::Shl => format!("{left}.wrapping_shl({right} as u32)"),
+                    Op::Shr => format!("{left}.wrapping_shr({right} as u32)"),
+                    Op::Lt => format!("(({left} < {right}) as u64)"),
+                    Op::Eq => format!("(({left} == {right}) as u64)"),
+                    Op::Ne => format!("(({left} != {right}) as u64)"),
+                }
+            }
+            Expr::Select(condition, then, otherwise) => format!(
+                "(if {} != 0 {{ {} }} else {{ {} }})",
+                self.expr(condition),
+                self.expr(then),
+                self.expr(otherwise)
+            ),
+            Expr::Likely(value, _) => self.expr(value),
+            Expr::Byte(index) => format!(
+                "(bytes.get({} as usize).copied().unwrap_or(0) as u64)",
+                self.expr(index)
+            ),
+            Expr::Eight(index) => {
+                format!("{HOME}::model::ahead(bytes, {} as usize)", self.expr(index))
+            }
+            Expr::Load(table, index) => {
+                let (name, index) = (&self.tables[*table], self.expr(index));
+                match self.program.tables[*table].width {
+                    1 => format!("({name}.get({index} as usize).copied().unwrap_or(0) as u64)"),
+                    2 => format!("({HOME}::tables::u16_at(&{name}, {index} as usize) as u64)"),
+                    4 => format!("({HOME}::tables::u32_at(&{name}, {index} as usize) as u64)"),
+                    _ => format!("{HOME}::tables::u64_at(&{name}, {index} as usize)"),
+                }
+            }
+            Expr::Read(array, index) => format!(
+                "(memory.a{array}.get({} as usize).copied().unwrap_or(0) as u64)",
+                self.expr(index)
+            ),
+        }
+    }
+}

@@ -33,8 +33,7 @@ impl Numbers {
 /// with the lower number is made by the merge named first, so the rank of a merge is the
 /// number of what it makes, and no table of ranks is read. A merge list is in the order its
 /// pairs were found most often in the text it was learned from, so the low numbers are also
-/// the tokens a text is full of, which [`super::layout`] puts where one read finds their
-/// pairs.
+/// the tokens a text is full of.
 pub fn number(grammar: &Grammar, derived: &Derived) -> Numbers {
     let mut first = vec![EMPTY; grammar.ids];
     for ((left, right), rank) in &grammar.ranks {

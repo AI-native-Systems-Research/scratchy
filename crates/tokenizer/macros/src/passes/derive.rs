@@ -26,18 +26,6 @@ pub struct Derived {
     pub split: Vec<Option<(u32, u32, u32)>>,
 }
 
-impl Derived {
-    /// A bit for each token a word can hold.
-    pub fn whole(&self) -> Vec<u8> {
-        let mut whole = vec![0u8; self.atoms.len().div_ceil(8)];
-        let made = |id: &usize| self.atoms[*id] || self.split[*id].is_some();
-        for id in (0..self.atoms.len()).filter(made) {
-            whole[id / 8] |= 1 << (id % 8);
-        }
-        whole
-    }
-}
-
 /// Runs the merge list on every token's own text.
 pub fn derive(grammar: &Grammar) -> Derived {
     let atoms = grammar.atoms();
