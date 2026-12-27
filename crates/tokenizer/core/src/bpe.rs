@@ -1077,6 +1077,18 @@ impl<T: Tables> Bpe<T> {
         {
             return ids.push(id);
         }
+        // A word of few symbols, as a word of characters of several bytes is, is merged as it is:
+        // its parts would be as new as it is.
+        if word.len() <= 4 * SHORT && !word.is_ascii() {
+            scratch.symbols.clear();
+            self.0
+                .atoms()
+                .symbols(&self.0.vocab(), word, &mut scratch.symbols);
+            if scratch.symbols.len() <= SHORT {
+                self.merge_short(scratch);
+                return ids.extend_from_slice(&scratch.symbols);
+            }
+        }
         // As the words no merge joins.
         let as_parts = (PART, self.0.atoms().fused(), ids.len());
         let (mut from, mut at) = (0, 0);
