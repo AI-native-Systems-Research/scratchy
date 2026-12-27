@@ -39,6 +39,9 @@ pub trait Decode {
 pub struct Stream {
     held: [u8; 4],
     len: usize,
+    /// Some byte so far was no text. A replacement character in what is written does not say
+    /// so: bytes may spell one.
+    broken: bool,
 }
 
 impl Stream {
@@ -63,6 +66,7 @@ impl Stream {
                     match error.error_len() {
                         Some(bad) => {
                             text.push(char::REPLACEMENT_CHARACTER);
+                            self.broken = true;
                             piece = &rest[bad..];
                         }
                         // The start of a character: at most three bytes, held for the rest.
@@ -92,6 +96,7 @@ impl Stream {
                         // Bytes no later byte can make a character of.
                         Some(bad) => {
                             text.push(char::REPLACEMENT_CHARACTER);
+                            self.broken = true;
                             valid + bad
                         }
                         None if valid == 0 => return,
@@ -108,6 +113,7 @@ impl Stream {
     pub fn finish(&mut self, text: &mut String) {
         if self.len > 0 {
             text.push(char::REPLACEMENT_CHARACTER);
+            self.broken = true;
             self.len = 0;
         }
     }
@@ -190,15 +196,13 @@ struct Run {
     start: usize,
     tokens: usize,
     bytes: Stream,
-    /// Some byte of the run was no text.
-    broken: bool,
 }
 
 impl Run {
     /// The run is over: if it was not text, it is unwritten and written again as one
     /// replacement character per token.
     fn close(self, text: &mut String) {
-        if self.broken || self.bytes.len > 0 {
+        if self.bytes.broken || self.bytes.len > 0 {
             text.truncate(self.start);
             text.extend(std::iter::repeat_n(
                 char::REPLACEMENT_CHARACTER,
@@ -225,13 +229,9 @@ impl Decode for ByteFallback {
                 start: text.len(),
                 tokens: 0,
                 bytes: Stream::default(),
-                broken: false,
             });
             run.tokens += 1;
-            let before = text.len();
             run.bytes.push(piece, text);
-            // A byte only ever becomes a replacement character by not being text.
-            run.broken |= text[before..].contains(char::REPLACEMENT_CHARACTER);
         }
         if let Some(run) = run {
             run.close(text);
@@ -301,5 +301,10 @@ mod tests {
         );
         assert_eq!(decode(&[raw(b"\xFF"), raw(b"a")]), "\u{fffd}\u{fffd}");
         assert_eq!(decode(&[raw(b"\xE2"), raw(b"\x96")]), "\u{fffd}\u{fffd}");
+        // Bytes that spell a replacement character are text.
+        assert_eq!(
+            decode(&[raw(b"\xEF"), raw(b"\xBF"), raw(b"\xBD")]),
+            "\u{fffd}"
+        );
     }
 }

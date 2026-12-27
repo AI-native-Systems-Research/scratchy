@@ -174,6 +174,15 @@ fn texts(case: &Case) -> Vec<String> {
         .iter()
         .map(|t| t.content)
         .collect();
+    // Every character there is, between letters, between digits and after a space: what each
+    // is to the split pattern, and to the normalizer.
+    for block in (0..0x11_0000u32).step_by(128) {
+        let mut text = String::new();
+        for character in (block..block + 128).filter_map(char::from_u32) {
+            text.extend(['a', character, 'a', ' ', '1', character, '1', ' ', character, ' ']);
+        }
+        texts.push(text);
+    }
     let mut random = Random(0x9E37_79B9_7F4A_7C15);
     for _ in 0..4000 {
         let mut text = String::new();
