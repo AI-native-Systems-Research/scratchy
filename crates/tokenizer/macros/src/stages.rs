@@ -434,7 +434,7 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
         (&vocabulary.0, &vocabulary.1),
     );
     let seams = prove::seams(&grammar);
-    let words = layout::words(&grammar, &whole);
+    let singles = layout::singles(&grammar, &whole)?;
     let memo = memo::memo(&grammar);
     let items = emit_model(
         &Compiled {
@@ -445,7 +445,7 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
             vocabulary: &vocabulary,
             whole: &whole,
             seams: &seams,
-            words: &words,
+            singles: &singles,
             memo: &memo,
         },
         blobs,

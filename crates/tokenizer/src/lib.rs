@@ -31,8 +31,8 @@ pub mod pre_tokenizer {
 pub mod model {
     pub use scratchy_tokenizer_core::Model;
     pub use scratchy_tokenizer_core::bpe::{
-        Arena, Atoms, Bytes, Chars, FEW, Out, Pairs, Words, Work, hash, hash_near, key, key_near,
-        merge, padded, short_key, work_out, zeroed,
+        Arena, Atoms, Bytes, Chars, FEW, Out, Pairs, Single, Work, hash, hash_near, key, key_near,
+        merge, padded, work_out, zeroed,
     };
 }
 

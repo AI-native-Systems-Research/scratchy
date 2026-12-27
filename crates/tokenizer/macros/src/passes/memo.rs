@@ -6,6 +6,12 @@
 //! the word was worked out before is one multiplication and one fetch. So the model asks
 //! first, for every word, and what it works out it keeps: a word seen again costs the fetch,
 //! whatever it is, and no step is taken or not by which kind of word it is.
+//!
+//! A place is a line of the cache or two, and the places are megabytes ([`KEPT`]): the place
+//! of a word not seen before is seldom at hand, and waiting for it only to learn that the
+//! word is not there would cost more than asking saves. So each place has a mark, one byte,
+//! and the marks of all the places are few enough to stay at hand: a word not seen before is
+//! told so by a byte, and its place is written without being waited for.
 
 use crate::grammar::Grammar;
 use crate::machine::{ID, KEPT, LINE, NEAR, REGISTER};

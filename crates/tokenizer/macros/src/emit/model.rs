@@ -5,7 +5,7 @@
 use super::{Blobs, fill, le};
 use crate::HOME;
 use crate::grammar::Grammar;
-use crate::passes::layout::Merges;
+use crate::passes::layout::{Merges, Singles};
 use crate::passes::memo::Memo;
 use crate::passes::number::Numbers;
 use crate::passes::prove::Alphabet;
@@ -20,8 +20,8 @@ pub struct Compiled<'a> {
     pub vocabulary: &'a (Vec<u32>, Vec<u8>),
     pub whole: &'a [u8],
     pub seams: &'a [u8],
-    /// The tokens a short word can be, by their bytes: slots and marks.
-    pub words: &'a (Vec<u8>, Vec<u8>),
+    /// The tokens a short word can be, each in its place.
+    pub singles: &'a Singles,
     pub memo: &'a Memo,
 }
 
@@ -35,7 +35,7 @@ pub fn model(compiled: &Compiled, blobs: &mut Blobs) -> String {
         vocabulary,
         whole,
         seams,
-        words,
+        singles,
         memo,
     } = compiled;
     let rt = format!("{HOME}::model");
@@ -73,10 +73,17 @@ pub fn model(compiled: &Compiled, blobs: &mut Blobs) -> String {
         blobs.bytes(vocabulary.1.clone()),
         blobs.pieces(&grammar.pieces),
     );
+    let moves: Vec<u8> = singles
+        .moves
+        .iter()
+        .flat_map(|moved| moved.to_le_bytes())
+        .collect();
     let single = format!(
-        "{rt}::Words({}, {})",
-        blobs.bytes(words.0.clone()),
-        blobs.bytes(words.1.clone())
+        "{rt}::Single {{ slots: {}, moves: {}, buckets: {}, seed: {:#x} }}",
+        blobs.bytes(singles.slots.clone()),
+        blobs.bytes(moves),
+        singles.buckets,
+        singles.seed,
     );
     let side = merges.side as usize;
     let slots = merges.slots.len();
@@ -113,10 +120,18 @@ pub fn model(compiled: &Compiled, blobs: &mut Blobs) -> String {
         ("FAR_KEY", memo.far_key.to_string()),
         ("NEAR_IDS", memo.near_ids.to_string()),
         ("FAR_IDS", memo.far_ids.to_string()),
+        ("ELSEWHERE", "0xFF".to_string()),
         ("NEAR", memo.near.to_string()),
         ("FAR", memo.far.to_string()),
         ("WORDS", (memo.near * 8 + memo.far * 16).to_string()),
-        ("FAR_BASE", (memo.near * 8).to_string()),
+        (
+            "PLACES_KEPT",
+            (memo.near + memo.far).next_power_of_two().to_string(),
+        ),
+        (
+            "PLACE_MASK",
+            ((memo.near + memo.far).next_power_of_two() - 1).to_string(),
+        ),
         ("NEAR_SHIFT", (64 - memo.near.trailing_zeros()).to_string()),
         ("FAR_SHIFT", (64 - memo.far.trailing_zeros()).to_string()),
         ("PLACES", memo.places.to_string()),

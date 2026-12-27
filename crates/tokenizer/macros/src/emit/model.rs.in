@@ -11,6 +11,11 @@ pub struct Model;
 /// come first, then the ${FAR} far ones. A longer word is kept by all of its bytes.
 pub struct Memory {
     words: ::std::boxed::Box<[u64; ${WORDS}]>,
+    /// A byte for each place, the near ones first: zero for an empty one, and else the mark
+    /// of the word kept there. A place is a line of the cache that is seldom at hand the
+    /// first time a word is seen; these bytes are few enough to be, and say that such a
+    /// word is not kept without its place being fetched.
+    marks: ::std::boxed::Box<[u8; ${PLACES_KEPT}]>,
     long: ${RT}::Arena<${PLACES}, ${ARENA}>,
     work: ${RT}::Work,
 }
@@ -19,6 +24,7 @@ impl ::core::default::Default for Memory {
     fn default() -> Self {
         Memory {
             words: ${RT}::zeroed(),
+            marks: ${RT}::zeroed(),
             long: ::core::default::Default::default(),
             work: ::core::default::Default::default(),
         }
@@ -29,7 +35,7 @@ const ATOMS: ${ATOMS_TYPE} = ${ATOMS};
 const VOCAB: ${DATA}::Lookup = ${VOCAB};
 const WHOLE: ${DATA}::Bits = ${WHOLE};
 const SEAMS: ${DATA}::Bits = ${SEAMS};
-const SINGLE: ${RT}::Words = ${SINGLE};
+const SINGLE: ${RT}::Single = ${SINGLE};
 
 impl ${RT}::Pairs for Model {
     #[inline(always)]
@@ -69,29 +75,39 @@ impl ${RT}::Pairs for Model {
 }
 
 impl Model {
-    /// Where a word that hashes to `hash` is kept if it is kept in a near place, and in a
-    /// far one.
+    /// Which near place a word that hashes to `hash` is kept in if it is kept in one, and
+    /// which far place: its number among all the places, the near ones first.
     #[inline(always)]
     fn near(hash: u64) -> usize {
-        (hash >> ${NEAR_SHIFT}) as usize * 8
+        (hash >> ${NEAR_SHIFT}) as usize
     }
 
     #[inline(always)]
     fn far(hash: u64) -> usize {
-        ${FAR_BASE} + (hash >> ${FAR_SHIFT}) as usize * 16
+        ${NEAR} + (hash >> ${FAR_SHIFT}) as usize
     }
 
-    /// The tokens kept in the near place at `base` for the word of `key`, two to a register,
-    /// and how many of them there are: nothing, if another word is kept there or none.
-    /// `word` is the word's length, and what it is kept as.
+    /// The mark of a word that hashes to `hash`: never zero, and of bits that do not say
+    /// which place is the word's.
+    #[inline(always)]
+    fn mark(hash: u64) -> u8 {
+        ((hash >> 40) as u8 & 0x7F) + 1
+    }
+
+    /// The tokens kept in the near place `place` for the word of `key`, two to a register,
+    /// and how many of them there are: nothing, if another word is kept there or none, which
+    /// the place's mark mostly says. `word` is the word's length, and what it is kept as.
     #[inline(always)]
     fn said_near<'m>(
         memory: &'m Memory,
-        base: usize,
+        (place, mark): (usize, u8),
         key: &[u64; 2],
         word: u64,
     ) -> Option<(&'m [u64; 6], usize)> {
-        let kept = memory.words.get(base..)?.first_chunk::<8>()?;
+        if memory.marks[place & ${PLACE_MASK}] != mark {
+            return None;
+        }
+        let kept = memory.words.get(place * 8..)?.first_chunk::<8>()?;
         let other = (kept[0] ^ key[0]) | (kept[1] ^ key[1]) | ((kept[7] >> 40) ^ word);
         if other != 0 {
             return None;
@@ -103,11 +119,14 @@ impl Model {
     #[inline(always)]
     fn said_far<'m>(
         memory: &'m Memory,
-        base: usize,
+        (place, mark): (usize, u8),
         key: &[u64; 4],
         word: u64,
     ) -> Option<(&'m [u64; 12], usize)> {
-        let kept = memory.words.get(base..)?.first_chunk::<16>()?;
+        if memory.marks[place & ${PLACE_MASK}] != mark {
+            return None;
+        }
+        let kept = memory.words.get(place * 16 - ${NEAR} * 8..)?.first_chunk::<16>()?;
         let other = (kept[0] ^ key[0])
             | (kept[1] ^ key[1])
             | (kept[2] ^ key[2])
@@ -123,7 +142,8 @@ impl Model {
     }
 
     /// Keeps that the word of `key` is the first `count` of `tokens`: in a far place if they
-    /// are more than a near one holds, and not at all if more than a far one does.
+    /// are more than a near one holds, and not at all if more than a far one does. A short
+    /// word kept in a far place leaves word of that in its near one, where it is asked after.
     fn keep(
         memory: &mut Memory,
         key: &[u64; 4],
@@ -132,25 +152,51 @@ impl Model {
         tokens: &[u32; ${RT}::FEW],
         count: usize,
     ) {
-        let far = if count > ${NEAR_IDS} { 1 } else { far };
         if count > ${FAR_IDS} {
             return;
         }
         let hash = ${RT}::hash(key);
-        let base = if far != 0 {
-            Self::far(hash)
-        } else {
-            Self::near(hash)
-        };
-        let (keyed, last) = (2 + 2 * far, 7 + 8 * far);
-        let Some(kept) = memory.words.get_mut(base..=base + last) else {
-            return;
-        };
-        kept[..keyed].copy_from_slice(&key[..keyed]);
-        for (to, two) in kept[keyed..].iter_mut().zip(tokens.as_chunks::<2>().0) {
-            *to = two[0] as u64 | (two[1] as u64) << 32;
+        let near = memory.words.get_mut(Self::near(hash) * 8..);
+        if let (0, Some(kept)) = (far, near.and_then(|rest| rest.first_chunk_mut::<8>())) {
+            memory.marks[Self::near(hash) & ${PLACE_MASK}] = Self::mark(hash);
+            kept[..2].copy_from_slice(&key[..2]);
+            for (to, two) in kept[2..].iter_mut().zip(tokens.as_chunks::<2>().0) {
+                *to = two[0] as u64 | (two[1] as u64) << 32;
+            }
+            let said = if count > ${NEAR_IDS} { ${ELSEWHERE} } else { count as u64 };
+            kept[7] = kept[7] & 0xFFFF_FFFF | (said | word << 8) << 32;
+            if count <= ${NEAR_IDS} {
+                return;
+            }
         }
-        kept[last] = kept[last] & 0xFFFF_FFFF | (count as u64 | word << 8) << 32;
+        let far = memory
+            .words
+            .get_mut(Self::far(hash) * 16 - ${NEAR} * 8..);
+        if let Some(kept) = far.and_then(|rest| rest.first_chunk_mut::<16>()) {
+            memory.marks[Self::far(hash) & ${PLACE_MASK}] = Self::mark(hash);
+            kept[..4].copy_from_slice(key);
+            for (to, two) in kept[4..].iter_mut().zip(tokens.as_chunks::<2>().0) {
+                *to = two[0] as u64 | (two[1] as u64) << 32;
+            }
+            kept[15] = kept[15] & 0xFFFF_FFFF | (count as u64 | word << 8) << 32;
+        }
+    }
+
+    /// Keeps, in the near place `place`, that the word of `key` is the one token `id`.
+    #[inline(always)]
+    fn keep_one(
+        memory: &mut Memory,
+        (place, mark): (usize, u8),
+        key: &[u64; 2],
+        word: u64,
+        id: u32,
+    ) {
+        let near = memory.words.get_mut(place * 8..);
+        if let Some(kept) = near.and_then(|rest| rest.first_chunk_mut::<8>()) {
+            memory.marks[place & ${PLACE_MASK}] = mark;
+            (kept[0], kept[1], kept[2]) = (key[0], key[1], id as u64);
+            kept[7] = (1 | word << 8) << 32;
+        }
     }
 
     /// The tokens of the words of `bytes` that start at `from` and end, one after another,
@@ -173,53 +219,83 @@ impl Model {
             let len = end.saturating_sub(at);
             let word = len as u64 | kept_as << 8;
             let rest = bytes.get(at..).unwrap_or(&[]);
+            // Whether the word was asked after and is not kept: it is then worked out.
+            let mut new = false;
             if len.wrapping_sub(1) < ${NEAR_KEY} {
                 if let Some(window) = rest.first_chunk::<${NEAR_KEY}>() {
                     let key = ${RT}::key_near(window, len);
                     let hash = ${RT}::hash_near(&key);
-                    let said = Self::said_near(memory, Self::near(hash), &key, word)
-//#FUSE                         .filter(|(tokens, _)| tokens[0] as u32 != fused)
-                        .and_then(|said| Some((said, out.room::<12>(found)?)));
-                    if let Some(((tokens, count), to)) = said {
-                        for (to, two) in to.as_chunks_mut::<2>().0.iter_mut().zip(tokens) {
-                            *to = [*two as u32, (*two >> 32) as u32];
+                    match Self::said_near(memory, (Self::near(hash), Self::mark(hash)), &key, word) {
+                        // Not seen before. Most such words are one token, and the compiler
+                        // put every token where its bytes say: one more read knows.
+                        None => match SINGLE.find(key, len) {
+                            Some((id, whole)) if whole || (${IGNORE_MERGES} && tag == 0) => {
+//#FUSE                                 if id != fused {
+                                if let Some([to]) = out.room::<1>(found) {
+                                    *to = id;
+                                    Self::keep_one(
+                                        memory,
+                                        (Self::near(hash), Self::mark(hash)),
+                                        &key,
+                                        word,
+                                        id,
+                                    );
+                                    found += 1;
+                                    at = end;
+                                    continue;
+                                }
+//#FUSE                                 }
+                            }
+                            _ => new = true,
+                        },
+//#FUSE                         Some((tokens, _)) if tokens[0] as u32 == fused => {}
+                        Some((tokens, count)) if count <= ${NEAR_IDS} => {
+                            if out.store_near(found, tokens) {
+                                found += count;
+                                at = end;
+                                continue;
+                            }
                         }
-                        found += count;
-                        at = end;
-                        continue;
-                    }
-                    // A short word of more tokens than a near place holds is in a far one.
-                    let key = [key[0], key[1], 0, 0];
-                    let said = Self::said_far(memory, Self::far(hash), &key, word)
-//#FUSE                         .filter(|(tokens, _)| tokens[0] as u32 != fused)
-                        .and_then(|said| Some((said, out.room::<24>(found)?)));
-                    if let Some(((tokens, count), to)) = said {
-                        for (to, two) in to.as_chunks_mut::<2>().0.iter_mut().zip(tokens) {
-                            *to = [*two as u32, (*two >> 32) as u32];
+                        // It is of more tokens than a near place holds: in a far one.
+                        Some(_) => {
+                            let key = [key[0], key[1], 0, 0];
+                            match Self::said_far(memory, (Self::far(hash), Self::mark(hash)), &key, word) {
+                                None => new = true,
+//#FUSE                                 Some((tokens, _)) if tokens[0] as u32 == fused => {}
+                                Some((tokens, count)) => {
+                                    if out.store_far(found, tokens) {
+                                        found += count;
+                                        at = end;
+                                        continue;
+                                    }
+                                }
+                            }
                         }
-                        found += count;
-                        at = end;
-                        continue;
                     }
                 }
             } else if len.wrapping_sub(1) < ${FAR_KEY} {
                 if let Some(window) = rest.first_chunk::<${FAR_KEY}>() {
                     let key = ${RT}::key(window, len);
-                    let said = Self::said_far(memory, Self::far(${RT}::hash(&key)), &key, word)
-//#FUSE                         .filter(|(tokens, _)| tokens[0] as u32 != fused)
-                        .and_then(|said| Some((said, out.room::<24>(found)?)));
-                    if let Some(((tokens, count), to)) = said {
-                        for (to, two) in to.as_chunks_mut::<2>().0.iter_mut().zip(tokens) {
-                            *to = [*two as u32, (*two >> 32) as u32];
+                    let hash = ${RT}::hash(&key);
+                    match Self::said_far(memory, (Self::far(hash), Self::mark(hash)), &key, word) {
+                        None => new = true,
+//#FUSE                         Some((tokens, _)) if tokens[0] as u32 == fused => {}
+                        Some((tokens, count)) => {
+                            if out.store_far(found, tokens) {
+                                found += count;
+                                at = end;
+                                continue;
+                            }
                         }
-                        found += count;
-                        at = end;
-                        continue;
                     }
                 }
             }
             out.set(found);
-            Self::apart(bytes, at..end.max(at), tag, memory, out);
+            if new {
+                Self::learn(bytes, at..end, tag, memory, out);
+            } else {
+                Self::apart(bytes, at..end.max(at), tag, memory, out);
+            }
 //#FUSE             if found > start {
 //#FUSE                 out.fuse(found, fused);
 //#FUSE             }
@@ -229,10 +305,56 @@ impl Model {
         out.set(found);
     }
 
-    /// A word [`Self::parts`] did not find where it looked: one not seen before, or too long
-    /// to be read as registers, or too near the end of its text to be.
+    /// A word [`Self::parts`] could not ask after where it stood: one too long to be read as
+    /// registers, or too near the end of its text to be, or one whose tokens start with a
+    /// run of unknown characters that the tokens before it may end with.
     #[inline(never)]
     fn apart(
+        bytes: &[u8],
+        word: ::core::ops::Range<usize>,
+        tag: u64,
+        memory: &mut Memory,
+        out: &mut ${RT}::Out<'_>,
+    ) {
+        let Some(text) = bytes.get(word.clone()) else {
+            return;
+        };
+        let len = text.len();
+        if len == 0 {
+            return;
+        }
+        if len > ${FAR_KEY} {
+            return Self::long(text, tag, memory, out);
+        }
+        let key = ${RT}::key(&${RT}::padded(text), len);
+        let kept_as = len as u64 | (tag & ${TAGGED}) << 8;
+        let hash = ${RT}::hash(&key);
+        let near = match len <= ${NEAR_KEY} {
+            true => {
+                let place = (Self::near(hash), Self::mark(hash));
+                Self::said_near(memory, place, &[key[0], key[1]], kept_as)
+            }
+            false => Some((&[0; 6], ${ELSEWHERE})),
+        };
+        match near {
+            None => {}
+            Some((tokens, count)) if count <= ${NEAR_IDS} => {
+                return out.extend_two(tokens, count);
+            }
+            Some(_) => {
+                let place = (Self::far(hash), Self::mark(hash));
+                if let Some((tokens, count)) = Self::said_far(memory, place, &key, kept_as) {
+                    return out.extend_two(tokens, count);
+                }
+            }
+        }
+        Self::learn(bytes, word, tag, memory, out)
+    }
+
+    /// A word of no more bytes than are read as registers that is not kept: it is worked
+    /// out, and then it is kept.
+    #[inline(never)]
+    fn learn(
         bytes: &[u8],
         word: ::core::ops::Range<usize>,
         tag: u64,
@@ -243,33 +365,10 @@ impl Model {
             return;
         };
         let len = text.len();
-        if len == 0 {
-            return;
-        }
-        if len > ${FAR_KEY} {
-            return Self::long(text, tag, memory, out);
-        }
         let window = ${RT}::padded(text);
         let key = ${RT}::key(&window, len);
-        let word = len as u64 | (tag & ${TAGGED}) << 8;
-        let far = (len > ${NEAR_KEY}) as usize;
-        let hash = ${RT}::hash(&key);
-        if far == 0 {
-            if let Some((tokens, count)) =
-                Self::said_near(memory, Self::near(hash), &[key[0], key[1]], word)
-            {
-                return out.extend_two(tokens, count);
-            }
-        }
         let mut tokens = [${DATA}::EMPTY; ${RT}::FEW];
-        let single = Self::token(text, &window, tag);
-        // A long word, or a short one of more tokens than a near place holds, is in a far one.
-        if single.is_none() {
-            if let Some((tokens, count)) = Self::said_far(memory, Self::far(hash), &key, word) {
-                return out.extend_two(tokens, count);
-            }
-        }
-        let count = match single {
+        let count = match Self::token(text, &window, tag) {
             Some(id) => {
                 tokens[0] = id;
                 1
@@ -277,7 +376,9 @@ impl Model {
             None => ${RT}::work_out(&Model, &ATOMS, &VOCAB, text, &mut tokens),
         };
         out.extend(&tokens[..count]);
-        Self::keep(memory, &key, word, far, &tokens, count);
+        let kept_as = len as u64 | (tag & ${TAGGED}) << 8;
+        let far = (len > ${NEAR_KEY}) as usize;
+        Self::keep(memory, &key, kept_as, far, &tokens, count);
     }
 
     /// The token a word is, if it is one and is that token: what the compiler proved of the
@@ -285,8 +386,9 @@ impl Model {
     #[inline]
     fn token(text: &[u8], window: &[u8; ${FAR_KEY}], tag: u64) -> Option<u32> {
         let any = ${IGNORE_MERGES} && tag == 0;
-        if text.len() <= 15 {
-            let (id, whole) = SINGLE.find(${RT}::short_key(window, 0, text.len()))?;
+        if text.len() <= ${NEAR_KEY} {
+            let key = ${RT}::key(window, text.len());
+            let (id, whole) = SINGLE.find([key[0], key[1]], text.len())?;
             return (whole || any).then_some(id);
         }
         if text.len() > ${LONGEST} {

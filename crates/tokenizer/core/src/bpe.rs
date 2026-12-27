@@ -396,8 +396,8 @@ pub fn hash_near(key: &[u64; 2]) -> u64 {
 
 /// As many zeros as a memory is: asked of the system as zeros, which hands such memory out a
 /// page at a time as each page is first written, so a text of ten words pays for ten places.
-pub fn zeroed<const N: usize>() -> Box<[u64; N]> {
-    match vec![0u64; N].into_boxed_slice().try_into() {
+pub fn zeroed<T: Clone + Default, const N: usize>() -> Box<[T; N]> {
+    match vec![T::default(); N].into_boxed_slice().try_into() {
         Ok(zeros) => zeros,
         Err(_) => unreachable!("a vector of N is N long"),
     }
@@ -466,6 +466,32 @@ impl<'v> Out<'v> {
             to.copy_from_slice(ids);
             self.at += ids.len();
         }
+    }
+
+    /// Writes the ids a near place keeps, two to a register, after the first `at`: all
+    /// that it holds, of which those that are no token of the word are written over by the
+    /// next. Whether there was room, which there is.
+    #[inline(always)]
+    pub fn store_near(&mut self, at: usize, tokens: &[u64; 6]) -> bool {
+        let Some(to) = self.room::<12>(at) else {
+            return false;
+        };
+        for (to, two) in to.as_chunks_mut::<2>().0.iter_mut().zip(tokens) {
+            *to = [*two as u32, (*two >> 32) as u32];
+        }
+        true
+    }
+
+    /// [`Self::store_near`] for the ids a far place keeps.
+    #[inline(always)]
+    pub fn store_far(&mut self, at: usize, tokens: &[u64; 12]) -> bool {
+        let Some(to) = self.room::<24>(at) else {
+            return false;
+        };
+        for (to, two) in to.as_chunks_mut::<2>().0.iter_mut().zip(tokens) {
+            *to = [*two as u32, (*two >> 32) as u32];
+        }
+        true
     }
 
     /// The first `count` of the ids `tokens` holds two to a register, as a word is kept.
@@ -746,71 +772,66 @@ fn merge_long<P: Pairs>(pairs: &P, work: &mut Work) {
     });
 }
 
-/// The first `bytes` (8 at the most) of eight.
-#[inline(always)]
-fn first(bytes: usize, of: u64) -> u64 {
-    MASKS[bytes & 15][0] & of
-}
-
-/// A token of one to fifteen bytes as [`Words`] has it, and where: its bytes, zeros after
-/// them, and then its length. `text` has 16 bytes to read from `at`.
-#[inline(always)]
-pub fn short_key(text: &[u8], at: usize, len: usize) -> [u64; 2] {
-    [
-        first(len.min(8), eight(text, at)),
-        first(len.saturating_sub(8), eight(text, at + 8)) | (len as u64) << 56,
-    ]
-}
-
-/// Every token of one to fifteen bytes by its bytes, as the compiler lays them out: slots of
-/// three `u64`s, a token as [`short_key`] reads it and then its id, with the top bit of the
-/// id's half set if the token is what its own text merges into. A token is found in the slot
-/// its bytes say or in one soon after; a slot of length zero ends the looking.
+/// Every token of one to sixteen bytes by its bytes, laid out by the compiler so that each
+/// is in a place of its own that its bytes say: a word is the token in its place, or is no
+/// token, and one place is read to know.
+///
+/// The compiler has every token there is, so it chooses, for each of `1 << buckets` groups
+/// of them, the number that sends that group's tokens to places no other token has
+/// ([`Self::place`]). A place is three `u64`s: a token as [`key_near`] reads it, and then its
+/// id, a bit that says the token is what its own text merges into, and its length.
 #[derive(Clone, Copy)]
-pub struct Words(pub &'static [u8], pub &'static [u8]);
+pub struct Single {
+    pub slots: &'static [u8],
+    /// The number of each group, a `u16`.
+    pub moves: &'static [u8],
+    pub buckets: u32,
+    /// What the hash is mixed with: the compiler's choice too, a different one if two tokens
+    /// would be one to this.
+    pub seed: u64,
+}
 
-impl Words {
-    /// Where the word of `key` is looked for first, before the table's size is taken of it.
+impl Single {
+    /// The hash a token is placed by.
     #[inline(always)]
-    pub fn place(key: [u64; 2]) -> usize {
-        ((key[0] ^ key[1].rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize
+    pub fn hash(key: [u64; 2], len: usize, seed: u64) -> u64 {
+        let first = (key[0] ^ seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let second = (key[1] ^ (len as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93))
+            .wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        (first ^ second.rotate_left(27)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
     }
 
-    /// The id of the token that is the word of `key`, and whether its text merges into it.
+    /// The group of the token that hashes to `hash`.
     #[inline(always)]
-    pub fn find(&self, key: [u64; 2]) -> Option<(u32, bool)> {
-        let last = (self.0.len() / 24).checked_sub(1)?;
-        let mut at = Self::place(key) & last;
-        let mark = Self::mark(key);
-        loop {
-            match self.1.get(at) {
-                Some(0) => return None,
-                Some(other) if *other != mark => {
-                    at = (at + 1) & last;
-                    continue;
-                }
-                _ => {}
-            }
-            let slot = self.0[at * 24..].first_chunk::<24>()?;
-            let part = |part: usize| {
-                let b = &slot[part * 8..part * 8 + 8];
-                u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            };
-            if part(1) == key[1] && part(0) == key[0] {
-                return Some((part(2) as u32 & !(1 << 31), part(2) >> 31 & 1 == 1));
-            }
-            if part(1) == 0 {
-                return None;
-            }
-            at = (at + 1) & last;
-        }
+    pub fn bucket(hash: u64, buckets: u32) -> usize {
+        (hash >> (64 - buckets)) as usize
     }
 
-    /// The mark of the word of `key` in the table's second part, which has a byte for each
-    /// slot: zero for an empty one. A word is in no slot whose mark is not its own, so most
-    /// words that are no token are known without their slot being read.
+    /// The place, of `places`, of the token that hashes to `hash` in a group whose number is
+    /// `moved`.
     #[inline(always)]
-    pub fn mark(key: [u64; 2]) -> u8 {
-        ((key[0] ^ key[1].rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57) as u8 + 1
+    pub fn place(hash: u64, moved: u16, places: usize) -> usize {
+        let mixed = (hash ^ (moved as u64).wrapping_mul(0xA24B_AED4_963E_E407))
+            .wrapping_mul(0x9FB2_1C65_1E98_DF25);
+        (((mixed >> 32) * places as u64) >> 32) as usize
+    }
+
+    /// The id of the token that is the word of `key` and `len` bytes, and whether its text
+    /// merges into it.
+    #[inline(always)]
+    pub fn find(&self, key: [u64; 2], len: usize) -> Option<(u32, bool)> {
+        let hash = Self::hash(key, len, self.seed);
+        let moved = self
+            .moves
+            .get(Self::bucket(hash, self.buckets) * 2..)?
+            .first_chunk::<2>()?;
+        let at = Self::place(hash, u16::from_le_bytes(*moved), self.slots.len() / 24);
+        let slot = self.slots.get(at * 24..)?.first_chunk::<24>()?;
+        let part = |part: usize| {
+            let b = &slot[part * 8..part * 8 + 8];
+            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        };
+        ((part(0) ^ key[0]) | (part(1) ^ key[1]) | ((part(2) >> 32) ^ len as u64) == 0)
+            .then(|| (part(2) as u32 & !(1 << 31), part(2) >> 31 & 1 == 1))
     }
 }

@@ -2,7 +2,9 @@
 //! The grammar's tables, laid out: the merge list by the model's numbers, and the vocabulary
 //! by its tokens' bytes.
 
-use scratchy_tokenizer_core::bpe::{Words, short_key};
+use std::collections::HashMap;
+
+use scratchy_tokenizer_core::bpe::{Single, key_near};
 use scratchy_tokenizer_core::data::{EMPTY, Lookup, hash_bytes, pair_place, slot};
 
 use super::number::Numbers;
@@ -107,40 +109,96 @@ pub fn vocabulary(grammar: &Grammar) -> (Vec<u32>, Vec<u8>) {
     (slots, marks)
 }
 
-/// Every token of one to fifteen bytes by its bytes, for [`Words`]: slots of three `u64`s, a
-/// token's bytes and length as [`short_key`] reads them and then its id, with the top bit set
-/// if the token is what its own text merges into (`whole`). A slot whose length is zero is
-/// empty, and half of them are.
-pub fn words(grammar: &Grammar, whole: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let short: Vec<usize> = (0..grammar.ids)
-        .filter(|id| grammar.insertable[*id] && (1..=15).contains(&grammar.pieces[*id].len()))
-        .collect();
-    let slots = (short.len() * 2).next_power_of_two().max(2);
-    let mut table = vec![[0u64; 3]; slots];
-    for id in short {
-        let mut text = grammar.pieces[id].clone();
-        text.resize(16, 0);
-        let key = short_key(&text, 0, grammar.pieces[id].len());
-        let mut at = Words::place(key) & (slots - 1);
-        while table[at][1] != 0 {
-            at = (at + 1) & (slots - 1);
-        }
-        let is_whole = whole
-            .get(id / 8)
-            .is_some_and(|byte| byte >> (id % 8) & 1 == 1);
-        table[at] = [key[0], key[1], id as u64 | (is_whole as u64) << 31];
-    }
-    let marks = table
-        .iter()
-        .map(|slot| match *slot {
-            [_, 0, _] => 0,
-            [first, second, _] => Words::mark([first, second]),
+/// Every token of one to sixteen bytes, each in a place of its own: [`Single`]'s table.
+pub struct Singles {
+    /// Three `u64`s a place: a token as [`key_near`] reads it, then its id with the top bit
+    /// set if the token is what its own text merges into (`whole`), and its length above.
+    pub slots: Vec<u8>,
+    /// The number of each group of tokens.
+    pub moves: Vec<u16>,
+    pub buckets: u32,
+    pub seed: u64,
+}
+
+/// How many tokens a group holds, more or less: with fewer, the numbers are found sooner and
+/// are more bytes; these are read before every place, and stay near.
+const GROUP: usize = 4;
+
+/// Lays the short tokens out with no two in one place, and no place to look in but one.
+///
+/// The tokens are put in groups by their hash. Group by group, the largest first, a number is
+/// looked for that sends every token of the group to a free place; a group of four finds one
+/// soon while one place in nine is still free. Two tokens with one hash would be one token to
+/// this, so the hash is seeded, and a seed under which that happens is passed over.
+pub fn singles(grammar: &Grammar, whole: &[u8]) -> Result<Singles, String> {
+    let short: Vec<(usize, [u64; 2], usize)> = (0..grammar.ids)
+        .filter(|id| grammar.insertable[*id] && (1..=16).contains(&grammar.pieces[*id].len()))
+        .map(|id| {
+            let mut text = [0u8; 16];
+            let len = grammar.pieces[id].len();
+            text[..len].copy_from_slice(&grammar.pieces[id]);
+            (id, key_near(&text, len), len)
         })
         .collect();
-    let slots = table
-        .iter()
-        .flatten()
-        .flat_map(|part| part.to_le_bytes())
-        .collect();
-    (slots, marks)
+    let places = (short.len() * 9 / 8).max(1);
+    let buckets = (short.len() / GROUP)
+        .next_power_of_two()
+        .trailing_zeros()
+        .max(1);
+    'seed: for seed in 0..64u64 {
+        let seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut groups: Vec<Vec<u64>> = vec![Vec::new(); 1 << buckets];
+        let mut token_of: HashMap<u64, usize> = HashMap::new();
+        for (index, (_, key, len)) in short.iter().enumerate() {
+            let hash = Single::hash(*key, *len, seed);
+            if token_of.insert(hash, index).is_some() {
+                continue 'seed;
+            }
+            groups[Single::bucket(hash, buckets)].push(hash);
+        }
+        let mut order: Vec<usize> = (0..groups.len()).collect();
+        order.sort_by_key(|group| std::cmp::Reverse(groups[*group].len()));
+        let mut taken = vec![false; places];
+        let mut moves = vec![0u16; groups.len()];
+        let mut slots = vec![[0u64; 3]; places];
+        for group in order {
+            let hashes = &groups[group];
+            let found = (0..=u16::MAX).find(|moved| {
+                let mut mine: Vec<usize> = hashes
+                    .iter()
+                    .map(|hash| Single::place(*hash, *moved, places))
+                    .collect();
+                mine.sort_unstable();
+                mine.windows(2).all(|two| two[0] != two[1]) && mine.iter().all(|at| !taken[*at])
+            });
+            let Some(moved) = found else {
+                continue 'seed;
+            };
+            moves[group] = moved;
+            for hash in hashes {
+                let at = Single::place(*hash, moved, places);
+                let (id, key, len) = short[token_of[hash]];
+                let is_whole = whole
+                    .get(id / 8)
+                    .is_some_and(|byte| byte >> (id % 8) & 1 == 1);
+                taken[at] = true;
+                slots[at] = [
+                    key[0],
+                    key[1],
+                    id as u64 | (is_whole as u64) << 31 | (len as u64) << 32,
+                ];
+            }
+        }
+        return Ok(Singles {
+            slots: slots
+                .iter()
+                .flatten()
+                .flat_map(|part| part.to_le_bytes())
+                .collect(),
+            moves,
+            buckets,
+            seed,
+        });
+    }
+    Err("no layout of the short tokens was found".to_string())
 }
