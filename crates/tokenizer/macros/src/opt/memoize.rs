@@ -443,21 +443,23 @@ pub fn memoize(program: Program, machine: &Machine, text: &Text) -> (f64, Progra
         return (plain, program, Memo(Vec::new()));
     }
     // Every word kept, and where the program looks the tokens up first, those of more
-    // than one token alone.
-    let least = [1].into_iter().chain(looks(region).then_some(2));
-    let kept = least.map(|least| placed(&program, plain, least, (machine, text)));
-    let (cycles, kept, shapes) = kept
-        .min_by(|(one, ..), (other, ..)| one.total_cmp(other))
-        .unwrap_or((plain, None, Vec::new()));
+    // than one token alone: the places shaped from what they are for every word.
+    let every = placed(&program, plain, (1, &[]), (machine, text));
+    let several = looks(region).then(|| placed(&program, plain, (2, &every.2), (machine, text)));
+    let (cycles, kept, shapes) = match several {
+        Some(several) if several.0 < every.0 => several,
+        _ => every,
+    };
     (cycles, kept.unwrap_or(program), Memo(shapes))
 }
 
 /// `program` with the words of `least` tokens or more kept as is cheapest, if that is
-/// cheaper than `plain`, which it costs as it is: what it costs, it, and the places.
+/// cheaper than `plain`, which it costs as it is: what it costs, it, and the places. The
+/// places are looked for from `from`, where there are such.
 fn placed(
     program: &Program,
     plain: f64,
-    least: u32,
+    (least, from): (u32, &[Shape]),
     (machine, text): (&Machine, &Text),
 ) -> (f64, Option<Program>, Vec<Shape>) {
     let mut best = (plain, None);
@@ -509,18 +511,23 @@ fn placed(
         tokens: 0,
         least,
     };
-    if let Some(shape) = settle(&[], first(0, 12).sized(8, 2), (6, 24), &small) {
+    let from = |tier: usize, above: u64, otherwise: Shape| match from.get(tier) {
+        Some(shape) => Shape {
+            above,
+            least,
+            ..*shape
+        },
+        None => otherwise,
+    };
+    let start = from(0, 0, first(0, 12).sized(8, 2));
+    if let Some(shape) = settle(&[], start, (6, 24), &small) {
         shapes.push(shape);
         let large = sizes(&[32, 64], &|entries| {
             vec![entries / 4, entries / 2, entries * 3 / 4]
         });
         let above = shape.keys * 8;
-        shapes.extend(settle(
-            &[shape],
-            first(above, 8).sized(32, 16),
-            (4, 12),
-            &large,
-        ));
+        let start = from(1, above, first(above, 8).sized(32, 16));
+        shapes.extend(settle(&[shape], start, (4, 12), &large));
     }
     (best.0, best.1, shapes)
 }
