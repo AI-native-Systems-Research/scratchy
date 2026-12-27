@@ -87,24 +87,6 @@ impl<R: Replacement> Normalize for Replace<R> {
     }
 }
 
-/// Where the first byte of `bytes` that is not ASCII is. Most text is ASCII, which is passed
-/// thirty-two bytes at a time.
-#[cfg(feature = "nfc")]
-fn other(bytes: &[u8]) -> Option<usize> {
-    let (ahead, rest) = bytes.as_chunks::<32>();
-    let plain = ahead
-        .iter()
-        .take_while(|ahead| ahead.iter().fold(0, |any, byte| any | byte) < 0x80)
-        .count();
-    let from = plain * 32;
-    let within = if plain < ahead.len() {
-        &bytes[from..from + 32]
-    } else {
-        rest
-    };
-    Some(from + within.iter().position(|byte| *byte >= 0x80)?)
-}
-
 /// Which characters are composed whatever is beside them: a bit for each, the characters two
 /// hundred and fifty-six to a block, the blocks that are alike kept once. First each block's
 /// place among the blocks kept, two bytes each, and then those blocks. What the test
@@ -124,6 +106,76 @@ fn composed_alone(character: char) -> bool {
     let block = COMPOSED_ALONE[(character >> 8) * 2] as usize
         | (COMPOSED_ALONE[(character >> 8) * 2 + 1] as usize) << 8;
     COMPOSED_ALONE[BLOCKS * 2 + block * 32 + ((character & 0xFF) >> 3)] >> (character & 7) & 1 == 1
+}
+
+/// By a character's first byte and the low bits of its second: every character that starts so
+/// is composed whatever is beside it. A character of two bytes is those two bytes.
+#[cfg(feature = "nfc")]
+static ALL_ALONE: [u64; 64] = {
+    let mut all = [0u64; 64];
+    let mut lead = 0xC2;
+    while lead <= 0xF4 {
+        let mut second = 0;
+        while second < 64 {
+            let (from, count) = match lead {
+                0xF0.. => ((lead & 0x07) << 18 | second << 12, 4096),
+                0xE0.. => ((lead & 0x0F) << 12 | second << 6, 64),
+                _ => ((lead & 0x1F) << 6 | second, 1),
+            };
+            let (mut alone, mut at) = (from < 0x11_0000, from);
+            while alone && at < from + count {
+                // Eight characters to a byte of the table, where the count is that or more.
+                let block = COMPOSED_ALONE[(at >> 8) * 2] as usize
+                    | (COMPOSED_ALONE[(at >> 8) * 2 + 1] as usize) << 8;
+                let bits = COMPOSED_ALONE[BLOCKS * 2 + block * 32 + ((at & 0xFF) >> 3)];
+                (alone, at) = match count {
+                    1 => (bits >> (at & 7) & 1 == 1, at + 1),
+                    _ => (bits == 0xFF, at + 8),
+                };
+            }
+            all[lead - 0xC0] |= (alone as u64) << second;
+            second += 1;
+        }
+        lead += 1;
+    }
+    all
+};
+
+/// Where the first character of `bytes` at or after `from` is that [`ALL_ALONE`] does not say
+/// is composed whatever is beside it. Text nearly never has one: the bytes that start a
+/// character of several are found sixty-four at a time, and only those are asked about.
+#[cfg(feature = "nfc")]
+fn doubt(bytes: &[u8], from: usize) -> Option<usize> {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let mut at = from;
+    while at < bytes.len() {
+        let mut padded = [0u8; 64];
+        let block = bytes[at..].first_chunk::<64>().unwrap_or_else(|| {
+            padded[..bytes.len() - at].copy_from_slice(&bytes[at..]);
+            &padded
+        });
+        let (eights, _) = block.as_chunks::<8>();
+        let eights: [u64; 8] = std::array::from_fn(|eight| u64::from_le_bytes(eights[eight]));
+        if eights.iter().fold(0, |any, eight| any | eight) & HIGH == 0 {
+            at += 64;
+            continue;
+        }
+        // A bit for each byte whose two high bits are set.
+        let mut leads = eights.iter().rev().fold(0u64, |leads, eight| {
+            let both = eight & eight << 1 & HIGH;
+            leads << 8 | (both >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56
+        });
+        while leads != 0 {
+            let lead = at + leads.trailing_zeros() as usize;
+            let second = *bytes.get(lead + 1)?;
+            if ALL_ALONE[(bytes[lead] & 0x3F) as usize] >> (second & 0x3F) & 1 == 0 {
+                return Some(lead);
+            }
+            leads &= leads - 1;
+        }
+        at += 64;
+    }
+    None
 }
 
 #[cfg(all(test, feature = "nfc"))]
@@ -176,16 +228,18 @@ impl Normalize for NFC {
         // Nothing composes with what is before an ASCII character, and nothing in ASCII needs
         // composing. So the text is composed a stretch at a time, a stretch being a run of other
         // characters and the ASCII character before it, which a mark may compose with; and
-        // nearly every stretch is composed already, which the quick check sees without
-        // building anything.
+        // only a stretch with a character in doubt is looked at.
         let bytes = text.as_bytes();
         let (mut composed, mut at) = (None, 0);
-        while let Some(run) = other(&bytes[at..]) {
-            let start = (at + run).saturating_sub(1);
-            let end = bytes[at + run..]
+        while let Some(doubt) = doubt(bytes, at) {
+            let start = bytes[..doubt]
+                .iter()
+                .rposition(|byte| *byte < 0x80)
+                .unwrap_or(0);
+            let end = bytes[doubt..]
                 .iter()
                 .position(|byte| *byte < 0x80)
-                .map_or(bytes.len(), |ascii| at + run + ascii);
+                .map_or(bytes.len(), |ascii| doubt + ascii);
             let stretch = &text[start..end];
             // Most stretches are of characters that are composed whatever is beside them, which
             // one table says of each.
