@@ -65,7 +65,7 @@ fn program(pattern: &str) -> &'static str {
         GPT2 => "Walked",
         CL100K => "Cl100k",
         QWEN35 => "Qwen35",
-        O200K => "Walked",
+        O200K => "O200k",
         TEKKEN => "Tekken",
         KIMI_K2 => "Kimi",
         _ if pattern == qwen => "Qwen",

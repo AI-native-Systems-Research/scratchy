@@ -285,14 +285,34 @@ fn report(case: &Case, what: &str, wrong: &[String]) -> Option<String> {
     })
 }
 
+/// `check` of every case, each on a thread of its own: none may find anything wrong.
+fn every(check: impl Fn(&Case) -> Option<String> + Sync) {
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let checks: Vec<_> = (cases().into_iter())
+            .map(|case| {
+                scope.spawn(|| {
+                    let case = case;
+                    check(&case)
+                })
+            })
+            .collect();
+        (checks.into_iter())
+            .filter_map(|check| match check.join() {
+                Ok(failure) => failure,
+                Err(panic) => std::panic::resume_unwind(panic),
+            })
+            .collect()
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[test]
 fn encodes_as_tokenizers_does() {
-    let mut failures = Vec::new();
-    for case in cases() {
-        let oracle = oracle(&case);
+    every(|case| {
+        let oracle = oracle(case);
         let mut scratch = Scratch::default();
         let mut wrong = Vec::new();
-        let texts = texts(&case);
+        let texts = texts(case);
         for text in &texts {
             for (specials, add) in [(Specials::With, true), (Specials::Without, false)] {
                 let expected = oracle
@@ -310,19 +330,17 @@ fn encodes_as_tokenizers_does() {
             }
         }
         println!("{}: {} texts encoded", case.name, texts.len());
-        failures.extend(report(&case, "encodings", &wrong));
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+        report(case, "encodings", &wrong)
+    });
 }
 
 #[test]
 fn decodes_as_tokenizers_does() {
-    let mut failures = Vec::new();
-    for case in cases() {
-        let oracle = oracle(&case);
+    every(|case| {
+        let oracle = oracle(case);
         let mut wrong = Vec::new();
         // The ids of every text, and random ids: runs no text encodes to, cut mid-character.
-        let mut runs: Vec<Vec<u32>> = texts(&case)
+        let mut runs: Vec<Vec<u32>> = texts(case)
             .iter()
             .map(|text| case.compiled.encode(text))
             .collect();
@@ -348,16 +366,15 @@ fn decodes_as_tokenizers_does() {
             }
         }
         println!("{}: {} runs decoded", case.name, runs.len());
-        failures.extend(report(&case, "decodings", &wrong));
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+        report(case, "decodings", &wrong)
+    });
 }
 
 /// Pieces pushed one at a time are the bytes of the pieces end to end, read leniently.
 #[test]
 fn a_stream_of_pieces_is_their_bytes() {
-    for case in cases() {
-        for text in texts(&case).iter().take(400) {
+    every(|case| {
+        for text in texts(case).iter().take(400) {
             let ids = case.compiled.encode(text);
             let bytes: Vec<u8> = ids
                 .iter()
@@ -380,5 +397,6 @@ fn a_stream_of_pieces_is_their_bytes() {
                 case.name
             );
         }
-    }
+        None
+    });
 }
