@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Writes `../tests/data/{bytes,chars}.json`: the two small tokenizers `scratchy-tokenizer`'s own
+//! Writes `../tests/data/{bytes,inverted,chars,prefixed,metaspace}.json`: the small tokenizers `scratchy-tokenizer`'s own
 //! tests, examples and benches compile. Each is trained by `tokenizers` on `tests/data/sample.txt`, so
 //! they are real `tokenizer.json`s and small enough to check in.
 //!
@@ -43,6 +43,27 @@ fn main() {
         .train_from_files(&mut trainer, prose.clone())
         .expect("training");
     bytes.save(data.join("bytes.json"), false).expect("saving");
+    let write = |name: &str, doc: &Value| {
+        let text = serde_json::to_string(doc).expect("json");
+        // What is written is a tokenizer `tokenizers` itself reads.
+        text.parse::<Tokenizer>()
+            .expect("the edited tokenizer loads");
+        std::fs::write(data.join(name), text).expect("saving");
+    };
+    // The same, split as Phi-4's file writes it: all that the pattern does not match left out,
+    // which is nothing.
+    let mut doc: Value =
+        serde_json::from_str(&bytes.to_string(false).expect("json")).expect("json");
+    doc["pre_tokenizer"] = json!({"type": "Sequence", "pretokenizers": [
+        {
+            "type": "Split",
+            "pattern": {"Regex": r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"},
+            "behavior": "Removed",
+            "invert": true,
+        },
+        {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+    ]});
+    write("inverted.json", &doc);
 
     // A SentencePiece-style tokenizer, as Gemma's is written: characters, spaces as `▁`, and
     // the bytes of any character the vocabulary lacks.
@@ -92,9 +113,32 @@ fn main() {
         "pair": [{"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}],
         "special_tokens": {"<|start|>": {"id": "<|start|>", "ids": [1], "tokens": ["<|start|>"]}},
     });
-    let text = serde_json::to_string(&doc).expect("json");
-    // What was written is a tokenizer `tokenizers` itself reads.
-    text.parse::<Tokenizer>()
-        .expect("the edited tokenizer loads");
-    std::fs::write(data.join("chars.json"), text).expect("saving");
+    write("chars.json", &doc);
+
+    // The same model as Llama 2's file writes it: `▁` before every stretch of text, off again
+    // when it is decoded, and an added token looked for in the text once it is normalized.
+    let decoders = doc["decoder"]["decoders"].as_array_mut();
+    (decoders.expect("the decoders"))
+        .push(json!({"type": "Strip", "content": " ", "start": 1, "stop": 0}));
+    let replace = doc["normalizer"].take();
+    doc["normalizer"] = json!({"type": "Sequence", "normalizers": [
+        {"type": "Prepend", "prepend": "\u{2581}"},
+        replace,
+    ]});
+    doc["pre_tokenizer"] = Value::Null;
+    let normalize_the_end = |doc: &mut Value, normalized: bool| {
+        let added = doc["added_tokens"].as_array_mut().expect("added tokens");
+        let end = added.iter_mut().find(|token| token["content"] == "<|end|>");
+        end.expect("<|end|>")["normalized"] = json!(normalized);
+    };
+    normalize_the_end(&mut doc, true);
+    write("prefixed.json", &doc);
+
+    // And as Mistral's: `▁` before the first stretch alone.
+    normalize_the_end(&mut doc, false);
+    doc["normalizer"] = Value::Null;
+    doc["pre_tokenizer"] = json!({
+        "type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "first", "split": false,
+    });
+    write("metaspace.json", &doc);
 }

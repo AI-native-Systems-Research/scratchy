@@ -73,6 +73,8 @@ pub trait Vocabulary {
     /// The tokens a `post_processor` puts around a text: `[PREFIX…, text…, SUFFIX…]`.
     const PREFIX: &'static [u32];
     const SUFFIX: &'static [u32];
+    /// The tokens added beside the model's own.
+    const ADDED: &'static [AddedToken];
     /// What each token decodes to.
     const PIECES: Pieces;
     /// The ids of the special tokens.
@@ -94,10 +96,13 @@ pub enum Specials {
 
 /// One `tokenizer.json`, as the stages it names. It holds nothing: what the file says is in
 /// the types the macro wrote for it, and this is compiled once for each.
-pub struct Pipeline<V, A, N, P, M, D> {
+pub struct Pipeline<V, A, N, B, P, M, D> {
     pub vocabulary: PhantomData<fn() -> V>,
+    /// The added tokens looked for in the text as it came.
     pub added: Added<A>,
     pub normalizer: N,
+    /// The added tokens looked for in the text once it is normalized (`"normalized": true`).
+    pub normalized: Added<B>,
     pub pre: P,
     pub model: M,
     pub decoder: D,
@@ -187,11 +192,12 @@ pub trait Tokenizer: Sync {
     }
 }
 
-impl<V, A, N, P, M, D> Tokenizer for Pipeline<V, A, N, P, M, D>
+impl<V, A, N, B, P, M, D> Tokenizer for Pipeline<V, A, N, B, P, M, D>
 where
     V: Vocabulary,
     A: AddedTokens,
     N: normalizer::Normalize + Sync,
+    B: AddedTokens,
     P: pre::PreTokenize<Alphabet = M::Alphabet> + Sync,
     M: Model + Sync,
     D: decode::Decode<Alphabet = M::Alphabet> + Sync,
@@ -211,8 +217,8 @@ where
         let mut out = bpe::Out::new(ids);
         self.added.split(text, &mut |segment| match segment {
             Segment::Token(id, _) => out.push(id),
-            Segment::Text(text, _) => {
-                let text = self.normalizer.normalize(text, normalized);
+            Segment::Text(text, start) => {
+                let text = self.normalizer.normalize(text, start, normalized);
                 self.stretch(text, memory, &mut out);
             }
         });
@@ -256,7 +262,7 @@ where
                 }
                 Segment::Text(stretch, start) => (stretch, start),
             };
-            let read = self.normalizer.normalize(stretch, normalized);
+            let read = self.normalizer.normalize(stretch, start, normalized);
             let mut out = bpe::Out::new(ids);
             self.stretch(read, memory, &mut out);
             out.finish();
@@ -267,7 +273,7 @@ where
                     upto -= 1;
                 }
                 // The mark in the text as it is read.
-                let upto = (self.normalizer).normalize(&stretch[..upto], &mut before);
+                let upto = (self.normalizer).normalize(&stretch[..upto], start, &mut before);
                 // Tokens are the bytes they decode to, in the order they are in the text. What
                 // is between two of them is of no token: a byte the vocabulary does not have.
                 // One that is not in what is left before the mark reaches past it, as does,
@@ -326,25 +332,31 @@ where
     }
 
     fn added_tokens(&self) -> &'static [AddedToken] {
-        A::TOKENS
+        V::ADDED
     }
 }
 
-impl<V, A, N, P, M, D> Pipeline<V, A, N, P, M, D>
+impl<V, A, N, B, P, M, D> Pipeline<V, A, N, B, P, M, D>
 where
+    B: AddedTokens,
     P: pre::PreTokenize<Alphabet = M::Alphabet>,
     M: Model,
 {
-    /// Writes the ids of `text`, which has no added token in it and is normalized, to `out`.
+    /// Writes the ids of `text`, which is normalized, to `out`.
     #[inline(always)]
     fn stretch(&self, text: &str, memory: &mut M::Memory, out: &mut bpe::Out<'_>) {
-        let mut words = Tokenized {
-            model: &self.model,
-            text,
-            memory,
-            out,
-        };
-        self.pre.split(text, &mut words);
+        self.normalized.split(text, &mut |segment| match segment {
+            Segment::Token(id, _) => out.push(id),
+            Segment::Text(text, _) => {
+                let mut words = Tokenized {
+                    model: &self.model,
+                    text,
+                    memory,
+                    out,
+                };
+                self.pre.split(text, &mut words);
+            }
+        });
     }
 }
 

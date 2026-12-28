@@ -399,7 +399,8 @@ fn marks_a_text_where_tokenizers_offsets_do() {
                     normalizer.normalize(&mut text).expect("it is normalized");
                     text.get().to_string()
                 };
-                marks.retain(|mark| read(&text[..*mark]) + &read(&text[*mark..]) == read(text));
+                let whole = read(text);
+                marks.retain(|mark| whole.starts_with(&read(&text[..*mark])));
             }
             let offsets = expected.get_offsets();
             let past = |mark: &usize| offsets.iter().position(|(_, end)| end > mark);
@@ -427,6 +428,10 @@ fn marks_a_text_where_tokenizers_offsets_do() {
 fn decodes_as_tokenizers_does() {
     every(|case| {
         let oracle = oracle(case);
+        let normalized: Vec<u32> = (oracle.get_added_tokens_decoder().into_iter())
+            .filter(|(_, token)| token.special && token.normalized)
+            .map(|(id, _)| id)
+            .collect();
         let mut wrong = Vec::new();
         // The ids of every text, and random ids: runs no text encodes to, cut mid-character.
         let mut runs: Vec<Vec<u32>> = texts(case)
@@ -444,7 +449,13 @@ fn decodes_as_tokenizers_does() {
         }
         for ids in &runs {
             for (specials, skip) in [(Specials::With, false), (Specials::Without, true)] {
-                let expected = oracle.decode(ids, skip).expect("tokenizers decodes");
+                // `tokenizers` means to leave a special token out, and does not where the token
+                // is also `normalized`: it looks for what the token is once normalized among
+                // what the special ones are before.
+                let kept: Vec<u32> = (ids.iter().copied())
+                    .filter(|id| !skip || !normalized.contains(id))
+                    .collect();
+                let expected = oracle.decode(&kept, skip).expect("tokenizers decodes");
                 let mut text = String::new();
                 case.compiled.decode_into(ids, specials, &mut text);
                 if text != expected {

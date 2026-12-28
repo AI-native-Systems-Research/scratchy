@@ -3,10 +3,11 @@
 
 use std::marker::PhantomData;
 
-/// A normalizer. `scratch` is where a changed text is written; text that needs no change is
-/// returned as it came.
+/// A normalizer. `text` is a stretch of the text being encoded, of which it starts at `start`.
+/// `scratch` is where a changed text is written; text that needs no change is returned as it
+/// came.
 pub trait Normalize {
-    fn normalize<'a>(&self, text: &'a str, scratch: &'a mut String) -> &'a str;
+    fn normalize<'a>(&self, text: &'a str, start: usize, scratch: &'a mut String) -> &'a str;
 }
 
 /// No normalizer: `"normalizer": null`.
@@ -14,12 +15,13 @@ pub struct Identity;
 
 impl Normalize for Identity {
     #[inline(always)]
-    fn normalize<'a>(&self, text: &'a str, _: &'a mut String) -> &'a str {
+    fn normalize<'a>(&self, text: &'a str, _: usize, _: &'a mut String) -> &'a str {
         text
     }
 }
 
-/// `{"type": "Replace", "pattern": {"String": from}, "content": to}`.
+/// `{"type": "Replace", "pattern": {"String": from}, "content": to}`, and with it what a `Prepend`
+/// or a `Metaspace` beside it writes before a text.
 pub struct Replace<R>(PhantomData<fn() -> R>);
 
 impl<R> Replace<R> {
@@ -53,14 +55,41 @@ fn find(text: &str, what: &str) -> Option<usize> {
 pub trait Replacement {
     const FROM: &'static str;
     const TO: &'static str;
+    /// What is written before a stretch of text that has any text in it, if anything is.
+    const BEFORE: Option<(&'static str, Before)>;
+}
+
+/// Which stretches of text something is written before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Before {
+    /// Every one: `Prepend`.
+    Every,
+    /// Those that do not start with it: `Metaspace`, its `prepend_scheme` being `always`.
+    Without,
+    /// The one the whole text starts with, if it does not start with it: `first`.
+    FirstWithout,
 }
 
 impl<R: Replacement> Normalize for Replace<R> {
-    fn normalize<'a>(&self, text: &'a str, scratch: &'a mut String) -> &'a str {
-        let Some(first) = find(text, R::FROM) else {
-            return text;
+    fn normalize<'a>(&self, text: &'a str, start: usize, scratch: &'a mut String) -> &'a str {
+        // What is written before a text only where it is not there already is what the text is
+        // read as having where it has `FROM`.
+        let there = || text.starts_with(R::FROM) || text.starts_with(R::TO);
+        let before = match R::BEFORE {
+            Some((before, Before::Every)) if !text.is_empty() => before,
+            Some((before, Before::Without)) if !text.is_empty() && !there() => before,
+            Some((before, Before::FirstWithout)) if !text.is_empty() && start == 0 && !there() => {
+                before
+            }
+            _ => "",
+        };
+        let first = match find(text, R::FROM) {
+            Some(first) => first,
+            None if before.is_empty() => return text,
+            None => text.len(),
         };
         scratch.clear();
+        scratch.push_str(before);
         if let [from @ ..0x80] = R::FROM.as_bytes() {
             // One byte to look for, which is every pattern in use: no search to set up at
             // each one found.
@@ -223,7 +252,7 @@ pub struct NFC;
 
 #[cfg(feature = "nfc")]
 impl Normalize for NFC {
-    fn normalize<'a>(&self, text: &'a str, scratch: &'a mut String) -> &'a str {
+    fn normalize<'a>(&self, text: &'a str, _: usize, scratch: &'a mut String) -> &'a str {
         use unicode_normalization_alignments::{IsNormalized, UnicodeNormalization, is_nfc_quick};
         // Nothing composes with what is before an ASCII character, and nothing in ASCII needs
         // composing. So the text is composed a stretch at a time, a stretch being a run of other

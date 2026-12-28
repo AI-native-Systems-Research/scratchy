@@ -4,7 +4,7 @@
 
 use std::marker::PhantomData;
 
-use crate::data::Bits;
+use crate::data::{Bits, U32s};
 use crate::dfa::Dfa;
 
 pub struct AddedToken {
@@ -34,6 +34,25 @@ pub trait AddedTokens {
     const TOKENS: &'static [AddedToken];
 }
 
+/// No tokens to look for.
+pub struct NoTokens;
+
+impl AddedTokens for NoTokens {
+    const DFA: &'static Dfa = &Dfa {
+        classes: [0; 256],
+        stride: 1,
+        start: 0,
+        last_match: 0,
+        transitions: U32s(&[]),
+        patterns: U32s(&[]),
+    };
+    fn maybe(_: &[u8; 64]) -> u64 {
+        0
+    }
+    const PAIRS: Bits = Bits(&[]);
+    const TOKENS: &'static [AddedToken] = &[];
+}
+
 /// The search of a text for the added tokens `T`.
 pub struct Added<T>(PhantomData<fn() -> T>);
 
@@ -50,6 +69,7 @@ pub enum Segment<'a> {
 }
 
 impl<T: AddedTokens> Added<T> {
+    #[inline]
     pub fn split<'a, F: FnMut(Segment<'a>)>(&self, text: &'a str, each: &mut F) {
         let bytes = text.as_bytes();
         let (mut from, mut at) = (0, 0);

@@ -15,7 +15,9 @@ pub use scratchy_tokenizer_macros::tokenizer;
 pub mod normalizer {
     #[cfg(feature = "nfc")]
     pub use scratchy_tokenizer_core::normalizer::NFC;
-    pub use scratchy_tokenizer_core::normalizer::{Identity, Normalize, Replace, Replacement};
+    pub use scratchy_tokenizer_core::normalizer::{
+        Before, Identity, Normalize, Replace, Replacement,
+    };
 }
 
 /// `"pre_tokenizer"`.
@@ -44,12 +46,12 @@ pub mod post_processor {
 
 /// `"decoder"`.
 pub mod decoder {
-    pub use scratchy_tokenizer_core::decode::{ByteFallback, ByteLevel, Decode};
+    pub use scratchy_tokenizer_core::decode::{ByteFallback, ByteLevel, Decode, SpaceStripped};
 }
 
 /// `"added_tokens"`.
 pub mod added_tokens {
-    pub use scratchy_tokenizer_core::added::{Added, AddedToken, AddedTokens};
+    pub use scratchy_tokenizer_core::added::{Added, AddedToken, AddedTokens, NoTokens};
 }
 
 /// The tables the macro writes.

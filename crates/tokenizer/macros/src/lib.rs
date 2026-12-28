@@ -97,7 +97,7 @@ fn build(declaration: &str, source: &source::Source) -> Result<TokenStream, Fail
             const _: &[u8] = include_bytes!({path:?});
             {statics}
             {items}
-            pub type Tokenizer = {HOME}::Pipeline<Vocabulary, AddedTokens, {n}, {p}, {m}, {d}>;
+            pub type Tokenizer = {HOME}::Pipeline<Vocabulary, AddedTokens, {n}, {l}, {p}, {m}, {d}>;
             pub const fn new() -> Tokenizer {{
                 {HOME}::Pipeline {{ {fields} }}
             }}
@@ -105,6 +105,7 @@ fn build(declaration: &str, source: &source::Source) -> Result<TokenStream, Fail
         {declaration}: {module}::Tokenizer = {module}::new();",
         items = blobs.1,
         n = stages.normalizer,
+        l = stages.normalized,
         p = stages.pre_tokenizer,
         m = stages.model,
         d = stages.decoder,

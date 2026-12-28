@@ -10,9 +10,13 @@ pub struct Case {
     pub file: std::path::PathBuf,
 }
 
-// The two small tokenizers the crate itself is tested, shown and benchmarked with.
+// The small tokenizers the crate itself is tested, shown and benchmarked with, and theirs written
+// as other files write the same.
 tokenizer!(pub static BYTES = file("../tests/data/bytes.json"));
 tokenizer!(pub static CHARS = file("../tests/data/chars.json"));
+tokenizer!(pub static INVERTED = file("../tests/data/inverted.json"));
+tokenizer!(pub static PREFIXED = file("../tests/data/prefixed.json"));
+tokenizer!(pub static METASPACE = file("../tests/data/metaspace.json"));
 
 macro_rules! cases {
     ($($feature:literal $name:ident = hub($repo:literal, $digest:literal);)*) => {
@@ -26,6 +30,9 @@ macro_rules! cases {
             vec![
                 Case { name: "bytes", compiled: &BYTES, file: data.join("bytes.json") },
                 Case { name: "chars", compiled: &CHARS, file: data.join("chars.json") },
+                Case { name: "inverted", compiled: &INVERTED, file: data.join("inverted.json") },
+                Case { name: "prefixed", compiled: &PREFIXED, file: data.join("prefixed.json") },
+                Case { name: "metaspace", compiled: &METASPACE, file: data.join("metaspace.json") },
                 $(
                     #[cfg(feature = $feature)]
                     Case { name: $feature, compiled: &$name, file: hub($repo, $digest) },

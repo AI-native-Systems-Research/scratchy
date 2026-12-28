@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use scratchy_tokenizer_core::data::EMPTY;
 use scratchy_tokenizer_core::keyed::{
-    Characters, Joins, NUMBER, Once, Pairs, Words, character, mix, mix_more,
+    Characters, Joins, MIX, NUMBER, Once, Pairs, Words, character, mix, mix_more,
 };
 
 use crate::HOME;
@@ -168,7 +168,7 @@ fn eights(bytes: &[u8]) -> impl Iterator<Item = u64> + '_ {
 }
 
 /// What a word mixes to, as the model works it out.
-fn mixed(word: &[u8], by: u32) -> u64 {
+fn mixed(word: &[u8], by: u64) -> u64 {
     let mut eights = eights(word);
     let (first, second) = (eights.next().unwrap_or(0), eights.next().unwrap_or(0));
     (eights.zip((16..).step_by(8))).fold(
@@ -187,12 +187,14 @@ fn words(grammar: &Grammar, derived: &Derived, blobs: &mut Blobs) -> Result<Stri
         .map(|id| (id, &grammar.pieces[id][..]))
         .filter(|(_, piece)| !piece.is_empty())
         .collect();
-    let apart = |by: &u32| {
+    let apart = |by: &u64| {
         let mut all: Vec<u64> = all.iter().map(|(_, piece)| mixed(piece, *by)).collect();
         all.sort_unstable();
         all.windows(2).all(|two| two[0] != two[1])
     };
-    let by = (1..u64::BITS).find(apart).ok_or("two tokens of one text")?;
+    let turns = 1..u64::from(u64::BITS);
+    let multipliers = (3..64).step_by(2).map(|odd| MIX.wrapping_mul(odd));
+    let by = (turns.chain(multipliers).find(apart)).ok_or("two tokens of one text")?;
     let kept = |id: usize, piece: &[u8]| {
         let id = id as u64 | if merges(id) { 0 } else { Words::WHOLE as u64 };
         piece.len() as u64 | id << 32

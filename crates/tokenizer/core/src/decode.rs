@@ -191,6 +191,28 @@ impl Decode for ByteLevel {
 /// replacement character per token.
 pub struct ByteFallback;
 
+/// `[…, {"type": "Fuse"}, {"type": "Strip", "content": " ", "start": 1, "stop": 0}]`: the text `D`
+/// decodes to, without the space it starts with, if it does.
+pub struct SpaceStripped<D>(pub D);
+
+impl<D: Decode> Decode for SpaceStripped<D> {
+    type Alphabet = D::Alphabet;
+    fn decode<I: Iterator<Item = (&'static [u8], bool)>>(&self, mut pieces: I, text: &mut String) {
+        let first = pieces.next();
+        if let Some((piece @ [_, ..], false)) = first {
+            // The text starts with this piece, which is text of its own whatever is after it.
+            let piece = piece.strip_prefix(b" ").unwrap_or(piece);
+            text.push_str(std::str::from_utf8(piece).unwrap_or_default());
+            return self.0.decode(pieces, text);
+        }
+        let start = text.len();
+        self.0.decode(first.into_iter().chain(pieces), text);
+        if text[start..].starts_with(' ') {
+            text.remove(start);
+        }
+    }
+}
+
 /// A run of `<0xNN>` tokens being decoded: where its text starts, and how many tokens it is.
 struct Run {
     start: usize,

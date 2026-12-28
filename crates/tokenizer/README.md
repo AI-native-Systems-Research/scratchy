@@ -39,6 +39,11 @@ The digest is the name of the blob the snapshot's `tokenizer.json` links to:
   their bytes, so remembering changes how soon an answer comes and never the answer. That is
   about seven megabytes of address space, which the system backs a page at a time as words
   land in it. [`Tokenizer::encode`] and [`Tokenizer::encode_into`] keep one for each thread.
+- **Code for each script.** Which scripts a vocabulary has tokens of is read from it, and each is a
+  type of its own, for which the compiler writes the search for a word's tokens: what suits one
+  script costs another nothing.
+- **Where a prefix ends.** [`Tokenizer::encode_through`] says how many of a text's ids are of the
+  text up to a place in it, which is what a cache of prompts needs to know.
 - **Exact lookups.** A word is a token when its bytes are that token's bytes. Hashes decide
   where to look and never what was found, so there is no seed to keep secret.
 - **The same ids.** The stages follow Hugging Face's `tokenizers`, and the repository's tests
@@ -57,15 +62,15 @@ names what is missing: ``cannot find type `Unigram` in module `scratchy_tokenize
 
 | stanza | stages |
 |---|---|
-| `normalizer` | none, `NFC`, `Replace` (of a string) |
-| `pre_tokenizer` | none, `Split` (a string, merged with the previous word; or a regex, isolated), `ByteLevel` (without a prefix space), `Digits` (individual), a `Sequence` of these |
+| `normalizer` | none, `NFC`, `Replace` (of a string), and a `Replace` with a `Prepend` beside it |
+| `pre_tokenizer` | none, `Split` (a string, merged with the previous word; or a regex, isolated, or inverted where it matches everywhere), `ByteLevel` (without a prefix space), `Digits` (individual), a `Sequence` of these; `Metaspace` that does not split |
 | `model` | `BPE`, byte-level or of characters, with `byte_fallback`, `unk_token`, `fuse_unk` and `ignore_merges`; no dropout, no affixes |
 | `post_processor` | none, `ByteLevel`, `TemplateProcessing` (its single-text template), a `Sequence` of these |
-| `decoder` | `ByteLevel`; `Replace`s, `ByteFallback` and `Fuse` in sequence |
-| `added_tokens` | with `lstrip` and `rstrip`; not `single_word`, and `normalized` only where nothing normalizes |
+| `decoder` | `ByteLevel`; `Replace`s, `ByteFallback` and `Fuse` in sequence, and a `Strip` of the one space the text starts with |
+| `added_tokens` | with `lstrip` and `rstrip`, or `normalized`; not `single_word` |
 
-That covers the tokenizers of Gemma 3 and 4, gpt-oss, Qwen 2.5 to 3.6, GLM 4.7, Llama 3,
-Granite 3, SmolLM2 and Nemotron 3.
+That covers the tokenizers of Gemma 2 to 4, gpt-oss, Qwen 2 to 3.6, GLM 4.5 and 4.7, Llama 2 and 3,
+Mistral, Mixtral, Phi 3 and 4, Command R, Granite 3 and 4, ModernBERT, SmolLM2 and Nemotron 3.
 
 Split patterns are compiled by [`regex-automata`]. They may use one look-ahead, the `\s+(?!\S)`
 of every GPT-style pattern, and nothing else an automaton cannot do.
@@ -112,39 +117,25 @@ cargo bench --features bench-gemma-4          # a real one, from your Hugging Fa
 The `bench-*` features name the files in `benches/models.rs`. `tokenizers` is a dependency of
 the benches alone.
 
-Encoding, in MiB/s on an Apple M-series laptop, this crate then `tokenizers` 1. The text is this
-README and `tests/data/sample.txt`, which is a fifth text in every script, over and over:
+Against `tokenizers` 1.0.1 as [tokbench] itself measures both, on an Apple M-series laptop, one
+thread, over its 24 corpora: this crate's speed as times `tokenizers`', the mean over the corpora
+and the least of them.
 
-| tokenizer | 64 B | 1 KiB | 16 KiB | 1 MiB | first pass |
-|---|---|---|---|---|---|
-| gpt-oss | 451 / 240 | 761 / 573 | 794 / 603 | 796 / 626 | 717 / 466 |
-| Qwen 3.6 | 471 / 244 | 724 / 627 | 780 / 668 | 788 / 673 | 713 / 502 |
-| GLM 4.7 | 514 / 262 | 784 / 701 | 834 / 795 | 837 / 820 | 751 / 570 |
-| Gemma 4 | 1129 / 215 | 1957 / 635 | 5195 / 787 | 9973 / 826 | 3963 / 367 |
+| tokenizer | encoding | least | decoding |
+|---|---|---|---|
+| gpt-oss | 1.36 | 0.96 (Bengali) | 3.55 |
+| Qwen 3.6 | 1.36 | 0.98 (Hindi) | 3.67 |
+| GLM 4.7 | 1.38 | 1.04 (English) | 3.46 |
+| Gemma 4 | 5.06 | 1.32 (Chinese) | 7.0 |
 
-Both remember the words they have seen, so a text that repeats flatters both. Gemma's
-tokenizer takes a text as one word, and both remember such a word whole, this crate up to a
-megabyte: its row is of texts found again, which is what a conversation's earlier turns are,
-and not of encoding. Text Gemma has not seen this crate encodes at about 770 MiB/s; change
-the last byte of a megabyte of English between passes and `tokenizers` encodes 20 MiB/s.
-Decoding is two to twelve times as fast.
+Of the 96 pairs of a tokenizer and a corpus this crate encodes 92 the faster, one the same, and
+three the slower: Hindi and Bengali for gpt-oss, and Hindi for Qwen, by two to four in a
+hundred. English is the narrowest of the rest, at three or four in a hundred for Qwen and GLM.
+It decodes all 96 the faster.
 
-That table is of text that repeats. On text not seen before this crate is, for now, the slower
-of the two on three of the four. `corpora`'s `encode`, as times `tokenizers`' speed, over
-tokbench's 24 corpora (10 KiB texts, five passes each over text of its own, in a process that
-has just started):
-
-| tokenizer | median | least | English | chat |
-|---|---|---|---|---|
-| gpt-oss | 0.95 | 0.52 | 0.73 | 0.71 |
-| Qwen 3.6 | 0.86 | 0.71 | 0.72 | 0.74 |
-| GLM 4.7 | 0.90 | 0.56 | 0.65 | 0.67 |
-| Gemma 4 | 2.66 | 0.86 | 5.84 | 10.95 |
-
-A word this crate remembers costs it half what it costs `tokenizers`; a word it has not seen
-costs it half as much again, and a process that has just started reads its tables from the
-binary as it first needs them. [`Tokenizer::load`] reads them all at once, for a program that
-would rather wait before its first text than during it.
+A process that has just started reads its tables from the binary as it first needs them.
+[`Tokenizer::load`] reads them all at once, for a program that would rather wait before its first
+text than during it.
 
 [`bitcannon`]: https://docs.rs/bitcannon
 [`regex-automata`]: https://docs.rs/regex-automata

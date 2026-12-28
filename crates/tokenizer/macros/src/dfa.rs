@@ -366,6 +366,25 @@ pub fn alternatives(pattern: &str) -> Vec<String> {
     parts
 }
 
+/// Whether matches of `pattern`, one after another, leave none of any text out: some alternative
+/// matches each character there is on its own, and so matches wherever that character is.
+pub fn leaves_nothing_out(pattern: &str) -> Result<bool, String> {
+    let (patterns, gives_back) = split_patterns(pattern);
+    // One that looks at what is after it may not match there.
+    let alone: Vec<String> = (patterns.into_iter().zip(gives_back))
+        .filter(|(pattern, back)| !back && !pattern.ends_with(r"\z"))
+        .map(|(pattern, _)| pattern)
+        .collect();
+    let table = compile(&alone)?;
+    let to = |state: u32, column: u32| table.transitions[(state + column) as usize];
+    Ok(('\0'..=char::MAX).all(|character| {
+        let read = (character.encode_utf8(&mut [0; 4]).bytes()).fold(table.start, |state, byte| {
+            to(state, table.classes[byte as usize].into())
+        });
+        (1..=table.last_match).contains(&to(read, table.stride - 1))
+    }))
+}
+
 /// A split pattern as the patterns [`compile`] takes, and which of them give back their last
 /// character.
 ///

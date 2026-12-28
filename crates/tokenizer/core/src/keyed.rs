@@ -16,10 +16,16 @@ pub const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 /// of [`Pairs`].
 pub const NUMBER: u32 = 21;
 
-/// What two eights mix to, the second turned by `by`.
+/// What two eights mix to, the second turned by `by`, or multiplied by it where it is more than a
+/// turn can be. A turn is the quicker, and with one or another of them no two of most
+/// vocabularies' tokens mix to one; a multiplier parts those of any.
 #[inline(always)]
-pub const fn mix(first: u64, second: u64, by: u32) -> u64 {
-    (first ^ second.rotate_left(by)).wrapping_mul(MIX)
+pub const fn mix(first: u64, second: u64, by: u64) -> u64 {
+    let second = match by {
+        0..64 => second.rotate_left(by as u32),
+        _ => second.wrapping_mul(by),
+    };
+    (first ^ second).wrapping_mul(MIX)
 }
 
 /// What a word that mixes to `mixed` by its first `at` bytes mixes to with the eight there.
@@ -120,7 +126,7 @@ impl Once {
 #[derive(Clone, Copy)]
 pub struct Words {
     /// How far the second eight bytes are turned, for which no two tokens mix alike.
-    pub by: u32,
+    pub by: u64,
     pub short: Once,
     pub long: Once,
     /// How long the longest token is.
