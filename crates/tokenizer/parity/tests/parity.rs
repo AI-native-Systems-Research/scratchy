@@ -185,6 +185,18 @@ fn texts(case: &Case) -> Vec<String> {
         }
         texts.push(text);
     }
+    // Words of the characters of one block: a script a tokenizer has few tokens of is written
+    // out a character at a time, which is right where no merge reaches between any two.
+    let mut random = Random(0x2545_F491_4F6C_DD1D);
+    for block in (0x80..0x3_0000u32).step_by(128) {
+        let block: Vec<char> = (block..block + 128).filter_map(char::from_u32).collect();
+        let mut text = String::new();
+        for _ in 0..if block.is_empty() { 0 } else { 96 } {
+            text.extend((0..1 + random.below(9)).map(|_| block[random.below(block.len())]));
+            text += random.pick(&[" ", " ", "  ", "\n", "a", "."]);
+        }
+        texts.push(text);
+    }
     let mut random = Random(0x9E37_79B9_7F4A_7C15);
     for _ in 0..4000 {
         let mut text = String::new();

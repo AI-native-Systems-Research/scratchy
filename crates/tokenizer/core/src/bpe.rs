@@ -192,6 +192,11 @@ fn own<G: Grammar, K: Kind>(
     ids: &mut [u32],
     at: usize,
 ) -> usize {
+    if let Some(alone) = const { K::ALONE }
+        && let Some(to) = alone.write(&on[..len], ids, at)
+    {
+        return to;
+    }
     word::<G, K>(on, len, memory, ids, at)
 }
 
@@ -863,7 +868,12 @@ fn push(ids: &mut [u32], at: usize, id: u32) -> usize {
 /// Writes the first `count` of `all` at `at` of `ids`: how far they are then written. All are
 /// written, whatever `count` is, and those past it are written over by what comes next.
 #[inline(always)]
-fn give<const N: usize>(ids: &mut [u32], at: usize, all: [u32; N], count: usize) -> usize {
+pub(crate) fn give<const N: usize>(
+    ids: &mut [u32],
+    at: usize,
+    all: [u32; N],
+    count: usize,
+) -> usize {
     const { assert!(N <= SPARE) };
     match ids.get_mut(at..).and_then(|ids| ids.first_chunk_mut::<N>()) {
         Some(to) => {

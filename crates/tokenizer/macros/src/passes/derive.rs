@@ -26,6 +26,23 @@ pub struct Derived {
     pub split: Vec<Option<(u32, u32, u32)>>,
 }
 
+/// Runs the merge list on `symbols`, and says which merge was the last: the two tokens it
+/// joined, and its rank.
+pub fn merge(grammar: &Grammar, symbols: &mut Vec<u32>) -> Option<(u32, u32, u32)> {
+    let mut last = None;
+    while let Some((rank, at)) = symbols
+        .windows(2)
+        .enumerate()
+        .filter_map(|(at, pair)| Some((*grammar.ranks.get(&(pair[0], pair[1]))?, at)))
+        .min()
+    {
+        last = Some((symbols[at], symbols[at + 1], rank));
+        symbols[at] = grammar.merged[rank as usize];
+        symbols.remove(at + 1);
+    }
+    last
+}
+
 /// Runs the merge list on every token's own text.
 pub fn derive(grammar: &Grammar) -> Derived {
     let atoms = grammar.atoms();
@@ -48,17 +65,7 @@ pub fn derive(grammar: &Grammar) -> Derived {
         let Some(mut symbols) = spelled else {
             continue;
         };
-        let mut last = None;
-        while let Some((rank, at)) = symbols
-            .windows(2)
-            .enumerate()
-            .filter_map(|(at, pair)| Some((*grammar.ranks.get(&(pair[0], pair[1]))?, at)))
-            .min()
-        {
-            last = Some((symbols[at], symbols[at + 1], rank));
-            symbols[at] = grammar.merged[rank as usize];
-            symbols.remove(at + 1);
-        }
+        let last = merge(grammar, &mut symbols);
         if symbols == [id as u32] {
             split[id] = last;
         }

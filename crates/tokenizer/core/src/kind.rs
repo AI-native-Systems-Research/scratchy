@@ -7,7 +7,8 @@
 
 use std::marker::PhantomData;
 
-use crate::bpe::{Lanes, Merge};
+use crate::bpe::{Lanes, Merge, give};
+use crate::data::U32s;
 
 /// A kind of word.
 pub trait Kind: 'static {
@@ -17,12 +18,88 @@ pub trait Kind: 'static {
     const IS_PART: bool = false;
     /// Its words are texts of any scripts: a part of one is of the kind its own script is.
     const MIXED: bool = false;
+    /// The tokens of each of its characters, where no merge reaches from one to the next.
+    const ALONE: Option<Alone> = None;
     /// What a word is asked after first.
     type Ask: Ask;
     /// How the tokens of a word that is none, and is not kept, are found.
     type Merge: Merge;
     /// What a part of a word is. A part of a part is one.
     type Part: Kind;
+}
+
+/// The tokens of a script's characters, in a grammar none of whose merges reaches from one of
+/// them to the next: a word of them is the tokens of each, one after another. It is so read
+/// off the word: it is merged when the grammar is compiled, and never looked up or kept.
+#[derive(Clone, Copy)]
+pub struct Alone {
+    /// The first of the characters, by its number, and how many bytes each is: two or three.
+    pub first: u32,
+    pub wide: usize,
+    /// [`Self::MOST`] for each character, and then as many for each after a space. The first
+    /// of them has how many there are above it.
+    pub tokens: U32s,
+}
+
+impl Alone {
+    /// A space and a character are four bytes at most, and so four tokens.
+    pub const MOST: usize = 4;
+    /// Where in the first token how many there are is, and the bits of its id.
+    pub const COUNT: u32 = 24;
+    pub const ID: u32 = (1 << Self::COUNT) - 1;
+
+    /// Writes the tokens of `word` at `at` of `ids`, and says how far they are then written; or
+    /// nothing, where the word is not a space, if that, and characters of the script.
+    #[inline(always)]
+    pub fn write(&self, word: &[u8], ids: &mut [u32], at: usize) -> Option<usize> {
+        match self.wide {
+            2 => self.write_wide::<2>(word, ids, at),
+            _ => self.write_wide::<3>(word, ids, at),
+        }
+    }
+
+    #[inline(always)]
+    fn write_wide<const WIDE: usize>(
+        &self,
+        word: &[u8],
+        ids: &mut [u32],
+        mut at: usize,
+    ) -> Option<usize> {
+        let spaced = *word.first()? == b' ';
+        let (characters, rest) = word[spaced as usize..].as_chunks::<WIDE>();
+        if characters.is_empty() || !rest.is_empty() {
+            return None;
+        }
+        let each = self.tokens.len() / (2 * Self::MOST);
+        let mut after = if spaced { each } else { 0 };
+        for character in characters {
+            // The lead of a character says how many bytes it is, and a word is whole
+            // characters: where each lead is one of so many, so is each character.
+            let lead = character[0] as u32;
+            let (bits, is) = match WIDE {
+                2 => (lead & 0x1F, lead >> 5 == 0b110),
+                _ => (lead & 0x0F, lead >> 4 == 0b1110),
+            };
+            let number = (character[1..].iter())
+                .fold(bits, |number, byte| number << 6 | *byte as u32 & 0x3F)
+                .wrapping_sub(self.first) as usize;
+            if !is || number >= each {
+                return None;
+            }
+            let four = self.tokens.0.get((after + number) * 16..)?;
+            let four = u128::from_le_bytes(*four.first_chunk()?);
+            let count = (four as u32 >> Self::COUNT) as usize;
+            let four = [
+                four as u32 & Self::ID,
+                (four >> 32) as u32,
+                (four >> 64) as u32,
+                (four >> 96) as u32,
+            ];
+            at = give(ids, at, four, count);
+            after = 0;
+        }
+        Some(at)
+    }
 }
 
 /// Where a word is asked after first.

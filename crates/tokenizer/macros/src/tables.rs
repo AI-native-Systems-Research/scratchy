@@ -56,7 +56,7 @@ pub fn grammar(
         }
     };
     let joins = prove::joins(grammar, derived).map(|proved| joins(&proved, blobs));
-    let (types, body) = scripts::kinds(grammar);
+    let (types, body) = scripts::kinds(grammar, derived, blobs);
     Ok(format!(
         "{types}
         pub struct Grammar;
@@ -91,7 +91,7 @@ pub fn grammar(
     ))
 }
 
-fn option(value: Option<String>) -> String {
+pub fn option(value: Option<String>) -> String {
     match value {
         Some(value) => format!("::core::option::Option::Some({value})"),
         None => "::core::option::Option::None".to_string(),

@@ -31,7 +31,9 @@ pub mod pre_tokenizer {
 pub mod model {
     pub use scratchy_tokenizer_core::Model;
     pub use scratchy_tokenizer_core::bpe::{Bpe, Grammar, Lanes, Others, Searched};
-    pub use scratchy_tokenizer_core::kind::{Each, KeptFirst, Kind, Other, Part, TokensFirst};
+    pub use scratchy_tokenizer_core::kind::{
+        Alone, Each, KeptFirst, Kind, Other, Part, TokensFirst,
+    };
     pub use scratchy_tokenizer_core::pre::{Bytes, Text};
 }
 
