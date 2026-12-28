@@ -589,6 +589,8 @@ pub struct Text {
     /// apart: none where the sample has no word that long.
     met: Vec<Option<Reuse>>,
     steps: OnceCell<Reuse>,
+    /// The same of the steps a search takes, of the words of each such length.
+    stepped: OnceCell<Vec<Option<Reuse>>>,
     /// How often a search of the new words of a sample decided each thing it decides, and
     /// how often it had it to decide: for the words of each length [`PARTED`] tells apart,
     /// and last for them all.
@@ -611,16 +613,22 @@ impl Text {
             reuses: Vec::new(),
             met: Vec::new(),
             steps: OnceCell::new(),
+            stepped: OnceCell::new(),
             sought: OnceCell::new(),
             fresh: Vec::new(),
         }
     }
 
-    /// How often a read of what is read at a word comes again, of the words of `len`
-    /// bytes, where a sample has words that long.
-    pub fn met(&self, len: f64) -> Option<&Reuse> {
+    /// How often a read of what is read at `keys` comes again, of the reads made for the
+    /// words of `len` bytes, where that is known apart from the reads made for every
+    /// word: of what is read at a word, and of the steps a search takes.
+    pub fn met(&self, keys: Keys, len: f64) -> Option<&Reuse> {
         let class = PARTED.iter().filter(|bound| len > **bound as f64).count();
-        self.met.get(class)?.as_ref()
+        match keys {
+            Keys::Units => self.met.get(class)?.as_ref(),
+            Keys::Steps => self.stepped.get()?.get(class)?.as_ref(),
+            _ => None,
+        }
     }
 
     /// How often a read comes again of what is read at `keys`, where a sample says.
@@ -643,6 +651,7 @@ impl Text {
             return;
         }
         let mut stream = Stream::default();
+        let mut classes: Vec<Stream> = (0..=PARTED.len()).map(|_| Stream::default()).collect();
         let mut sought = vec![[(0.0, 0.0); Sought::COUNT]; PARTED.len() + 2];
         let all = sought.len() - 1;
         for word in &self.fresh {
@@ -650,7 +659,12 @@ impl Text {
                 .iter()
                 .filter(|bound| word.len() > **bound as usize)
                 .count();
-            search(word, &mut |step| stream.read(step), &mut |which, so| {
+            let mut step = |step: u64| {
+                let ago = stream.ago(step);
+                stream.count(ago);
+                classes[class].count(ago);
+            };
+            search(word, &mut step, &mut |which, so| {
                 for row in [class, all] {
                     let (times, of) = &mut sought[row][which as usize];
                     *times += so as u8 as f64;
@@ -658,6 +672,10 @@ impl Text {
                 }
             });
         }
+        let classes = (classes.iter())
+            .map(|class| (class.reads > 0).then(|| class.reuse()))
+            .collect();
+        let _ = self.stepped.set(classes);
         let _ = self.steps.set(stream.reuse());
         let _ = self.sought.set(sought);
     }
@@ -803,6 +821,7 @@ impl Text {
             reuses: Vec::new(),
             met: Vec::new(),
             steps: OnceCell::new(),
+            stepped: OnceCell::new(),
             sought: OnceCell::new(),
             fresh: Vec::new(),
         }
@@ -926,6 +945,7 @@ impl Text {
             reuses,
             met: classes,
             steps: OnceCell::new(),
+            stepped: OnceCell::new(),
             sought: OnceCell::new(),
             fresh,
         }

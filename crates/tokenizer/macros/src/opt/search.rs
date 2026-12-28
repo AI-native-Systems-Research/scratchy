@@ -573,7 +573,7 @@ fn seek(b: &mut Build, tables: &Tables, merging: &Merging, tries: u64, done: usi
 
 /// The length of the words the two programs are told apart by, and how many tokens such a
 /// word is taken to have.
-const LONG: (f64, f64) = (64.0, 16.0);
+pub const LONG: (f64, f64) = (64.0, 16.0);
 
 /// A program whose merging can be searched for: what the search reads is written, and
 /// what is left is from how long a word is searched.

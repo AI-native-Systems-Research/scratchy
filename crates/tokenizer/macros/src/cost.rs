@@ -591,11 +591,11 @@ impl<'a> Walk<'a> {
         };
         let levels = &self.machine.levels;
         let level = |level: usize| levels.iter().position(|other| other.bytes == level);
-        // What is read at a word comes again as the words of its length do: a short word
-        // far more often than a long one.
-        let units = (self.program.tables.get(which)).filter(|table| table.keys == Keys::Units);
-        let met = units.and_then(|_| self.text.met(self.kind.len));
-        if let (Some(met), Some(all)) = (met, self.text.reuse(Keys::Units)) {
+        // What is read at a word comes again as the words of its length do, a short word
+        // far more often than a long one, and so do the steps a search of it takes.
+        let keys = self.program.tables.get(which).map(|table| table.keys);
+        let met = keys.and_then(|keys| self.text.met(keys, self.kind.len));
+        if let (Some(met), Some(all)) = (met, keys.and_then(|keys| self.text.reuse(keys))) {
             let never = |reuse: &crate::text::Reuse| 1.0 - reuse.again(f64::MAX);
             let again = held.again[which];
             let first = held.first[which] * never(met) / never(all).max(1e-9);

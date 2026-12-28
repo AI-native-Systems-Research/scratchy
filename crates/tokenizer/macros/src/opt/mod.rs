@@ -58,6 +58,10 @@ struct Form {
 /// places of their own.
 const TAKEN: usize = 3;
 
+/// How closely the model tells what two programs cost apart: one that costs no more than
+/// this many times what another does is not known to cost more.
+const CLOSE: f64 = 1.01;
+
 pub fn optimize(
     (program, merging): (Program, Merging),
     (grammar, derived, numbers, joins): (&Grammar, &Derived, &Numbers, Option<&Joins>),
@@ -137,6 +141,17 @@ pub fn optimize(
         let cycles = cost::estimate(&kept, machine, text).cycles;
         Some((cycles, kept))
     });
-    let best = taken.min_by(|a, b| a.0.total_cmp(&b.0));
+    let taken: Vec<(f64, Program)> = taken.collect();
+    // Those the model cannot tell apart differ by what the sample has too little of to
+    // say: of them the one is taken that costs least for a long word.
+    let least = taken
+        .iter()
+        .map(|(cycles, _)| *cycles)
+        .fold(f64::MAX, f64::min);
+    let long = text.of_words(search::LONG.0, search::LONG.1);
+    let close = (taken.into_iter())
+        .filter(|(cycles, _)| *cycles <= least * CLOSE)
+        .map(|(_, kept)| (cost::estimate(&kept, machine, &long).cycles, kept));
+    let best = close.min_by(|a, b| a.0.total_cmp(&b.0));
     best.map_or(program, |(_, kept)| kept)
 }
