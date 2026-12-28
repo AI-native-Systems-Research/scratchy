@@ -10,6 +10,11 @@
 //! tokens a place holds are each a different program, and the one [`crate::cost`] finds
 //! cheapest is taken, the program as it was among them.
 //!
+//! A word that is new is one the text may never have been near the place of, and such a
+//! place is in no cache. Beside the places there may be marks, a byte for each, that say
+//! which word is there but for one in a hundred: they are few and are all lately read, and
+//! the place of a word that is not marked is only written, which nothing waits for.
+//!
 //! A place that has room for a long word is mostly empty for a short one, so the words
 //! longer than the places hold may be kept in places of their own, fewer and larger: that
 //! too is a program, taken where it is cheaper.
@@ -98,6 +103,8 @@ struct Shape {
     keys: u64,
     tokens: u64,
     least: u32,
+    /// Whether there are marks beside the places.
+    marked: bool,
 }
 
 impl Shape {
@@ -145,12 +152,20 @@ impl Shape {
     }
 }
 
+/// How likely a word that is marked is there: most of the marks another word leaves are not
+/// this one's.
+const MARKED: f64 = 1.0 - 1e-2;
+
 const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// The array of some places, that of their marks, and their shape.
+type Memory = (usize, Option<usize>, Shape);
 
 /// The places a word is looked for in, where the program is: whether the word is one they
 /// hold, which is its place, and what the place says of it besides its length and tokens.
 struct Open {
     memo: usize,
+    marks: Option<Mark>,
     shape: Shape,
     fits: Expr,
     place: Expr,
@@ -169,13 +184,28 @@ impl Open {
     }
 }
 
+/// Of the marks a word is looked for in, which is its place's, and what it says once the
+/// word is there: neither is known until the word is mixed.
+type Mark = (usize, Expr, Expr);
+
+/// Of a word that mixes to `mixed`: whether it is marked, among the marks of the places of
+/// `shape`. Sets which mark is its place's, and what it says of the word.
+fn marked(b: &mut Build, (marks, index, mark): &Mark, shape: Shape, mixed: &Expr) -> Expr {
+    let bits = shape.bits as u64;
+    b.set(index, mixed.clone() >> c(64 - bits));
+    // The bits after those that say which place. None is the mark of no word.
+    b.set(mark, (mixed.clone() >> c(56 - bits)) & c(0xff) | c(1));
+    let is = read(*marks, index.clone()).is(mark.clone());
+    is.odds(Odds::Found(shape.kept()))
+}
+
 /// `body` with what it works out kept in places of `shapes`.
 fn place(b: &mut Build, body: &[Stmt], shapes: &[Shape], last: bool) {
     // The words of one token are kept too, unless the program gives them out first and
     // the places are shaped for the others.
     let all = !looks(body) || shapes.iter().all(|shape| shape.least <= 1);
     let least = if all { 1 } else { 2 };
-    let memos: Vec<(usize, Shape)> = (shapes.iter())
+    let memos: Vec<Memory> = (shapes.iter())
         .map(|shape| Shape { least, ..*shape })
         .map(|shape| {
             let places = (shape.entries() as usize) << shape.bits;
@@ -188,7 +218,11 @@ fn place(b: &mut Build, body: &[Stmt], shapes: &[Shape], last: bool) {
                 kept: shape.kept(),
                 entries: shape.entries() as usize,
             });
-            (memo, shape)
+            let marks = shape.marked.then(|| {
+                let life = Life::Kept(1 << shape.bits);
+                b.array("which word is at each of those places", 1, life)
+            });
+            (memo, marks, shape)
         })
         .collect();
     match all {
@@ -221,7 +255,7 @@ fn worded(program: &Program, shapes: &[Shape]) -> Program {
 
 /// `body`, which [`looks`], memoized in `memos` from after it has given out the token of
 /// a word that is one.
-fn after(b: &mut Build, body: &[Stmt], memos: &[(usize, Shape)], last: bool) {
+fn after(b: &mut Build, body: &[Stmt], memos: &[Memory], last: bool) {
     let Some(at) = known(body) else {
         return match body {
             [Stmt::Scope(name, inner)] => b.again(*name, |b| after(b, inner, memos, last)),
@@ -244,12 +278,13 @@ fn after(b: &mut Build, body: &[Stmt], memos: &[(usize, Shape)], last: bool) {
 
 /// Looks for a short word: its bytes are so many eights, each a local. With `last` nothing
 /// is done with its tokens but to give them out, and they are given all at once.
-fn short(b: &mut Build, memo: usize, shape: Shape, (done, last): (usize, bool)) -> Open {
+fn short(b: &mut Build, (memo, marks, shape): Memory, (done, last): (usize, bool)) -> Open {
     let Shape { bits, keys, .. } = shape;
     let len = var(LEN);
     let bytes = keys as u32 * 8;
     let fits = b.local(len.clone().lt(c(keys * 8 + 1)).odds(Odds::Within(bytes)));
     let place = b.local(c(0));
+    let marks: Option<Mark> = marks.map(|marks| (marks, b.local(c(0)), b.local(c(0))));
     b.when(fits.clone(), |b| {
         b.given(Given::Shorter(bytes + 1), |b| {
             let chunks: Vec<Expr> = (0..keys).map(|at| b.local(eight(c(at * 8)))).collect();
@@ -257,54 +292,69 @@ fn short(b: &mut Build, memo: usize, shape: Shape, (done, last): (usize, bool)) 
             for (at, chunk) in chunks.iter().enumerate() {
                 hash = hash ^ (chunk.clone() * c(MIX.rotate_left(at as u32 * 8) | 1));
             }
+            let hash = match marks {
+                Some(_) => b.local(hash),
+                None => hash,
+            };
+            let is = (marks.as_ref()).map(|marks| marked(b, marks, shape, &hash));
             b.set(&place, (hash >> c(64 - bits as u64)) * c(shape.entries()));
-            let head = b.local(read(memo, place.clone() + c(shape.head())));
-            let mut same = (head.clone() & c(0xffff)).is(len.clone() + c(1));
-            for (at, chunk) in chunks.iter().enumerate() {
-                let kept = read(memo, place.clone() + c(shape.word() + at as u64));
-                same = same.and(kept.is(chunk.clone()));
-            }
-            b.when(same.odds(Odds::Found(shape.kept())), |b| {
-                let count = b.local((head.clone() >> c(16)) & c(0xffff));
-                // Token `nth`: the first is in the head.
-                let token = |nth: u64| {
-                    let entry = match nth {
-                        0 => head.clone(),
-                        nth => {
-                            let after = nth.div_ceil(2);
-                            read(memo, place.clone() + c(shape.head() + after))
+            let look = |b: &mut Build| {
+                let head = b.local(read(memo, place.clone() + c(shape.head())));
+                let mut same = (head.clone() & c(0xffff)).is(len.clone() + c(1));
+                for (at, chunk) in chunks.iter().enumerate() {
+                    let kept = read(memo, place.clone() + c(shape.word() + at as u64));
+                    same = same.and(kept.is(chunk.clone()));
+                }
+                let odds = match marks {
+                    Some(_) => Odds::Is(MARKED),
+                    None => Odds::Found(shape.kept()),
+                };
+                b.when(same.odds(odds), |b| {
+                    let count = b.local((head.clone() >> c(16)) & c(0xffff));
+                    // Token `nth`: the first is in the head.
+                    let token = |nth: u64| {
+                        let entry = match nth {
+                            0 => head.clone(),
+                            nth => {
+                                let after = nth.div_ceil(2);
+                                read(memo, place.clone() + c(shape.head() + after))
+                            }
+                        };
+                        match nth % 2 {
+                            0 => entry >> c(32),
+                            _ => entry & c(0xffff_ffff),
                         }
                     };
-                    match nth % 2 {
-                        0 => entry >> c(32),
-                        _ => entry & c(0xffff_ffff),
+                    // One token after another, for as many as there are.
+                    fn give(
+                        b: &mut Build,
+                        nth: u64,
+                        (token, count): (&dyn Fn(u64) -> Expr, &Expr),
+                        shape: Shape,
+                    ) {
+                        if nth == shape.tokens {
+                            return;
+                        }
+                        let more = match nth {
+                            0 => Odds::Is(1.0 - 1e-6),
+                            nth => Odds::More(nth as u32),
+                        };
+                        b.when(c(nth).lt(count.clone()).odds(more), |b| {
+                            b.push(Stmt::Emit(token(nth)));
+                            give(b, nth + 1, (token, count), shape);
+                        });
                     }
-                };
-                // One token after another, for as many as there are.
-                fn give(
-                    b: &mut Build,
-                    nth: u64,
-                    (token, count): (&dyn Fn(u64) -> Expr, &Expr),
-                    shape: Shape,
-                ) {
-                    if nth == shape.tokens {
-                        return;
+                    match last {
+                        true => b.push(Stmt::Give(count, (0..shape.tokens).map(token).collect())),
+                        false => give(b, 0, (&token, &count), shape),
                     }
-                    let more = match nth {
-                        0 => Odds::Is(1.0 - 1e-6),
-                        nth => Odds::More(nth as u32),
-                    };
-                    b.when(c(nth).lt(count.clone()).odds(more), |b| {
-                        b.push(Stmt::Emit(token(nth)));
-                        give(b, nth + 1, (token, count), shape);
-                    });
-                }
-                match last {
-                    true => b.push(Stmt::Give(count, (0..shape.tokens).map(token).collect())),
-                    false => give(b, 0, (&token, &count), shape),
-                }
-                b.push(Stmt::Exit(done));
-            });
+                    b.push(Stmt::Exit(done));
+                });
+            };
+            match is {
+                Some(is) => b.when(is, |b| b.given(Given::Found(shape.kept()), look)),
+                None => look(b),
+            }
             // The place is no word's until this one's tokens are all in it.
             b.store(memo, place.clone() + c(shape.head()), c(0));
             for (at, chunk) in chunks.iter().enumerate() {
@@ -315,6 +365,7 @@ fn short(b: &mut Build, memo: usize, shape: Shape, (done, last): (usize, bool)) 
     });
     Open {
         memo,
+        marks,
         shape,
         fits,
         place,
@@ -323,7 +374,7 @@ fn short(b: &mut Build, memo: usize, shape: Shape, (done, last): (usize, bool)) 
 }
 
 /// Looks for a long word: its bytes are read eight at a time, for as many as it has.
-fn long(b: &mut Build, memo: usize, shape: Shape, done: usize) -> Open {
+fn long(b: &mut Build, (memo, marks, shape): Memory, done: usize) -> Open {
     let Shape {
         above, bits, keys, ..
     } = shape;
@@ -337,6 +388,7 @@ fn long(b: &mut Build, memo: usize, shape: Shape, done: usize) -> Open {
     let under = len.clone().lt(c(keys * 8 + 1)).odds(Odds::Within(bytes));
     let fits = b.local(over.and(under));
     let (place, mark) = (b.local(c(0)), b.local(c(0)));
+    let marks: Option<Mark> = marks.map(|marks| (marks, b.local(c(0)), b.local(c(0))));
     // The word's bytes eight at a time, from the first.
     let eights = |b: &mut Build, each: &mut dyn FnMut(&mut Build, &Expr)| {
         let at = b.local(c(0));
@@ -362,11 +414,19 @@ fn long(b: &mut Build, memo: usize, shape: Shape, done: usize) -> Open {
                 (hash.clone() >> c(64 - bits as u64)) * c(shape.entries()),
             );
             b.set(&mark, hash.clone() << c(32));
-            let head = b.local(read(memo, place.clone()));
+            let is = (marks.as_ref()).map(|marks| marked(b, marks, shape, &hash));
             b.scope(|b, other| {
+                let odds = match is {
+                    Some(is) => {
+                        b.when(is.not(), |b| b.push(Stmt::Exit(other)));
+                        Odds::Is(MARKED)
+                    }
+                    None => Odds::Found(shape.kept()),
+                };
+                let head = b.local(read(memo, place.clone()));
                 let same = (head.clone() & c(0xffff_ffff_0000_ffff))
                     .is((len.clone() + c(1)) | mark.clone())
-                    .odds(Odds::Found(shape.kept()));
+                    .odds(odds);
                 b.when(same.not(), |b| b.push(Stmt::Exit(other)));
                 eights(b, &mut |b, at| {
                     let kept = read(memo, place.clone() + c(1) + (at.clone() >> c(3)));
@@ -394,6 +454,7 @@ fn long(b: &mut Build, memo: usize, shape: Shape, done: usize) -> Open {
     });
     Open {
         memo,
+        marks,
         shape,
         fits,
         place,
@@ -402,11 +463,11 @@ fn long(b: &mut Build, memo: usize, shape: Shape, done: usize) -> Open {
 }
 
 /// `body`, memoized in `memos`: leaves the block `done` when the word's tokens are given.
-fn write(b: &mut Build, body: &[Stmt], memos: &[(usize, Shape)], (done, last): (usize, bool)) {
+fn write(b: &mut Build, body: &[Stmt], memos: &[Memory], (done, last): (usize, bool)) {
     let open: Vec<Open> = (memos.iter())
-        .map(|(memo, shape)| match shape.above {
-            0 => short(b, *memo, *shape, (done, last)),
-            _ => long(b, *memo, *shape, done),
+        .map(|memory| match memory.2.above {
+            0 => short(b, *memory, (done, last)),
+            _ => long(b, *memory, done),
         })
         .collect();
     // How many tokens the word has so far, the one before, and the first.
@@ -465,6 +526,9 @@ fn write(b: &mut Build, body: &[Stmt], memos: &[(usize, Shape)], (done, last): (
         b.when(open.fits.clone().and(room), |b| {
             let entry = open.place.clone() + c(open.shape.head());
             b.store(open.memo, entry, open.head(&count, &first));
+            if let Some((marks, index, mark)) = &open.marks {
+                b.store(*marks, index.clone(), mark.clone());
+            }
         });
     }
 }
@@ -619,8 +683,13 @@ fn settle(
                 best = (cycles, next);
             }
         }
-        for (entries, keys) in beside(sizes, best.1) {
-            let next = best.1.sized(entries, keys);
+        let sized = beside(sizes, best.1).into_iter();
+        let sized = sized.map(|(entries, keys)| best.1.sized(entries, keys));
+        let other = Shape {
+            marked: !best.1.marked,
+            ..best.1
+        };
+        for next in sized.chain([other]).collect::<Vec<_>>() {
             let cycles = at(next);
             if cycles < best.0 {
                 best = (cycles, next);
@@ -646,6 +715,7 @@ fn placed(
         keys: 0,
         tokens: 0,
         least,
+        marked: false,
     };
     let from = |tier: usize, above: u64, otherwise: Shape| match from.get(tier) {
         Some(shape) => Shape {

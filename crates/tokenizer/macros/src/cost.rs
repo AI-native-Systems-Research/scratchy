@@ -768,19 +768,25 @@ impl<'a> Walk<'a> {
             (Life::Kept(len), Some(places)) => {
                 self.written.borrow_mut()[array] = self.units.written(places.kept);
                 let which = self.program.tables.len() + array;
-                let first = self.held.map_or(0.0, |held| held.first[which]);
+                // Where only a word that is found comes, its place was read before.
+                let there = self.given.contains(&Given::Found(places.kept));
+                let of = |bits: u32| {
+                    let kept = Kept {
+                        bits,
+                        ..places.kept
+                    };
+                    self.units.found(&self.part, kept)
+                };
+                let (first, all) = match self.held {
+                    _ if there => (0.0, of(places.kept.bits).max(1e-9)),
+                    Some(held) => (held.first[which], 1.0),
+                    None => (0.0, 1.0),
+                };
                 self.lately(first, &|level| {
                     let held = (level / (places.entries * found.width).max(1)).max(1);
-                    let bits = places.kept.bits.min(held.ilog2());
                     match len * found.width <= level {
                         true => 1.0,
-                        false => (self.units).found(
-                            &self.part,
-                            Kept {
-                                bits,
-                                ..places.kept
-                            },
-                        ),
+                        false => (of(places.kept.bits.min(held.ilog2())) / all).min(1.0),
                     }
                 })
             }
@@ -1064,6 +1070,7 @@ impl<'a> Walk<'a> {
             Stmt::Given(given, body) => {
                 let part = match *given {
                     Given::Fresh(kept) => self.units.fresh(&self.part, kept),
+                    Given::Found(kept) => self.units.sorted(&self.part, kept).0,
                     Given::Longer(bytes) => self.part.longer(bytes),
                     Given::Shorter(bytes) => self.part.shorter(bytes),
                     Given::Several => self.part.several(),

@@ -273,22 +273,30 @@ impl Units {
 
     /// Those of `part` that are not found where `kept` keeps them.
     pub fn fresh(&self, part: &Part, kept: Kept) -> Part {
+        self.sorted(part, kept).1
+    }
+
+    /// Those of `part` that are found where `kept` keeps them, and those that are not.
+    pub fn sorted(&self, part: &Part, kept: Kept) -> (Part, Part) {
         let looked = self.looked(kept);
-        let left = part.0.iter().map(|cell| {
+        let found = |cell: &Cell| {
             let kept = cell.long > kept.above
                 && cell.long <= kept.bytes
                 && (kept.least..=kept.tokens).contains(&cell.many);
-            let found = if kept {
+            if kept {
                 looked.found[cell.at as usize]
             } else {
                 0.0
-            };
-            Cell {
-                share: cell.share * (1.0 - found),
-                ..*cell
             }
-        });
-        Part(left.filter(|cell| cell.share > 0.0).collect())
+        };
+        let of = |odds: &dyn Fn(f64) -> f64| {
+            let cells = part.0.iter().map(|cell| Cell {
+                share: cell.share * odds(found(cell)),
+                ..*cell
+            });
+            Part(cells.filter(|cell| cell.share > 0.0).collect())
+        };
+        (of(&|found| found), of(&|found| 1.0 - found))
     }
 
     /// How many of its places a text writes where `kept` keeps units.
@@ -737,7 +745,7 @@ impl Text {
         let words = &self.words;
         let mut places: Vec<Vec<u64>> = (given.iter())
             .map(|given| match given {
-                Given::Fresh(kept) => vec![0; 1 << kept.bits.min(BITS)],
+                Given::Fresh(kept) | Given::Found(kept) => vec![0; 1 << kept.bits.min(BITS)],
                 _ => Vec::new(),
             })
             .collect();
@@ -757,22 +765,23 @@ impl Text {
             let many = cell.many;
             let (from, to) = (self.spans[at] as usize, self.spans[at + 1] as usize);
             let reaches = given.iter().zip(&mut places).all(|(given, places)| {
-                let kept = match *given {
+                let (kept, fresh) = match *given {
                     Given::Longer(bytes) => return *long >= bytes,
                     Given::Shorter(bytes) => return *long < bytes,
                     Given::Several => return many > 1,
                     Given::Parts => return to - from > 1,
-                    Given::Fresh(kept) => kept,
+                    Given::Fresh(kept) => (kept, true),
+                    Given::Found(kept) => (kept, false),
                 };
                 if *long <= kept.above || *long > kept.bytes || many < kept.least {
-                    return true;
+                    return fresh;
                 }
                 // What a place holds says which text put it there.
                 let unit = (*hash >> 8) | (run << 56);
                 let place = &mut places[(*hash >> (63 - kept.bits.min(BITS)) >> 1) as usize];
                 let found = *place == unit && many <= kept.tokens;
                 *place = if many <= kept.tokens { unit } else { 0 };
-                !found
+                found != fresh
             });
             if reaches {
                 let class = PARTED.iter().filter(|bound| *long > **bound).count();

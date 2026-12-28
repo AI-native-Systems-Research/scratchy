@@ -42,6 +42,8 @@ pub enum Op {
 pub enum Given {
     /// When what the program is run on was not found where such are kept.
     Fresh(Kept),
+    /// When it was.
+    Found(Kept),
     /// For a word of fewer bytes than this, and for one of as many or more.
     Shorter(u32),
     Longer(u32),
