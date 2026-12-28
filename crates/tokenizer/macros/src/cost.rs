@@ -33,6 +33,10 @@ const CUT: f64 = 1.0;
 const GROWN: f64 = 4.0;
 const LANE: f64 = 1.0;
 
+/// How many times likelier the rounds of a loop are to be followed by another, on the
+/// whole, than one of them is where the loop is taken to be half done, at most.
+const FAR: f64 = 2.0;
+
 /// How many times a loop goes round when nothing says.
 const ROUNDS: f64 = 4.0;
 
@@ -447,6 +451,17 @@ impl State {
         }
     }
 
+    /// As often as `wrong`, what comes after a branch is started no sooner than `again`,
+    /// when the machine has found that it went the other way: whatever is worked out from
+    /// what was at hand before that waits as well.
+    fn held_up(&mut self, wrong: f64, again: f64) {
+        let later = |ready: &mut f64| *ready += wrong * (again - *ready).max(0.0);
+        self.vars.iter_mut().for_each(later);
+        self.arrays.iter_mut().for_each(later);
+        self.bases.iter_mut().for_each(|(.., ready)| later(ready));
+        self.writes.iter_mut().for_each(|(.., ready)| later(ready));
+    }
+
     /// `this` as often as `odds`, and else `other`.
     fn blend(
         this: State,
@@ -455,43 +470,47 @@ impl State {
         near: Vec<(bool, usize, Option<Var>, u64)>,
     ) -> State {
         let mix = |a: f64, b: f64| odds * a + (1.0 - odds) * b;
-        let both = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| mix(*a, *b)).collect();
+        // What was at hand long before is of use no sooner than the program is there; what
+        // only one of the two did is, the other way, done when the program comes.
+        let (here, there) = (this.now, other.now);
+        let when = |a: f64, b: f64| mix(a.max(here), b.max(there));
+        let both = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| when(*a, *b)).collect();
         State {
-            now: mix(this.now, other.now),
+            now: mix(here, there),
             live: this.live + other.live,
             cost: this.cost,
             vars: both(&this.vars, &other.vars),
             arrays: both(&this.arrays, &other.arrays),
-            // A write only one of the two made is done when it was, as often as the
-            // program came that way.
             bases: {
-                let mut bases: Vec<(usize, Base, f64)> = (this.bases.iter())
-                    .map(|(array, base, ready)| (*array, *base, odds * ready))
-                    .collect();
-                for (array, base, ready) in &other.bases {
-                    let ready = (1.0 - odds) * ready;
-                    match bases.iter_mut().find(|(a, b, _)| (a, b) == (array, base)) {
-                        Some((_, _, known)) => *known += ready,
-                        None => bases.push((*array, *base, ready)),
-                    }
-                }
-                bases
+                let of = |bases: &[(usize, Base, f64)], array: usize, base: Base| {
+                    let found = bases.iter().find(|(a, b, _)| (*a, *b) == (array, base));
+                    found.map_or(0.0, |(.., ready)| *ready)
+                };
+                let only = (other.bases.iter()).filter(|(array, base, _)| {
+                    !(this.bases.iter()).any(|(a, b, _)| (a, b) == (array, base))
+                });
+                (this.bases.iter().chain(only))
+                    .map(|(array, base, _)| {
+                        let of = |bases| of(bases, *array, *base);
+                        (*array, *base, when(of(&this.bases), of(&other.bases)))
+                    })
+                    .collect()
             },
             writes: {
-                let mut writes: Vec<(usize, Base, i64, f64)> = (this.writes.iter())
-                    .map(|(array, base, offset, ready)| (*array, *base, *offset, odds * ready))
-                    .collect();
-                for (array, base, offset, ready) in &other.writes {
-                    let ready = (1.0 - odds) * ready;
-                    let same = |(a, b, o, _): &&mut (usize, Base, i64, f64)| {
-                        (a, b, o) == (array, base, offset)
-                    };
-                    match writes.iter_mut().find(same) {
-                        Some((_, _, _, known)) => *known += ready,
-                        None => writes.push((*array, *base, *offset, ready)),
-                    }
-                }
-                writes
+                type Write = (usize, Base, i64, f64);
+                let is = |a: &Write, b: &Write| (a.0, a.1, a.2) == (b.0, b.1, b.2);
+                let of = |writes: &[Write], write: &Write| {
+                    let found = writes.iter().find(|other| is(other, write));
+                    found.map_or(0.0, |(.., ready)| *ready)
+                };
+                let only = (other.writes.iter())
+                    .filter(|write| !this.writes.iter().any(|other| is(other, write)));
+                (this.writes.iter().chain(only))
+                    .map(|write| {
+                        let ready = when(of(&this.writes, write), of(&other.writes, write));
+                        (write.0, write.1, write.2, ready)
+                    })
+                    .collect()
             },
             expect: (this.expect.iter().zip(&other.expect))
                 .map(|(a, b)| Some(mix((*a)?, (*b)?)))
@@ -614,8 +633,8 @@ struct Walk<'a> {
     given: Vec<Given>,
     /// How many times each loop that is open goes round.
     rounds: Vec<f64>,
-    /// How likely each named block is left from inside, and when, as often as it is.
-    exits: HashMap<usize, (f64, f64)>,
+    /// Where the program is when it leaves each named block from inside.
+    exits: HashMap<usize, State>,
     /// How many of the reads of each table and array each cache holds, once that is known.
     held: Option<&'a Held>,
     /// How often a word reads each table and array, and then for each of them again how
@@ -661,6 +680,19 @@ fn leaves(block: &[Stmt]) -> Option<&Stmt> {
 impl<'a> Walk<'a> {
     fn spend(&self, state: &mut State, operations: f64) {
         self.wait(state, operations / self.machine.width);
+    }
+
+    /// The program comes to where `state` is from where `left` is too, each as often as it
+    /// is there. What either spent is counted where it was.
+    fn meet(&self, state: &mut State, left: State) {
+        let all = state.live + left.live;
+        if all <= 0.0 {
+            return;
+        }
+        let (near, eights) = (state.near.clone(), std::mem::take(&mut state.eights));
+        let odds = state.live / all;
+        *state = State::blend(state.clone(), left, odds, near);
+        state.eights = eights;
     }
 
     /// The program is `cycles` later here, as often as it is here.
@@ -1013,6 +1045,19 @@ impl<'a> Walk<'a> {
                 self.expr(len, state);
                 self.spend(state, 2.0);
             }
+            // What is chosen is no branch: all of it is worked out.
+            Stmt::If(condition, ..) if stmt.chosen().is_some() => {
+                let known = self.expr(condition, state);
+                for (var, _, value) in stmt.chosen().into_iter().flatten() {
+                    let ready = self.expr(value, state).max(known).max(state.vars[var]);
+                    self.spend(state, 1.0);
+                    state.vars[var] = ready.max(state.now) + 1.0;
+                    state.expect[var] = None;
+                    state.chance[var] = None;
+                    state.near.retain(|(_, _, base, _)| *base != Some(var));
+                    state.moved(var, value);
+                }
+            }
             Stmt::If(condition, then, otherwise) => {
                 let known = self.expr(condition, state);
                 let odds = match self.chance(condition, state) {
@@ -1029,8 +1074,9 @@ impl<'a> Walk<'a> {
                     Expr::Likely(_, Odds::Foretold(rest)) => odds.min((1.0 - odds) * rest),
                     _ => odds.min(1.0 - odds),
                 };
-                let lost = self.machine.mispredict + (known - state.now).max(0.0);
-                self.wait(state, wrong * lost);
+                let again = known.max(state.now) + self.machine.mispredict;
+                state.held_up(wrong, again);
+                self.wait(state, wrong * (again - state.now));
                 let (near, cost) = (state.near.clone(), state.cost);
                 let eights = state.eights.clone();
                 let (mut this, mut other) = (state.clone(), state.clone());
@@ -1051,12 +1097,9 @@ impl<'a> Walk<'a> {
             Stmt::Break | Stmt::Return => state.live = 0.0,
             Stmt::Scope(name, body) => {
                 self.block(body, state);
-                let (left, when) = self.exits.remove(name).unwrap_or((0.0, 0.0));
-                let all = state.live + left;
-                if all > 0.0 {
-                    state.now = (state.live * state.now + when) / all;
+                if let Some(left) = self.exits.remove(name) {
+                    self.meet(state, left);
                 }
-                state.live = all;
             }
             Stmt::Within(from, to, body) => {
                 self.expr(from, state);
@@ -1092,9 +1135,11 @@ impl<'a> Walk<'a> {
                 (state.expect[LEN], self.kind, self.part) = outer;
             }
             Stmt::Exit(name) => {
-                let (left, when) = self.exits.entry(*name).or_default();
-                *left += state.live;
-                *when += state.live * state.now;
+                let mut left = state.clone();
+                if let Some(before) = self.exits.remove(name) {
+                    self.meet(&mut left, before);
+                }
+                self.exits.insert(*name, left);
                 state.live = 0.0;
             }
             Stmt::Apart(_, body) => {
@@ -1263,6 +1308,22 @@ impl<'a> Walk<'a> {
                 *expect = Some((after + half * (after - before)).max(0.0));
             }
         }
+        // Such a round may be likelier to be the last than a round is on the whole, which is
+        // how many of them there were taken to be.
+        let stays = |state: &State| {
+            let last = self.left(body, state, &mut Vec::new());
+            last.map(|last| (1.0 - 1.0 / rounds.max(1.0)) / (1.0 - last).max(1e-9))
+        };
+        let stays = match stays(&second) {
+            None => 1.0,
+            Some(stays) if stays <= FAR => stays,
+            // The loop is as good as over there, and no round is run where it is: one more
+            // is as the first was, which is where how many there are was taken from.
+            Some(_) => {
+                second.expect.clone_from(&state.expect);
+                stays(&second).unwrap_or(1.0).min(FAR)
+            }
+        };
         self.block(body, &mut second);
         self.rounds.pop();
 
@@ -1284,7 +1345,7 @@ impl<'a> Walk<'a> {
         let took = second.now - first.now;
         let each = took.max(around);
         // What a round spends, and as much more as it waits for those values.
-        let spent = (second.cost - first.cost) + live * (each - took);
+        let spent = (second.cost - first.cost) * stays + live * (each - took);
         let more = (rounds - 1.0).max(0.0);
         let stretch = |before: &[f64], after: &[f64]| -> Vec<f64> {
             (before.iter().zip(after))

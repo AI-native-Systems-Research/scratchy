@@ -289,6 +289,18 @@ impl Printer<'_> {
                     let _ = writeln!(self.code, "let mut l{array} = [{value:#x}u32; {len}];");
                 }
             }
+            Stmt::If(condition, ..) if stmt.chosen().is_some() => {
+                let condition = self.expr(condition);
+                let _ = writeln!(self.code, "let chosen = {condition} != 0;");
+                for (var, way, value) in stmt.chosen().into_iter().flatten() {
+                    let (var, value) = (self.expr(&Expr::Var(var)), self.expr(value));
+                    let (then, otherwise) = if way { (&value, &var) } else { (&var, &value) };
+                    let _ = writeln!(
+                        self.code,
+                        "{var} = ::core::hint::select_unpredictable(chosen, {then}, {otherwise});"
+                    );
+                }
+            }
             Stmt::If(condition, then, otherwise) => {
                 let condition = self.expr(condition);
                 let _ = writeln!(self.code, "if {condition} != 0 {{");

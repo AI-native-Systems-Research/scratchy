@@ -27,6 +27,11 @@ const BITS: u32 = 24;
 /// The part of a sample, as one in so many, that is looked for among what the rest put in
 /// those places.
 const SETTLED: usize = 4;
+/// How many bytes a word is more than that is long, and how many of them a sample has at
+/// least that says anything of such.
+const LONG: usize = 16;
+const FEW: usize = 100;
+
 /// How many bytes of text a tokenizer that has only just started has been given, and from
 /// how many places in a sample such a text is taken.
 const START: usize = 1 << 18;
@@ -592,6 +597,8 @@ pub struct Text {
     pub pairs: Pairs,
     /// The same of a tokenizer that has only just started, where a sample says.
     pub start: Option<Box<Text>>,
+    /// The long words of a sample alone, in the order they came.
+    pub long: Option<Box<Text>>,
     /// How often a read comes again, of the reads the new words of a sample make of what
     /// is read at each kind of thing: a word that came before is not worked out again.
     /// Of what is read at a word, of the reads every word of the sample makes.
@@ -621,6 +628,7 @@ impl Text {
             reached: RefCell::new(HashMap::new()),
             pairs: self.pairs.clone(),
             start: None,
+            long: None,
             reuses: Vec::new(),
             met: Vec::new(),
             steps: OnceCell::new(),
@@ -835,6 +843,7 @@ impl Text {
             reached: RefCell::new(HashMap::new()),
             pairs: Pairs::assumed(grammar),
             start: None,
+            long: None,
             reuses: Vec::new(),
             met: Vec::new(),
             steps: OnceCell::new(),
@@ -853,6 +862,11 @@ impl Text {
         let mut text = Self::run(words, &[], grammar, joins);
         if let Some((words, runs)) = starts(words) {
             text.start = Some(Box::new(Self::run(&words, &runs, grammar, joins)));
+        }
+        let long = words.iter().filter(|word| word.len() > LONG);
+        let long: Vec<&str> = long.copied().collect();
+        if long.len() >= FEW {
+            text.long = Some(Box::new(Self::run(&long, &[], grammar, joins)));
         }
         text
     }
@@ -962,6 +976,7 @@ impl Text {
             reached: RefCell::new(HashMap::new()),
             pairs,
             start: None,
+            long: None,
             reuses,
             met: classes,
             steps: OnceCell::new(),

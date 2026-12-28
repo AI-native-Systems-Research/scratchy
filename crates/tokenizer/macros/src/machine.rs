@@ -88,7 +88,9 @@ pub fn host() -> Machine {
     if cfg!(target_arch = "aarch64") {
         Machine {
             width: 8.0,
-            mispredict: 13.0,
+            // Measured on an Apple M5: a walk of a chain in the first cache takes 5 cycles a
+            // step, and 18 more for each step a branch on what was read goes the other way.
+            mispredict: 18.0,
             // Twelve registers two at a time, the stack, the call and the return.
             call: 20.0,
             // Measured on an Apple M5: a round that takes the least of 8, 16 or 32 lanes,

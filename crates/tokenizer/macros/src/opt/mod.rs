@@ -49,8 +49,8 @@ fn looks(body: &[Stmt]) -> bool {
 }
 
 /// How a program is made of one that works a word out by merging or by a search: whether
-/// the words the grammar knows are looked up, whether a word is cut into its stretches,
-/// and whether the stretches the grammar knows are looked up.
+/// the words the grammar knows are looked up, whether a word is cut into its stretches, and
+/// whether the stretches the grammar knows are looked up.
 #[derive(Clone, Copy)]
 struct Form {
     whole: bool,
@@ -64,7 +64,7 @@ const TAKEN: usize = 3;
 
 /// How closely the model tells what two programs cost apart: one that costs no more than
 /// this many times what another does is not known to cost more.
-const CLOSE: f64 = 1.01;
+const CLOSE: f64 = 1.03;
 
 pub fn optimize(
     lowered: &dyn Fn(Near) -> (Program, Merging),
@@ -74,9 +74,9 @@ pub fn optimize(
 ) -> Program {
     let grammar_of = (grammar, derived, numbers);
     let on = (machine, text);
-    // How long a token may be that is kept as a short one, and whether there are marks of
-    // which there are: what looking a word up costs with each says, of the program as it reads where it looks its words up itself, and
-    // with what it is run on tabulated where it does not.
+    // How long a token may be that is kept as a short one: what looking a word up costs with
+    // each says, of the program as it reads where it looks its words up itself, and with what
+    // it is run on tabulated where it does not.
     let first = lowered(Words::NEAR[0]);
     let nears = Words::NEAR.map(|near| {
         let lowered = match grammar.ignore_merges && near != Words::NEAR[0] {
@@ -204,27 +204,49 @@ pub fn optimize(
         .filter(|(_, form)| *form != taken);
     found.extend(costed(&bases, others.collect()));
     cheapest(&mut found);
-    // The few that are cheapest so are each given the places shaped for it, and what it
-    // then costs says which is taken.
-    let taken = found.iter().take(TAKEN).filter_map(|(_, at, form)| {
-        let (form, from) = &forms[*form];
-        let words = words(&bases[*at], form.whole, from)?;
-        let memo = places(&bases[*at], *form, (&words, from))?;
-        let kept = memoize::with(&formed(&bases[*at], *form)?, &memo);
+    // Those the model cannot tell apart differ by what the sample has too little of to
+    // say, which is its long words: what the program costs for those alone.
+    let told;
+    let long = match &text.long {
+        Some(long) => long,
+        None => {
+            told = text.of_words(search::LONG.0, search::LONG.1);
+            &told
+        }
+    };
+    let long = |program: &Program| cost::estimate(program, machine, long).cycles;
+    let least = found.first().map_or(0.0, |(cycles, ..)| *cycles);
+    let close = found.iter().filter(|(cycles, ..)| *cycles <= least * CLOSE);
+    let mut close: Vec<Costed> = close
+        .filter_map(|(_, at, form)| {
+            let (shape, memo) = &forms[*form];
+            let kept = memoize::with(&formed(&bases[*at], *shape)?, memo);
+            Some((long(&kept), *at, *form))
+        })
+        .collect();
+    cheapest(&mut close);
+    // The few that are cheapest for those, and the one that is cheapest for the sample, are
+    // each given the places shaped for it, and what it then costs says which is taken.
+    let few = close.iter().take(TAKEN).map(|(_, at, form)| (*at, *form));
+    let few: BTreeSet<(usize, usize)> = (found.iter().take(1))
+        .map(|(_, at, form)| (*at, *form))
+        .chain(few)
+        .collect();
+    let taken = few.into_iter().filter_map(|(at, form)| {
+        let (form, from) = &forms[form];
+        let words = words(&bases[at], form.whole, from)?;
+        let memo = places(&bases[at], *form, (&words, from))?;
+        let kept = memoize::with(&formed(&bases[at], *form)?, &memo);
         let cycles = cost::estimate(&kept, machine, text).cycles;
         Some((cycles, kept))
     });
     let taken: Vec<(f64, Program)> = taken.collect();
-    // Those the model cannot tell apart differ by what the sample has too little of to
-    // say: of them the one is taken that costs least for a long word.
-    let least = taken
-        .iter()
+    let least = (taken.iter())
         .map(|(cycles, _)| *cycles)
         .fold(f64::MAX, f64::min);
-    let long = text.of_words(search::LONG.0, search::LONG.1);
     let close = (taken.into_iter())
         .filter(|(cycles, _)| *cycles <= least * CLOSE)
-        .map(|(_, kept)| (cost::estimate(&kept, machine, &long).cycles, kept));
+        .map(|(_, kept)| (long(&kept), kept));
     let best = close.min_by(|a, b| a.0.total_cmp(&b.0));
     let best = best.map_or(program, |(_, kept)| kept);
     outline::outline(best, machine, text)

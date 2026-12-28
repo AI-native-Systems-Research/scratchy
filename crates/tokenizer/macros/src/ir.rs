@@ -226,6 +226,38 @@ pub enum Stmt {
     Return,
 }
 
+impl Stmt {
+    /// Where a branch does no more than set a local to what is at hand, one way or both,
+    /// it is no branch: what is set, whether that is where the condition holds, and to
+    /// what. Both ways are worked out and one is chosen, so nothing is lost where it is
+    /// not foretold which.
+    pub fn chosen(&self) -> Option<Vec<(Var, bool, &Expr)>> {
+        /// As many operations, or more than any where something is read.
+        fn operations(expr: &Expr) -> usize {
+            match expr {
+                Expr::Const(_) | Expr::Var(_) => 0,
+                Expr::Bin(_, left, right) => {
+                    (operations(left).saturating_add(operations(right))).saturating_add(1)
+                }
+                Expr::Likely(value, _) => operations(value),
+                _ => usize::MAX,
+            }
+        }
+        let Stmt::If(_, then, otherwise) = self else {
+            return None;
+        };
+        let ways = [(true, then), (false, otherwise)].into_iter();
+        ways.flat_map(|(way, block)| block.iter().map(move |stmt| (way, block.len(), stmt)))
+            .map(|(way, many, stmt)| match stmt {
+                Stmt::Set(var, value) if many == 1 && operations(value) <= 1 => {
+                    Some((*var, way, value))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 /// What the compiler wrote, and the program only reads: entries of `width` bytes each.
 #[derive(Clone, Debug)]
 pub struct Table {
