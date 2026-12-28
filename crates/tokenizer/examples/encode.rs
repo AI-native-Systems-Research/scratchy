@@ -16,7 +16,9 @@ fn main() {
     let ids = TOKENIZER.encode(&text);
     println!("{} ids: {ids:?}", ids.len());
     for id in &ids {
-        let piece = TOKENIZER.piece(*id).expect("an encoded id is a token");
+        let piece = TOKENIZER
+            .piece((*id).into())
+            .expect("an encoded id is a token");
         println!("{id:>6}  {:?}", String::from_utf8_lossy(piece));
     }
     assert_eq!(TOKENIZER.decode(&ids), text);

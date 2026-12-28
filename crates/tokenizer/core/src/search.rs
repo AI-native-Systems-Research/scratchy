@@ -109,7 +109,7 @@ impl Tokens {
     /// nothing, where the search does not say: the word is longer than 127 bytes, a token it
     /// comes to is odd, or it has tried four tokens for every byte.
     #[inline(always)]
-    pub fn search(&self, pairs: &Pairs, word: &[u8], found: &mut [u32]) -> Option<usize> {
+    pub(crate) fn search(&self, pairs: &Pairs, word: &[u8], found: &mut [u32]) -> Option<usize> {
         if word.len() > 127 || found.len() < word.len() {
             return None;
         }

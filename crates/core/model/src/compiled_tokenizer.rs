@@ -6,7 +6,8 @@
 //! reads a `tokenizer.json` when the program runs: which one a checkpoint has is all that is asked,
 //! and the answer is the name its cache keeps the file under.
 
-use std::path::Path;
+use std::io::{Error, ErrorKind};
+use std::path::{Path, PathBuf};
 
 use scratchy_tokenizer::Tokenizer;
 use sha2::{Digest, Sha256};
@@ -53,9 +54,22 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// A checkpoint whose tokenizer this binary was not built with.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the tokenizer of {} is not compiled into this binary (its tokenizer.json is {hash}). A build \
+     compiles in those of the checkpoints in the Hugging Face cache of the models it names: build \
+     again, naming this checkpoint's model, with the checkpoint in the cache",
+    dir.display()
+)]
+pub struct NotCompiledIn {
+    dir: PathBuf,
+    hash: String,
+}
+
 impl CompiledTokenizer {
     /// The tokenizer of the checkpoint in `dir`, if this binary has it.
-    pub fn of(dir: &Path) -> Result<&'static CompiledTokenizer, String> {
+    pub fn of(dir: &Path) -> std::io::Result<&'static CompiledTokenizer> {
         let file = dir.join(TOKENIZER);
         // In the Hub's cache the file is a link to `blobs/<its hash>`: to know it is to read the
         // link. A directory of another kind has the file itself, which is hashed.
@@ -65,8 +79,9 @@ impl CompiledTokenizer {
         {
             Some(hash) => hash,
             None => {
-                let text = std::fs::read(&file)
-                    .map_err(|e| format!("could not read {}: {e}", file.display()))?;
+                let text = std::fs::read(&file).map_err(|e| {
+                    Error::new(e.kind(), format!("could not read {}: {e}", file.display()))
+                })?;
                 hex(&Sha256::digest(&text))
             }
         };
@@ -75,13 +90,8 @@ impl CompiledTokenizer {
             .filter(|compiled| compiled.sha256 == hash || compiled.git_sha1 == hash)
             .find(|compiled| compiled.registers(&wanted))
             .ok_or_else(|| {
-                format!(
-                    "the tokenizer of {} is not compiled into this binary (its tokenizer.json is \
-                     {hash}). A build compiles in those of the checkpoints in the Hugging Face \
-                     cache of the models it names: build again, naming this checkpoint's model, \
-                     with the checkpoint in the cache",
-                    dir.display()
-                )
+                let dir = dir.to_path_buf();
+                Error::new(ErrorKind::NotFound, NotCompiledIn { dir, hash })
             })
     }
 

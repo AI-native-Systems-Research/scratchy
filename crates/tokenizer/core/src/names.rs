@@ -4,6 +4,8 @@
 
 use std::borrow::Cow;
 
+use crate::units::TokenId;
+
 /// The character the byte-level alphabet writes each byte as: itself where that is a printable
 /// character, and the characters from U+0100 on, in order, where it is not.
 pub const ALPHABET: [char; 256] = {
@@ -28,6 +30,20 @@ pub fn bytes_of(name: &str) -> Option<Vec<u8>> {
     name.chars().map(|c| Some(byte_of(c)? as u8)).collect()
 }
 
+/// What a token decodes to.
+pub enum Piece<'p> {
+    /// Text of its own, or, of a byte-level model, any bytes.
+    Whole(&'p [u8]),
+    /// A byte of a character, which a model of characters falls back to.
+    Byte(&'p [u8]),
+}
+
+/// A token a file does not write as [`Names`] says it writes its tokens.
+pub struct Named {
+    pub id: TokenId,
+    pub name: &'static str,
+}
+
 /// How a file writes its tokens.
 pub enum Names {
     /// Each byte as a character of [`ALPHABET`].
@@ -49,13 +65,15 @@ impl Names {
         }
     }
 
-    /// The name of the token that decodes to `piece`, of which `raw` says that it is a byte of a
-    /// character. Most tokens are so named, and the macro lists those that are not.
-    pub fn name(&self, piece: &[u8], raw: bool) -> Option<String> {
+    /// The name of the token that decodes to `piece`. Most tokens are so named, and the macro lists
+    /// those that are not.
+    pub fn name(&self, piece: Piece<'_>) -> Option<String> {
         match (self, piece) {
-            (Names::Bytes, _) => Some(piece.iter().map(|byte| ALPHABET[*byte as usize]).collect()),
-            (Names::Text(_), [byte]) if raw => Some(format!("<0x{byte:02X}>")),
-            (Names::Text(written), _) => {
+            (Names::Bytes, Piece::Whole(piece) | Piece::Byte(piece)) => {
+                Some(piece.iter().map(|byte| ALPHABET[*byte as usize]).collect())
+            }
+            (Names::Text(_), Piece::Byte([byte])) => Some(format!("<0x{byte:02X}>")),
+            (Names::Text(written), Piece::Whole(piece) | Piece::Byte(piece)) => {
                 let text = std::str::from_utf8(piece).ok()?;
                 Some(match written {
                     Some((from, to)) => text.replace(*from, to.encode_utf8(&mut [0; 4])),

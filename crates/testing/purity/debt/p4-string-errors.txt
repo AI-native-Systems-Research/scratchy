@@ -713,7 +713,6 @@
 1	crates/compiler/subtile/src/lower.rs	kv_operand_bias
 1	crates/compiler/subtile/src/subtile_ir.rs	ValidatedGraph::new
 1	crates/compiler/subtile/src/subtile_ir.rs	validate
-1	crates/core/model/src/compiled_tokenizer.rs	CompiledTokenizer::of
 1	crates/models/vision/src/preprocess.rs	base64_decode
 1	crates/models/vision/src/preprocess.rs	decode_data_uri
 1	crates/serving/api/src/protocol.rs	ToolChoice::from_anthropic
@@ -738,8 +737,3 @@
 1	crates/serving/engine/src/grammar.rs	build_parser_factory
 1	crates/serving/engine/src/grammar.rs	parse_struct_tags
 1	crates/serving/engine/src/grammar.rs	structural_tag_to_grammar
-1	crates/tokenizer/macros/src/dfa.rs	compile
-1	crates/tokenizer/macros/src/dfa.rs	leaves_nothing_out
-1	crates/tokenizer/macros/src/lib.rs	expand
-1	crates/tokenizer/macros/src/source.rs	Source::locate
-1	crates/tokenizer/macros/src/source.rs	parse

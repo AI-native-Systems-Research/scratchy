@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use proc_macro::{Delimiter, TokenStream, TokenTree};
 
-pub enum Source {
+use crate::stages::Fail;
+
+pub(crate) enum Source {
     /// A repository of the Hugging Face cache, and the digest its `tokenizer.json` is stored by.
     Hub { repo: String, digest: String },
     /// A path, relative to the invoking crate's manifest.
@@ -14,7 +16,7 @@ pub enum Source {
 
 /// `<visibility> static NAME = hub("repo", "digest")` or `… = file("path")`: the declaration up
 /// to its name, and the source.
-pub fn parse(input: TokenStream) -> Result<(String, Source), String> {
+pub(crate) fn parse(input: TokenStream) -> Result<(String, Source), Fail> {
     const FORM: &str = "expected `[pub] static NAME = hub(\"org/repo\", \"digest\")` \
                         or `[pub] static NAME = file(\"path\")`";
     let mut declaration = String::new();
@@ -62,7 +64,7 @@ fn string(literal: &str) -> Option<String> {
 }
 
 impl Source {
-    pub fn locate(&self) -> Result<PathBuf, String> {
+    pub(crate) fn locate(&self) -> Result<PathBuf, Fail> {
         let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
         match self {
             Source::File(path) => {
@@ -107,7 +109,8 @@ impl Source {
                     } else {
                         format!("only {}", found.join(", "))
                     }
-                ))
+                )
+                .into())
             }
         }
     }

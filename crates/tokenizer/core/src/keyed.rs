@@ -2,15 +2,16 @@
 //! The tables of a grammar that are read by a key: which token a word is, what two tokens
 //! make, which token a character is, and where a word can be cut.
 //!
-//! The macro writes them once, by the same functions that say here where a key is kept. Each
+//! [`crate::layout`] writes them, by the same functions that say here where a key is kept. Each
 //! is a constant of the grammar's type, so how large it is and how far a key is shifted to
 //! read it are constants of the code that reads it.
 
 use crate::data::{Bits, EMPTY, U32s};
 use crate::kind::Kind;
+use crate::units::Marked;
 
 /// What keys are multiplied by.
-pub const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+pub(crate) const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// How many bits a token's number is, at most: two of them and what they make are one entry
 /// of [`Pairs`].
@@ -20,7 +21,7 @@ pub const NUMBER: u32 = 21;
 /// turn can be. A turn is the quicker, and with one or another of them no two of most
 /// vocabularies' tokens mix to one; a multiplier parts those of any.
 #[inline(always)]
-pub const fn mix(first: u64, second: u64, by: u64) -> u64 {
+pub(crate) const fn mix(first: u64, second: u64, by: u64) -> u64 {
     let second = match by {
         0..64 => second.rotate_left(by as u32),
         _ => second.wrapping_mul(by),
@@ -30,7 +31,7 @@ pub const fn mix(first: u64, second: u64, by: u64) -> u64 {
 
 /// What a word that mixes to `mixed` by its first `at` bytes mixes to with the eight there.
 #[inline(always)]
-pub const fn mix_more(mixed: u64, eight: u64, at: usize) -> u64 {
+pub(crate) const fn mix_more(mixed: u64, eight: u64, at: usize) -> u64 {
     mixed ^ eight.wrapping_mul(MIX.wrapping_add((at as u64) << 1))
 }
 
@@ -51,38 +52,42 @@ fn eight_at(table: &[u8], at: usize) -> u64 {
 /// turns, which are few, and one read of the slots. Beside its turn a bucket has eight marks,
 /// one for every eighth of what its keys mix to: a key that is not marked is not there, which
 /// is known before the slots are read.
+///
+/// A slot is `SLOT` `u64`s.
 #[derive(Clone, Copy)]
-pub struct Once {
+pub struct Once<const SLOT: usize> {
     /// The turn of each bucket in the low byte of a `u16`, and its marks in the high one.
-    pub turns: &'static [u8],
-    /// The slots, each as many `u64`s as the table's reader says.
-    pub slots: &'static [u8],
+    turns: &'static [u8],
+    slots: &'static [u8],
     /// How many buckets and how many slots there are, each as a power of two.
-    pub buckets: u32,
-    pub bits: u32,
+    buckets: u32,
+    bits: u32,
 }
 
-impl Once {
-    /// The table of no keys.
-    pub const NONE: Once = Once {
-        turns: &[0; 4],
-        slots: &[0xFF; 64],
-        buckets: 1,
-        bits: 1,
-    };
+impl<const SLOT: usize> Once<SLOT> {
+    /// The table [`crate::layout::Once`] is, of which there are as many turns and as many slots as
+    /// a power of two.
+    pub const fn of(turns: &'static [u8], slots: &'static [u8]) -> Self {
+        Self {
+            turns,
+            slots,
+            buckets: (turns.len() / 2).trailing_zeros(),
+            bits: (slots.len() / (8 * SLOT)).trailing_zeros(),
+        }
+    }
 
     #[inline(always)]
-    pub const fn bucket(mixed: u64, buckets: u32) -> usize {
+    pub(crate) const fn bucket(mixed: u64, buckets: u32) -> usize {
         (mixed >> (64 - buckets)) as usize
     }
 
     #[inline(always)]
-    pub const fn mark(mixed: u64, buckets: u32) -> u32 {
+    pub(crate) const fn mark(mixed: u64, buckets: u32) -> u32 {
         (mixed >> (61 - buckets)) as u32 & 7
     }
 
     #[inline(always)]
-    pub const fn slot(mixed: u64, turn: u8, bits: u32) -> usize {
+    pub(crate) const fn slot(mixed: u64, turn: u8, bits: u32) -> usize {
         let by = MIX.wrapping_add((turn as u64) << 40);
         ((mixed ^ (mixed >> 32)).wrapping_mul(by) >> (64 - bits)) as usize
     }
@@ -126,17 +131,34 @@ impl Once {
 #[derive(Clone, Copy)]
 pub struct Words {
     /// How far the second eight bytes are turned, for which no two tokens mix alike.
-    pub by: u64,
-    pub short: Once,
-    pub long: Once,
+    pub(crate) by: u64,
+    short: Once<4>,
+    long: Once<2>,
     /// How long the longest token is.
-    pub longest: usize,
+    pub(crate) longest: usize,
     /// Where the bytes of each long token are kept, by its id.
-    pub starts: U32s,
-    pub pool: &'static [u8],
+    starts: U32s,
+    pool: &'static [u8],
 }
 
 impl Words {
+    /// The words of two tables whose keys are turned by `BY`, the longest of them `LONGEST` bytes.
+    pub const fn of<const BY: u64, const LONGEST: usize>(
+        short: Once<4>,
+        long: Once<2>,
+        starts: U32s,
+        pool: &'static [u8],
+    ) -> Self {
+        Self {
+            by: BY,
+            short,
+            long,
+            longest: LONGEST,
+            starts,
+            pool,
+        }
+    }
+
     /// The bit of a kept id that says the token is one only a whole word is: its own text
     /// does not merge into it, and a part of a word that is its text is not it.
     pub const WHOLE: u32 = 1 << 31;
@@ -144,7 +166,7 @@ impl Words {
     /// What is kept of the token that is the `len` bytes `first` and `second`, sixteen at
     /// most, which mix to `mixed`; or [`EMPTY`].
     #[inline(always)]
-    pub fn short(&self, mixed: u64, (first, second): (u64, u64), len: usize) -> u32 {
+    pub(crate) fn short(&self, mixed: u64, (first, second): (u64, u64), len: usize) -> u32 {
         let Some(at) = self.short.find_marked(mixed) else {
             return EMPTY;
         };
@@ -160,7 +182,7 @@ impl Words {
 
     /// The same of a longer word.
     #[inline(always)]
-    pub fn long(&self, mixed: u64, word: &[u8]) -> u32 {
+    pub(crate) fn long(&self, mixed: u64, word: &[u8]) -> u32 {
         let Some(at) = self.long.find_marked(mixed) else {
             return EMPTY;
         };
@@ -184,27 +206,27 @@ impl Words {
 #[derive(Clone, Copy)]
 pub struct Pairs {
     pub grid: U32s,
-    pub slots: Once,
+    pub slots: Once<1>,
 }
 
 impl Pairs {
     /// The bytes are the first tokens a grammar of them numbers, and there are as many.
-    pub const SIDE: u32 = 256;
+    pub(crate) const SIDE: u32 = 256;
 
     /// The pair, as a slot holds it.
     #[inline(always)]
-    pub const fn pair(left: u32, right: u32) -> u64 {
+    pub(crate) const fn pair(left: u32, right: u32) -> u64 {
         left as u64 | (right as u64) << NUMBER
     }
 
     #[inline(always)]
-    pub const fn mixed(left: u32, right: u32) -> u64 {
+    pub(crate) const fn mixed(left: u32, right: u32) -> u64 {
         ((left as u64) << 32 | right as u64).wrapping_mul(MIX)
     }
 
     /// The number of what `left` and `right` make, or [`EMPTY`].
     #[inline(always)]
-    pub fn make(&self, left: u32, right: u32) -> u32 {
+    pub(crate) fn make(&self, left: u32, right: u32) -> u32 {
         if (left | right) < Self::SIDE {
             self.grid.get((left * Self::SIDE + right) as usize)
         } else {
@@ -232,11 +254,11 @@ pub struct Characters {
 
 impl Characters {
     /// How many characters a block holds, as a power of two.
-    pub const BLOCK: u32 = 6;
+    pub(crate) const BLOCK: u32 = 6;
 
     /// The number of the token `character` is after the byte `before`, or [`EMPTY`].
     #[inline(always)]
-    pub fn get(&self, character: u32, before: Option<u8>) -> u32 {
+    pub(crate) fn get(&self, character: u32, before: Option<u8>) -> u32 {
         let block = (character >> Self::BLOCK) as usize;
         if block >= self.blocks.len() {
             return EMPTY;
@@ -250,7 +272,7 @@ impl Characters {
         if self.after.len() > 32
             && let Some(before) = before
         {
-            let set = Bits(self.after);
+            let set = Bits::of(self.after);
             if set.get((token >> NUMBER) << 8 | before as u32) {
                 return EMPTY;
             }
@@ -276,24 +298,24 @@ impl Joins {
     /// The bit of `pairs`, of which there are `bits`, for two characters, each as its bytes,
     /// the first the lowest.
     #[inline(always)]
-    pub const fn spread(before: u32, after: u32, bits: usize) -> u32 {
+    pub(crate) const fn spread(before: u32, after: u32, bits: usize) -> u32 {
         let mixed = ((before as u64) << 32 | after as u64).wrapping_mul(MIX);
         ((mixed ^ (mixed >> 32)).wrapping_mul(MIX) >> (64 - bits.trailing_zeros())) as u32
     }
 
     /// Which of the bytes of `text` from `base` on, 64 at most, no merge reaches across to
-    /// from the byte before: a bit each. `base` is not zero.
+    /// from the byte before. `base` is not zero.
     #[inline(always)]
-    pub fn cuts<K: Kind>(&self, text: &[u8], base: usize) -> u64 {
+    pub(crate) fn cuts<K: Kind>(&self, text: &[u8], base: usize) -> Marked {
         // The byte before the block, and the block.
         let block = &text[base - 1..text.len().min(base + 64)];
-        let mut cuts = 0;
+        let mut cuts = 0u64;
         if K::ASCII || block.is_ascii() {
             for (at, two) in block.windows(2).enumerate() {
                 let pair = (two[0] as u32 & 0x7F) << 7 | two[1] as u32 & 0x7F;
                 cuts |= (!self.ascii.get(pair) as u64) << at;
             }
-            return cuts;
+            return cuts.into();
         }
         for (at, two) in block.windows(2).enumerate() {
             let joined = match (two[0], two[1]) {
@@ -310,13 +332,13 @@ impl Joins {
             };
             cuts |= (!joined as u64) << at;
         }
-        cuts
+        cuts.into()
     }
 }
 
 /// How many bytes the character that starts with `lead` is.
 #[inline(always)]
-pub const fn width(lead: u8) -> usize {
+const fn width(lead: u8) -> usize {
     match lead {
         0xF0.. => 4,
         0xE0..0xF0 => 3,
@@ -355,7 +377,7 @@ fn ends(text: &[u8]) -> u32 {
 /// The number, among the characters, of the one of more than one byte that `text` starts
 /// with, and how many bytes it is.
 #[inline(always)]
-pub fn character(text: &[u8]) -> (u32, usize) {
+pub(crate) fn character(text: &[u8]) -> (u32, usize) {
     let wide = width(text[0]);
     let lead = text[0] as u32 & (0x7F >> wide);
     let character =

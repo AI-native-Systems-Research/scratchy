@@ -58,6 +58,4 @@
 1	crates/serving/api/src/reasoning_parser.rs	Gemma4ReasoningParser::CLOSE_ATOMS
 1	crates/serving/api/src/reasoning_parser.rs	Gemma4ReasoningParser::OPEN_ATOMS
 1	crates/serving/api/src/server.rs	COUNTED_EXCLUDED_ROUTES
-1	crates/serving/api/src/tokenizer.rs	ENDS
 2	crates/serving/api/src/tool_parser.rs	gemma4_strip_control_tokens
-1	crates/tokenizer/core/src/lib.rs	Vocabulary::OTHERWISE

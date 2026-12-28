@@ -14,12 +14,9 @@ use std::sync::{Mutex, PoisonError};
 
 use scratchy_core_model::compiled_tokenizer::CompiledTokenizer;
 use scratchy_serving_engine::grammar_vocab::{GrammarToken, GrammarTokens};
-use scratchy_tokenizer::{Scratch, Specials};
+use scratchy_tokenizer::{Length, Scratch, Specials};
 
 use crate::error::{ServeError, ServeResult};
-
-/// The tokens a tokenizer ends a text with, the first it has being the one it does.
-const ENDS: [&str; 3] = ["</s>", "<|endoftext|>", "<|end_of_text|>"];
 
 /// A compiled-in tokenizer as serving uses it.
 pub struct Tokenizer {
@@ -45,29 +42,27 @@ impl Scratches {
     }
 }
 
-fn specials(with: bool) -> Specials {
-    match with {
-        true => Specials::With,
-        false => Specials::Without,
-    }
-}
-
 impl Tokenizer {
     /// The tokenizer of the checkpoint in `dir`, which this binary has compiled in or refuses.
     pub fn of_checkpoint(dir: &Path) -> ServeResult<Self> {
-        let compiled = CompiledTokenizer::of(dir).map_err(ServeError::Engine)?;
+        let compiled = CompiledTokenizer::of(dir).map_err(|e| ServeError::Engine(e.to_string()))?;
         tracing::info!("Tokenizer compiled in (tokenizer.json {})", compiled.sha256);
         Ok(Self::new(compiled.tokenizer))
     }
 
     pub fn new(compiled: &'static dyn scratchy_tokenizer::Tokenizer) -> Self {
+        // The token it ends a text with: the first of these it has.
+        let end = (compiled.id("</s>"))
+            .or_else(|| compiled.id("<|endoftext|>"))
+            .or_else(|| compiled.id("<|end_of_text|>"));
         Self {
             compiled,
             special_ids: (compiled.added_tokens().iter())
                 .map(|token| token.id)
                 .filter(|id| compiled.is_special(*id))
+                .map(u32::from)
                 .collect(),
-            eos_token_id: ENDS.iter().find_map(|end| compiled.id(end)),
+            eos_token_id: end.map(u32::from),
             scratches: Scratches::default(),
         }
     }
@@ -77,11 +72,7 @@ impl Tokenizer {
     /// would cut it without a word (`RedHatAI/granite-3.1-8b-instruct-FP8-dynamic` states 2048
     /// tokens): it is not compiled in.
     pub fn encode(&self, text: &str, add_special_tokens: bool) -> Vec<u32> {
-        let mut ids = Vec::new();
-        self.scratches.with(|scratch| {
-            (self.compiled).encode_with(text, specials(add_special_tokens), scratch, &mut ids)
-        });
-        ids
+        self.encode_through(text, add_special_tokens, &[]).0
     }
 
     /// Encode text into token IDs, and for each byte offset of `marks`, the tokens before the first
@@ -94,9 +85,16 @@ impl Tokenizer {
         marks: &[usize],
     ) -> (Vec<u32>, Vec<u32>) {
         let mut ids = Vec::new();
-        let specials = specials(add_special_tokens);
-        let through = self.scratches.with(|scratch| {
-            (self.compiled).encode_through(text, specials, marks, scratch, &mut ids)
+        let specials = match add_special_tokens {
+            true => Specials::With,
+            false => Specials::Without,
+        };
+        let through = (self.scratches).with(|scratch| match marks {
+            [] => {
+                (self.compiled).encode_with(text, specials, scratch, &mut ids);
+                Vec::new()
+            }
+            _ => (self.compiled).encode_through(text, specials, marks, scratch, &mut ids),
         });
         (ids, through.into_iter().map(|count| count as u32).collect())
     }
@@ -119,32 +117,37 @@ impl Tokenizer {
     /// has not.
     pub fn decode_into(&self, ids: &[u32], skip_special_tokens: bool, out: &mut String) {
         out.clear();
-        (self.compiled).decode_into(ids, specials(!skip_special_tokens), out);
+        let specials = match skip_special_tokens {
+            true => Specials::Without,
+            false => Specials::With,
+        };
+        (self.compiled).decode_into(ids, specials, out);
     }
 
     /// The most bytes one token adds to the text [`Self::decode_into`] decodes.
-    pub fn longest_render(&self) -> usize {
+    pub fn longest_render(&self) -> Length {
         self.compiled.longest()
     }
 
     /// Get the string representation of a single token ID, as `tokenizer.json` writes it.
     pub fn id_to_token(&self, id: u32) -> Option<String> {
-        self.compiled.name(id)
+        self.compiled.name(id.into())
     }
 
     /// Get the token ID for a string token, as `tokenizer.json` writes it.
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
-        self.compiled.id(token)
+        self.compiled.id(token).map(u32::from)
     }
 
     /// Get the vocabulary size: every token ID is below it.
     pub fn vocab_size(&self) -> usize {
-        self.compiled.vocab_size()
+        self.compiled.ids().len()
     }
 
     /// How many special tokens encoding a text adds.
     pub fn num_special_tokens_to_add(&self) -> usize {
-        self.compiled.frame()
+        let (before, after) = self.compiled.frame();
+        before.len() + after.len()
     }
 
     /// The special token IDs.
@@ -159,7 +162,7 @@ impl Tokenizer {
 
     /// Check if a token ID is a special token.
     pub fn is_special_token(&self, id: u32) -> bool {
-        self.compiled.is_special(id)
+        self.compiled.is_special(id.into())
     }
 }
 
@@ -191,10 +194,11 @@ impl TokenizerGrammar {
 
 impl GrammarTokens for TokenizerGrammar {
     fn vocab_size(&self) -> u32 {
-        self.compiled.vocab_size() as u32
+        self.compiled.ids().end
     }
 
     fn token(&self, id: u32) -> GrammarToken<'_> {
+        let id = id.into();
         let text = self.compiled.piece(id).unwrap_or_default();
         let mut added = self.compiled.added_tokens().iter();
         match added.find(|token| token.id == id) {

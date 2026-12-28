@@ -38,24 +38,24 @@ const HOME: &str = "::scratchy_tokenizer";
 /// manifest.
 #[proc_macro]
 pub fn tokenizer(input: TokenStream) -> TokenStream {
-    expand(input).unwrap_or_else(|why| {
+    expand(input).unwrap_or_else(|fail| {
+        let (Fail::File(why) | Fail::Stage(why)) = fail;
         format!("compile_error!({why:?});")
             .parse()
             .expect("a compile_error! is tokens")
     })
 }
 
-fn expand(input: TokenStream) -> Result<TokenStream, String> {
+fn expand(input: TokenStream) -> Result<TokenStream, Fail> {
     let (declaration, source) = source::parse(input)?;
-    match build(&declaration, &source) {
-        Ok(tokens) => Ok(tokens),
-        Err(Fail::File(why)) => Err(why),
+    build(&declaration, &source).or_else(|fail| match fail {
         // A stage this crate does not have: the static is declared as that stage, and the
         // compiler says it cannot find it.
-        Err(Fail::Stage(path)) => format!("{declaration}: {path} = ();")
+        Fail::Stage(path) => format!("{declaration}: {path} = ();")
             .parse()
-            .map_err(|e| format!("{path} is not a path: {e}")),
-    }
+            .map_err(|e| format!("{path} is not a path: {e}").into()),
+        file => Err(file),
+    })
 }
 
 fn build(declaration: &str, source: &source::Source) -> Result<TokenStream, Fail> {
@@ -75,12 +75,14 @@ fn build(declaration: &str, source: &source::Source) -> Result<TokenStream, Fail
         .map(|(i, table)| {
             let (len, table) = (table.len(), Blobs::name(i));
             format!(
-                "static B{i}: {HOME}::tables::Lined<{len}> = {HOME}::tables::Lined(*{table});\n"
+                "static B{i}: {HOME}::tables::Lined<{len}> = {HOME}::tables::Lined::of(*{table});\n"
             )
         })
         .collect();
     // Every table, for `Tokenizer::load` to read.
-    let all: String = (0..blobs.0.len()).map(|i| format!("&B{i}.0, ")).collect();
+    let all: String = (0..blobs.0.len())
+        .map(|i| format!("B{i}.bytes(), "))
+        .collect();
     let statics = format!(
         "{statics}static TABLES: [&[u8]; {}] = [{all}];\n",
         blobs.0.len()
@@ -97,8 +99,8 @@ fn build(declaration: &str, source: &source::Source) -> Result<TokenStream, Fail
             const _: &[u8] = include_bytes!({path:?});
             {statics}
             {items}
-            pub type Tokenizer = {HOME}::Pipeline<Vocabulary, AddedTokens, {n}, {l}, {p}, {m}, {d}>;
-            pub const fn new() -> Tokenizer {{
+            pub(crate) type Tokenizer = {HOME}::Pipeline<Vocabulary, AddedTokens, {n}, {l}, {p}, {m}, {d}>;
+            pub(crate) const fn new() -> Tokenizer {{
                 {HOME}::Pipeline {{ {fields} }}
             }}
         }}

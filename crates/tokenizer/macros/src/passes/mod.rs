@@ -7,7 +7,7 @@
 //! - [`prove`]: between which characters no merge reaches.
 //! - [`whole`]: which characters of a word of bytes are one token from the start.
 
-pub mod derive;
-pub mod number;
-pub mod prove;
-pub mod whole;
+pub(crate) mod derive;
+pub(crate) mod number;
+pub(crate) mod prove;
+pub(crate) mod whole;

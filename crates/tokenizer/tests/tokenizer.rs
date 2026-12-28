@@ -24,10 +24,7 @@ fn text_survives_a_round_trip() {
             let mut ids = Vec::new();
             tokenizer.encode_into(line, Specials::Without, &mut ids);
             assert_eq!(tokenizer.decode(&ids), line, "{name}");
-            assert!(
-                ids.iter().all(|id| (*id as usize) < tokenizer.vocab_size()),
-                "{name}"
-            );
+            assert!(ids.iter().all(|id| tokenizer.ids().contains(id)), "{name}");
         }
     }
 }
@@ -50,9 +47,13 @@ fn an_added_token_in_the_text_is_that_token() {
         );
         let mut ids = Vec::new();
         tokenizer.encode_into("<|start|>a b<|end|>", Specials::Without, &mut ids);
-        assert_eq!((ids[0], ids[ids.len() - 1]), (start, end), "{name}");
+        assert_eq!(
+            (ids[0], ids[ids.len() - 1]),
+            (start.into(), end.into()),
+            "{name}"
+        );
         assert!(
-            tokenizer.is_special(start) && !tokenizer.is_special(ids[1]),
+            tokenizer.is_special(start) && !tokenizer.is_special(ids[1].into()),
             "{name}"
         );
 
@@ -70,7 +71,7 @@ fn an_added_token_in_the_text_is_that_token() {
 #[test]
 fn an_added_token_is_found_wherever_it_starts() {
     for (name, tokenizer) in both() {
-        let end = tokenizer.added_token("<|end|>").expect("an added token");
+        let end = u32::from(tokenizer.added_token("<|end|>").expect("an added token"));
         let encode = |text: &str| {
             let mut ids = Vec::new();
             tokenizer.encode_into(text, Specials::Without, &mut ids);
@@ -103,7 +104,7 @@ fn a_frame_is_put_around_the_text_when_asked() {
     let (mut framed, mut bare) = (Vec::new(), Vec::new());
     CHARS.encode_into("a b", Specials::With, &mut framed);
     CHARS.encode_into("a b", Specials::Without, &mut bare);
-    assert_eq!(framed[0], start);
+    assert_eq!(framed[0], u32::from(start));
     assert_eq!(framed[1..], bare[..]);
     assert_eq!(CHARS.encode("a b"), framed);
 
@@ -120,7 +121,7 @@ fn a_character_with_no_token_is_spelled_in_bytes() {
     let ids = CHARS.encode("\u{1F600}");
     let bytes: Vec<&[u8]> = ids[1..]
         .iter()
-        .map(|id| CHARS.piece(*id).expect("a token"))
+        .map(|id| CHARS.piece((*id).into()).expect("a token"))
         .collect();
     assert_eq!(bytes, [[0xF0u8].as_slice(), &[0x9F], &[0x98], &[0x80]]);
     assert_eq!(CHARS.decode(&ids[1..]), "\u{1F600}");
@@ -136,7 +137,7 @@ fn a_stream_shows_a_character_once_it_is_whole() {
         tokenizer.encode_into(text, Specials::Without, &mut ids);
         let (mut stream, mut shown) = (Stream::default(), String::new());
         for id in ids {
-            stream.push(tokenizer.piece(id).expect("a token"), &mut shown);
+            stream.push(tokenizer.piece(id.into()).expect("a token"), &mut shown);
             assert!(text.starts_with(&shown), "{name}: {shown:?}");
         }
         stream.finish(&mut shown);
@@ -147,8 +148,8 @@ fn a_stream_shows_a_character_once_it_is_whole() {
 #[test]
 fn an_id_that_is_no_token_decodes_to_nothing() {
     for (name, tokenizer) in both() {
-        let past = tokenizer.vocab_size() as u32;
-        assert_eq!(tokenizer.piece(past), None, "{name}");
+        let past = tokenizer.ids().end;
+        assert_eq!(tokenizer.piece(past.into()), None, "{name}");
         assert_eq!(tokenizer.decode(&[past, u32::MAX]), "", "{name}");
     }
 }
@@ -191,7 +192,7 @@ fn a_mark_is_after_the_tokens_that_end_by_it() {
             assert_eq!(ids[1..], plain, "{name}");
             for (mark, through) in marks.iter().zip(through) {
                 let long = |ids: &[u32]| -> usize {
-                    let pieces = ids.iter().filter_map(|id| tokenizer.piece(*id));
+                    let pieces = ids.iter().filter_map(|id| tokenizer.piece((*id).into()));
                     pieces.map(<[u8]>::len).sum()
                 };
                 assert!(long(&plain[..through]) <= *mark, "{name}: {mark}");
@@ -218,12 +219,15 @@ fn text_that_goes_on_is_encoded_as_it_is() {
         }
     }
     // Where the text starts, it is.
-    let start = PREFIXED.id("<|start|>").expect("a token");
+    let start = u32::from(PREFIXED.id("<|start|>").expect("a token"));
     let spaced = |text: &str| [&[start], &ids(&CHARS, text)[..]].concat();
     assert_eq!(PREFIXED.encode("the end"), spaced(" the end"));
     assert_eq!(METASPACE.encode("the end"), spaced(" the end"));
     assert_eq!(PREFIXED.encode(" the end"), spaced("  the end"));
     assert_eq!(METASPACE.encode(" the end"), spaced(" the end"));
     assert_eq!(PREFIXED.decode(&PREFIXED.encode("the end")[1..]), "the end");
-    assert_eq!((CHARS.frame(), BYTES.frame()), (1, 0));
+    assert_eq!(
+        (CHARS.frame(), BYTES.frame()),
+        ((&[start][..], &[][..]), (&[][..], &[][..]))
+    );
 }

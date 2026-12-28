@@ -2,7 +2,7 @@
 //! A compiled tokenizer is the `tokenizer.json` it was compiled from: the ids and the text
 //! Hugging Face's `tokenizers` makes of the same file, for every text here.
 
-use scratchy_tokenizer::{Scratch, Specials, Stream};
+use scratchy_tokenizer::{Scratch, Specials, Stream, TokenId};
 use scratchy_tokenizer_tests::{Case, cases};
 use tokenizers::Normalizer as _;
 
@@ -227,7 +227,7 @@ fn texts(case: &Case) -> Vec<String> {
     // then side by side at random, where the bytes of one meet those of another. Those of
     // more than one byte to a character are half of what is put side by side: a token may
     // end or start inside such a character.
-    let tokens: Vec<&str> = (0..case.compiled.vocab_size() as u32)
+    let tokens: Vec<&str> = (case.compiled.ids().map(TokenId::from))
         .filter(|id| !case.compiled.is_special(*id))
         .filter_map(|id| case.compiled.piece(id))
         .filter_map(|piece| std::str::from_utf8(piece).ok())
@@ -439,7 +439,7 @@ fn decodes_as_tokenizers_does() {
             .map(|text| case.compiled.encode(text))
             .collect();
         let mut random = Random(0xD1B5_4A32_D192_ED03);
-        let size = case.compiled.vocab_size();
+        let size = case.compiled.ids().len();
         for _ in 0..4000 {
             runs.push(
                 (0..1 + random.below(12))
@@ -477,10 +477,10 @@ fn names_its_tokens_as_tokenizers_does() {
         let compiled = case.compiled;
         let added = oracle.get_added_tokens_decoder();
         let mut wrong = Vec::new();
-        for id in 0..compiled.vocab_size() as u32 + 3 {
+        for id in 0..compiled.ids().end + 3 {
             // `tokenizers` names a `normalized` token as it is once normalized, not as written.
             let written = added.get(&id).map(|token| token.content.clone());
-            let (name, expected) = (compiled.name(id), written.or(oracle.id_to_token(id)));
+            let (name, expected) = (compiled.name(id.into()), written.or(oracle.id_to_token(id)));
             if name != expected {
                 wrong.push(format!(
                     "  {id}: tokenizers {expected:?}, compiled {name:?}"
@@ -492,7 +492,7 @@ fn names_its_tokens_as_tokenizers_does() {
             .map(|token| token.content.to_string())
             .collect();
         names.extend(
-            (0..200).filter_map(|_| oracle.id_to_token(random.below(compiled.vocab_size()) as u32)),
+            (0..200).filter_map(|_| oracle.id_to_token(random.below(compiled.ids().len()) as u32)),
         );
         names.extend(
             [
@@ -507,7 +507,7 @@ fn names_its_tokens_as_tokenizers_does() {
             .map(str::to_string),
         );
         for name in names {
-            let (id, expected) = (compiled.id(&name), oracle.token_to_id(&name));
+            let (id, expected) = (compiled.id(&name).map(u32::from), oracle.token_to_id(&name));
             if id != expected {
                 wrong.push(format!(
                     "  {name:?}: tokenizers {expected:?}, compiled {id:?}"
@@ -529,9 +529,9 @@ fn no_token_adds_more_than_the_longest() {
         let mut wrong = Vec::new();
         for _ in 0..20_000 {
             let ids: Vec<u32> = (0..1 + random.below(6))
-                .map(|_| random.below(compiled.vocab_size()) as u32)
+                .map(|_| random.below(compiled.ids().len()) as u32)
                 .collect();
-            if compiled.decode(&ids).len() > ids.len() * compiled.longest() {
+            if compiled.decode(&ids).len() > ids.len() * usize::from(compiled.longest()) {
                 wrong.push(format!("  {ids:?}"));
             }
         }
@@ -547,14 +547,16 @@ fn a_stream_of_pieces_is_their_bytes() {
             let ids = case.compiled.encode(text);
             let bytes: Vec<u8> = ids
                 .iter()
-                .filter_map(|id| case.compiled.piece(*id))
+                .filter_map(|id| case.compiled.piece((*id).into()))
                 .flatten()
                 .copied()
                 .collect();
             let (mut stream, mut streamed) = (Stream::default(), String::new());
             for id in &ids {
                 stream.push(
-                    case.compiled.piece(*id).expect("an encoded id is a token"),
+                    case.compiled
+                        .piece((*id).into())
+                        .expect("an encoded id is a token"),
                     &mut streamed,
                 );
             }

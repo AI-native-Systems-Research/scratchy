@@ -3,18 +3,18 @@
 
 use std::collections::HashSet;
 
-use scratchy_tokenizer_core::names::Names;
+use scratchy_tokenizer_core::names::{Names, Piece};
 use serde_json::Value;
 
 use crate::HOME;
 use crate::dfa;
 use crate::emit::{Blobs, le, quote, set};
-use crate::grammar::Grammar;
+use crate::grammar::{Alphabet, Grammar, Words};
 use crate::passes::{derive, number};
 use crate::tables;
 
 /// Why there is no tokenizer.
-pub enum Fail {
+pub(crate) enum Fail {
     /// The file is not a `tokenizer.json` this can read at all.
     File(String),
     /// The file names a stage this crate does not have: the path the stage would be at. The
@@ -44,18 +44,18 @@ fn path_of(stanza: &str, name: &str) -> String {
 }
 
 /// A stage this crate does not have.
-pub fn missing(stanza: &str, name: &str) -> Fail {
+pub(crate) fn missing(stanza: &str, name: &str) -> Fail {
     Fail::Stage(path_of(stanza, name))
 }
 
-pub struct Stages {
-    pub normalizer: String,
-    pub normalized: String,
-    pub pre_tokenizer: String,
-    pub model: String,
-    pub decoder: String,
+pub(crate) struct Stages {
+    pub(crate) normalizer: String,
+    pub(crate) normalized: String,
+    pub(crate) pre_tokenizer: String,
+    pub(crate) model: String,
+    pub(crate) decoder: String,
     /// The fields of the `Pipeline`.
-    pub fields: String,
+    pub(crate) fields: String,
 }
 
 /// What a `ByteLevel` pre-tokenizer splits on when it splits (`use_regex`).
@@ -77,11 +77,11 @@ fn program(pattern: &str) -> &'static str {
     }
 }
 
-pub fn kind(stanza: &Value) -> &str {
+pub(crate) fn kind(stanza: &Value) -> &str {
     stanza["type"].as_str().unwrap_or("None")
 }
 
-pub fn flag(stanza: &Value, key: &str) -> bool {
+pub(crate) fn flag(stanza: &Value, key: &str) -> bool {
     stanza[key].as_bool().unwrap_or(false)
 }
 
@@ -92,10 +92,8 @@ fn pre_tokenizer(stanza: &Value, blobs: &mut Blobs) -> Result<(String, String, b
         let (patterns, gives_back) = dfa::split_patterns(pattern);
         let table = dfa::compile(&patterns)?;
         let mut words = dfa::words(&table, &gives_back);
-        // As many entries as a power of two, so that an entry is read by a number that is cut
-        // to the table and cannot be outside it.
         words.table.resize(words.table.len().next_power_of_two(), 0);
-        let (entries, rows) = (words.table.len(), blobs.bytes(le(&words.table)));
+        let rows = blobs.bytes(le(&words.table));
         let name = format!("Split{}", blobs.0.len());
         let scan = crate::scanner::scan(&patterns, &gives_back, &home);
         let starts = crate::scanner::stream(&patterns, &gives_back);
@@ -106,17 +104,31 @@ fn pre_tokenizer(stanza: &Value, blobs: &mut Blobs) -> Result<(String, String, b
                 type Program = {home}::{program};
                 const STARTS: bool = {starts_known};
                 #[inline(always)]
-                fn stream<'a, F: {home}::Words<'a>>(whole: &'a str, from: usize, each: &mut F) -> usize {{
-                    use {home}::{{Any, Ascii, bits}};
-                    let text = whole.as_bytes();
-                    {all_starts}
+                fn stream<'a, F: {home}::Words<'a>>(whole: &'a str, from: {home}::At, each: &mut F) -> {home}::At {{
+                    use {home}::{{Any, Ascii}};
+                    #[inline(always)]
+                    fn bits(bytes: &[u8; 64]) -> u64 {{ {home}::bits(bytes).into() }}
+                    #[inline(always)]
+                    fn stream<'a, F: {home}::Words<'a>>(whole: &'a str, from: usize, each: &mut F) -> usize {{
+                        let text = whole.as_bytes();
+                        {all_starts}
+                    }}
+                    stream(whole, from.into(), each).into()
                 }}
                 const SCANS: bool = {scans};
                 #[inline(always)]
-                fn scan(text: &[u8], at: usize) -> Option<usize> {{
-                    {scan}
+                fn scan(text: &[u8], at: {home}::At) -> Option<{home}::At> {{
+                    #[inline(always)]
+                    fn before(text: &[u8], p: usize) -> usize {{ {home}::before(text, p.into()).into() }}
+                    #[inline(always)]
+                    fn scan(text: &[u8], at: usize) -> Option<usize> {{
+                        {scan}
+                    }}
+                    Some(scan(text, at.into())?.into())
                 }}
                 const DFA: &'static {HOME}::tables::Dfa = &{dfa};
+                const ROWS: &'static [u8] = {rows};
+                const CLASSES: &'static [u8; 256] = &{classes:?};
                 const START: u32 = {start};
                 const LAST_MATCH: u32 = {last_match};
                 const PATTERNS: {HOME}::tables::U32s = {patterns};
@@ -126,20 +138,13 @@ fn pre_tokenizer(stanza: &Value, blobs: &mut Blobs) -> Result<(String, String, b
                 const ENDED_FROM: u32 = {ended};
                 const CAREFUL_FROM: u32 = {careful};
                 const GIVES_BACK: &'static [bool] = &{gives_back:?};
-                #[inline(always)]
-                fn next(state: u32, byte: u8) -> u32 {{
-                    const CLASSES: [u8; 256] = {classes:?};
-                    let rows = {rows};
-                    let at = ((state as usize + CLASSES[byte as usize] as usize) & {mask}) * 4;
-                    u32::from_le_bytes([rows[at], rows[at + 1], rows[at + 2], rows[at + 3]])
-                }}
             }}
             ",
             program = program(pattern),
             starts_known = starts.is_some(),
             all_starts = starts.as_deref().unwrap_or("let _ = (text, each, bits, Any, Ascii); from"),
             scans = scan.is_some(),
-            scan = scan.as_deref().unwrap_or("let _ = (text, at); None"),
+            scan = scan.as_deref().unwrap_or("let _ = (text, at, before); None"),
             start = words.start,
             last_match = words.last_match,
             starts = words.starts_from,
@@ -148,7 +153,6 @@ fn pre_tokenizer(stanza: &Value, blobs: &mut Blobs) -> Result<(String, String, b
             ended = words.ended_from,
             careful = words.careful_from,
             classes = table.classes,
-            mask = entries - 1,
         );
         blobs.1 += &item;
         Ok((
@@ -343,7 +347,7 @@ fn decoder(stanza: &Value) -> Result<((String, String), Replaces), Fail> {
         return Ok((
             (
                 format!("{home}::SpaceStripped<{}>", inner.0),
-                format!("{home}::SpaceStripped({})", inner.1),
+                format!("{home}::SpaceStripped::of({})", inner.1),
             ),
             replaces,
         ));
@@ -483,7 +487,7 @@ fn added_tokens(doc: &Value, rewrite: Option<&Rewrite>) -> Result<Vec<AddedToken
 fn listed(tokens: &[&AddedToken]) -> String {
     let token = |t: &&AddedToken| {
         format!(
-            "{HOME}::added_tokens::AddedToken {{ content: {}, id: {}, special: {}, lstrip: {}, rstrip: {} }}, ",
+            "{HOME}::added_tokens::AddedToken {{ content: {}, id: {HOME}::units::TokenId::of::<{}>(), special: {}, lstrip: {}, rstrip: {} }}, ",
             quote(&t.content),
             t.id,
             t.special,
@@ -530,7 +534,7 @@ fn looked_for(name: &str, tokens: &[&AddedToken], blobs: &mut Blobs) -> Result<(
         impl {HOME}::added_tokens::AddedTokens for {name} {{
             const DFA: &'static {HOME}::tables::Dfa = &{added_dfa};
             #[inline(always)]
-            fn maybe(block: &[u8; 64]) -> u64 {{
+            fn maybe(block: &[u8; 64]) -> {HOME}::units::Marked {{
                 let mut maybe = [0u8; 64];
                 for at in 0..62 {{
                     let a = block[at];
@@ -547,7 +551,7 @@ fn looked_for(name: &str, tokens: &[&AddedToken], blobs: &mut Blobs) -> Result<(
     Ok(())
 }
 
-pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
+pub(crate) fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
     let model = &doc["model"];
     let rewrite = Rewrite::read(doc)?;
     let (normalizer_type, normalizer) = match &rewrite {
@@ -635,8 +639,16 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
 
     // The model: the one there is, of the grammar the file is.
     let ids = added.iter().map(|token| token.id);
-    let splits = !pre_type.ends_with("::Whole");
-    let grammar = Grammar::read(model, ids, (byte_level, splits), spelled_with)?;
+    let words = match pre_type.ends_with("::Whole") {
+        true => Words::Whole,
+        false => Words::Split,
+    };
+    let alphabet = match spelled_with {
+        _ if byte_level => Alphabet::Bytes,
+        Some((from, to)) => Alphabet::TextWith(from, to),
+        None => Alphabet::Text,
+    };
+    let grammar = Grammar::read(model, ids, words, alphabet)?;
     let derived = derive::derive(&grammar);
     let numbers = number::number(&grammar, &derived);
     let item = tables::grammar(&grammar, &derived, &numbers, blobs)?;
@@ -695,18 +707,29 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
         false => (Names::Text(written), format!("Text({written:?})")),
     };
     let is_raw = |id: usize| raw[id >> 3] >> (id & 7) & 1 == 1;
+    let piece = |id: usize| match is_raw(id) {
+        true => Piece::Byte(&decoded[id]),
+        false => Piece::Whole(&decoded[id]),
+    };
     let of_added: HashSet<u32> = added.iter().map(|token| token.id).collect();
     let mut otherwise: Vec<(u32, &str)> = (vocab.iter())
         .filter(|(_, id)| !of_added.contains(id))
         .filter(|(name, id)| {
             let id = **id as usize;
             decoded[id].is_empty()
-                || scheme.name(&decoded[id], is_raw(id)).as_deref() != Some(*name)
+                || scheme.name(piece(id)).as_deref() != Some(*name)
                 || scheme.piece(name).as_ref() != Some(&decoded[id])
         })
         .map(|(name, id)| (*id, *name))
         .collect();
     otherwise.sort_unstable();
+    let named = |(id, name): &(u32, &str)| {
+        format!(
+            "{HOME}::post_processor::Named {{ id: {HOME}::units::TokenId::of::<{id}>(), name: {} }}, ",
+            quote(name)
+        )
+    };
+    let otherwise: String = otherwise.iter().map(named).collect();
     // A byte that is no text of its own may be a replacement character, which is three.
     let adds = |id: usize| -> usize {
         let bytes = decoded[id].iter();
@@ -738,7 +761,7 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
             const SPECIAL: {HOME}::tables::Bits = {};
             const RAW: {HOME}::tables::Bits = {};
             const NAMES: {HOME}::post_processor::Names = {HOME}::post_processor::Names::{written_as};
-            const OTHERWISE: &'static [(u32, &'static str)] = &{otherwise:?};
+            const OTHERWISE: &'static [{HOME}::post_processor::Named] = &[{otherwise}];
             const LONGEST: usize = {longest};
             const TABLES: &'static [&'static [u8]] = &TABLES;
         }}

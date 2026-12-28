@@ -15,13 +15,13 @@ use crate::passes::number::Numbers;
 
 /// The table, where every byte is one token: elsewhere a word has no such row of tokens, or
 /// has it of characters.
-pub fn tokens(
+pub(crate) fn tokens(
     grammar: &Grammar,
     derived: &Derived,
     numbers: &Numbers,
     blobs: &mut Blobs,
 ) -> Option<String> {
-    if !grammar.byte_level {
+    if !grammar.byte_level() {
         return None;
     }
     let made = numbers.made as usize;

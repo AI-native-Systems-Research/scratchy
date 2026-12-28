@@ -19,6 +19,7 @@ use crate::keyed::{Characters, Joins, NUMBER, Pairs, Words, character, mix, mix_
 use crate::kind::{Ascii, Ask, Each, Kind, Whole};
 use crate::pre::Known;
 use crate::search::Tokens;
+use crate::units::{TokenId, Written};
 
 /// One grammar: a vocabulary and a merge list.
 ///
@@ -328,10 +329,8 @@ fn learn<G: Grammar, K: Kind>(
         && let Some(joins) = const { G::JOINS }
     {
         for base in (1..len).step_by(64) {
-            let mut cuts = joins.cuts::<K>(word, base);
-            while cuts != 0 {
-                let end = base + cuts.trailing_zeros() as usize;
-                cuts &= cuts - 1;
+            for cut in joins.cuts::<K>(word, base) {
+                let end = base + cut;
                 at = part::<G, K>(&on[from..], end - from, memory, ids, at);
                 from = end;
             }
@@ -340,7 +339,7 @@ fn learn<G: Grammar, K: Kind>(
             return part::<G, K>(&on[from..], len - from, memory, ids, at);
         }
     }
-    K::Merge::merge::<G, K>(word, &mut memory.work, ids, at)
+    K::Merge::merge::<G, K>(word, &mut memory.work, ids, at.into()).into()
 }
 
 /// [`word`] of a part of a word of kind `K`.
@@ -360,13 +359,14 @@ fn part<G: Grammar, K: Kind>(
 
 /// A way to find the tokens of a word that is no token and has no parts.
 pub trait Merge: 'static {
-    /// Writes the tokens of `word` at `at` of `ids`, and says how far they are then written.
+    /// Writes the tokens of `word` to `ids`, which are written up to `at`, and says how far they are
+    /// then.
     fn merge<G: Grammar, K: Kind>(
         word: &[u8],
         work: &mut Work,
         ids: &mut [u32],
-        at: usize,
-    ) -> usize;
+        at: Written,
+    ) -> Written;
 }
 
 /// The word is merged, pair by pair.
@@ -377,9 +377,9 @@ impl Merge for Lanes {
         word: &[u8],
         work: &mut Work,
         ids: &mut [u32],
-        at: usize,
-    ) -> usize {
-        merge::<G, K>(word, work, ids, at)
+        at: Written,
+    ) -> Written {
+        merge::<G, K>(word, work, ids, at.into()).into()
     }
 }
 
@@ -393,8 +393,9 @@ impl Merge for Searched {
         word: &[u8],
         work: &mut Work,
         ids: &mut [u32],
-        at: usize,
-    ) -> usize {
+        at: Written,
+    ) -> Written {
+        let at = usize::from(at);
         if let Some(tokens) = const { G::TOKENS }
             && let Some(to) = ids.get_mut(at..at + word.len())
             && let Some(count) = tokens.search(const { &G::PAIRS }, word, to)
@@ -402,9 +403,9 @@ impl Merge for Searched {
             for token in &mut to[..count] {
                 *token = const { G::IDS }.get(*token as usize);
             }
-            return at + count;
+            return (at + count).into();
         }
-        merge::<G, K>(word, work, ids, at)
+        merge::<G, K>(word, work, ids, at).into()
     }
 }
 
@@ -815,7 +816,7 @@ pub struct Out<'v> {
 const SPARE: usize = 64;
 
 impl<'v> Out<'v> {
-    pub fn new(ids: &'v mut Vec<u32>) -> Self {
+    pub(crate) fn new(ids: &'v mut Vec<u32>) -> Self {
         let at = ids.len();
         Out { ids, at }
     }
@@ -823,7 +824,7 @@ impl<'v> Out<'v> {
     /// Room for the ids of `bytes` bytes of text, and how far it is written already: what is
     /// written after is told by [`Self::written`].
     #[inline(always)]
-    pub fn room(&mut self, bytes: usize) -> (&mut [u32], usize) {
+    pub(crate) fn room(&mut self, bytes: usize) -> (&mut [u32], usize) {
         let to = self.at + bytes + SPARE;
         if self.ids.len() < to {
             self.grow(to);
@@ -832,7 +833,7 @@ impl<'v> Out<'v> {
     }
 
     #[inline(always)]
-    pub fn written(&mut self, to: usize) {
+    pub(crate) fn written(&mut self, to: usize) {
         self.at = to;
     }
 
@@ -848,13 +849,13 @@ impl<'v> Out<'v> {
     }
 
     #[inline(always)]
-    pub fn push(&mut self, id: u32) {
+    pub(crate) fn push(&mut self, id: TokenId) {
         let (ids, at) = self.room(1);
-        self.at = push(ids, at, id);
+        self.at = push(ids, at, id.into());
     }
 
     /// Cuts the `Vec` to the ids that were written.
-    pub fn finish(self) {
+    pub(crate) fn finish(self) {
         self.ids.truncate(self.at);
     }
 }

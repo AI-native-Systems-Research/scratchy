@@ -18,17 +18,17 @@ use std::collections::HashMap;
 use crate::grammar::Grammar;
 
 /// How each token is made.
-pub struct Derived {
+pub(crate) struct Derived {
     /// What a word is before any merge.
-    pub atoms: Vec<bool>,
+    pub(crate) atoms: Vec<bool>,
     /// For a token that is what its own text merges into, and is no atom: the two tokens
     /// its last merge joins, and that merge's rank.
-    pub split: Vec<Option<(u32, u32, u32)>>,
+    pub(crate) split: Vec<Option<(u32, u32, u32)>>,
 }
 
 /// Runs the merge list on `symbols`, and says which merge was the last: the two tokens it
 /// joined, and its rank.
-pub fn merge(grammar: &Grammar, symbols: &mut Vec<u32>) -> Option<(u32, u32, u32)> {
+pub(crate) fn merge(grammar: &Grammar, symbols: &mut Vec<u32>) -> Option<(u32, u32, u32)> {
     let mut last = None;
     while let Some((rank, at)) = symbols
         .windows(2)
@@ -44,7 +44,7 @@ pub fn merge(grammar: &Grammar, symbols: &mut Vec<u32>) -> Option<(u32, u32, u32
 }
 
 /// Runs the merge list on every token's own text.
-pub fn derive(grammar: &Grammar) -> Derived {
+pub(crate) fn derive(grammar: &Grammar) -> Derived {
     let atoms = grammar.atoms();
     let atom_of: HashMap<&[u8], u32> = (0..grammar.ids)
         .filter(|id| atoms[*id])
@@ -54,7 +54,7 @@ pub fn derive(grammar: &Grammar) -> Derived {
     for id in (0..grammar.ids).filter(|id| grammar.insertable[*id] && !atoms[*id]) {
         let piece = &grammar.pieces[id];
         let atom = |bytes: &[u8]| atom_of.get(bytes).copied();
-        let spelled: Option<Vec<u32>> = match grammar.byte_level {
+        let spelled: Option<Vec<u32>> = match grammar.byte_level() {
             true => piece.chunks(1).map(atom).collect(),
             false => std::str::from_utf8(piece).ok().and_then(|text| {
                 text.char_indices()

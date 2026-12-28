@@ -221,7 +221,6 @@
 1	crates/serving/api/src/tokenizer.rs	Tokenizer::decode_into
 1	crates/serving/api/src/tokenizer.rs	Tokenizer::encode
 1	crates/serving/api/src/tokenizer.rs	Tokenizer::encode_through
-1	crates/serving/api/src/tokenizer.rs	specials
 1	crates/serving/engine/src/gpu_budget.rs	resolve_default_max_num_seqs
 1	crates/serving/engine/src/grammar.rs	names_added
 1	crates/serving/engine/src/input_batch.rs	InputBatch::commit_step
@@ -234,6 +233,3 @@
 1	crates/tensors/src/typed.rs	Shaped::check
 1	crates/tensors/src/typed.rs	check_layers
 1	crates/tensors/src/typed.rs	check_roles
-1	crates/tokenizer/core/src/names.rs	Names::name
-1	crates/tokenizer/macros/src/grammar.rs	spell
-1	crates/tokenizer/macros/src/scripts.rs	script

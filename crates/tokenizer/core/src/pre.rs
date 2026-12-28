@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! How text is split into the words a model merges: a `tokenizer.json`'s `pre_tokenizer`.
 
-use crate::data::U32s;
-use bitcannon::Span;
 use std::marker::PhantomData;
 
+use bitcannon::Span;
+
+use crate::data::U32s;
 use crate::dfa::Dfa;
+use crate::units::{At, Marked};
 
 /// The alphabet of a model whose tokens are text.
 pub struct Text;
@@ -42,18 +44,17 @@ pub trait Words<'a> {
     /// The word that is `text[from..to]`, for what would rather know where in the text a word
     /// lies than be handed it cut out.
     #[inline(always)]
-    fn part(&mut self, text: &'a str, from: usize, to: usize) {
-        self.word(&text[from..to])
+    fn part(&mut self, text: &'a str, from: At, to: At) {
+        self.word(&text[from.into()..to.into()])
     }
 
-    /// The words of `text`, of which `K` is known, that end at each byte from `base` on that
-    /// has its bit in `starts`, the first of them starting at `from`.
+    /// The words of `text`, of which `K` is known, that end at each of the bytes from `base` on
+    /// that `starts` marks, the first of them starting at `from`.
     #[inline(always)]
-    fn between<K: Known>(&mut self, text: &'a str, from: usize, base: usize, mut starts: u64) {
+    fn between<K: Known>(&mut self, text: &'a str, from: At, base: At, starts: Marked) {
         let mut word = from;
-        while starts != 0 {
-            let end = base + starts.trailing_zeros() as usize;
-            starts &= starts - 1;
+        for start in starts {
+            let end = At::from(usize::from(base) + start);
             self.part(text, word, end);
             word = end;
         }
@@ -62,10 +63,10 @@ pub trait Words<'a> {
     /// The words of `text` that start at `from` and end, one after another, `from` and each
     /// of `ends`.
     #[inline(always)]
-    fn parts(&mut self, text: &'a str, from: usize, ends: &[Span]) {
+    fn parts(&mut self, text: &'a str, from: At, ends: &[Span]) {
         let mut word = from;
         for span in ends {
-            let end = from + span.end as usize;
+            let end = At::from(usize::from(from) + span.end as usize);
             self.part(text, word, end);
             word = end;
         }
@@ -87,25 +88,24 @@ pub trait PreTokenize {
 
     /// [`Self::split`] the part of a text that is `text[from..to]`.
     #[inline(always)]
-    fn split_part<'a, F: Words<'a>>(&self, text: &'a str, from: usize, to: usize, each: &mut F) {
-        self.split(&text[from..to], each)
+    fn split_part<'a, F: Words<'a>>(&self, text: &'a str, from: At, to: At, each: &mut F) {
+        self.split(&text[from.into()..to.into()], each)
     }
 
-    /// [`Self::split`] the parts of a text that end at each byte from `base` on that has its
-    /// bit in `starts`, the first of them starting at `from`.
+    /// [`Self::split`] the parts of a text that end at each of the bytes from `base` on that
+    /// `starts` marks, the first of them starting at `from`.
     #[inline(always)]
     fn split_between<'a, K: Known, F: Words<'a>>(
         &self,
         text: &'a str,
-        from: usize,
-        base: usize,
-        mut starts: u64,
+        from: At,
+        base: At,
+        starts: Marked,
         each: &mut F,
     ) {
         let mut part = from;
-        while starts != 0 {
-            let end = base + starts.trailing_zeros() as usize;
-            starts &= starts - 1;
+        for start in starts {
+            let end = At::from(usize::from(base) + start);
             self.split_part(text, part, end, each);
             part = end;
         }
@@ -114,16 +114,10 @@ pub trait PreTokenize {
     /// [`Self::split`] the parts of a text that start at `from` and end, one after another,
     /// `from` and each of `ends`.
     #[inline(always)]
-    fn split_parts<'a, F: Words<'a>>(
-        &self,
-        text: &'a str,
-        from: usize,
-        ends: &[Span],
-        each: &mut F,
-    ) {
+    fn split_parts<'a, F: Words<'a>>(&self, text: &'a str, from: At, ends: &[Span], each: &mut F) {
         let mut part = from;
         for span in ends {
-            let end = from + span.end as usize;
+            let end = At::from(usize::from(from) + span.end as usize);
             self.split_part(text, part, end, each);
             part = end;
         }
@@ -197,8 +191,8 @@ impl<L: Literal> PreTokenize for SplitLiteral<L, MergedWithPrevious> {
 }
 
 /// One split pattern, as the macro writes it out for the tokenizer that names it: what the
-/// pattern is, in constants, and the step of its automaton as a function. [`SplitRegex`] is
-/// written once, over any pattern, and compiled once for each.
+/// pattern is, in constants, and as code where it can be. [`SplitRegex`] is written once, over
+/// any pattern, and compiled once for each.
 pub trait Pattern {
     /// How the pattern's matches are found in a long text.
     type Program: Program;
@@ -209,15 +203,22 @@ pub trait Pattern {
     /// and the start of the last one found, whose end is not: `from` if none is.
     /// They are handed to `each` a block at a time ([`Words::between`]), as the kind of word
     /// that block has.
-    fn stream<'a, F: Words<'a>>(text: &'a str, from: usize, each: &mut F) -> usize;
+    fn stream<'a, F: Words<'a>>(text: &'a str, from: At, each: &mut F) -> At;
     /// The pattern is written out as code, and [`Self::scan`] is that code.
     const SCANS: bool;
     /// Where the match that starts at `at` of `text` ends, if one does.
-    fn scan(text: &[u8], at: usize) -> Option<usize>;
+    fn scan(text: &[u8], at: At) -> Option<At>;
     /// The pattern's automaton, for finding one match at a time.
     const DFA: &'static Dfa;
-    /// The start, the last match state and the pattern of each match state by row of the
-    /// table [`Self::next`] walks, whose rows are not all where the automaton's are.
+    /// The table a text is walked by match after match without stopping: the walk never ends.
+    /// Where a match ends or the automaton dies, the next state is a copy of the one the start goes
+    /// to on the byte read, and which copy says what happened. It has as many entries as a power of
+    /// two: one is read by a number that is cut to the table, and so is never outside it.
+    const ROWS: &'static [u8];
+    /// Which column of a row each byte reads.
+    const CLASSES: &'static [u8; 256];
+    /// The start, the last match state and the pattern of each match state by row of
+    /// [`Self::ROWS`], whose rows are not all where the automaton's are.
     const START: u32;
     const LAST_MATCH: u32;
     const PATTERNS: U32s;
@@ -236,11 +237,15 @@ pub trait Pattern {
     /// Per alternative of the pattern: its match gives back its last character. This is how
     /// `\s+(?!\S)` is matched without a look-ahead: as `\s+\s`, less the character that looked.
     const GIVES_BACK: &'static [bool];
+}
 
-    /// The state after `state` reads `byte`, for walking match after match without stopping:
-    /// the walk never ends. Where a match ends or the automaton dies, the next state is a
-    /// copy of the one the start goes to on the byte read, and which copy says what happened.
-    fn next(state: u32, byte: u8) -> u32;
+/// The state of [`Pattern::ROWS`] after `state` reads `byte`.
+#[inline(always)]
+fn next<P: Pattern>(state: u32, byte: u8) -> u32 {
+    let (rows, last) = const { (P::ROWS, P::ROWS.len() / 4 - 1) };
+    let class = const { P::CLASSES }[byte as usize];
+    let at = ((state as usize + class as usize) & last) * 4;
+    u32::from_le_bytes([rows[at], rows[at + 1], rows[at + 2], rows[at + 3]])
 }
 
 /// How a pattern's matches are found in a long text: by its automaton ([`Walked`]), or by a
@@ -249,9 +254,9 @@ pub trait Pattern {
 pub trait Program {
     /// There is a program, and [`Self::spans`] runs it.
     const RUNS: bool;
-    /// The matches in `text`, which starts where a match does, into `out`: how many. `tags`
+    /// The matches in `text`, which starts where a match does, as they are written to `out`. `tags`
     /// is the class of each byte; `starts` and `flag` hold a bit a byte, and `later` two.
-    fn spans(text: &[u8], tags: &[u8], bits: Bits<'_>, out: &mut [Span]) -> usize;
+    fn spans<'o>(text: &[u8], tags: &[u8], bits: Bits<'_>, out: &'o mut [Span]) -> &'o [Span];
 }
 
 /// The bits a [`Program`] works in: one a byte of text in `starts` and `flag`, two in `later`.
@@ -266,8 +271,8 @@ pub struct Walked;
 
 impl Program for Walked {
     const RUNS: bool = false;
-    fn spans(_: &[u8], _: &[u8], _: Bits<'_>, _: &mut [Span]) -> usize {
-        0
+    fn spans<'o>(_: &[u8], _: &[u8], _: Bits<'_>, _: &'o mut [Span]) -> &'o [Span] {
+        &[]
     }
 }
 
@@ -279,8 +284,9 @@ macro_rules! programs {
         impl Program for $name {
             const RUNS: bool = true;
             #[inline]
-            fn spans($text: &[u8], $tags: &[u8], $bits: Bits<'_>, $out: &mut [Span]) -> usize {
-                $run
+            fn spans<'o>($text: &[u8], $tags: &[u8], $bits: Bits<'_>, $out: &'o mut [Span]) -> &'o [Span] {
+                let found = $run;
+                &$out[..found]
             }
         }
     )*};
@@ -380,13 +386,13 @@ impl<P: Pattern> SplitRegex<P, Isolated> {
             here
         } else if seen.end <= word {
             word
-        } else if P::GIVES_BACK[P::PATTERNS.get((seen.state / P::DFA.stride) as usize) as usize] {
+        } else if P::GIVES_BACK[P::PATTERNS.get(P::DFA.row(seen.state)) as usize] {
             before_in(text, seen.end)
         } else {
             seen.end
         };
         if end > word {
-            each.part(text, word, end);
+            each.part(text, word.into(), end.into());
             end
         } else {
             self.carefully(text, word, each)
@@ -399,7 +405,7 @@ impl<P: Pattern> SplitRegex<P, Isolated> {
         let (mut word, mut here, mut state) = (0, 0, P::START);
         let mut seen = Seen { end: 0, state: 0 };
         while here < bytes.len() {
-            let entry = P::next(state, bytes[here]);
+            let entry = next::<P>(state, bytes[here]);
             if entry >= P::BACK_FROM {
                 word = self.settle(text, word, here, entry, seen, each);
                 (here, state) = (word, P::START);
@@ -407,7 +413,7 @@ impl<P: Pattern> SplitRegex<P, Isolated> {
             }
             if entry >= P::STARTS_FROM {
                 let end = here - (entry >= P::ONE_BACK_FROM) as usize;
-                each.part(text, word, end);
+                each.part(text, word.into(), end.into());
                 word = end;
             } else if entry <= P::LAST_MATCH {
                 seen = Seen {
@@ -466,20 +472,30 @@ impl<P: Pattern> PreTokenize for SplitRegex<P, Isolated> {
     }
 }
 
-/// A bit for each of sixty-four bytes that is not zero, the first byte's the lowest.
+/// Those of sixty-four bytes that are not zero.
 #[inline(always)]
-pub fn bits(bytes: &[u8; 64]) -> u64 {
-    let mut bits = 0;
+pub fn bits(bytes: &[u8; 64]) -> Marked {
+    let mut bits = 0u64;
     for (at, eight) in bytes.as_chunks::<8>().0.iter().enumerate() {
         let packed = u64::from_le_bytes(*eight).wrapping_mul(0x0102_0408_1020_4080) >> 56;
         bits |= packed << (at * 8);
     }
-    bits
+    bits.into()
 }
 
-/// The character at `p` of `text`, which is text, and how many bytes it is.
+/// How many bytes the character at `p` of `text`, which is text, is, if it is in one of `ranges`,
+/// which are in order.
 #[inline(always)]
-pub fn character(text: &[u8], p: usize) -> (u32, usize) {
+pub fn among(text: &[u8], p: At, ranges: &[(u32, u32)]) -> Option<usize> {
+    let (character, wide) = character(text, p.into());
+    let after = ranges.partition_point(|(_, end)| *end < character);
+    let range = ranges.get(after)?;
+    (range.0 <= character).then_some(wide)
+}
+
+/// The character at `p` of `text`, and how many bytes it is.
+#[inline(always)]
+fn character(text: &[u8], p: usize) -> (u32, usize) {
     let next = |at: usize| text.get(p + at).map_or(0, |byte| *byte as u32 & 0x3F);
     match text[p] as u32 {
         lead @ 0xF0.. => (
@@ -492,23 +508,14 @@ pub fn character(text: &[u8], p: usize) -> (u32, usize) {
     }
 }
 
-/// `character` is in one of `ranges`, which are in order.
-#[inline]
-pub fn among(ranges: &[(u32, u32)], character: u32) -> bool {
-    let after = ranges.partition_point(|(_, end)| *end < character);
-    ranges
-        .get(after)
-        .is_some_and(|(start, _)| *start <= character)
-}
-
 /// Where the character before `p` of `text` starts.
 #[inline(always)]
-pub fn before(text: &[u8], p: usize) -> usize {
-    let mut start = p.saturating_sub(1);
+pub fn before(text: &[u8], p: At) -> At {
+    let mut start = usize::from(p).saturating_sub(1);
     while start > 0 && text[start] & 0xC0 == 0x80 {
         start -= 1;
     }
-    start
+    start.into()
 }
 
 /// How many bytes a [`Program`] is run on at once, by how long the text is: what it works in
@@ -541,12 +548,14 @@ impl<P: Pattern> SplitRegex<P, Isolated> {
             // row the text is taken not to be ASCII.
             let mut alone = 0;
             while P::STARTS && alone < 4 && from < bytes.len() {
-                let word = P::stream(text, from, each);
+                let word = usize::from(P::stream(text, from.into(), each));
                 if word > from {
                     (from, alone, step) = (word, 0, TAGGED_SMALL);
-                } else if let Some(end) = P::scan(bytes, from).filter(|end| *end > from) {
-                    each.part(text, from, end);
-                    from = end;
+                } else if let Some(end) =
+                    P::scan(bytes, from.into()).filter(|end| *end > from.into())
+                {
+                    each.part(text, from.into(), end);
+                    from = end.into();
                     alone += (bytes.len() - from >= 64) as usize;
                 } else {
                     break;
@@ -605,11 +614,10 @@ impl<P: Pattern> SplitRegex<P, Isolated> {
                     sure -= space.len_utf8();
                 }
             }
-            let sure = out[..found].partition_point(|span| from + span.end as usize <= sure);
-            each.parts(text, from, &out[..sure]);
-            let word = sure
-                .checked_sub(1)
-                .map_or(from, |last| from + out[last].end as usize);
+            let sure = found.partition_point(|span| from + span.end as usize <= sure);
+            let sure = &found[..sure];
+            each.parts(text, from.into(), sure);
+            let word = sure.last().map_or(from, |last| from + last.end as usize);
             // Nothing sure: one match is longer than a stretch, or white space runs to its end.
             if word == from {
                 self.carefully(text, from, each)
@@ -669,7 +677,7 @@ impl<P: Pattern> SplitRegex<P, Isolated> {
                     let mut bits = [0u64; L];
                     for step in done..upto {
                         for (which, state) in states.iter_mut().enumerate() {
-                            *state = P::next(*state, from[which][step]);
+                            *state = next::<P>(*state, from[which][step]);
                             to[which][step] = *state;
                             bits[which] = bits[which] << 1 | (*state >= P::STARTS_FROM) as u64;
                         }
@@ -693,7 +701,7 @@ impl<P: Pattern> SplitRegex<P, Isolated> {
                 while here < to {
                     let mut in_step = false;
                     while here < to {
-                        let entry = P::next(state, block[here]);
+                        let entry = next::<P>(state, block[here]);
                         if which < L && here >= from && entry == walked[here] {
                             in_step = true;
                             break;
@@ -710,7 +718,7 @@ impl<P: Pattern> SplitRegex<P, Isolated> {
                         }
                         if entry >= P::STARTS_FROM {
                             let end = base + here - (entry >= P::ONE_BACK_FROM) as usize;
-                            each.part(text, word, end);
+                            each.part(text, word.into(), end.into());
                             word = end;
                         } else if entry <= P::LAST_MATCH {
                             seen = Seen {
@@ -752,7 +760,7 @@ impl<P: Pattern> SplitRegex<P, Isolated> {
                             // Which of the two it is, is not asked: it is as hard to predict
                             // as the text.
                             let end = base + place - (entry >= P::ONE_BACK_FROM) as usize;
-                            each.part(text, word, end);
+                            each.part(text, word.into(), end.into());
                             word = end;
                             continue;
                         }
@@ -811,7 +819,7 @@ impl PreTokenize for ByteLevel {
     }
 
     #[inline(always)]
-    fn split_part<'a, F: Words<'a>>(&self, text: &'a str, from: usize, to: usize, each: &mut F) {
+    fn split_part<'a, F: Words<'a>>(&self, text: &'a str, from: At, to: At, each: &mut F) {
         each.part(text, from, to)
     }
 
@@ -819,22 +827,16 @@ impl PreTokenize for ByteLevel {
     fn split_between<'a, K: Known, F: Words<'a>>(
         &self,
         text: &'a str,
-        from: usize,
-        base: usize,
-        starts: u64,
+        from: At,
+        base: At,
+        starts: Marked,
         each: &mut F,
     ) {
         each.between::<K>(text, from, base, starts)
     }
 
     #[inline(always)]
-    fn split_parts<'a, F: Words<'a>>(
-        &self,
-        text: &'a str,
-        from: usize,
-        ends: &[Span],
-        each: &mut F,
-    ) {
+    fn split_parts<'a, F: Words<'a>>(&self, text: &'a str, from: At, ends: &[Span], each: &mut F) {
         each.parts(text, from, ends)
     }
 }
@@ -861,18 +863,18 @@ impl<'a, B: PreTokenize, W: Words<'a>> Words<'a> for Each<'_, B, W> {
     }
 
     #[inline(always)]
-    fn part(&mut self, text: &'a str, from: usize, to: usize) {
+    fn part(&mut self, text: &'a str, from: At, to: At) {
         self.0.split_part(text, from, to, self.1)
     }
 
     #[inline(always)]
-    fn between<K: Known>(&mut self, text: &'a str, from: usize, base: usize, starts: u64) {
+    fn between<K: Known>(&mut self, text: &'a str, from: At, base: At, starts: Marked) {
         self.0
             .split_between::<K, _>(text, from, base, starts, self.1)
     }
 
     #[inline(always)]
-    fn parts(&mut self, text: &'a str, from: usize, ends: &[Span]) {
+    fn parts(&mut self, text: &'a str, from: At, ends: &[Span]) {
         self.0.split_parts(text, from, ends, self.1)
     }
 }

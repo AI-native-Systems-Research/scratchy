@@ -36,11 +36,11 @@ fn ends(piece: &[u8]) -> bool {
 }
 
 /// A set of bytes, a bit each.
-pub type Bytes = [u64; 4];
+pub(crate) type Bytes = [u64; 4];
 
 /// The characters that are symbols from the start, each with its token's number and the
 /// bytes it is not one after.
-pub fn whole(
+pub(crate) fn whole(
     grammar: &Grammar,
     derived: &Derived,
     numbers: &Numbers,

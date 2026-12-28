@@ -34,14 +34,23 @@ pub trait Kind: 'static {
 #[derive(Clone, Copy)]
 pub struct Alone {
     /// The first of the characters, by its number, and how many bytes each is: two or three.
-    pub first: u32,
-    pub wide: usize,
+    first: u32,
+    wide: usize,
     /// [`Self::MOST`] for each character, and then as many for each after a space. The first
     /// of them has how many there are above it.
-    pub tokens: U32s,
+    tokens: U32s,
 }
 
 impl Alone {
+    /// The tokens of the characters from the one numbered `FIRST` on, `WIDE` bytes each.
+    pub const fn of<const FIRST: u32, const WIDE: usize>(tokens: U32s) -> Self {
+        Self {
+            first: FIRST,
+            wide: WIDE,
+            tokens,
+        }
+    }
+
     /// A space and a character are four bytes at most, and so four tokens.
     pub const MOST: usize = 4;
     /// Where in the first token how many there are is, and the bits of its id.
@@ -51,7 +60,7 @@ impl Alone {
     /// Writes the tokens of `word` at `at` of `ids`, and says how far they are then written; or
     /// nothing, where the word is not a space, if that, and characters of the script.
     #[inline(always)]
-    pub fn write(&self, word: &[u8], ids: &mut [u32], at: usize) -> Option<usize> {
+    pub(crate) fn write(&self, word: &[u8], ids: &mut [u32], at: usize) -> Option<usize> {
         match self.wide {
             2 => self.write_wide::<2>(word, ids, at),
             _ => self.write_wide::<3>(word, ids, at),
@@ -86,7 +95,7 @@ impl Alone {
             if !is || number >= each {
                 return None;
             }
-            let four = self.tokens.0.get((after + number) * 16..)?;
+            let four = self.tokens.from((after + number) * Self::MOST)?;
             let four = u128::from_le_bytes(*four.first_chunk()?);
             let count = (four as u32 >> Self::COUNT) as usize;
             let four = [

@@ -193,7 +193,13 @@ pub struct ByteFallback;
 
 /// `[…, {"type": "Fuse"}, {"type": "Strip", "content": " ", "start": 1, "stop": 0}]`: the text `D`
 /// decodes to, without the space it starts with, if it does.
-pub struct SpaceStripped<D>(pub D);
+pub struct SpaceStripped<D>(D);
+
+impl<D> SpaceStripped<D> {
+    pub const fn of(decoder: D) -> Self {
+        Self(decoder)
+    }
+}
 
 impl<D: Decode> Decode for SpaceStripped<D> {
     type Alphabet = D::Alphabet;

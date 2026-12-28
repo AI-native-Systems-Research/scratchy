@@ -87,7 +87,3 @@
 1	crates/state/decoder/gdn/src/pool.rs	CheckpointRows
 1	crates/tensors/src/compiler_ids.rs	UnrollIndex
 1	crates/tensors/src/compiler_ids.rs	WeightId
-1	crates/tokenizer/core/src/data.rs	Bits
-1	crates/tokenizer/core/src/data.rs	Lined
-1	crates/tokenizer/core/src/data.rs	U32s
-1	crates/tokenizer/core/src/decode.rs	SpaceStripped

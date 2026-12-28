@@ -21,14 +21,14 @@ use super::derive::Derived;
 use crate::grammar::Grammar;
 
 /// A character as a number: its bytes, the first the lowest.
-pub fn character(bytes: &[u8]) -> u32 {
+pub(crate) fn character(bytes: &[u8]) -> u32 {
     let mut four = [0u8; 4];
     four[..bytes.len()].copy_from_slice(bytes);
     u32::from_le_bytes(four)
 }
 
 /// How many bytes the character is that starts with `lead`.
-pub fn wide(lead: u8) -> usize {
+pub(crate) fn wide(lead: u8) -> usize {
     match lead {
         ..0x80 => 1,
         0x80..0xE0 => 2,
@@ -53,24 +53,24 @@ fn last(piece: &[u8]) -> Option<&[u8]> {
 }
 
 #[derive(Clone)]
-pub struct Joins {
+pub(crate) struct Joins {
     /// The pairs of characters some merge reaches across: an end of its left token and a
     /// start of its right one.
-    pub pairs: HashSet<(u32, u32)>,
+    pub(crate) pairs: HashSet<(u32, u32)>,
     /// The same of a merge whose left token does not end in all of a character, or whose
     /// right one does not start with all of one: the last byte of the one and the first of
     /// the other.
-    pub bytes: HashSet<(u8, u8)>,
+    pub(crate) bytes: HashSet<(u8, u8)>,
     /// The characters of one byte that are a symbol of their own in every word: any other
     /// may be no symbol, or one with its neighbour, and what is on its two sides then meets.
-    pub firm: [bool; 256],
+    pub(crate) firm: [bool; 256],
     /// Whether a character of more than one byte is always symbols of its own.
-    pub wide_firm: bool,
+    pub(crate) wide_firm: bool,
 }
 
 impl Joins {
     /// Whether a merge may reach across where `before` and `after` meet.
-    pub fn joined(&self, before: &[u8], after: &[u8]) -> bool {
+    pub(crate) fn joined(&self, before: &[u8], after: &[u8]) -> bool {
         let firm = |bytes: &[u8]| match bytes {
             [byte] => self.firm[*byte as usize],
             _ => self.wide_firm,
@@ -83,7 +83,7 @@ impl Joins {
 
 /// The grammar's joins, unless a merge names a token that stands for text other than its
 /// own: then nothing is known of where it reaches.
-pub fn joins(grammar: &Grammar, derived: &Derived) -> Option<Joins> {
+pub(crate) fn joins(grammar: &Grammar, derived: &Derived) -> Option<Joins> {
     let stand_ins = grammar.stand_ins();
     let (mut pairs, mut bytes) = (HashSet::new(), HashSet::new());
     for (left, right, _) in derived.split.iter().flatten() {
@@ -99,7 +99,7 @@ pub fn joins(grammar: &Grammar, derived: &Derived) -> Option<Joins> {
                 pairs.insert((character(last), character(first)));
             }
             // In a grammar of characters every token is whole ones.
-            _ if !grammar.byte_level => return None,
+            _ if !grammar.byte_level() => return None,
             _ => {
                 bytes.insert((*left.last()?, *right.first()?));
             }
@@ -118,11 +118,11 @@ pub fn joins(grammar: &Grammar, derived: &Derived) -> Option<Joins> {
     Some(Joins {
         pairs,
         bytes,
-        firm: std::array::from_fn(|byte| match grammar.byte_level {
+        firm: std::array::from_fn(|byte| match grammar.byte_level() {
             true => atom(byte),
             false => byte < 0x80 && (atom(byte) || stands),
         }),
-        wide_firm: match grammar.byte_level {
+        wide_firm: match grammar.byte_level() {
             true => wide.into_iter().all(atom),
             false => stands,
         },

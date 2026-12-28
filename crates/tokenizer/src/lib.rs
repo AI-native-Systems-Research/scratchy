@@ -4,6 +4,7 @@
 
 pub use scratchy_tokenizer_core::added::AddedToken;
 pub use scratchy_tokenizer_core::decode::Stream;
+pub use scratchy_tokenizer_core::units::{Length, TokenId};
 pub use scratchy_tokenizer_core::{Pipeline, Scratch, Specials, Tokenizer};
 pub use scratchy_tokenizer_macros::tokenizer;
 
@@ -25,8 +26,9 @@ pub mod pre_tokenizer {
     pub use scratchy_tokenizer_core::pre::{
         Any, Ascii, ByteLevel, Cl100k, Gpt2, IndividualDigits, Isolated, Kimi, Known, Literal,
         MergedWithPrevious, O200k, Pattern, PreTokenize, Program, Qwen, Qwen35, SplitLiteral,
-        SplitRegex, Tekken, Then, Walked, Whole, Words, among, before, bits, character,
+        SplitRegex, Tekken, Then, Walked, Whole, Words, among, before, bits,
     };
+    pub use scratchy_tokenizer_core::units::{At, Marked};
 }
 
 /// `"model"`.
@@ -42,7 +44,7 @@ pub mod model {
 /// `"post_processor"`.
 pub mod post_processor {
     pub use scratchy_tokenizer_core::Vocabulary;
-    pub use scratchy_tokenizer_core::names::Names;
+    pub use scratchy_tokenizer_core::names::{Named, Names};
 }
 
 /// `"decoder"`.
@@ -53,6 +55,11 @@ pub mod decoder {
 /// `"added_tokens"`.
 pub mod added_tokens {
     pub use scratchy_tokenizer_core::added::{Added, AddedToken, AddedTokens, NoTokens};
+}
+
+/// The quantities the stages pass to each other.
+pub mod units {
+    pub use scratchy_tokenizer_core::units::{At, Length, Marked, TokenId, Written};
 }
 
 /// The tables the macro writes.

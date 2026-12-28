@@ -13,57 +13,73 @@ use crate::stages::{Fail, flag, kind, missing};
 
 /// One grammar: the vocabulary and the merge list of a `"model": {"type": "BPE"}`, and what
 /// the stages around it mean for it.
-pub struct Grammar<'d> {
-    /// Whether a word is its bytes (a `ByteLevel` pre-tokenizer), or its characters.
-    pub byte_level: bool,
-    /// Whether a pre-tokenizer splits the text into words, or the text is one word.
-    pub splits: bool,
-    /// A normalizer's one character written for one ASCII character, which the model is
-    /// built as if its tokens were spelled with: the ASCII character, and the other.
-    pub spelled_with: Option<(char, char)>,
-    pub vocab: HashMap<&'d str, u32>,
+pub(crate) struct Grammar<'d> {
+    alphabet: Alphabet,
+    pub(crate) words: Words,
+    pub(crate) vocab: HashMap<&'d str, u32>,
     /// One past the largest id, added tokens included.
-    pub ids: usize,
+    pub(crate) ids: usize,
     /// What the model reads each token as: its bytes, for a byte-level model, and its text
     /// otherwise.
-    pub pieces: Vec<Vec<u8>>,
+    pub(crate) pieces: Vec<Vec<u8>>,
     /// The tokens a word can be or hold: one the alphabet cannot spell is none.
-    pub insertable: Vec<bool>,
+    pub(crate) insertable: Vec<bool>,
     /// The merge list: each pair's rank, which is its place in the list. A pair named twice
     /// is the later of the two, as it is for `tokenizers`.
-    pub ranks: HashMap<(u32, u32), u32>,
+    pub(crate) ranks: HashMap<(u32, u32), u32>,
     /// The token each merge makes, by rank.
-    pub merged: Vec<u32>,
-    pub ignore_merges: bool,
-    pub byte_fallback: bool,
+    pub(crate) merged: Vec<u32>,
+    pub(crate) ignore_merges: bool,
+    pub(crate) byte_fallback: bool,
     /// `unk_token`, or [`EMPTY`].
-    pub unk: u32,
-    pub fuse_unk: bool,
+    pub(crate) unk: u32,
+    pub(crate) fuse_unk: bool,
 }
 
-/// What a model reads a token written `token` as: its bytes, for a byte-level model, and its
-/// text otherwise. A token the byte-level alphabet cannot spell is one no word can be.
-fn spell(byte_level: bool, spelled_with: Option<(char, char)>, token: &str) -> Option<Vec<u8>> {
-    if byte_level {
-        bytes_of(token)
-    } else if let Some((from, to)) = spelled_with {
-        (!token.contains(from)).then(|| {
-            token
-                .replace(to, from.encode_utf8(&mut [0; 4]))
-                .into_bytes()
-        })
-    } else {
-        Some(token.as_bytes().to_vec())
+/// What the words of a text are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Words {
+    /// What a pre-tokenizer splits it into.
+    Split,
+    /// The text, which is one word.
+    Whole,
+}
+
+/// What a model reads its tokens as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Alphabet {
+    /// Their bytes, which the byte-level alphabet spells (a `ByteLevel` pre-tokenizer).
+    Bytes,
+    /// Their text.
+    Text,
+    /// Their text, as if it were spelled with the first of these characters, which is ASCII, and
+    /// not the second, which a normalizer writes for it.
+    TextWith(char, char),
+}
+
+impl Alphabet {
+    /// What a token written `token` is read as. One the alphabet cannot spell is one no word can
+    /// be.
+    fn spell(self, token: &str) -> Option<Vec<u8>> {
+        match self {
+            Alphabet::Bytes => bytes_of(token),
+            Alphabet::Text => Some(token.as_bytes().to_vec()),
+            Alphabet::TextWith(from, to) => (!token.contains(from)).then(|| {
+                token
+                    .replace(to, from.encode_utf8(&mut [0; 4]))
+                    .into_bytes()
+            }),
+        }
     }
 }
 
 impl<'d> Grammar<'d> {
     /// Reads `model`. `added` are the ids of the tokens added beside it.
-    pub fn read(
+    pub(crate) fn read(
         model: &'d Value,
         added: impl Iterator<Item = u32>,
-        (byte_level, splits): (bool, bool),
-        spelled_with: Option<(char, char)>,
+        words: Words,
+        alphabet: Alphabet,
     ) -> Result<Self, Fail> {
         if kind(model) != "BPE" {
             return Err(missing("model", kind(model)));
@@ -92,7 +108,7 @@ impl<'d> Grammar<'d> {
         let mut pieces = vec![Vec::new(); ids];
         let mut insertable = vec![false; ids];
         for (token, id) in &vocab {
-            if let Some(bytes) = spell(byte_level, spelled_with, token) {
+            if let Some(bytes) = alphabet.spell(token) {
                 pieces[*id as usize] = bytes;
                 insertable[*id as usize] = true;
             }
@@ -120,9 +136,8 @@ impl<'d> Grammar<'d> {
             .and_then(|token| vocab.get(token).copied())
             .unwrap_or(EMPTY);
         Ok(Grammar {
-            byte_level,
-            splits,
-            spelled_with,
+            alphabet,
+            words,
             vocab,
             ids,
             pieces,
@@ -136,22 +151,27 @@ impl<'d> Grammar<'d> {
         })
     }
 
+    /// Whether a word is its bytes, or its characters.
+    pub(crate) fn byte_level(&self) -> bool {
+        self.alphabet == Alphabet::Bytes
+    }
+
     /// The id of `token`, or [`EMPTY`].
-    pub fn id_of(&self, token: &str) -> u32 {
+    pub(crate) fn id_of(&self, token: &str) -> u32 {
         self.vocab.get(token).copied().unwrap_or(EMPTY)
     }
 
     /// What the model reads a token written `token` as, if the alphabet can spell it.
-    pub fn spell(&self, token: &str) -> Option<Vec<u8>> {
-        spell(self.byte_level, self.spelled_with, token)
+    pub(crate) fn spell(&self, token: &str) -> Option<Vec<u8>> {
+        self.alphabet.spell(token)
     }
 
     /// What a word is before any merge: the tokens that are one byte, or one character.
-    pub fn atoms(&self) -> Vec<bool> {
+    pub(crate) fn atoms(&self) -> Vec<bool> {
         (0..self.ids)
             .map(|id| {
                 let piece = &self.pieces[id];
-                let one = match self.byte_level {
+                let one = match self.byte_level() {
                     true => piece.len() == 1,
                     false => std::str::from_utf8(piece).is_ok_and(|text| text.chars().count() == 1),
                 };
@@ -162,12 +182,12 @@ impl<'d> Grammar<'d> {
 
     /// The tokens that stand for text other than their own: the unknown token, and the
     /// tokens of bytes a model of characters falls back to.
-    pub fn stand_ins(&self) -> Vec<u32> {
+    pub(crate) fn stand_ins(&self) -> Vec<u32> {
         let mut stand_ins: Vec<u32> = Some(self.unk)
             .into_iter()
             .filter(|id| *id != EMPTY)
             .collect();
-        if !self.byte_level && self.byte_fallback {
+        if !self.byte_level() && self.byte_fallback {
             stand_ins.extend(
                 (0..256)
                     .map(|byte| self.id_of(&format!("<0x{byte:02X}>")))

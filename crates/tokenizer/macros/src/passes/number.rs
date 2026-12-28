@@ -7,18 +7,18 @@ use super::derive::Derived;
 use crate::grammar::Grammar;
 
 /// The numbers a model knows its tokens by, which are not the vocabulary's ids.
-pub struct Numbers {
+pub(crate) struct Numbers {
     /// The model's number for each of the vocabulary's ids.
-    pub intern: Vec<u32>,
+    pub(crate) intern: Vec<u32>,
     /// The vocabulary's id of each of the model's numbers.
-    pub unmap: Vec<u32>,
+    pub(crate) unmap: Vec<u32>,
     /// One more than the last number of a token a word can hold.
-    pub made: u32,
+    pub(crate) made: u32,
 }
 
 impl Numbers {
     /// The number of the token `id`; [`EMPTY`] is no token's.
-    pub fn of(&self, id: u32) -> u32 {
+    pub(crate) fn of(&self, id: u32) -> u32 {
         match id {
             EMPTY => EMPTY,
             id => self.intern[id as usize],
@@ -34,7 +34,7 @@ impl Numbers {
 /// number of what it makes, and no table of ranks is read. A merge list is in the order its
 /// pairs were found most often in the text it was learned from, so the low numbers are also
 /// the tokens a text is full of.
-pub fn number(grammar: &Grammar, derived: &Derived) -> Numbers {
+pub(crate) fn number(grammar: &Grammar, derived: &Derived) -> Numbers {
     let mut first = vec![EMPTY; grammar.ids];
     for ((left, right), rank) in &grammar.ranks {
         for token in [*left, *right, grammar.merged[*rank as usize]] {

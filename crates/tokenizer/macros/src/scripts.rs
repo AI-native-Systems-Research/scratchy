@@ -21,60 +21,56 @@ struct Script {
     spaced: bool,
 }
 
-const fn script(name: &'static str, blocks: &'static [(char, char)], spaced: bool) -> Script {
+/// A script that puts spaces between words.
+const fn spaced(name: &'static str, blocks: &'static [(char, char)]) -> Script {
     Script {
         name,
         blocks,
-        spaced,
+        spaced: true,
+    }
+}
+
+/// A script that puts none.
+const fn unspaced(name: &'static str, blocks: &'static [(char, char)]) -> Script {
+    Script {
+        name,
+        blocks,
+        spaced: false,
     }
 }
 
 const SCRIPTS: [Script; 22] = [
-    script(
-        "Latin",
-        &[('\u{80}', '\u{2FF}'), ('\u{1E00}', '\u{1EFF}')],
-        true,
-    ),
-    script(
-        "Greek",
-        &[('\u{380}', '\u{3FF}'), ('\u{1F00}', '\u{1FFF}')],
-        true,
-    ),
-    script("Cyrillic", &[('\u{400}', '\u{52F}')], true),
-    script("Armenian", &[('\u{530}', '\u{58F}')], true),
-    script("Hebrew", &[('\u{590}', '\u{5FF}')], true),
-    script(
-        "Arabic",
-        &[('\u{600}', '\u{6FF}'), ('\u{740}', '\u{77F}')],
-        true,
-    ),
-    script("Devanagari", &[('\u{900}', '\u{97F}')], true),
-    script("Bengali", &[('\u{980}', '\u{9FF}')], true),
-    script("Gurmukhi", &[('\u{A00}', '\u{A7F}')], true),
-    script("Gujarati", &[('\u{A80}', '\u{AFF}')], true),
-    script("Tamil", &[('\u{B80}', '\u{BFF}')], true),
-    script("Telugu", &[('\u{C00}', '\u{C7F}')], true),
-    script("Kannada", &[('\u{C80}', '\u{CFF}')], true),
-    script("Malayalam", &[('\u{D00}', '\u{D7F}')], true),
-    script("Thai", &[('\u{E00}', '\u{E7F}')], false),
-    script("Lao", &[('\u{E80}', '\u{EFF}')], false),
-    script("Myanmar", &[('\u{1000}', '\u{107F}')], false),
-    script("Georgian", &[('\u{1080}', '\u{10FF}')], true),
-    script("Ethiopic", &[('\u{1200}', '\u{137F}')], true),
-    script("Khmer", &[('\u{1780}', '\u{17FF}')], false),
-    script(
+    spaced("Latin", &[('\u{80}', '\u{2FF}'), ('\u{1E00}', '\u{1EFF}')]),
+    spaced("Greek", &[('\u{380}', '\u{3FF}'), ('\u{1F00}', '\u{1FFF}')]),
+    spaced("Cyrillic", &[('\u{400}', '\u{52F}')]),
+    spaced("Armenian", &[('\u{530}', '\u{58F}')]),
+    spaced("Hebrew", &[('\u{590}', '\u{5FF}')]),
+    spaced("Arabic", &[('\u{600}', '\u{6FF}'), ('\u{740}', '\u{77F}')]),
+    spaced("Devanagari", &[('\u{900}', '\u{97F}')]),
+    spaced("Bengali", &[('\u{980}', '\u{9FF}')]),
+    spaced("Gurmukhi", &[('\u{A00}', '\u{A7F}')]),
+    spaced("Gujarati", &[('\u{A80}', '\u{AFF}')]),
+    spaced("Tamil", &[('\u{B80}', '\u{BFF}')]),
+    spaced("Telugu", &[('\u{C00}', '\u{C7F}')]),
+    spaced("Kannada", &[('\u{C80}', '\u{CFF}')]),
+    spaced("Malayalam", &[('\u{D00}', '\u{D7F}')]),
+    unspaced("Thai", &[('\u{E00}', '\u{E7F}')]),
+    unspaced("Lao", &[('\u{E80}', '\u{EFF}')]),
+    unspaced("Myanmar", &[('\u{1000}', '\u{107F}')]),
+    spaced("Georgian", &[('\u{1080}', '\u{10FF}')]),
+    spaced("Ethiopic", &[('\u{1200}', '\u{137F}')]),
+    unspaced("Khmer", &[('\u{1780}', '\u{17FF}')]),
+    unspaced(
         "Han",
         &[
             ('\u{3040}', '\u{30FF}'),
             ('\u{3400}', '\u{4DBF}'),
             ('\u{4E00}', '\u{9FFF}'),
         ],
-        false,
     ),
-    script(
+    spaced(
         "Hangul",
         &[('\u{1100}', '\u{11FF}'), ('\u{AC00}', '\u{D7BF}')],
-        true,
     ),
 ];
 
@@ -117,7 +113,7 @@ fn alone(
         return None;
     };
     let wide = from.len_utf8();
-    if !grammar.byte_level || wide != to.len_utf8() || !(2..=3).contains(&wide) {
+    if !grammar.byte_level() || wide != to.len_utf8() || !(2..=3).contains(&wide) {
         return None;
     }
     let bytes = |character: char| character.to_string().into_bytes();
@@ -158,14 +154,14 @@ fn alone(
         }
     }
     Some(format!(
-        "{HOME}::model::Alone {{ first: {}, wide: {wide}, tokens: {} }}",
+        "{HOME}::model::Alone::of::<{}, {wide}>({})",
         from as u32,
         blobs.u32s(&table)
     ))
 }
 
 /// The types that are `grammar`'s kinds, and the body of its `fn script`.
-pub fn kinds(grammar: &Grammar, derived: &Derived, blobs: &mut Blobs) -> (String, String) {
+pub(crate) fn kinds(grammar: &Grammar, derived: &Derived, blobs: &mut Blobs) -> (String, String) {
     let model = format!("{HOME}::model");
     let mut has = [false; SCRIPTS.len()];
     let texts = grammar

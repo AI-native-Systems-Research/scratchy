@@ -59,8 +59,7 @@ impl Classes {
                 false => format!(
                     "{{
                         static OTHER: [(u32, u32); {}] = [{}];
-                        let (character, wide) = {home}::character(text, p);
-                        if {home}::among(&OTHER, character) {{ Some(wide) }} else {{ None }}
+                        {home}::among(text, p.into(), &OTHER)
                     }}",
                     other.len(),
                     other.join(", "),
@@ -91,7 +90,7 @@ fn bare(mut node: &Hir) -> &Hir {
 
 /// An expression that is where a match of `node` and then of `then` ends, if `node` matches at
 /// `p`. `then` is an expression of the same kind, of the `p` the match of `node` ends at.
-fn matcher(node: &Hir, then: &str, classes: &mut Classes, home: &str) -> Option<String> {
+fn matcher(node: &Hir, then: &str, classes: &mut Classes) -> Option<String> {
     Some(match bare(node).kind() {
         HirKind::Empty => then.to_string(),
         HirKind::Literal(literal) => format!(
@@ -108,14 +107,14 @@ fn matcher(node: &Hir, then: &str, classes: &mut Classes, home: &str) -> Option<
         HirKind::Concat(nodes) => {
             let mut rest = then.to_string();
             for node in nodes.iter().rev() {
-                rest = matcher(node, &rest, classes, home)?;
+                rest = matcher(node, &rest, classes)?;
             }
             rest
         }
         HirKind::Alternation(nodes) => {
             let mut tries = "None".to_string();
             for node in nodes.iter().rev() {
-                let one = matcher(node, "then(p)", classes, home)?;
+                let one = matcher(node, "then(p)", classes)?;
                 tries = format!("match {{ {one} }} {{ Some(end) => Some(end), None => {tries} }}");
             }
             format!("{{ let then = |p: usize| -> Option<usize> {{ {then} }}; {tries} }}")
@@ -137,14 +136,14 @@ fn matcher(node: &Hir, then: &str, classes: &mut Classes, home: &str) -> Option<
                             if found < {least} {{ break None; }}
                             if let Some(end) = then(p) {{ break Some(end); }}
                             if found == {least} {{ break None; }}
-                            p = {home}::before(text, p);
+                            p = before(text, p);
                             found -= 1;
                         }}
                     }}",
                     classes.of(class)?,
                 ),
                 _ if (least, most) == (0, 1) => {
-                    let one = matcher(&repeat.sub, "then(p)", classes, home)?;
+                    let one = matcher(&repeat.sub, "then(p)", classes)?;
                     format!(
                         "{{
                             let then = |p: usize| -> Option<usize> {{ {then} }};
@@ -220,7 +219,7 @@ fn first(node: &Hir) -> ([u128; 2], bool) {
 ///
 /// The byte at `at` decides which alternatives are tried: those that can start with it, which
 /// is known here and is not for rustc to find out.
-pub fn scan(patterns: &[String], gives_back: &[bool], home: &str) -> Option<String> {
+pub(crate) fn scan(patterns: &[String], gives_back: &[bool], home: &str) -> Option<String> {
     let mut classes = Classes::default();
     let mut tries = Vec::new();
     for (pattern, gives_back) in patterns.iter().zip(gives_back) {
@@ -229,12 +228,12 @@ pub fn scan(patterns: &[String], gives_back: &[bool], home: &str) -> Option<Stri
             .parse(pattern)
             .ok()?;
         let end = match gives_back {
-            true => format!("{home}::before(text, end)"),
+            true => "before(text, end)".to_string(),
             false => "end".to_string(),
         };
         let code = format!(
             "if let Some(end) = {{ let p = at; {} }} {{ return Some({end}); }}\n",
-            matcher(&node, "Some(p)", &mut classes, home)?,
+            matcher(&node, "Some(p)", &mut classes)?,
         );
         let (bytes, nothing) = first(&node);
         // What can match nothing is tried whatever the byte is.
@@ -412,7 +411,7 @@ impl Cased {
 /// with letters `L`, digits `N`, white space `W`, line ends `T` among it, everything else `O`,
 /// and `P` anything but a line end, a letter or a digit. In the second, [`Cased`], letters are
 /// of `A`, of `B` or of both, and `E` is a line end or one of the others.
-pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
+pub(crate) fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
     let parse = |pattern: &String| {
         regex_syntax::ParserBuilder::new()
             .build()
@@ -869,9 +868,9 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
             starts &= !first;
             let ascii = text[base..].first_chunk::<64>().is_some_and(|block| block.is_ascii());
             if open && ascii {{
-                each.between::<Ascii>(whole, word, base, starts);
+                each.between::<Ascii>(whole, word.into(), base.into(), starts.into());
             }} else {{
-                each.between::<Any>(whole, word, base, starts);
+                each.between::<Any>(whole, word.into(), base.into(), starts.into());
             }}
             open &= ascii;
             if starts != 0 {{

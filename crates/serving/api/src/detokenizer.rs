@@ -138,7 +138,7 @@ impl IncrementalDetokenizer {
         // The output text holds the whole completion, each token's text at most `longest` bytes,
         // and once, in its first text, the prompt's tail a render re-reads ([`PromptFloor`]),
         // within a window.
-        let longest = tokenizer.longest_render();
+        let longest = usize::from(tokenizer.longest_render());
         render.reserve_exact(Self::WINDOW * longest);
         output_text.reserve(Bound::new((completion.get() + Self::WINDOW) * longest));
         let stream_prefix = String::with_capacity(render.capacity());

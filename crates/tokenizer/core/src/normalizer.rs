@@ -17,7 +17,7 @@ pub enum Place {
 impl Place {
     /// The place of a stretch that starts at `start` of a text that is all there is.
     #[inline(always)]
-    pub fn of(start: usize) -> Self {
+    pub(crate) fn of(start: usize) -> Self {
         match start {
             0 => Place::Start,
             _ => Place::After,

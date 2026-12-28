@@ -16,7 +16,9 @@ fn main() {
     let mut stream = Stream::default();
     let mut shown = String::new();
     for id in ids {
-        let piece = TOKENIZER.piece(id).expect("an encoded id is a token");
+        let piece = TOKENIZER
+            .piece(id.into())
+            .expect("an encoded id is a token");
         let before = shown.len();
         stream.push(piece, &mut shown);
         println!(

@@ -8,18 +8,20 @@ use regex_automata::util::primitives::StateID;
 use regex_automata::util::{start, syntax};
 use regex_automata::{Anchored, MatchKind};
 
-pub struct Table {
-    pub classes: [u8; 256],
-    pub stride: u32,
-    pub start: u32,
-    pub last_match: u32,
-    pub transitions: Vec<u32>,
-    pub patterns: Vec<u32>,
+use crate::stages::Fail;
+
+pub(crate) struct Table {
+    pub(crate) classes: [u8; 256],
+    pub(crate) stride: u32,
+    pub(crate) start: u32,
+    pub(crate) last_match: u32,
+    pub(crate) transitions: Vec<u32>,
+    pub(crate) patterns: Vec<u32>,
 }
 
 /// The automaton of `patterns` tried in order at one place in a text: the first that matches
 /// there is the match, as the alternatives of one pattern are.
-pub fn compile(patterns: &[String]) -> Result<Table, String> {
+pub(crate) fn compile(patterns: &[String]) -> Result<Table, Fail> {
     let dfa = dense::Builder::new()
         .configure(
             dense::Config::new()
@@ -115,20 +117,20 @@ pub fn compile(patterns: &[String]) -> Result<Table, String> {
 
 /// [`Table::transitions`] for a text split into one match after another without stopping:
 /// `scratchy_tokenizer_core::pre::SplitRegex::words`.
-pub struct Words {
-    pub table: Vec<u32>,
+pub(crate) struct Words {
+    pub(crate) table: Vec<u32>,
     /// The table's own start, last match state and pattern of each match state: its rows are
     /// not all where the automaton's are.
-    pub start: u32,
-    pub last_match: u32,
-    pub patterns: Vec<u32>,
+    pub(crate) start: u32,
+    pub(crate) last_match: u32,
+    pub(crate) patterns: Vec<u32>,
     /// The offsets of the copied rows, by what entering one says of the match before
     /// ([`words`]).
-    pub starts_from: u32,
-    pub one_back_from: u32,
-    pub back_from: u32,
-    pub ended_from: u32,
-    pub careful_from: u32,
+    pub(crate) starts_from: u32,
+    pub(crate) one_back_from: u32,
+    pub(crate) back_from: u32,
+    pub(crate) ended_from: u32,
+    pub(crate) careful_from: u32,
 }
 
 /// An entry of [`Words::table`] before the rows have their places: a state, or a copied row
@@ -171,7 +173,7 @@ enum Entry {
 /// `one_back_from`. It is done only where it changes nothing else: the state is not one a
 /// match starts in (the match is longer than the character it gives back), and the two bytes
 /// read from the start end no match themselves.
-pub fn words(table: &Table, gives_back: &[bool]) -> Words {
+pub(crate) fn words(table: &Table, gives_back: &[bool]) -> Words {
     let stride = table.stride as usize;
     let is_match = |state: u32| state != 0 && state <= table.last_match;
     let row = |state: u32| &table.transitions[state as usize..state as usize + stride];
@@ -340,7 +342,7 @@ pub fn words(table: &Table, gives_back: &[bool]) -> Words {
 }
 
 /// The alternatives of a pattern: its text between the `|`s that no group or class holds.
-pub fn alternatives(pattern: &str) -> Vec<String> {
+pub(crate) fn alternatives(pattern: &str) -> Vec<String> {
     let (mut depth, mut in_class, mut escaped) = (0usize, false, false);
     let mut parts = vec![String::new()];
     for character in pattern.chars() {
@@ -368,7 +370,7 @@ pub fn alternatives(pattern: &str) -> Vec<String> {
 
 /// Whether matches of `pattern`, one after another, leave none of any text out: some alternative
 /// matches each character there is on its own, and so matches wherever that character is.
-pub fn leaves_nothing_out(pattern: &str) -> Result<bool, String> {
+pub(crate) fn leaves_nothing_out(pattern: &str) -> Result<bool, Fail> {
     let (patterns, gives_back) = split_patterns(pattern);
     // One that looks at what is after it may not match there.
     let alone: Vec<String> = (patterns.into_iter().zip(gives_back))
@@ -392,7 +394,7 @@ pub fn leaves_nothing_out(pattern: &str) -> Result<bool, String> {
 /// up to but not including the space before a word. An automaton cannot look ahead, but it can
 /// read the character and give it back: the alternative is `\s+\z` (whitespace to the end of the
 /// text, where there is nothing to look at) or else `\s+\s` less its last character.
-pub fn split_patterns(pattern: &str) -> (Vec<String>, Vec<bool>) {
+pub(crate) fn split_patterns(pattern: &str) -> (Vec<String>, Vec<bool>) {
     let mut patterns = Vec::new();
     let mut gives_back = Vec::new();
     for alternative in alternatives(pattern) {

@@ -13,18 +13,23 @@ pub mod decode;
 pub mod dfa;
 pub mod keyed;
 pub mod kind;
+pub mod layout;
 pub mod names;
 pub mod normalizer;
 pub mod pre;
 pub mod search;
+pub mod units;
 
 use std::any::Any;
 use std::cell::RefCell;
 use std::marker::PhantomData;
+use std::ops::Range;
 
 use added::{Added, AddedToken, AddedTokens, Segment};
 use data::{Bits, Pieces};
+use names::Piece;
 use normalizer::{Normalize, Place};
+use units::{At, Length, Marked, TokenId};
 
 /// A model: the tokens of words.
 pub trait Model {
@@ -86,7 +91,7 @@ pub trait Vocabulary {
     const RAW: Bits;
     /// How the file writes its tokens, and those it writes otherwise.
     const NAMES: names::Names;
-    const OTHERWISE: &'static [(u32, &'static str)];
+    const OTHERWISE: &'static [names::Named];
     /// The most bytes one token adds to a text.
     const LONGEST: usize;
     /// Every table the tokenizer reads, as the binary holds them.
@@ -158,38 +163,38 @@ pub trait Tokenizer: Sync {
     /// and without the space some tokenizers put before a text they read (`Prepend`, `Metaspace`).
     fn encode_on(&self, text: &str, scratch: &mut Scratch, ids: &mut Vec<u32>);
 
-    /// How many tokens [`Specials::With`] puts around a text.
-    fn frame(&self) -> usize;
+    /// The tokens [`Specials::With`] puts before a text, and those it puts after.
+    fn frame(&self) -> (&'static [u32], &'static [u32]);
 
     /// The most bytes one token adds to the text it is decoded into, whatever is beside it.
-    fn longest(&self) -> usize;
+    fn longest(&self) -> Length;
 
     /// Token `id` as the `tokenizer.json` writes it (`Ġthe`), which is not the text it is.
-    fn name(&self, id: u32) -> Option<String>;
+    fn name(&self, id: TokenId) -> Option<String>;
 
     /// The id of the token the `tokenizer.json` writes `name`: a search of the vocabulary, which is
     /// for a name now and then and not for encoding.
-    fn id(&self, name: &str) -> Option<u32>;
+    fn id(&self, name: &str) -> Option<TokenId>;
 
-    /// Reads the tokenizer's tables into memory, and says how many bytes they are.
+    /// Reads the tokenizer's tables into memory, and says how large they are.
     ///
     /// Nothing has to call this: the tables are part of the binary, and the system reads a
     /// page of them from it when a text first needs that page. But then the first texts wait
     /// for those reads, megabytes of them. A program that would rather wait once, before its
     /// first text, calls this as it starts.
-    fn load(&self) -> usize;
+    fn load(&self) -> Length;
 
     /// The text of `ids`, appended to `text`. An id that is no token is skipped.
     fn decode_into(&self, ids: &[u32], specials: Specials, text: &mut String);
 
     /// The bytes token `id` decodes to. Not always text: a token may be part of a character.
-    fn piece(&self, id: u32) -> Option<&'static [u8]>;
+    fn piece(&self, id: TokenId) -> Option<&'static [u8]>;
 
     /// Whether `id` is a special token.
-    fn is_special(&self, id: u32) -> bool;
+    fn is_special(&self, id: TokenId) -> bool;
 
-    /// One past the largest token id.
-    fn vocab_size(&self) -> usize;
+    /// The numbers every id is one of. One of them may still be no token's.
+    fn ids(&self) -> Range<u32>;
 
     /// The tokens added beside the model's own.
     fn added_tokens(&self) -> &'static [AddedToken];
@@ -209,7 +214,7 @@ pub trait Tokenizer: Sync {
     }
 
     /// The id of the added token written `content`.
-    fn added_token(&self, content: &str) -> Option<u32> {
+    fn added_token(&self, content: &str) -> Option<TokenId> {
         self.added_tokens()
             .iter()
             .find(|token| token.content == content)
@@ -247,35 +252,40 @@ where
         self.tokens(text, |_| Place::On, scratch, ids);
     }
 
-    fn frame(&self) -> usize {
-        V::PREFIX.len() + V::SUFFIX.len()
+    fn frame(&self) -> (&'static [u32], &'static [u32]) {
+        (V::PREFIX, V::SUFFIX)
     }
 
-    fn longest(&self) -> usize {
-        V::LONGEST
+    fn longest(&self) -> Length {
+        V::LONGEST.into()
     }
 
-    fn name(&self, id: u32) -> Option<String> {
+    fn name(&self, id: TokenId) -> Option<String> {
         if let Some(token) = V::ADDED.iter().find(|token| token.id == id) {
             return Some(token.content.to_string());
         }
-        if let Some((_, name)) = V::OTHERWISE.iter().find(|(other, _)| *other == id) {
-            return Some(name.to_string());
+        if let Some(token) = V::OTHERWISE.iter().find(|token| token.id == id) {
+            return Some(token.name.to_string());
         }
+        let id = id.into();
         let piece = V::PIECES.get(id).filter(|piece| !piece.is_empty())?;
-        V::NAMES.name(piece, V::RAW.get(id))
+        V::NAMES.name(match V::RAW.get(id) {
+            true => Piece::Byte(piece),
+            false => Piece::Whole(piece),
+        })
     }
 
-    fn id(&self, name: &str) -> Option<u32> {
+    fn id(&self, name: &str) -> Option<TokenId> {
         if let Some(id) = self.added_token(name) {
             return Some(id);
         }
-        if let Some((id, _)) = V::OTHERWISE.iter().find(|(_, other)| *other == name) {
-            return Some(*id);
+        if let Some(token) = V::OTHERWISE.iter().find(|token| token.name == name) {
+            return Some(token.id);
         }
         let piece = V::NAMES.piece(name)?;
-        (0..V::PIECES.len() as u32)
+        (self.ids())
             .filter(|id| V::PIECES.get(*id) == Some(&piece[..]))
+            .map(TokenId::from)
             .find(|id| self.name(*id).as_deref() == Some(name))
     }
 
@@ -304,7 +314,7 @@ where
             };
             let (stretch, start) = match segment {
                 Segment::Token(id, end) => {
-                    ids.push(id);
+                    ids.push(id.into());
                     for (_, through) in marks.iter().zip(&mut through).filter(passed(end)) {
                         *through = Some(from);
                     }
@@ -351,17 +361,15 @@ where
             .collect()
     }
 
-    fn load(&self) -> usize {
+    fn load(&self) -> Length {
         // The smallest page there is: a larger one is read more than once, and no slower.
         const PAGE: usize = 4096;
-        V::TABLES
-            .iter()
-            .map(|table| {
-                let read: usize = table.iter().step_by(PAGE).map(|byte| *byte as usize).sum();
-                std::hint::black_box(read);
-                table.len()
-            })
-            .sum()
+        let read = V::TABLES.iter().map(|table| {
+            let read: usize = table.iter().step_by(PAGE).map(|byte| *byte as usize).sum();
+            std::hint::black_box(read);
+            table.len()
+        });
+        read.sum::<usize>().into()
     }
 
     fn decode_into(&self, ids: &[u32], specials: Specials, text: &mut String) {
@@ -375,16 +383,16 @@ where
         self.decoder.decode_spans(V::PIECES.pool, pieces, text);
     }
 
-    fn piece(&self, id: u32) -> Option<&'static [u8]> {
-        V::PIECES.get(id)
+    fn piece(&self, id: TokenId) -> Option<&'static [u8]> {
+        V::PIECES.get(id.into())
     }
 
-    fn is_special(&self, id: u32) -> bool {
-        V::SPECIAL.get(id)
+    fn is_special(&self, id: TokenId) -> bool {
+        V::SPECIAL.get(id.into())
     }
 
-    fn vocab_size(&self) -> usize {
-        V::PIECES.len()
+    fn ids(&self) -> Range<u32> {
+        0..V::PIECES.len() as u32
     }
 
     fn added_tokens(&self) -> &'static [AddedToken] {
@@ -467,27 +475,24 @@ impl<'a, M: Model> pre::Words<'a> for Tokenized<'_, 'a, '_, M> {
     }
 
     #[inline(always)]
-    fn part(&mut self, text: &'a str, from: usize, to: usize) {
-        debug_assert!(text.is_char_boundary(from) && text.is_char_boundary(to));
-        let to = to.max(from);
+    fn part(&mut self, text: &'a str, from: At, to: At) {
+        let (from, to) = (from.into(), to.max(from).into());
         let ends = std::iter::once(to);
         (self.model).words::<pre::Any>(text.as_bytes(), (from, to), ends, self.memory, self.out)
     }
 
     #[inline(always)]
-    fn between<K: pre::Known>(&mut self, text: &'a str, from: usize, base: usize, mut starts: u64) {
-        let ends = std::iter::from_fn(|| {
-            let end = (starts != 0).then(|| base + starts.trailing_zeros() as usize);
-            starts &= starts.wrapping_sub(1);
-            end
-        });
+    fn between<K: pre::Known>(&mut self, text: &'a str, from: At, base: At, starts: Marked) {
+        let (from, base) = (from.into(), usize::from(base));
+        let ends = starts.map(|start| base + start);
         // Every start is within 64 bytes of `base`.
         let to = base + 64;
         (self.model).words::<K>(text.as_bytes(), (from, to), ends, self.memory, self.out)
     }
 
     #[inline(always)]
-    fn parts(&mut self, text: &'a str, from: usize, ends: &[bitcannon::Span]) {
+    fn parts(&mut self, text: &'a str, from: At, ends: &[bitcannon::Span]) {
+        let from = usize::from(from);
         let to = from + ends.last().map_or(0, |span| span.end as usize);
         let ends = ends.iter().map(|span| from + span.end as usize);
         (self.model).words::<pre::Any>(text.as_bytes(), (from, to), ends, self.memory, self.out)
