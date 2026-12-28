@@ -104,21 +104,8 @@ pub enum Odds {
     More(u32),
     /// As likely as two neighbouring symbols both have a number below this.
     Near(u32),
-    /// Of two neighbouring symbols that do not both have a number below `side`: as likely
-    /// as `merge` where they merge, and as `none` where they do not.
-    Apart {
-        side: u32,
-        merge: f64,
-        none: f64,
-    },
     /// As often as a search of a word decides so.
     Sought(Sought),
-    /// Of two tokens a search asks after that do not both have a low number: as likely as
-    /// `merge` where some merge is of the two, and as `none` where none is.
-    Asked {
-        merge: f64,
-        none: f64,
-    },
 }
 
 /// What a search of a word decides. A sample says how often it decides so, of the words in

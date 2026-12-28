@@ -961,14 +961,6 @@ impl<'a> Walk<'a> {
             Odds::More(tokens) => self.part.more(tokens),
             Odds::Near(side) => self.text.pairs.near(side),
             Odds::Sought(which) => self.sought(which),
-            Odds::Asked { merge, none } => {
-                let merges = self.sought(Sought::Made);
-                merges * merge + (1.0 - merges) * none
-            }
-            Odds::Apart { side, merge, none } => {
-                let merges = self.text.pairs.apart(side);
-                merges * merge + (1.0 - merges) * none
-            }
         }
     }
 

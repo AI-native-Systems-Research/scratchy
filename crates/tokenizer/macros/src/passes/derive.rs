@@ -95,13 +95,8 @@ impl<'g> Merges<'g> {
 
     /// How many tokens `text` has, a character that is no token counted as one, and the
     /// tokens: which each is and how many bytes, where the text is not too long to merge.
-    /// `asked` is told each pair of neighbours merging it asks after, and whether they
-    /// merge.
-    pub fn merged(
-        &self,
-        text: &[u8],
-        asked: &mut dyn FnMut(u32, u32, bool),
-    ) -> (usize, Vec<(u32, u16)>) {
+    /// `asked` is told each pair of neighbours merging it asks after.
+    pub fn merged(&self, text: &[u8], asked: &mut dyn FnMut(u32, u32)) -> (usize, Vec<(u32, u16)>) {
         /// More symbols than this are not merged, only counted: three to a token.
         const MANY: usize = 512;
         let mut symbols: Vec<u32> = Vec::new();
@@ -124,11 +119,8 @@ impl<'g> Merges<'g> {
         if symbols.len() > MANY {
             return (symbols.len() / 3, Vec::new());
         }
-        let mut ask = |left: u32, right: u32| {
-            asked(left, right, self.made.contains_key(&(left, right)));
-        };
         for pair in symbols.windows(2) {
-            ask(pair[0], pair[1]);
+            asked(pair[0], pair[1]);
         }
         while let Some((_, at, made)) = symbols
             .windows(2)
@@ -143,10 +135,10 @@ impl<'g> Merges<'g> {
             symbols.remove(at + 1);
             lens[at] += lens.remove(at + 1);
             if at > 0 {
-                ask(symbols[at - 1], made);
+                asked(symbols[at - 1], made);
             }
             if at + 1 < symbols.len() {
-                ask(made, symbols[at + 1]);
+                asked(made, symbols[at + 1]);
             }
         }
         (symbols.len(), symbols.into_iter().zip(lens).collect())

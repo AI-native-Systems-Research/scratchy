@@ -223,8 +223,11 @@ impl Units {
             }
             *place = unit;
         }
+        // A sample that has few of some length and number of tokens says little of how
+        // often such a one is found: as often as it was, with one more found and one more
+        // not, which is nothing to those the sample has many of.
         for (found, asked) in found.iter_mut().zip(&asked) {
-            *found /= asked.max(1.0);
+            *found = (*found + 1.0) / (asked + 2.0);
         }
         Looked {
             found,
@@ -515,34 +518,23 @@ impl Stream {
 /// What is known of two symbols of a word that are neighbours while it merges.
 #[derive(Clone)]
 pub struct Pairs {
-    /// For each power of two: how likely both have a number below it, and how likely two
-    /// that do not both have one merge.
-    sides: Vec<(f64, f64)>,
+    /// For each power of two: how likely both have a number below it.
+    sides: Vec<f64>,
 }
 
 impl Pairs {
-    fn side(&self, side: u32) -> (f64, f64) {
+    /// How likely two both have a number below `side`.
+    pub fn near(&self, side: u32) -> f64 {
         self.sides[(side.max(1).ilog2() as usize).min(self.sides.len() - 1)]
     }
 
-    /// How likely two both have a number below `side`.
-    pub fn near(&self, side: u32) -> f64 {
-        self.side(side).0
-    }
-
-    /// How likely two that do not both have a number below `side` merge.
-    pub fn apart(&self, side: u32) -> f64 {
-        self.side(side).1
-    }
-
     /// Where nothing is known but the grammar: a token is taken to be as frequent as its
-    /// number is low, two neighbours to be what each is on its own, and to merge as often
-    /// as not.
+    /// number is low, and two neighbours to be what each is on its own.
     fn assumed(grammar: &Grammar) -> Self {
         let all = (grammar.ids.max(2) as f64).log2();
         let sides = (0..=32).map(|power| {
             let one = (power as f64 / all).min(1.0);
-            (one * one, 0.5)
+            one * one
         });
         Pairs {
             sides: sides.collect(),
@@ -849,14 +841,14 @@ impl Text {
     ) -> Self {
         let merges = derive::Merges::of(grammar, derived);
         // Each pair of neighbours merging asks after, of every different unit: how many,
-        // and for each power of two, how many are below it and how many of the rest merge.
+        // and for each power of two, how many are below it.
         let mut asked = 0.0f64;
-        let mut sides = vec![(0.0f64, 0.0f64); 33];
+        let mut sides = vec![0.0f64; 33];
         // Whether the units being read are those a word that is new is worked out as.
         let counted = cell::Cell::new(false);
         let (mut paired, mut tokened) = (Stream::default(), Stream::default());
         let mut fresh = Vec::new();
-        let mut pair = |left: u32, right: u32, merges: bool| {
+        let mut pair = |left: u32, right: u32| {
             if counted.get() {
                 paired.read((left as u64) << 32 | right as u64);
             }
@@ -866,11 +858,8 @@ impl Text {
             };
             let highest = number(left).max(number(right));
             asked += 1.0;
-            for (power, (near, apart)) in sides.iter_mut().enumerate() {
-                match highest < 1 << power {
-                    true => *near += 1.0,
-                    false => *apart += merges as u8 as f64,
-                }
+            for (power, near) in sides.iter_mut().enumerate() {
+                *near += (highest < 1 << power) as u8 as f64;
             }
         };
         let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
@@ -924,9 +913,7 @@ impl Text {
         let stretches = stretches.map(|stretches| Units::measured(&stretches, starts, &mut tokens));
         counted.set(!cut);
         let words = Units::measured(&words, runs.to_vec(), &mut tokens);
-        let sides = sides
-            .iter()
-            .map(|(near, apart)| (near / asked.max(1.0), apart / (asked - near).max(1.0)));
+        let sides = sides.iter().map(|near| near / asked.max(1.0));
         let pairs = Pairs {
             sides: sides.collect(),
         };

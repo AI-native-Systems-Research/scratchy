@@ -50,14 +50,13 @@ impl Probes {
 
 /// What two tokens make, by their numbers.
 ///
-/// A pair of two numbers below `side` is an entry of a grid. Every other pair is in a table
-/// of slots, twice as many as there are such pairs: a slot is the pair and what it makes in
-/// one entry, and a pair is in the first free slot from where its numbers say.
+/// A pair of two numbers below `side` is an entry of a grid. Every other pair is in a
+/// [`Once`]: a slot is the pair and what it makes in one entry.
 #[derive(Clone, Copy)]
 pub struct Pairs {
     side: u64,
     grid: usize,
-    slots: Option<(usize, u64, Probes)>,
+    slots: Option<Once>,
     bits: u64,
 }
 
@@ -67,36 +66,23 @@ impl Pairs {
         let bits = (usize::BITS - tokens.saturating_sub(1).leading_zeros()).max(1) as u64;
         let near = |token: u32| (token as usize) < side;
         let mut grid = vec![NONE as u32; side * side];
-        let apart = made
-            .iter()
-            .filter(|(left, right, _)| !(near(*left) && near(*right)))
-            .count();
-        let count = (apart * 2).next_power_of_two();
-        let mut slots = vec![u64::MAX; if apart == 0 { 0 } else { count }];
-        let mut read = 0;
+        let mut apart = Vec::new();
         for (left, right, made) in made {
             if near(*left) && near(*right) {
                 grid[*left as usize * side + *right as usize] = *made;
                 continue;
             }
-            let mut at = Self::place(*left as u64, *right as u64, count as u64) as usize;
-            read += 1;
-            while slots[at] != u64::MAX {
-                at = (at + 1) & (count - 1);
-                read += 1;
-            }
-            slots[at] = *left as u64 | (*right as u64) << bits | (*made as u64) << (2 * bits);
+            let (left, right) = (*left as u64, *right as u64);
+            let pair = left | right << bits;
+            apart.push((
+                Self::mixed(left, right),
+                Vec::new(),
+                pair | (*made as u64) << (2 * bits),
+            ));
         }
         let grid = b.keyed(Keys::Pairs, 4, le32(&grid));
-        let slots = (apart != 0).then(|| {
-            let free: Vec<bool> = slots.iter().map(|slot| *slot == u64::MAX).collect();
-            let bytes = slots.iter().flat_map(|slot| slot.to_le_bytes()).collect();
-            (
-                b.keyed(Keys::Pairs, 8, bytes),
-                count as u64,
-                Probes::of(&free, apart, read),
-            )
-        });
+        let low = (1 << (2 * bits)) - 1;
+        let slots = (!apart.is_empty()).then(|| Once::write(b, Keys::Pairs, (0, low), &apart));
         Pairs {
             side: side as u64,
             grid,
@@ -105,8 +91,9 @@ impl Pairs {
         }
     }
 
-    fn place(left: u64, right: u64, count: u64) -> u64 {
-        ((left << 32 | right).wrapping_mul(MIX)) >> (64 - count.trailing_zeros())
+    /// What a pair mixes to: [`Self::read`] works out the same.
+    fn mixed(left: u64, right: u64) -> u64 {
+        (left << 32 | right).wrapping_mul(MIX)
     }
 
     /// Below what number two tokens are both of a low number.
@@ -117,32 +104,21 @@ impl Pairs {
     /// What `left` and `right` make, or [`NONE`]: a new local. The two are neighbours
     /// that merging asks after.
     pub fn get(&self, b: &mut Build, left: Expr, right: Expr) -> Expr {
-        let side = self.side as u32;
-        let apart = |merge: f64, none: f64| Odds::Apart { side, merge, none };
-        self.read(b, (left, right), Odds::Near(side), &apart)
+        self.read(b, (left, right), Odds::Near(self.side as u32))
     }
 
     /// The same, of two tokens a search asks after.
     pub fn asked(&self, b: &mut Build, left: Expr, right: Expr) -> Expr {
-        let apart = |merge: f64, none: f64| Odds::Asked { merge, none };
-        self.read(b, (left, right), Odds::Sought(Sought::Near), &apart)
+        self.read(b, (left, right), Odds::Sought(Sought::Near))
     }
 
-    /// What `left` and `right` make: `near` is how likely both have a low number, and
-    /// `apart` how likely a thing is of two that do not, given how likely it is where
-    /// they are a merge's and where they are not.
-    fn read(
-        &self,
-        b: &mut Build,
-        (left, right): (Expr, Expr),
-        near: Odds,
-        apart: &dyn Fn(f64, f64) -> Odds,
-    ) -> Expr {
+    /// What `left` and `right` make: `near` is how likely both have a low number.
+    fn read(&self, b: &mut Build, (left, right): (Expr, Expr), near: Odds) -> Expr {
         let made = b.local(c(NONE));
         let (side, grid, bits) = (self.side, self.grid, self.bits);
         let near = (left.clone() | right.clone()).lt(c(side)).odds(near);
         let cell = left.clone() * c(side) + right.clone();
-        let Some((slots, count, probes)) = self.slots else {
+        let Some(slots) = self.slots else {
             b.when(near, |b| b.set(&made, load(grid, cell)));
             return made;
         };
@@ -151,23 +127,11 @@ impl Pairs {
             |b| b.set(&made, load(grid, cell)),
             |b| {
                 let pair = b.local(left.clone() | (right.clone() << c(bits)));
-                let mixed = ((left << c(32)) | right) * c(MIX);
-                let at = b.local(mixed >> c(64 - count.trailing_zeros() as u64));
-                b.repeat(|b| {
-                    let slot = b.local(load(slots, at.clone()));
-                    let free = slot.clone().is(c(u64::MAX));
-                    b.leave_if(free.odds(apart(0.0, probes.miss())));
-                    b.when(
-                        (slot.clone() & c((1 << (2 * bits)) - 1))
-                            .is(pair.clone())
-                            .odds(apart(probes.hit(), 0.0)),
-                        |b| {
-                            b.set(&made, slot.clone() >> c(2 * bits));
-                            b.push(Stmt::Break);
-                        },
-                    );
-                    b.set(&at, (at.clone() + c(1)) & c(count - 1));
-                });
+                let mixed = b.local(((left << c(32)) | right) * c(MIX));
+                let held = slots.get(b, &mixed, &[], &pair);
+                let held = b.local(held);
+                let found = held.clone().differs(c(0));
+                b.set(&made, select(found, held >> c(2 * bits), c(NONE)));
             },
         );
         made
@@ -192,6 +156,8 @@ struct Once {
     bits: u32,
     /// How many entries a key is.
     keys: u64,
+    /// The bits of what is kept that it is told apart by.
+    low: u64,
 }
 
 const FOLD: u64 = 0xFF51_AFD7_ED55_8CCD;
@@ -239,22 +205,29 @@ impl Once {
         Some((turns, slots))
     }
 
-    /// Writes the table for `entries`: what each key mixes to, which no other does and
-    /// which is well mixed, the key, as many entries as every other, and what is kept
-    /// with it.
-    fn write(b: &mut Build, keys: u64, entries: &[(u64, Vec<u64>, u64)]) -> Self {
+    /// Writes the table for `entries`, which is read at `read`: what each key mixes to,
+    /// which no other does and which is well mixed, the key, as many entries as every
+    /// other, and what is kept with it, of which the bits of `low` are told apart by.
+    /// The table is the smallest that seats them: of as few slots as hold them, and
+    /// then of as few buckets.
+    fn write(
+        b: &mut Build,
+        read: Keys,
+        (keys, low): (u64, u64),
+        entries: &[(u64, Vec<u64>, u64)],
+    ) -> Self {
         let mixed: Vec<u64> = entries.iter().map(|(mixed, ..)| *mixed).collect();
         let count = entries.len().max(1);
         let buckets = count.div_ceil(Self::BUCKET).next_power_of_two();
-        let least = (buckets.trailing_zeros().max(1), count.next_power_of_two());
-        // No more than seven slots of eight are taken; and where a bucket has no turn that
-        // seats it, there are more buckets, and then more slots.
         let least = (
-            least.0,
-            (least.1.trailing_zeros() + (count * 8 > least.1 * 7) as u32).max(1),
+            buckets.trailing_zeros().max(1),
+            count.next_power_of_two().trailing_zeros().max(1),
         );
-        let tries = (0..16u32).map(|nth| (least.0 + nth.div_ceil(2), least.1 + nth / 2));
+        // Where no turn seats a bucket there are more buckets, each of fewer keys, and
+        // where that does not do, more slots.
+        let tries = (0..8u32).flat_map(|more| (0..3u32).map(move |fewer| (fewer, more)));
         let seated = tries
+            .map(|(fewer, more)| (least.0 + fewer, least.1 + more))
             .filter(|(buckets, bits)| *buckets < 64 && *bits < 64)
             .find_map(|(buckets, bits)| {
                 Some((Self::seated(&mixed, buckets, bits)?, buckets, bits))
@@ -272,33 +245,34 @@ impl Once {
             }
         }
         Once {
-            turns: b.keyed(Keys::Units, 1, turns),
+            turns: b.keyed(read, 1, turns),
             slots: b.keyed(
-                Keys::Units,
+                read,
                 8,
                 slots.iter().flat_map(|entry| entry.to_le_bytes()).collect(),
             ),
             buckets,
             bits,
             keys,
+            low,
         }
     }
 
-    /// What is kept with the key `key`, which mixes to `mixed`, where the low half of what
-    /// is kept is `low`; or zero.
+    /// What is kept with the key `key`, which mixes to `mixed`, where the low bits of
+    /// what is kept are `low`; or zero.
     fn get(&self, b: &mut Build, mixed: &Expr, key: &[Expr], low: &Expr) -> Expr {
         let stride = (self.keys + 1).next_power_of_two();
         let turn = load(self.turns, mixed.clone() >> c(64 - self.buckets as u64));
         let slot = ((mixed.clone() ^ (turn * c(TURN))) * c(FOLD)) >> c(64 - self.bits as u64);
         let at = b.local(slot << c(stride.trailing_zeros() as u64));
-        let held = b.local(load(self.slots, at.clone() + c(self.keys)));
-        let mut same = (held.clone() & c(0xffff_ffff)).is(low.clone());
+        let entry = |nth: u64| match nth {
+            0 => load(self.slots, at.clone()),
+            nth => load(self.slots, at.clone() + c(nth)),
+        };
+        let held = b.local(entry(self.keys));
+        let mut same = (held.clone() & c(self.low)).is(low.clone());
         for (nth, key) in key.iter().enumerate() {
-            let kept = match nth {
-                0 => load(self.slots, at.clone()),
-                nth => load(self.slots, at.clone() + c(nth as u64)),
-            };
-            same = same.and(kept.is(key.clone()));
+            same = same.and(entry(nth as u64).is(key.clone()));
         }
         select(same, held, c(0))
     }
@@ -382,7 +356,12 @@ impl Words {
             key.resize(keys as usize, 0);
             (mixed(piece(id), seed), key, kept(*id))
         });
-        let short = Once::write(b, keys, &entries.collect::<Vec<_>>());
+        let short = Once::write(
+            b,
+            Keys::Units,
+            (keys, 0xffff_ffff),
+            &entries.collect::<Vec<_>>(),
+        );
 
         let long = (!long.is_empty()).then(|| {
             let mut starts = vec![0u32; pieces.len()];
@@ -395,7 +374,7 @@ impl Words {
             });
             let entries: Vec<_> = entries.collect();
             Long {
-                slots: Once::write(b, 1, &entries),
+                slots: Once::write(b, Keys::Units, (1, 0xffff_ffff), &entries),
                 longest: long.iter().map(|id| piece(id).len()).max().unwrap_or(0) as u64,
                 starts: b.keyed(Keys::Units, 4, le32(&starts)),
                 pool: b.keyed(
