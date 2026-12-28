@@ -598,9 +598,7 @@ fn run_bench_serve_blocking(args: BenchServeArgs) -> Result<()> {
         let model_dir = resolve_model_path(tokenizer_id, &Hub::default())
             .map_err(|e| anyhow::anyhow!("Failed to resolve model path: {e}"))?;
 
-        let tokenizer_path = model_dir.join("tokenizer.json");
-        scratchy_serving_api::Tokenizer::from_file(&tokenizer_path)
-            .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?
+        scratchy_serving_api::Tokenizer::of_checkpoint(&model_dir)?
     };
 
     if args.is_multi_turn() {
@@ -1592,9 +1590,8 @@ fn load_tasks(args: &BenchServeArgs, tokenizer: &Tokenizer) -> Result<Loaded> {
                 anyhow::anyhow!("--dataset-path is required for sharegpt-multi-turn")
             })?;
             let conversations = datasets::load_sharegpt_conversations(Path::new(path))?;
-            let reply = |t: &str| count(t).unwrap_or(0);
             let units: Vec<Vec<_>> = (conversations.iter())
-                .map(|c| chat_tasks(c, &reply))
+                .map(|c| chat_tasks(c, &count))
                 .collect();
             return Ok((
                 "sharegpt-multi-turn".to_string(),
@@ -1607,9 +1604,8 @@ fn load_tasks(args: &BenchServeArgs, tokenizer: &Tokenizer) -> Result<Loaded> {
         // the measured groups never use: drawn from the same groups, they cached a measured
         // group's prompt before it was timed.
         ServeDataset::SharedPrefix => {
-            let text = |stream: u64, len: usize| {
-                datasets::seeded_text(&count, args.seed, stream, len).unwrap_or_default()
-            };
+            let text =
+                |stream: u64, len: usize| datasets::seeded_text(&count, args.seed, stream, len);
             let (tasks, warmups) = shared_prefix_workload(args, &text);
             let name = if args.no_reuse {
                 "shared-prefix-control"
@@ -1693,7 +1689,7 @@ fn fitting_units(
                 .filter_map(|m| m["content"].as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            datasets::token_count(tokenizer, &text).is_ok_and(|n| n <= max)
+            datasets::token_count(tokenizer, &text) <= max
         })
     };
     units.into_iter().filter(|u| u.iter().all(fits)).collect()
@@ -1835,7 +1831,7 @@ fn run_tasks(
             .collect();
         std::fs::write(path, serde_json::to_string_pretty(&rows)?)?;
     }
-    let count = |t: &str| datasets::token_count(tokenizer, t).unwrap_or(0);
+    let count = |t: &str| datasets::token_count(tokenizer, t);
     let pcts: Vec<f64> = (args.metric_percentiles.split(','))
         .filter_map(|p| p.trim().parse().ok())
         .collect();

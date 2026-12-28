@@ -650,9 +650,9 @@ impl AsyncEngine {
         prompt: &[u32],
     ) -> scratchy_core_common::sampling::PromptThinking {
         let blank = |tail: &[u32]| match &self.tokenizer {
-            Some(tokenizer) => (tail.iter()).all(|&token| {
-                (tokenizer.decode(&[token], false)).is_ok_and(|s| s.trim().is_empty())
-            }),
+            Some(tokenizer) => {
+                (tail.iter()).all(|&token| tokenizer.decode(&[token], false).trim().is_empty())
+            }
             None => tail.is_empty(),
         };
         scratchy_core_common::sampling::PromptThinking::of(tokens, prompt, blank)
@@ -821,7 +821,7 @@ impl AsyncEngine {
     pub fn decode_token(&self, id: u32) -> String {
         self.tokenizer
             .as_ref()
-            .and_then(|t| t.decode(&[id], false).ok())
+            .map(|t| t.decode(&[id], false))
             .unwrap_or_else(|| format!("<token_{id}>"))
     }
 
@@ -1057,7 +1057,7 @@ impl AsyncEngine {
                             let token_str = self
                                 .tokenizer
                                 .as_ref()
-                                .and_then(|tok| tok.decode(&[lp.sampled.token_id], false).ok())
+                                .map(|tok| tok.decode(&[lp.sampled.token_id], false))
                                 .unwrap_or_else(|| format!("<token_{}>", lp.sampled.token_id));
                             let top_logprobs: Vec<protocol::ChatCompletionLogProb> = lp
                                 .top_logprobs
@@ -1066,7 +1066,7 @@ impl AsyncEngine {
                                     let t = self
                                         .tokenizer
                                         .as_ref()
-                                        .and_then(|tok| tok.decode(&[tlp.token_id], false).ok())
+                                        .map(|tok| tok.decode(&[tlp.token_id], false))
                                         .unwrap_or_else(|| format!("<token_{}>", tlp.token_id));
                                     protocol::ChatCompletionLogProb {
                                         token: t,
@@ -1151,7 +1151,6 @@ impl AsyncEngine {
         // Decode token IDs back to text for the prompt field.
         let prompt_text = if let Some(tok) = &self.tokenizer {
             tok.decode(&token_ids, true)
-                .unwrap_or_else(|_| String::new())
         } else {
             String::new()
         };
@@ -1788,7 +1787,7 @@ impl AsyncEngine {
     /// add_special_tokens=True)` by default for the same reason.
     fn tokenize_embed_text(&self, text: &str) -> ServeResult<Vec<u32>> {
         if let Some(ref tokenizer) = self.tokenizer {
-            tokenizer.encode(text, true)
+            Ok(tokenizer.encode(text, true))
         } else {
             // Fallback: byte-level tokenization (for testing without a tokenizer).
             Ok(text.bytes().map(|b| b as u32).collect())
@@ -3306,7 +3305,7 @@ impl AsyncEngine {
             if text.is_empty() {
                 vec![]
             } else {
-                let (ids, through) = tok.encode_chat(&text, &marks)?;
+                let (ids, through) = tok.encode_chat(&text, &marks);
                 cache_breakpoints = through;
                 ids
             }
@@ -3395,7 +3394,7 @@ impl AsyncEngine {
             if text.is_empty() {
                 Ok(vec![])
             } else {
-                Ok(tok.encode(text, add_special)?)
+                Ok(tok.encode(text, add_special))
             }
         } else if text.is_empty() {
             Ok(vec![0])
@@ -3415,7 +3414,7 @@ impl AsyncEngine {
         let token_ids = match &request.prompt {
             Some(protocol::CompletionPrompt::Single(text)) => {
                 if let Some(tok) = &self.tokenizer {
-                    tok.encode(text, false)?
+                    tok.encode(text, false)
                 } else {
                     text.as_bytes().iter().map(|&b| b as u32).collect()
                 }
@@ -3424,7 +3423,7 @@ impl AsyncEngine {
             Some(protocol::CompletionPrompt::Multiple(texts)) => {
                 let text = texts.first().map(|t| t.as_str()).unwrap_or("");
                 if let Some(tok) = &self.tokenizer {
-                    tok.encode(text, false)?
+                    tok.encode(text, false)
                 } else {
                     text.as_bytes().iter().map(|&b| b as u32).collect()
                 }
@@ -3818,7 +3817,7 @@ impl AsyncEngine {
         };
         let mut result = Vec::with_capacity(words.len());
         for word in words {
-            let ids = tokenizer.encode(word, false)?;
+            let ids = tokenizer.encode(word, false);
             if !ids.is_empty() {
                 result.push(ids);
             }
@@ -4265,7 +4264,7 @@ fn build_chat_logprobs(
         .iter()
         .map(|lp| {
             let token_str = tokenizer
-                .and_then(|tok| tok.decode(&[lp.sampled.token_id], false).ok())
+                .map(|tok| tok.decode(&[lp.sampled.token_id], false))
                 .unwrap_or_else(|| format!("<token_{}>", lp.sampled.token_id));
 
             let top_logprobs: Vec<protocol::ChatCompletionLogProb> = lp
@@ -4273,7 +4272,7 @@ fn build_chat_logprobs(
                 .iter()
                 .map(|tlp| {
                     let t = tokenizer
-                        .and_then(|tok| tok.decode(&[tlp.token_id], false).ok())
+                        .map(|tok| tok.decode(&[tlp.token_id], false))
                         .unwrap_or_else(|| format!("<token_{}>", tlp.token_id));
                     protocol::ChatCompletionLogProb {
                         token: t,
@@ -4310,7 +4309,7 @@ fn build_completion_logprobs(
     let mut offset = 0u32;
     for lp in logprobs {
         let token_str = tokenizer
-            .and_then(|tok| tok.decode(&[lp.sampled.token_id], false).ok())
+            .map(|tok| tok.decode(&[lp.sampled.token_id], false))
             .unwrap_or_else(|| format!("<token_{}>", lp.sampled.token_id));
 
         text_offset.push(offset);
@@ -4327,7 +4326,7 @@ fn build_completion_logprobs(
                 .iter()
                 .map(|tlp| {
                     let t = tokenizer
-                        .and_then(|tok| tok.decode(&[tlp.token_id], false).ok())
+                        .map(|tok| tok.decode(&[tlp.token_id], false))
                         .unwrap_or_else(|| format!("<token_{}>", tlp.token_id));
                     (t, tlp.logprob as f64)
                 })
@@ -4672,7 +4671,7 @@ mod tests {
 
     use super::test_support::{Record, lent, route_text};
     use super::*;
-    use crate::tokenizer::make_test_tokenizer;
+    use crate::tokenizer::fixtures::make_test_tokenizer;
     use scratchy_core_config::{SchedulerConfig, SchedulerPolicy};
     use scratchy_serving_engine::core_client::InprocClient;
     use scratchy_serving_engine::engine_core::EngineCoreConfig;
@@ -4941,10 +4940,11 @@ mod tests {
     #[test]
     fn a_grammar_request_on_a_reasoning_model_thinks_first() {
         use scratchy_core_common::sampling::{ThinkFirst, ThinkTokens};
-        let vocab = HashMap::from([
-            ("<think>".to_string(), 1000),
-            ("</think>".to_string(), 1001),
-        ]);
+        let token_id = |token: &str| match token {
+            "<think>" => Some(1000),
+            "</think>" => Some(1001),
+            _ => None,
+        };
         let think = |engine: &AsyncEngine, response_format: Option<serde_json::Value>| {
             let request = protocol::ChatCompletionRequest {
                 response_format: response_format.map(|f| serde_json::from_value(f).unwrap()),
@@ -4964,7 +4964,7 @@ mod tests {
         let json = Some(serde_json::json!({"type": "json_object"}));
 
         let mut qwen3 = make_test_engine();
-        let parser = crate::reasoning_parser::get_reasoning_parser("qwen3", &vocab).unwrap();
+        let parser = crate::reasoning_parser::get_reasoning_parser("qwen3", &token_id).unwrap();
         qwen3.set_reasoning_parser(parser);
         let tokens = ThinkTokens {
             open: 1000,
@@ -4977,7 +4977,7 @@ mod tests {
         assert_eq!(think(&qwen3, None), None, "no grammar");
 
         let mut harmony = make_test_engine();
-        let parser = crate::reasoning_parser::get_reasoning_parser("gpt_oss", &vocab).unwrap();
+        let parser = crate::reasoning_parser::get_reasoning_parser("gpt_oss", &token_id).unwrap();
         harmony.set_reasoning_parser(parser);
         assert_eq!(think(&harmony, json.clone()), None, "markers read as text");
 
@@ -4997,7 +4997,7 @@ mod tests {
         use scratchy_core_common::sampling::{PromptThinking, ThinkTokens};
         let engine = make_test_engine_with_tokenizer();
         let tokenizer = engine.tokenizer.clone().unwrap();
-        let ids = |text: &str| tokenizer.encode(text, false).unwrap();
+        let ids = |text: &str| tokenizer.encode(text, false);
         let [open, close] = [ids("T")[0], ids("U")[0]];
         let tokens = ThinkTokens { open, close };
         let reads = |text: &str| engine.prompt_thinking(tokens, &ids(text));
@@ -5034,17 +5034,18 @@ mod tests {
     fn a_reply_after_a_prompt_that_closed_thinking_is_content() {
         let mut engine = make_test_engine_with_tokenizer();
         let tokenizer = engine.tokenizer.clone().unwrap();
-        let ids = |text: &str| tokenizer.encode(text, false).unwrap();
-        let vocab = HashMap::from([
-            ("<think>".to_string(), ids("T")[0]),
-            ("</think>".to_string(), ids("U")[0]),
-        ]);
+        let ids = |text: &str| tokenizer.encode(text, false);
+        let token_id = |token: &str| match token {
+            "<think>" => Some(ids("T")[0]),
+            "</think>" => Some(ids("U")[0]),
+            _ => None,
+        };
         let reads = |engine: &AsyncEngine, prompt: &str| {
             engine.request_reasoning_parser(&ids(prompt)).is_some()
         };
         assert!(!reads(&engine, "hi"), "no parser");
 
-        let qwen3 = crate::reasoning_parser::get_reasoning_parser("qwen3", &vocab).unwrap();
+        let qwen3 = crate::reasoning_parser::get_reasoning_parser("qwen3", &token_id).unwrap();
         engine.set_reasoning_parser(qwen3);
         assert!(!reads(&engine, "hi T\n\nU\n\n"), "thinking off: content");
         assert!(reads(&engine, "hi T"), "thinking open");
@@ -5054,7 +5055,7 @@ mod tests {
             "an earlier turn's thinking"
         );
 
-        let harmony = crate::reasoning_parser::get_reasoning_parser("gpt_oss", &vocab).unwrap();
+        let harmony = crate::reasoning_parser::get_reasoning_parser("gpt_oss", &token_id).unwrap();
         engine.set_reasoning_parser(harmony);
         assert!(reads(&engine, "hi T\n\nU\n\n"), "text markers: always read");
     }
@@ -5067,7 +5068,7 @@ mod tests {
     #[cfg(feature = "serve")]
     #[tokio::test]
     async fn tokenize_counts_a_chat_prompt_as_the_prefill_builds_it() {
-        use crate::tokenizer::make_test_tokenizer_with_bos;
+        use crate::tokenizer::fixtures::bytes_bos;
         use tower::ServiceExt;
         let template = "{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}\
                         {% if tools %}TOOLS:{{ tools | tojson }}{% endif %}\
@@ -5083,10 +5084,7 @@ mod tests {
             ..make_chat_request()
         };
         let messages = serde_json::to_value(&request.messages).unwrap();
-        for (tok, posts_bos) in [
-            (make_test_tokenizer(), false),
-            (make_test_tokenizer_with_bos(), true),
-        ] {
+        for (tok, posts_bos) in [(make_test_tokenizer(), false), (bytes_bos(), true)] {
             let client = Box::new(InprocClient::new(
                 make_engine_config(),
                 Box::new(NoopExecutor::new(1024)),
@@ -5512,11 +5510,8 @@ mod tests {
     #[test]
     fn test_run_output_streaming() {
         let tok = Arc::new(make_test_tokenizer());
-        let prompt_ids = tok.encode("Hi", false).unwrap();
-        let (first, last) = (
-            tok.encode("ab", false).unwrap(),
-            tok.encode("c", false).unwrap(),
-        );
+        let prompt_ids = tok.encode("Hi", false);
+        let (first, last) = (tok.encode("ab", false), tok.encode("c", false));
         let detok = IncrementalDetokenizer::new(
             Arc::clone(&tok),
             &prompt_ids,
@@ -5592,10 +5587,8 @@ mod tests {
         const WARM_UP: usize = 64;
         const STEADY: usize = 512;
         const TOKENS: usize = WARM_UP + STEADY;
-        let tok = Arc::new(crate::tokenizer::make_baked_tokenizer(
-            &crate::tokenizer::test_tokenizer_with_added_json(),
-        ));
-        let prompt_ids = tok.encode("Hi", false).unwrap();
+        let tok = Arc::new(crate::tokenizer::fixtures::bytes_added());
+        let prompt_ids = tok.encode("Hi", false);
         let params = SamplingParams {
             skip_special_tokens: false,
             ..SamplingParams::default()
@@ -5630,7 +5623,7 @@ mod tests {
                 streams.push(rx);
                 outputs.outputs.push(EngineCoreOutput {
                     request_id,
-                    new_token_ids: tok.encode("a", false).unwrap(),
+                    new_token_ids: tok.encode("a", false),
                     finish_reason: None,
                     stop_reason: None,
                     num_cached_tokens: 0,
@@ -5673,9 +5666,9 @@ mod tests {
         let tok = Arc::new(make_test_tokenizer());
         // Encode a prompt and some continuation.
         let prompt = "Hi";
-        let prompt_ids = tok.encode(prompt, false).unwrap();
+        let prompt_ids = tok.encode(prompt, false);
         let full_text = format!("{prompt} there");
-        let full_ids = tok.encode(&full_text, false).unwrap();
+        let full_ids = tok.encode(&full_text, false);
         let output_ids = full_ids[prompt_ids.len()..].to_vec();
 
         let detok = IncrementalDetokenizer::new(
@@ -7511,7 +7504,7 @@ mod tests {
     async fn a_stop_string_finish_aborts_the_engine_side_request() {
         let tok = Arc::new(make_test_tokenizer());
         // " the country" — decodes to text matching a `stop: ["country"]` request.
-        let stop_word_tokens = tok.encode(" the country", false).unwrap();
+        let stop_word_tokens = tok.encode(" the country", false);
         let (client, added, aborted) = StopStringClient::new(stop_word_tokens);
         let client: Box<dyn EngineCoreClient + Send> = Box::new(client);
         let engine = Arc::new(AsyncEngine::with_tokenizer(
@@ -8244,11 +8237,12 @@ mod tests {
     // -------------------------------------------------------------------
 
     /// Helper: build a minimal vocab for reasoning parser tests.
-    pub(super) fn reasoning_test_vocab() -> std::collections::HashMap<String, u32> {
-        let mut vocab = std::collections::HashMap::new();
-        vocab.insert("<think>".to_string(), 100);
-        vocab.insert("</think>".to_string(), 101);
-        vocab
+    pub(super) fn reasoning_test_vocab(token: &str) -> Option<u32> {
+        match token {
+            "<think>" => Some(100),
+            "</think>" => Some(101),
+            _ => None,
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8256,8 +8250,9 @@ mod tests {
         // NoopExecutor generates placeholder text "<token_1000><token_1001>..."
         // which doesn't contain <think>/<think>, so DeepSeek R1 treats it as
         // "everything is reasoning" (no end token found).
-        let vocab = reasoning_test_vocab();
-        let parser = crate::reasoning_parser::get_reasoning_parser("deepseek_r1", &vocab).unwrap();
+        let parser =
+            crate::reasoning_parser::get_reasoning_parser("deepseek_r1", &reasoning_test_vocab)
+                .unwrap();
 
         let mut engine = make_test_engine();
         engine.set_reasoning_parser(parser);
@@ -8352,8 +8347,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_chat_completion_with_qwen3_reasoning_parser() {
         // Qwen3: no </think> found → thinking disabled, everything is content.
-        let vocab = reasoning_test_vocab();
-        let parser = crate::reasoning_parser::get_reasoning_parser("qwen3", &vocab).unwrap();
+        let parser =
+            crate::reasoning_parser::get_reasoning_parser("qwen3", &reasoning_test_vocab).unwrap();
 
         let mut engine = make_test_engine();
         engine.set_reasoning_parser(parser);
@@ -8376,8 +8371,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_chat_completion_include_reasoning_false() {
         // include_reasoning=false should suppress the reasoning field.
-        let vocab = reasoning_test_vocab();
-        let parser = crate::reasoning_parser::get_reasoning_parser("deepseek_r1", &vocab).unwrap();
+        let parser =
+            crate::reasoning_parser::get_reasoning_parser("deepseek_r1", &reasoning_test_vocab)
+                .unwrap();
 
         let mut engine = make_test_engine();
         engine.set_reasoning_parser(parser);
@@ -8423,8 +8419,7 @@ mod tests {
     /// flush so a reply ending on the held-back word is not truncated.
     #[test]
     fn test_streaming_gemma4_flood_consumed_and_flushed() {
-        let vocab = HashMap::new();
-        let parser = crate::reasoning_parser::get_reasoning_parser("gemma4", &vocab).unwrap();
+        let parser = crate::reasoning_parser::get_reasoning_parser("gemma4", &|_| None).unwrap();
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut requests = HashMap::new();
@@ -8482,8 +8477,7 @@ mod tests {
         // a reasoning parser state, simulating streaming deltas.
         use crate::reasoning_parser::DeepSeekR1ReasoningParser;
 
-        let vocab = reasoning_test_vocab();
-        let parser = DeepSeekR1ReasoningParser::new(&vocab).unwrap();
+        let parser = DeepSeekR1ReasoningParser::new(&reasoning_test_vocab).unwrap();
 
         let (tx, mut rx) = mpsc::unbounded_channel();
 
@@ -8598,7 +8592,7 @@ mod tests {
     #[test]
     fn test_streaming_reasoning_then_qwen3_coder_tool_call() {
         use crate::reasoning_parser::Qwen3ReasoningParser;
-        let parser = Qwen3ReasoningParser::new(&reasoning_test_vocab()).unwrap();
+        let parser = Qwen3ReasoningParser::new(&reasoning_test_vocab).unwrap();
         let tools = crate::tool_parser::get_tool_parser("qwen3_coder").unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut requests = HashMap::new();
@@ -8708,8 +8702,7 @@ mod tests {
         // Verify include_reasoning=false suppresses reasoning in streaming deltas.
         use crate::reasoning_parser::DeepSeekR1ReasoningParser;
 
-        let vocab = reasoning_test_vocab();
-        let parser = DeepSeekR1ReasoningParser::new(&vocab).unwrap();
+        let parser = DeepSeekR1ReasoningParser::new(&reasoning_test_vocab).unwrap();
 
         let (tx, mut rx) = mpsc::unbounded_channel();
 
@@ -9165,7 +9158,7 @@ pub(crate) mod test_support {
             );
             if reasoning {
                 let parser = crate::reasoning_parser::Qwen3ReasoningParser::new(
-                    &super::tests::reasoning_test_vocab(),
+                    &super::tests::reasoning_test_vocab,
                 )
                 .unwrap();
                 state.reasoning_parser_state = Some(parser.create_streaming_state());

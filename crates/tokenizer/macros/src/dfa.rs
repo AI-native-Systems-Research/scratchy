@@ -257,7 +257,7 @@ pub fn words(table: &Table, gives_back: &[bool]) -> Words {
     let mut after: Vec<u32> = Vec::new();
     for (part, (_, given)) in parts.iter().enumerate() {
         let Entry::State(first) = entries[table.start as usize + given] else {
-            unreachable!("a part is of a byte the start reads")
+            continue;
         };
         for class in 0..stride - 1 {
             let at = own + part * stride + class;

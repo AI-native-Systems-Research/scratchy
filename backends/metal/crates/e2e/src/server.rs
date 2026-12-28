@@ -393,14 +393,15 @@ impl TestServerBuilder {
 
         // Configure reasoning parser if requested.
         if let Some(ref parser_name) = self.reasoning_parser {
-            let vocab = stack
+            let tokenizer = stack
                 .engine
                 .tokenizer()
-                .ok_or_else(|| anyhow::anyhow!("reasoning parser requires a tokenizer"))?
-                .get_vocab();
-            let parser =
-                scratchy_serving_api::reasoning_parser::get_reasoning_parser(parser_name, &vocab)
-                    .map_err(|e| anyhow::anyhow!(e))?;
+                .ok_or_else(|| anyhow::anyhow!("reasoning parser requires a tokenizer"))?;
+            let parser = scratchy_serving_api::reasoning_parser::get_reasoning_parser(
+                parser_name,
+                &|token| tokenizer.token_to_id(token),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
             Arc::get_mut(&mut stack.engine)
                 .expect("engine should not be shared yet")
                 .set_reasoning_parser(parser);

@@ -786,11 +786,17 @@ fn last(text: &[u8], place: usize) -> u64 {
 
 /// As many zeros as a memory is: asked of the system as zeros, which hands such memory out a
 /// page at a time as each page is first written, so a text of ten words pays for ten places.
-fn zeroed<T: Clone, const N: usize>(zero: T) -> Box<[T; N]> {
-    match vec![zero; N].into_boxed_slice().try_into() {
-        Ok(zeros) => zeros,
-        Err(_) => unreachable!("a vector of N is N long"),
-    }
+fn zeroed<T: Copy, const N: usize>(zero: T) -> Box<[T; N]> {
+    let zeros = vec![zero; N].into_boxed_slice().try_into();
+    zeros.unwrap_or_else(|_| written(zero))
+}
+
+/// [`zeroed`] of a slice that is not `N` long, which one of `N` is. Apart, so that the array it has
+/// on the stack is on no other's.
+#[cold]
+#[inline(never)]
+fn written<T: Copy, const N: usize>(zero: T) -> Box<[T; N]> {
+    Box::new([zero; N])
 }
 
 /// Where ids are written: a `Vec` whose length is kept ahead of what has been written to it.

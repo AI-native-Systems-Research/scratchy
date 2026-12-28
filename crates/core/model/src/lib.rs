@@ -11,7 +11,7 @@
 //! `scratchy-quantizations` and `scratchy-layers`.
 
 pub mod attention_metadata;
-pub mod baked_tokenizer;
+pub mod compiled_tokenizer;
 pub mod embedding;
 pub mod lora;
 pub mod tensor;

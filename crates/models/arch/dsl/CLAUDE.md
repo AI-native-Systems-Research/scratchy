@@ -9,7 +9,7 @@ each item something that has gone wrong.
 - `configs/<arch>/<stem>.json` is the checkpoint's `config.json`, verbatim. Nothing else names a
   repo: the build matches cached checkpoints to compiled configs by `architectures[0]`,
   `hidden_size`, `num_hidden_layers` and `vocab_size` (`text_config`'s when nested). That match is
-  how a checkpoint's tokenizer gets baked.
+  how a checkpoint's tokenizer gets compiled in.
 - Before measuring anything, find the real checkpoints a stem serves and confirm their `config.json`
   matches it on those four fields. Fetch just that file; there's no need to pull the model.
 
@@ -24,20 +24,17 @@ each item something that has gone wrong.
 
 ## 3. The tokenizer: nothing to declare, two things to check
 
-- There's no per-model step. The build bakes the tokenizer of every Hub-cache checkpoint that matches
-  a compiled config (`scratchy-forwards.rs` `bake_tokenizers`,
-  `crates/core/model/src/baked_tokenizer.rs`). Never add per-model lists, sidecar files or special
+- There's no per-model step. The build turns the `tokenizer.json` of every Hub-cache checkpoint that
+  matches a compiled config into Rust (`crates/tokenizer`, invoked by `scratchy-models-build`'s
+  `compile_tokenizers`). For a model with no checkpoint in the cache, the `hf-completions` query
+  fetches the most downloaded matching repo's. Never add per-model lists, sidecar files or special
   cases: a mechanism that covers only the model being measured is a benchmark hack.
-- **Check that it bakes.** With the checkpoint's `tokenizer.json` and `config.json` in a Hub cache
-  (`HF_HUB_CACHE` selects which), run
-  `cargo test --release -p scratchy-core-model --lib bakes_every_cached_tokenizer -- --ignored --nocapture`.
-  A `refused … <why>` line names what `BakedBpe` doesn't reproduce yet: a non-BPE model, dropout, a
-  non-empty prefix/suffix, or ids that aren't exactly `0..n`. Extend `baked_tokenizer` (bake's
-  encode/decode self-check proves the extension) rather than let it fall back to runtime loading
-  unnoticed.
-- **Check that it's used.** A run logs `Tokenizer compiled in (tokenizer.json <digest>)`. Without
-  that line, the model parses `tokenizer.json` at startup, which costs ~50–300 ms.
-- The build bakes only what's in the builder's Hub cache, so pull the model first, then build.
+- **Check that it compiles.** A stage `crates/tokenizer` doesn't have is a compile error that names
+  the stage. Add the stage there, and hold it to Hugging Face's `tokenizers` in
+  `crates/tokenizer/parity`, with a feature for the checkpoint if no fixture has the stage.
+- **Check that it's the checkpoint's.** Nothing parses a `tokenizer.json` at startup: a run logs
+  `Tokenizer compiled in (tokenizer.json <digest>)`, or refuses a checkpoint whose tokenizer the
+  binary doesn't have. Pull the model first, then build.
 
 ## 4. Measure startup the way it's judged
 
@@ -51,7 +48,7 @@ each item something that has gone wrong.
   `scr`, mlx or `cargo` job is running.
 - Check greedy parity (`--temperature 0`) against main.
 - Read the timeline to see what gates startup: `try_load in`, then `Resolved model architecture` →
-  `Model:` (that gap is the wait for the tokenizer), then `init engine … took`.
+  `Model:`, then `init engine … took`.
 
 ## Pitfall
 

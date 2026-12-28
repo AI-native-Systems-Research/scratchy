@@ -34,13 +34,18 @@ impl From<&str> for Fail {
     }
 }
 
-/// A stage this crate does not have, as the path it would be at.
-pub fn missing(stanza: &str, name: &str) -> Fail {
+/// The path a stage is at, or would be if this crate had it.
+fn path_of(stanza: &str, name: &str) -> String {
     let name: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    Fail::Stage(format!("{HOME}::{stanza}::{name}"))
+    format!("{HOME}::{stanza}::{name}")
+}
+
+/// A stage this crate does not have.
+pub fn missing(stanza: &str, name: &str) -> Fail {
+    Fail::Stage(path_of(stanza, name))
 }
 
 pub struct Stages {
@@ -309,9 +314,7 @@ fn normalizer(stanza: &Value) -> Result<(String, String), Fail> {
         // A unit stage is written by its name: one this crate has (`NFC`) is found, and one it
         // has not is the compiler's to report.
         other => {
-            let Fail::Stage(path) = missing("normalizer", other) else {
-                unreachable!("`missing` is a stage")
-            };
+            let path = path_of("normalizer", other);
             (path.clone(), path)
         }
     })

@@ -557,7 +557,7 @@ impl LLM {
             if text.is_empty() {
                 Ok(vec![])
             } else {
-                Ok(tok.encode(text, false)?)
+                Ok(tok.encode(text, false))
             }
         } else if text.is_empty() {
             Ok(vec![0])
@@ -1265,7 +1265,7 @@ impl LLM {
 mod tests {
     use super::*;
     use crate::protocol;
-    use crate::tokenizer::make_test_tokenizer;
+    use crate::tokenizer::fixtures::make_test_tokenizer;
     use scratchy_core_common::sampling::GenerationDefaults;
     use scratchy_core_config::{SchedulerConfig, SchedulerPolicy};
     use scratchy_serving_engine::engine_core::EngineCoreConfig;
@@ -1673,9 +1673,7 @@ mod tests {
     #[test]
     fn a_stop_string_ends_a_streaming_chat_at_the_stop_not_max_tokens() {
         let tok = make_test_tokenizer();
-        let script = tok
-            .encode("a b country c d e f g h i j k l m n o p", false)
-            .unwrap();
+        let script = tok.encode("a b country c d e f g h i j k l m n o p", false);
         let emitted = Arc::new(AtomicUsize::new(0));
         let mut llm = scripted_llm(script, Arc::clone(&emitted));
 

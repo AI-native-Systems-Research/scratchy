@@ -13,8 +13,6 @@
 //! Port of: `vllm/reasoning/basic_parsers.py`, `deepseek_r1_reasoning_parser.py`,
 //! `qwen3_reasoning_parser.py`
 
-use std::collections::HashMap;
-
 use scratchy_core_common::sampling::ThinkTokens;
 use std::sync::Arc;
 
@@ -189,11 +187,11 @@ impl DeepSeekR1ReasoningParser {
     const START_TOKEN: &'static str = "<think>";
     const END_TOKEN: &'static str = "</think>";
 
-    pub fn new(vocab: &HashMap<String, u32>) -> Result<Self, String> {
-        let start_token_id = vocab.get(Self::START_TOKEN).copied().ok_or_else(|| {
+    pub fn new(token_id: &dyn Fn(&str) -> Option<u32>) -> Result<Self, String> {
+        let start_token_id = token_id(Self::START_TOKEN).ok_or_else(|| {
             "DeepSeekR1ReasoningParser: could not find <think> token in vocabulary".to_string()
         })?;
-        let end_token_id = vocab.get(Self::END_TOKEN).copied().ok_or_else(|| {
+        let end_token_id = token_id(Self::END_TOKEN).ok_or_else(|| {
             "DeepSeekR1ReasoningParser: could not find </think> token in vocabulary".to_string()
         })?;
         Ok(Self {
@@ -366,11 +364,11 @@ impl Qwen3ReasoningParser {
     const START_TOKEN: &'static str = "<think>";
     const END_TOKEN: &'static str = "</think>";
 
-    pub fn new(vocab: &HashMap<String, u32>) -> Result<Self, String> {
-        let start_token_id = vocab.get(Self::START_TOKEN).copied().ok_or_else(|| {
+    pub fn new(token_id: &dyn Fn(&str) -> Option<u32>) -> Result<Self, String> {
+        let start_token_id = token_id(Self::START_TOKEN).ok_or_else(|| {
             "Qwen3ReasoningParser: could not find <think> token in vocabulary".to_string()
         })?;
-        let end_token_id = vocab.get(Self::END_TOKEN).copied().ok_or_else(|| {
+        let end_token_id = token_id(Self::END_TOKEN).ok_or_else(|| {
             "Qwen3ReasoningParser: could not find </think> token in vocabulary".to_string()
         })?;
         Ok(Self {
@@ -1179,14 +1177,14 @@ impl StreamingReasoningParserState for Gemma4StreamingState {
 
 /// Look up a reasoning parser by name.
 ///
-/// Requires the tokenizer vocabulary to resolve start/end token IDs.
+/// `token_id` is the tokenizer's id of a token, which start and end tokens are resolved by.
 pub fn get_reasoning_parser(
     name: &str,
-    vocab: &HashMap<String, u32>,
+    token_id: &dyn Fn(&str) -> Option<u32>,
 ) -> Result<Arc<dyn ReasoningParser>, String> {
     match name {
-        "deepseek_r1" => Ok(Arc::new(DeepSeekR1ReasoningParser::new(vocab)?)),
-        "qwen3" => Ok(Arc::new(Qwen3ReasoningParser::new(vocab)?)),
+        "deepseek_r1" => Ok(Arc::new(DeepSeekR1ReasoningParser::new(token_id)?)),
+        "qwen3" => Ok(Arc::new(Qwen3ReasoningParser::new(token_id)?)),
         "gpt_oss" => Ok(Arc::new(GptOssReasoningParser)),
         "gemma4" => Ok(Arc::new(Gemma4ReasoningParser)),
         other => Err(format!("Unknown reasoning parser: {other}")),
@@ -1269,19 +1267,19 @@ mod tests {
     type StreamStep<'a> = (&'a str, &'a str, &'a str, &'a [u32], &'a [u32], &'a [u32]);
 
     /// Build a minimal vocab with <think> and </think> tokens.
-    fn test_vocab() -> HashMap<String, u32> {
-        let mut vocab = HashMap::new();
-        vocab.insert("<think>".to_string(), 100);
-        vocab.insert("</think>".to_string(), 101);
-        vocab
+    fn test_vocab(token: &str) -> Option<u32> {
+        match token {
+            "<think>" => Some(100),
+            "</think>" => Some(101),
+            _ => None,
+        }
     }
 
     // -- DeepSeek R1 non-streaming --
 
     #[test]
     fn test_deepseek_r1_basic() {
-        let vocab = test_vocab();
-        let parser = DeepSeekR1ReasoningParser::new(&vocab).unwrap();
+        let parser = DeepSeekR1ReasoningParser::new(&test_vocab).unwrap();
         let result = parser.extract_reasoning("<think>reasoning</think>content");
         assert_eq!(
             result,
@@ -1294,8 +1292,7 @@ mod tests {
 
     #[test]
     fn test_deepseek_r1_no_end_token() {
-        let vocab = test_vocab();
-        let parser = DeepSeekR1ReasoningParser::new(&vocab).unwrap();
+        let parser = DeepSeekR1ReasoningParser::new(&test_vocab).unwrap();
         let result = parser.extract_reasoning("<think>reasoning only");
         assert_eq!(
             result,
@@ -1308,8 +1305,7 @@ mod tests {
 
     #[test]
     fn test_deepseek_r1_empty_content() {
-        let vocab = test_vocab();
-        let parser = DeepSeekR1ReasoningParser::new(&vocab).unwrap();
+        let parser = DeepSeekR1ReasoningParser::new(&test_vocab).unwrap();
         let result = parser.extract_reasoning("<think>reasoning</think>");
         assert_eq!(
             result,
@@ -1324,8 +1320,7 @@ mod tests {
 
     #[test]
     fn test_qwen3_basic() {
-        let vocab = test_vocab();
-        let parser = Qwen3ReasoningParser::new(&vocab).unwrap();
+        let parser = Qwen3ReasoningParser::new(&test_vocab).unwrap();
         // No start token — chat template puts it in prompt.
         let result = parser.extract_reasoning("reasoning</think>content");
         assert_eq!(
@@ -1339,8 +1334,7 @@ mod tests {
 
     #[test]
     fn test_qwen3_thinking_disabled() {
-        let vocab = test_vocab();
-        let parser = Qwen3ReasoningParser::new(&vocab).unwrap();
+        let parser = Qwen3ReasoningParser::new(&test_vocab).unwrap();
         let result = parser.extract_reasoning("just content");
         assert_eq!(
             result,
@@ -1353,8 +1347,7 @@ mod tests {
 
     #[test]
     fn test_qwen3_with_start_token() {
-        let vocab = test_vocab();
-        let parser = Qwen3ReasoningParser::new(&vocab).unwrap();
+        let parser = Qwen3ReasoningParser::new(&test_vocab).unwrap();
         let result = parser.extract_reasoning("<think>reasoning</think>content");
         assert_eq!(
             result,
@@ -1369,8 +1362,7 @@ mod tests {
 
     #[test]
     fn test_streaming_reasoning_then_content() {
-        let vocab = test_vocab();
-        let parser = DeepSeekR1ReasoningParser::new(&vocab).unwrap();
+        let parser = DeepSeekR1ReasoningParser::new(&test_vocab).unwrap();
         let mut state = parser.create_streaming_state();
 
         // First delta: <think> token alone — should be None.
@@ -1417,8 +1409,7 @@ mod tests {
 
     #[test]
     fn test_streaming_end_token_in_delta() {
-        let vocab = test_vocab();
-        let parser = DeepSeekR1ReasoningParser::new(&vocab).unwrap();
+        let parser = DeepSeekR1ReasoningParser::new(&test_vocab).unwrap();
         let mut state = parser.create_streaming_state();
 
         // <think> first.
@@ -1448,8 +1439,7 @@ mod tests {
     #[test]
     fn test_streaming_no_start_token_deepseek() {
         // DeepSeek R1 variant: model starts reasoning without <think>.
-        let vocab = test_vocab();
-        let parser = DeepSeekR1ReasoningParser::new(&vocab).unwrap();
+        let parser = DeepSeekR1ReasoningParser::new(&test_vocab).unwrap();
         let mut state = parser.create_streaming_state();
 
         // First delta: reasoning without <think>.
@@ -1494,8 +1484,7 @@ mod tests {
     #[test]
     fn test_streaming_qwen3_thinking_disabled() {
         // No think tokens at all — everything routes as content.
-        let vocab = test_vocab();
-        let parser = Qwen3ReasoningParser::new(&vocab).unwrap();
+        let parser = Qwen3ReasoningParser::new(&test_vocab).unwrap();
         let mut state = parser.create_streaming_state();
 
         let r = state.process_delta("", "hello", "hello", &[], &[1], &[1]);
@@ -1510,8 +1499,7 @@ mod tests {
 
     #[test]
     fn test_streaming_qwen3_basic() {
-        let vocab = test_vocab();
-        let parser = Qwen3ReasoningParser::new(&vocab).unwrap();
+        let parser = Qwen3ReasoningParser::new(&test_vocab).unwrap();
         let mut state = parser.create_streaming_state();
 
         // Reasoning phase (no end token yet).
@@ -1549,8 +1537,7 @@ mod tests {
 
     #[test]
     fn test_streaming_qwen3_strips_start_token() {
-        let vocab = test_vocab();
-        let parser = Qwen3ReasoningParser::new(&vocab).unwrap();
+        let parser = Qwen3ReasoningParser::new(&test_vocab).unwrap();
         let mut state = parser.create_streaming_state();
 
         // Delta contains <think> — should be stripped.
@@ -1566,20 +1553,17 @@ mod tests {
 
     #[test]
     fn test_registry_deepseek_r1() {
-        let vocab = test_vocab();
-        assert!(get_reasoning_parser("deepseek_r1", &vocab).is_ok());
+        assert!(get_reasoning_parser("deepseek_r1", &test_vocab).is_ok());
     }
 
     #[test]
     fn test_registry_qwen3() {
-        let vocab = test_vocab();
-        assert!(get_reasoning_parser("qwen3", &vocab).is_ok());
+        assert!(get_reasoning_parser("qwen3", &test_vocab).is_ok());
     }
 
     #[test]
     fn test_registry_unknown() {
-        let vocab = test_vocab();
-        assert!(get_reasoning_parser("unknown", &vocab).is_err());
+        assert!(get_reasoning_parser("unknown", &test_vocab).is_err());
     }
 
     // -- Additional edge case tests --
@@ -1587,8 +1571,7 @@ mod tests {
     #[test]
     fn test_deepseek_r1_no_start_token() {
         // Model output without <think> — everything is reasoning (no end token).
-        let vocab = test_vocab();
-        let parser = DeepSeekR1ReasoningParser::new(&vocab).unwrap();
+        let parser = DeepSeekR1ReasoningParser::new(&test_vocab).unwrap();
         let result = parser.extract_reasoning("just thinking out loud");
         assert_eq!(
             result,
@@ -1602,8 +1585,7 @@ mod tests {
     #[test]
     fn test_deepseek_r1_no_start_with_end() {
         // Model output without <think> but with </think> — reasoning ends.
-        let vocab = test_vocab();
-        let parser = DeepSeekR1ReasoningParser::new(&vocab).unwrap();
+        let parser = DeepSeekR1ReasoningParser::new(&test_vocab).unwrap();
         let result = parser.extract_reasoning("thinking</think>answer");
         assert_eq!(
             result,
@@ -1616,8 +1598,7 @@ mod tests {
 
     #[test]
     fn test_deepseek_r1_empty_reasoning() {
-        let vocab = test_vocab();
-        let parser = DeepSeekR1ReasoningParser::new(&vocab).unwrap();
+        let parser = DeepSeekR1ReasoningParser::new(&test_vocab).unwrap();
         let result = parser.extract_reasoning("<think></think>content");
         assert_eq!(
             result,
@@ -1630,8 +1611,7 @@ mod tests {
 
     #[test]
     fn test_qwen3_empty_output() {
-        let vocab = test_vocab();
-        let parser = Qwen3ReasoningParser::new(&vocab).unwrap();
+        let parser = Qwen3ReasoningParser::new(&test_vocab).unwrap();
         let result = parser.extract_reasoning("");
         assert_eq!(
             result,
@@ -1644,8 +1624,7 @@ mod tests {
 
     #[test]
     fn test_qwen3_only_end_token() {
-        let vocab = test_vocab();
-        let parser = Qwen3ReasoningParser::new(&vocab).unwrap();
+        let parser = Qwen3ReasoningParser::new(&test_vocab).unwrap();
         let result = parser.extract_reasoning("</think>");
         assert_eq!(
             result,
@@ -1658,8 +1637,7 @@ mod tests {
 
     #[test]
     fn test_qwen3_multiline_reasoning() {
-        let vocab = test_vocab();
-        let parser = Qwen3ReasoningParser::new(&vocab).unwrap();
+        let parser = Qwen3ReasoningParser::new(&test_vocab).unwrap();
         let result = parser.extract_reasoning("line1\nline2\nline3</think>The answer is 42.");
         assert_eq!(
             result,
@@ -1673,10 +1651,9 @@ mod tests {
     #[test]
     fn test_missing_vocab_token() {
         // Vocab without </think> should fail.
-        let mut vocab = HashMap::new();
-        vocab.insert("<think>".to_string(), 100);
-        assert!(DeepSeekR1ReasoningParser::new(&vocab).is_err());
-        assert!(Qwen3ReasoningParser::new(&vocab).is_err());
+        let opens_only = |token: &str| (token == "<think>").then_some(100);
+        assert!(DeepSeekR1ReasoningParser::new(&opens_only).is_err());
+        assert!(Qwen3ReasoningParser::new(&opens_only).is_err());
     }
 
     // -- Streaming: more edge cases --
@@ -1684,8 +1661,7 @@ mod tests {
     #[test]
     fn test_streaming_deepseek_both_tokens_in_one_delta() {
         // Both <think> and </think> in a single delta.
-        let vocab = test_vocab();
-        let parser = DeepSeekR1ReasoningParser::new(&vocab).unwrap();
+        let parser = DeepSeekR1ReasoningParser::new(&test_vocab).unwrap();
         let mut state = parser.create_streaming_state();
 
         let r = state.process_delta(
@@ -1708,8 +1684,7 @@ mod tests {
     #[test]
     fn test_streaming_deepseek_end_token_splits_with_reasoning() {
         // Delta has reasoning text before </think> and content after.
-        let vocab = test_vocab();
-        let parser = DeepSeekR1ReasoningParser::new(&vocab).unwrap();
+        let parser = DeepSeekR1ReasoningParser::new(&test_vocab).unwrap();
         let mut state = parser.create_streaming_state();
 
         // <think> first.
@@ -1736,8 +1711,7 @@ mod tests {
     #[test]
     fn test_streaming_qwen3_end_token_no_content_after() {
         // </think> at end of delta, nothing after.
-        let vocab = test_vocab();
-        let parser = Qwen3ReasoningParser::new(&vocab).unwrap();
+        let parser = Qwen3ReasoningParser::new(&test_vocab).unwrap();
         let mut state = parser.create_streaming_state();
 
         // Reasoning first.
@@ -1760,8 +1734,7 @@ mod tests {
     #[test]
     fn test_streaming_qwen3_content_after_end() {
         // Verify multiple content deltas after </think>.
-        let vocab = test_vocab();
-        let parser = Qwen3ReasoningParser::new(&vocab).unwrap();
+        let parser = Qwen3ReasoningParser::new(&test_vocab).unwrap();
         let mut state = parser.create_streaming_state();
 
         // Reasoning.
@@ -1803,8 +1776,7 @@ mod tests {
     #[test]
     fn test_streaming_deepseek_long_reasoning_sequence() {
         // Multiple reasoning deltas before end.
-        let vocab = test_vocab();
-        let parser = DeepSeekR1ReasoningParser::new(&vocab).unwrap();
+        let parser = DeepSeekR1ReasoningParser::new(&test_vocab).unwrap();
         let mut state = parser.create_streaming_state();
 
         // <think>
@@ -1831,8 +1803,7 @@ mod tests {
     fn test_reasoning_then_tool_extraction() {
         // Simulates the non-streaming path: reasoning parser extracts reasoning,
         // then tool parser runs on the content portion.
-        let vocab = test_vocab();
-        let reasoning_parser = DeepSeekR1ReasoningParser::new(&vocab).unwrap();
+        let reasoning_parser = DeepSeekR1ReasoningParser::new(&test_vocab).unwrap();
 
         let full_output = "<think>Let me think about this</think><tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"SF\"}}</tool_call>";
 
@@ -1851,8 +1822,7 @@ mod tests {
 
     #[test]
     fn test_qwen3_reasoning_then_tool_extraction() {
-        let vocab = test_vocab();
-        let reasoning_parser = Qwen3ReasoningParser::new(&vocab).unwrap();
+        let reasoning_parser = Qwen3ReasoningParser::new(&test_vocab).unwrap();
 
         // Qwen3: no <think> in output (template puts it in prompt).
         let full_output =
@@ -1871,8 +1841,7 @@ mod tests {
     #[test]
     fn test_reasoning_no_tools_in_content() {
         // When reasoning is present but content has no tool calls.
-        let vocab = test_vocab();
-        let parser = DeepSeekR1ReasoningParser::new(&vocab).unwrap();
+        let parser = DeepSeekR1ReasoningParser::new(&test_vocab).unwrap();
 
         let extracted =
             parser.extract_reasoning("<think>step 1, step 2, step 3</think>The answer is 42.");
@@ -1891,8 +1860,7 @@ mod tests {
     fn test_streaming_full_sequence_deepseek() {
         // Simulate a complete DeepSeek R1 generation:
         // <think>Let me think</think>The answer is 42.
-        let vocab = test_vocab();
-        let parser = DeepSeekR1ReasoningParser::new(&vocab).unwrap();
+        let parser = DeepSeekR1ReasoningParser::new(&test_vocab).unwrap();
         let mut state = parser.create_streaming_state();
 
         let steps: Vec<StreamStep<'_>> = vec![
@@ -1969,8 +1937,7 @@ mod tests {
     fn test_streaming_full_sequence_qwen3() {
         // Simulate a complete Qwen3 generation (no <think> in output):
         // reasoning text</think>content text
-        let vocab = test_vocab();
-        let parser = Qwen3ReasoningParser::new(&vocab).unwrap();
+        let parser = Qwen3ReasoningParser::new(&test_vocab).unwrap();
         let mut state = parser.create_streaming_state();
 
         let steps: Vec<StreamStep<'_>> = vec![
@@ -2030,8 +1997,7 @@ mod tests {
     fn test_streaming_qwen3_thinking_disabled_full_sequence() {
         // When thinking is disabled, end_token_id appears in previous_token_ids
         // (from the prompt template: <think>\n\n</think>\n\n).
-        let vocab = test_vocab();
-        let parser = Qwen3ReasoningParser::new(&vocab).unwrap();
+        let parser = Qwen3ReasoningParser::new(&test_vocab).unwrap();
         let mut state = parser.create_streaming_state();
 
         // previous_token_ids includes end_token_id (from prompt).

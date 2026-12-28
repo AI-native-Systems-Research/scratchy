@@ -89,7 +89,8 @@ type Shape = (i64, i64, Option<i64>);
 /// build compiles, resolve Hub-matching repo ids (cache-first) and verify each
 /// against this arch's own compiled shape(s) and quant preset(s).
 ///
-/// Returns the deduped union in the Hub's popularity order: most downloads
+/// Returns, beside where the tokenizers of the models no checkpoint here is of were put
+/// ([`fetch_tokenizer`]), the deduped union in the Hub's popularity order: most downloads
 /// first, ties by id, so the canonical checkpoint leads its fine-tunes. The
 /// caller (`scratchy-forwards.rs::write_hf_registry_file`) renders it — writing
 /// happens on every build, resolving only under `hf-completions`, so both paths
@@ -102,7 +103,7 @@ pub fn resolve_hf_registry(
     targets: &[(String, PathBuf)],
     enabled_quant_presets: &BTreeSet<String>,
     repo_root: &Path,
-) -> Vec<String> {
+) -> (Vec<String>, Option<PathBuf>) {
     let quant_tags: BTreeSet<&str> = enabled_quant_presets
         .iter()
         .map(|p| preset_hub_tag(p))
@@ -118,6 +119,11 @@ pub fn resolve_hf_registry(
     // keeps one entry), and the gated ids that could not be verified.
     let mut ranked: BTreeMap<String, u64> = BTreeMap::new();
     let mut gated: BTreeMap<String, u64> = BTreeMap::new();
+    // The compiled shapes no checkpoint on this machine has: a tokenizer for each is fetched.
+    let cached: BTreeSet<Shape> = (scratchy_models_build::cached_snapshots().iter())
+        .filter_map(|snapshot| shape_in(&snapshot.join("config.json")))
+        .collect();
+    let mut fetched = None;
     for (arch, configs_dir) in targets {
         // One query per DISTINCT `model_type` among this arch's compiled
         // configs, not one per arch directory: the Hub tags by `model_type`, and
@@ -148,6 +154,17 @@ pub fn resolve_hf_registry(
                     (c, v)
                 })
                 .collect();
+            for shape in shapes.iter().filter(|shape| !cached.contains(shape)) {
+                // The most downloaded first, as the Hub lists them.
+                let mut loadable = (verdicts.iter())
+                    .filter(|(_, verdict)| matches!(verdict, Verdict::Loadable))
+                    .map(|(c, _)| (&c.id, config_cache_dir.join(sanitize(&c.id) + ".json")))
+                    .filter(|(_, config)| shape_in(config).as_ref() == Some(shape));
+                let dir = cache_dir.join("tokenizers");
+                if loadable.any(|(id, config)| fetch_tokenizer(id, &config, &dir)) {
+                    fetched = Some(dir);
+                }
+            }
             for (c, verdict) in verdicts {
                 match verdict {
                     Verdict::Loadable => {
@@ -184,10 +201,37 @@ pub fn resolve_hf_registry(
             }
         );
     }
-    by_downloads(&ranked)
+    let ids = by_downloads(&ranked)
         .into_iter()
         .map(str::to_string)
-        .collect()
+        .collect();
+    (ids, fetched)
+}
+
+/// The shape of the `config.json` at `path`.
+fn shape_in(path: &Path) -> Option<Shape> {
+    shape_of(&serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?)
+}
+
+/// Puts the files `id`'s tokenizer is made of in a directory of their own in `dir`, beside its
+/// `config`, and says whether they are there: a binary has its tokenizers compiled in, so one built
+/// before its model is pulled needs them from the Hub.
+fn fetch_tokenizer(id: &str, config: &Path, dir: &Path) -> bool {
+    let dir = dir.join(sanitize(id));
+    if dir.join("config.json").is_file() {
+        return true;
+    }
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).is_ok();
+    let Ok(tokenizer) = fetch(id, "tokenizer.json") else {
+        return false;
+    };
+    // Its special tokens, which not every repository has a file for.
+    let special = fetch(id, "tokenizer_config.json").unwrap_or_default();
+    // The config last: with it the directory is whole.
+    std::fs::create_dir_all(&dir).is_ok()
+        && write("tokenizer.json", &tokenizer)
+        && write("tokenizer_config.json", &special)
+        && std::fs::copy(config, dir.join("config.json")).is_ok()
 }
 
 /// The ids of `counts` most downloaded first, ties by id.
@@ -373,7 +417,7 @@ fn verify(
     let text = if is_fresh {
         cached_text
     } else {
-        match fetch_config(id) {
+        match fetch(id, "config.json") {
             Ok(t) => {
                 let _ = std::fs::write(&cache_path, &t);
                 Some(t)
@@ -449,7 +493,7 @@ fn states(have: &serde_json::Value, want: &serde_json::Value) -> bool {
     }
 }
 
-/// Why a `config.json` could not be read.
+/// Why a repository's file could not be read.
 enum Fetch {
     /// 401/403: a gated repo, whose license this build's token (if any) has not
     /// accepted.
@@ -517,11 +561,12 @@ fn hub_unreachable(e: &ureq::Error) -> bool {
 /// the builder's own token (already required to download those checkpoints at
 /// all), the same gate that's already been cleared for real usage is cleared
 /// here too.
-fn fetch_config(id: &str) -> Result<String, Fetch> {
+fn fetch(id: &str, file: &str) -> Result<String, Fetch> {
     if network_down() {
         return Err(Fetch::Failed);
     }
-    let url = format!("https://huggingface.co/{id}/raw/main/config.json");
+    // `resolve` and not `raw`, which answers for a large file with where it is kept.
+    let url = format!("https://huggingface.co/{id}/resolve/main/{file}");
     let mut req = agent().get(&url);
     if let Some(token) = std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty()) {
         req = req.header("Authorization", format!("Bearer {token}"));

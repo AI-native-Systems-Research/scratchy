@@ -2,9 +2,8 @@
 //! The serving tokenizer's tokens, as guided grammars read it.
 //!
 //! A grammar's token trie is built over the one tokenizer that serves the model: each token's
-//! bytes are the ones its decoder spells it as (the piece table the build bakes beside a
-//! compiled-in tokenizer, `scratchy_core_model::baked_tokenizer::pieces`), and the text the trie
-//! cannot split by itself is encoded by that same tokenizer. Defined here, outside the
+//! bytes are the ones its decoder spells it as, and the text the trie cannot split by itself is
+//! encoded by that same tokenizer. Defined here, outside the
 //! `guided-decoding` feature, so every worker and executor hands it over by one signature, built
 //! with the feature or without.
 

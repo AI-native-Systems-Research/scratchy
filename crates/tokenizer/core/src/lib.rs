@@ -59,15 +59,16 @@ pub struct Scratch {
     memory: Option<Box<dyn Any + Send>>,
 }
 
-/// What a model of memory `M` keeps in `memory`: what another model kept there is forgotten.
-fn kept<M: Default + Send + 'static>(memory: &mut Option<Box<dyn Any + Send>>) -> &mut M {
-    if !memory.as_ref().is_some_and(|kept| kept.is::<M>()) {
-        *memory = Some(Box::new(M::default()));
-    }
-    match memory.as_mut().and_then(|kept| kept.downcast_mut()) {
-        Some(kept) => kept,
-        None => unreachable!("it was just put there"),
-    }
+/// `with` what a model of memory `M` keeps in `memory`: what another model kept there is forgotten.
+#[inline(always)]
+fn keeping<M: Default + Send + 'static>(
+    memory: &mut Option<Box<dyn Any + Send>>,
+    with: impl FnOnce(&mut M),
+) {
+    let kept = memory.take().and_then(|kept| kept.downcast::<M>().ok());
+    let mut kept = kept.unwrap_or_default();
+    with(&mut kept);
+    *memory = Some(kept);
 }
 
 /// What one tokenizer's ids are, as the macro writes it out.
@@ -291,7 +292,6 @@ where
             ids.extend_from_slice(V::PREFIX);
         }
         let Scratch { normalized, memory } = scratch;
-        let memory = kept::<M::Memory>(memory);
         let mut before = String::new();
         let mut through: Vec<Option<usize>> = vec![None; marks.len()];
         self.added.split(text, &mut |segment| {
@@ -315,9 +315,11 @@ where
             let read = self
                 .normalizer
                 .normalize(stretch, Place::of(start), normalized);
-            let mut out = bpe::Out::new(ids);
-            self.stretch(read, memory, &mut out);
-            out.finish();
+            keeping::<M::Memory>(memory, |memory| {
+                let mut out = bpe::Out::new(ids);
+                self.stretch(read, memory, &mut out);
+                out.finish();
+            });
             let end = start + stretch.len();
             for (mark, through) in marks.iter().zip(&mut through).filter(passed(end)) {
                 let mut upto = mark.saturating_sub(start);
@@ -409,16 +411,17 @@ where
         ids: &mut Vec<u32>,
     ) {
         let Scratch { normalized, memory } = scratch;
-        let memory = kept::<M::Memory>(memory);
-        let mut out = bpe::Out::new(ids);
-        self.added.split(text, &mut |segment| match segment {
-            Segment::Token(id, _) => out.push(id),
-            Segment::Text(text, start) => {
-                let text = self.normalizer.normalize(text, place(start), normalized);
-                self.stretch(text, memory, &mut out);
-            }
+        keeping::<M::Memory>(memory, |memory| {
+            let mut out = bpe::Out::new(ids);
+            self.added.split(text, &mut |segment| match segment {
+                Segment::Token(id, _) => out.push(id),
+                Segment::Text(text, start) => {
+                    let text = self.normalizer.normalize(text, place(start), normalized);
+                    self.stretch(text, memory, &mut out);
+                }
+            });
+            out.finish();
         });
-        out.finish();
     }
 
     /// Writes the ids of `text`, which is normalized, to `out`.

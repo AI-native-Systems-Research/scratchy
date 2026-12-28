@@ -10,7 +10,7 @@ pub struct Case {
     pub file: std::path::PathBuf,
 }
 
-// The small tokenizers the crate itself is tested, shown and benchmarked with, and theirs written
+// The small tokenizers the crate itself is tested and shown with, and theirs written
 // as other files write the same.
 tokenizer!(pub static BYTES = file("../tests/data/bytes.json"));
 tokenizer!(pub static CHARS = file("../tests/data/chars.json"));

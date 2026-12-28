@@ -84,16 +84,12 @@ fn fetch_pg_essays() -> Result<String> {
 // Tokenizer helpers
 // ---------------------------------------------------------------------------
 
-fn encode_and_trim(text: &str, max_tokens: usize, tokenizer: &Tokenizer) -> Result<String> {
-    let ids = tokenizer
-        .encode(text, false)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+fn encode_and_trim(text: &str, max_tokens: usize, tokenizer: &Tokenizer) -> String {
+    let ids = tokenizer.encode(text, false);
     if ids.len() > max_tokens {
-        tokenizer
-            .decode(&ids[..max_tokens], false)
-            .map_err(|e| anyhow::anyhow!("{e}"))
+        tokenizer.decode(&ids[..max_tokens], false)
     } else {
-        Ok(text.to_string())
+        text.to_string()
     }
 }
 
@@ -132,7 +128,7 @@ fn generate_chunked_context(
         raw.push_str(essays);
         raw.push(' ');
     }
-    let raw = encode_and_trim(&raw, adjusted, tokenizer)?;
+    let raw = encode_and_trim(&raw, adjusted, tokenizer);
 
     // Split into sentence-boundary chunks of ~CHUNK_TARGET_TOKENS tokens each.
     let sentences: Vec<&str> = raw.split_inclusive('.').collect();

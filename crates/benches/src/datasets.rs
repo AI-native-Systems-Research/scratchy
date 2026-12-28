@@ -38,7 +38,7 @@ pub fn natural_slices(
     output_len: usize,
     seed: u64,
 ) -> Result<Vec<SampleRequest>> {
-    let num_special = tokenizer.num_special_tokens_to_add(false);
+    let num_special = tokenizer.num_special_tokens_to_add();
     let want = input_len.saturating_sub(num_special).max(1);
     anyhow::ensure!(
         corpus.len() > want * 2,
@@ -55,10 +55,8 @@ pub fn natural_slices(
         let mut best: Option<(String, usize)> = None;
         for _ in 0..12 {
             let end = (start + take).min(corpus.len());
-            let text = tokenizer
-                .decode(&corpus[start..end], true)
-                .map_err(|e| anyhow::anyhow!("Decode failed: {e}"))?;
-            let got = token_count(tokenizer, &text)?;
+            let text = tokenizer.decode(&corpus[start..end], true);
+            let got = token_count(tokenizer, &text);
             let off = got.abs_diff(want);
             if best.as_ref().is_none_or(|(_, b)| off < b.abs_diff(want)) {
                 best = Some((text, got));
@@ -89,9 +87,7 @@ pub fn sharegpt_corpus(path: &Path, tokenizer: &Tokenizer, max_tokens: usize) ->
     let mut ids = Vec::new();
     'all: for turns in &conversations {
         for (human, _) in turns {
-            let mut t = tokenizer
-                .encode(human, false)
-                .map_err(|e| anyhow::anyhow!("Tokenization failed: {e}"))?;
+            let mut t = tokenizer.encode(human, false);
             ids.append(&mut t);
             if ids.len() >= max_tokens {
                 ids.truncate(max_tokens);
@@ -149,12 +145,8 @@ pub fn load_sharegpt(
         };
 
         // Tokenize to get lengths.
-        let prompt_encoding = tokenizer
-            .encode(prompt, false)
-            .map_err(|e| anyhow::anyhow!("Tokenization failed: {e}"))?;
-        let output_encoding = tokenizer
-            .encode(output, false)
-            .map_err(|e| anyhow::anyhow!("Tokenization failed: {e}"))?;
+        let prompt_encoding = tokenizer.encode(prompt, false);
+        let output_encoding = tokenizer.encode(output, false);
 
         let prompt_len = prompt_encoding.len();
         let output_len = output_encoding.len();
@@ -246,7 +238,7 @@ pub fn generate_random(
     //   real_input_len = max(0, input_len - num_special_tokens_to_add())
     // Python's `num_special_tokens_to_add()` queries the tokenizer's post-processor
     // for how many special tokens it prepends/appends to a single (non-pair) sequence.
-    let num_special = tokenizer.num_special_tokens_to_add(false);
+    let num_special = tokenizer.num_special_tokens_to_add();
     let real_input_len = input_len.saturating_sub(num_special);
 
     // Matching Python's `get_sampling_params()` RNG call order:
@@ -330,12 +322,8 @@ fn gen_prompt_to_target_len(
     let mut remain: i32 = 10;
     let mut prompt;
     loop {
-        prompt = tokenizer
-            .decode(&token_ids, true)
-            .map_err(|e| anyhow::anyhow!("Decode failed: {e}"))?;
-        let encoded = tokenizer
-            .encode(prompt.as_str(), false)
-            .map_err(|e| anyhow::anyhow!("Encode failed: {e}"))?;
+        prompt = tokenizer.decode(&token_ids, true);
+        let encoded = tokenizer.encode(prompt.as_str(), false);
         token_ids = encoded;
 
         if remain <= 0 {
@@ -370,11 +358,8 @@ pub fn throwaway_seed(seed: u64) -> u64 {
 }
 
 /// Tokens in `text`, without the special tokens a server would add.
-pub fn token_count(tokenizer: &Tokenizer, text: &str) -> Result<usize> {
-    tokenizer
-        .encode(text, false)
-        .map(|ids| ids.len())
-        .map_err(|e| anyhow::anyhow!("Tokenization failed: {e}"))
+pub fn token_count(tokenizer: &Tokenizer, text: &str) -> usize {
+    tokenizer.encode(text, false).len()
 }
 
 /// The shape [`generate_multi_turn`] builds. Lengths are approximate tokens.
@@ -470,7 +455,7 @@ const WORDS: &str = "time year people way day man thing woman life child world s
 /// same whatever `spec.conversations` is, and the same seed gives the same
 /// requests on every backend.
 pub fn generate_multi_turn(
-    count_tokens: &dyn Fn(&str) -> Result<usize>,
+    count_tokens: &dyn Fn(&str) -> usize,
     spec: &MultiTurnSpec,
     seed: u64,
 ) -> Result<MultiTurnDataset> {
@@ -488,7 +473,7 @@ pub fn generate_multi_turn(
         seed,
     };
     // Stream 0 is the system prompt; every other message gets the next one.
-    let system = sizer.text(0, spec.system_len)?;
+    let system = sizer.text(0, spec.system_len);
     let mut stream = 0;
     let mut conversations = Vec::with_capacity(spec.conversations);
     for _ in 0..spec.conversations {
@@ -497,10 +482,10 @@ pub fn generate_multi_turn(
         for turn in 0..spec.turns {
             if turn > 0 {
                 stream += 1;
-                replies.push(sizer.text(stream, spec.reply_len)?);
+                replies.push(sizer.text(stream, spec.reply_len));
             }
             stream += 1;
-            users.push(sizer.text(stream, spec.user_len)?);
+            users.push(sizer.text(stream, spec.user_len));
         }
         conversations.push(Conversation { users, replies });
     }
@@ -514,17 +499,17 @@ pub fn generate_multi_turn(
 /// `seed`: the same text for the same (seed, stream), on every engine. Built from common words,
 /// never from decoded token ids.
 pub fn seeded_text(
-    count_tokens: &dyn Fn(&str) -> Result<usize>,
+    count_tokens: &dyn Fn(&str) -> usize,
     seed: u64,
     stream: u64,
     target: usize,
-) -> Result<String> {
+) -> String {
     let sizer = Sizer {
         count_tokens,
         words: WORDS.split_whitespace().collect(),
         seed,
     };
-    Ok(sizer.text(stream, target)?.text)
+    sizer.text(stream, target).text
 }
 
 /// Every ShareGPT conversation's (human, gpt) turn pairs, in order: a conversation whose turns do
@@ -563,7 +548,7 @@ pub fn load_sharegpt_conversations(path: &Path) -> Result<Vec<Vec<(String, Strin
 
 /// Cuts one dataset's seeded word streams to length.
 struct Sizer<'a> {
-    count_tokens: &'a dyn Fn(&str) -> Result<usize>,
+    count_tokens: &'a dyn Fn(&str) -> usize,
     words: Vec<&'static str>,
     seed: u64,
 }
@@ -571,7 +556,7 @@ struct Sizer<'a> {
 impl Sizer<'_> {
     /// The longest run of whole words from stream `stream` that stays within
     /// `target` tokens (one word at least).
-    fn text(&self, stream: u64, target: usize) -> Result<SizedText> {
+    fn text(&self, stream: u64, target: usize) -> SizedText {
         // (seed, stream) packed side by side, so no two pairs share a stream.
         let mut key = [0u8; 32];
         key[..8].copy_from_slice(&self.seed.to_le_bytes());
@@ -587,7 +572,7 @@ impl Sizer<'_> {
             while words.len() < want {
                 words.push(self.words[rng.random_range(0..self.words.len())]);
             }
-            if want >= target * 64 || (self.count_tokens)(&words.join(" "))? >= target {
+            if want >= target * 64 || (self.count_tokens)(&words.join(" ")) >= target {
                 break;
             }
             want *= 2;
@@ -596,15 +581,15 @@ impl Sizer<'_> {
         let (mut lo, mut hi) = (1, words.len());
         while lo < hi {
             let mid = lo + (hi - lo).div_ceil(2);
-            if (self.count_tokens)(&words[..mid].join(" "))? <= target {
+            if (self.count_tokens)(&words[..mid].join(" ")) <= target {
                 lo = mid;
             } else {
                 hi = mid - 1;
             }
         }
         let text = words[..lo].join(" ");
-        let tokens = (self.count_tokens)(&text)?;
-        Ok(SizedText { text, tokens })
+        let tokens = (self.count_tokens)(&text);
+        SizedText { text, tokens }
     }
 }
 
@@ -612,7 +597,8 @@ impl Sizer<'_> {
 mod tests {
     /// Natural-text prompts are the length asked for, the same for the same seed and different
     /// for another, and text: whole words in order, not random token IDs. Run with the matrix's
-    /// files (SCR_TEST_TOKENIZER, SCR_TEST_SHAREGPT); skipped without them.
+    /// files (SCR_TEST_TOKENIZER, a checkpoint's directory, and SCR_TEST_SHAREGPT); skipped
+    /// without them.
     #[test]
     fn natural_slices_are_fixed_length_natural_text() {
         let (Ok(tok), Ok(sg)) = (
@@ -622,12 +608,12 @@ mod tests {
             eprintln!("skipped: set SCR_TEST_TOKENIZER and SCR_TEST_SHAREGPT");
             return;
         };
-        let tokenizer = Tokenizer::from_file(Path::new(&tok)).unwrap();
+        let tokenizer = Tokenizer::of_checkpoint(Path::new(&tok)).unwrap();
         let corpus = sharegpt_corpus(Path::new(&sg), &tokenizer, 200_000).unwrap();
         assert_eq!(corpus.len(), 200_000);
         // The corpus as text: a natural slice is a run of it, word for word, where random token
         // IDs would be text no human turn holds.
-        let text = tokenizer.decode(&corpus, true).unwrap();
+        let text = tokenizer.decode(&corpus, true);
         for len in [128usize, 1024, 4096] {
             let a = natural_slices(&tokenizer, &corpus, 6, len, 64, 7).unwrap();
             let b = natural_slices(&tokenizer, &corpus, 6, len, 64, 7).unwrap();
@@ -663,8 +649,8 @@ mod tests {
     }
 
     /// One token per word: sizes messages without a real tokenizer.
-    fn words(text: &str) -> Result<usize> {
-        Ok(text.split_whitespace().count())
+    fn words(text: &str) -> usize {
+        text.split_whitespace().count()
     }
 
     fn spec() -> MultiTurnSpec {
@@ -731,10 +717,10 @@ mod tests {
 
     #[test]
     fn seeded_text_is_the_same_for_a_seed_and_stream() {
-        let a = seeded_text(&words, 7, 3, 40).unwrap();
-        assert_eq!(a, seeded_text(&words, 7, 3, 40).unwrap());
-        assert_ne!(a, seeded_text(&words, 7, 4, 40).unwrap());
-        assert!(words(&a).unwrap() <= 40);
+        let a = seeded_text(&words, 7, 3, 40);
+        assert_eq!(a, seeded_text(&words, 7, 3, 40));
+        assert_ne!(a, seeded_text(&words, 7, 4, 40));
+        assert!(words(&a) <= 40);
     }
 
     #[test]
@@ -764,11 +750,11 @@ mod tests {
         assert_eq!(d.content_tokens(0, 0), 64 + 8);
         assert_eq!(d.content_tokens(1, 2), 64 + 3 * 8 + 2 * 16);
         // Three tokens a word: the longest fit is 21 words (63 tokens).
-        let three = |t: &str| -> Result<usize> { Ok(3 * t.split_whitespace().count()) };
+        let three = |t: &str| 3 * t.split_whitespace().count();
         let d = generate_multi_turn(&three, &spec(), 7).unwrap();
         assert_eq!(d.system.tokens, 63);
         // Two words a token: the word draw doubles until it can reach 64.
-        let half = |t: &str| -> Result<usize> { Ok(t.split_whitespace().count() / 2) };
+        let half = |t: &str| t.split_whitespace().count() / 2;
         let d = generate_multi_turn(&half, &spec(), 7).unwrap();
         assert_eq!(d.system.tokens, 64);
     }

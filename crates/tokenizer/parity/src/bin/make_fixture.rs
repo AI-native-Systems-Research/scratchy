@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Writes `../tests/data/{bytes,inverted,chars,prefixed,metaspace}.json`: the small tokenizers `scratchy-tokenizer`'s own
-//! tests, examples and benches compile. Each is trained by `tokenizers` on `tests/data/sample.txt`, so
+//! tests and examples compile. Each is trained by `tokenizers` on `tests/data/sample.txt`, so
 //! they are real `tokenizer.json`s and small enough to check in.
 //!
 //! `cargo run --bin make_fixture`

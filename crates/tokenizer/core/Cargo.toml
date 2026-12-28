@@ -4,7 +4,7 @@ name = "scratchy-tokenizer-core"
 description = "The stages a `scratchy-tokenizer` is composed of. Use `scratchy-tokenizer`."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.89"
 license.workspace = true
 repository.workspace = true
 

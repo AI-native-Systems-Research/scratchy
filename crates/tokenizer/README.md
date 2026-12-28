@@ -98,24 +98,7 @@ opt-level = 3
 
 ## Benchmarks
 
-The benches measure this crate beside [`tokenizers`] 1 on the same files and the same text, one
-thread each, and check that the two agree before timing either:
-
-```bash
-cargo bench                                   # the small tokenizers in tests/data
-cargo bench --features bench-gemma-4          # a real one, from your Hugging Face cache
-```
-
-- `throughput`: encoding texts of 64 bytes, 1 KiB, 16 KiB and 1 MiB, encoding a text for the
-  first time, and decoding.
-- `startup`: a new process's way to its first ids. For this crate that is its first encode;
-  for `tokenizers` it is loading the file, then its first encode.
-- `corpora`: text neither has seen, as [tokbench] measures it and over its corpora: encoding,
-  a first pass, decoding, one short text's latency, how much a word's coming back is worth,
-  and threads. `benches/corpora.rs` says how to get the corpora.
-
-The `bench-*` features name the files in `benches/models.rs`. `tokenizers` is a dependency of
-the benches alone.
+Speed is measured with [tokbench], Hugging Face's own comparison of tokenizers, and not here.
 
 Against `tokenizers` 1.0.1 as [tokbench] itself measures both, on an Apple M-series laptop, one
 thread, over its 24 corpora: this crate's speed as times `tokenizers`', the mean over the corpora

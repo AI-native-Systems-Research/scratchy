@@ -449,7 +449,7 @@ async fn execute_nested_generate(
 
         if let Some(choice) = inner_response.choices.first() {
             // Re-tokenize the decoded output (round-trips correctly for BPE).
-            let content_ids = tokenizer.encode(&choice.text, false)?;
+            let content_ids = tokenizer.encode(&choice.text, false);
             outer_tokens.extend_from_slice(&content_ids);
 
             // Append EOS if generation stopped naturally (not max_tokens).

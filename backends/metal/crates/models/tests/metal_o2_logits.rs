@@ -30,6 +30,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use scratchy_core_config::{compact_kv_layer_to_tensor, compute_hybrid_kv_layout};
+use scratchy_core_model::compiled_tokenizer::CompiledTokenizer;
 use scratchy_core_model::weight::HfModelConfig;
 use scratchy_forward_compiler::{ArchLoad, HfFingerprint, hash_json_value};
 use scratchy_state_decoder_gdn::pool::{GdnSeqSlots, GdnSlot, GdnStatePool};
@@ -218,7 +219,7 @@ struct Loaded {
     full_block_size: usize,
     /// KV-cache groups (1 = uniform; 1 + sliding groups on vLLM's hybrid layout).
     num_groups: usize,
-    tokenizer: tokenizers::Tokenizer,
+    tokenizer: &'static dyn scratchy_tokenizer::Tokenizer,
 }
 
 fn load(repo: &str, bucket_cap: u32) -> Loaded {
@@ -398,8 +399,9 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
         .expect("GdnStatePool::new")
     });
 
-    let tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json"))
-        .unwrap_or_else(|e| panic!("{repo}: tokenizer.json: {e}"));
+    let tokenizer = CompiledTokenizer::of(&dir)
+        .unwrap_or_else(|e| panic!("{repo}: {e}"))
+        .tokenizer;
     Loaded {
         model,
         gpu,
@@ -652,12 +654,7 @@ fn run_case(case: Case, paths: &[ExecPath]) {
     );
     for &path in paths {
         for (pi, prompt) in case.prompts.iter().enumerate() {
-            let prompt_ids: Vec<u32> = l
-                .tokenizer
-                .encode(*prompt, true)
-                .unwrap_or_else(|e| panic!("tokenize: {e}"))
-                .get_ids()
-                .to_vec();
+            let prompt_ids: Vec<u32> = l.tokenizer.encode(prompt);
             let blocks = sequence_blocks(l.num_groups, &block_sizes, prompt_ids.len() + steps);
             let mut generated: Vec<u32> = Vec::with_capacity(steps + 1);
             let mut input = prompt_ids.clone();
@@ -702,7 +699,7 @@ fn run_case(case: Case, paths: &[ExecPath]) {
                 ids.join(",")
             );
             if matches!(case.rows, Rows::Sampled) {
-                let text = l.tokenizer.decode(&generated, false).unwrap_or_default();
+                let text = l.tokenizer.decode(&generated);
                 println!(
                     "O2TEXT {} path={} prompt={pi} {text:?}",
                     case.name,

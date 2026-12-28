@@ -3248,38 +3248,14 @@ mod tests {
     #[test]
     fn the_required_grammar_takes_a_call_to_a_declared_tool_and_nothing_else() {
         use scratchy_serving_engine::grammar::{GrammarGuide, build_parser_factory};
+        let tokenizer = crate::tokenizer::fixtures::ascii();
         // Byte-level BPE writes a space as `Ġ`; every other printable character is itself.
-        let piece = |c: char| if c == ' ' { 'Ġ' } else { c };
-        let vocab: serde_json::Map<String, serde_json::Value> = (' '..='~')
-            .zip(1u32..)
-            .map(|(c, id)| (piece(c).to_string(), serde_json::json!(id)))
-            .collect();
-        let id_of = |c: char| vocab[&piece(c).to_string()].as_u64().unwrap() as u32;
-        let byte_level = serde_json::json!({
-            "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true
-        });
-        let tokenizer = serde_json::json!({
-            "version": "1.0",
-            "truncation": null,
-            "padding": null,
-            "added_tokens": [{
-                "id": 0, "content": "</s>", "single_word": false, "lstrip": false,
-                "rstrip": false, "normalized": false, "special": true
-            }],
-            "normalizer": null,
-            "pre_tokenizer": byte_level,
-            "post_processor": null,
-            "decoder": byte_level,
-            "model": {
-                "type": "BPE", "dropout": null, "unk_token": null,
-                "continuing_subword_prefix": "", "end_of_word_suffix": "", "fuse_unk": false,
-                "vocab": vocab, "merges": []
-            }
-        });
+        let id_of = |c: char| {
+            let written = if c == ' ' { 'Ġ' } else { c };
+            tokenizer.token_to_id(&written.to_string()).unwrap()
+        };
         // The engine stops this model on `</s>` (0), so its grammars end there (#808).
-        let tokenizer =
-            crate::tokenizer::Tokenizer::from_hf_tokenizer(tokenizer.to_string().parse().unwrap());
-        let tokens = crate::tokenizer::TokenizerGrammar::of(&tokenizer).unwrap();
+        let tokens = crate::tokenizer::TokenizerGrammar::of(&tokenizer);
         let vocab = scratchy_serving_engine::grammar_vocab::GrammarVocab::new(
             std::sync::Arc::new(tokens),
             &[0],

@@ -349,7 +349,9 @@ completions obey `-Fmodel/<stem>` and `-Fquant/<preset>` exactly: an
 `mlx-affine-b4-g64` build completes 4-bit g64 MLX repos and not their 8-bit
 siblings, and a dense build completes only unquantized repos. The result is
 baked into the binary as a `&'static [&'static str]` — **tab completion itself
-never touches the network.**
+never touches the network.** For a model the Hugging Face cache has no checkpoint of, the build
+also fetches the `tokenizer.json` of the most downloaded of those repos, to compile in: a binary
+reads no `tokenizer.json`, and refuses a checkpoint whose tokenizer it was not built with.
 
 ```bash
 cargo build -p scratchy-target-metal-cli --features fetch,model/llama-3.2-1b

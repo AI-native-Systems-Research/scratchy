@@ -306,7 +306,7 @@ All arches share the one `scratchy-models` crate (`crates/models/arch/`) —
 adding an arch means adding files and feature-gates inside it, not creating a
 new crate. After these steps, work through
 [`crates/models/arch/dsl/CLAUDE.md`](https://github.com/AI-native-Systems-Research/scratchy/blob/main/crates/models/arch/dsl/CLAUDE.md):
-matching checkpoints to configs, quant presets, the baked tokenizer, and
+matching checkpoints to configs, quant presets, the compiled-in tokenizer, and
 measuring startup.
 
 ### 1. Add the `arch-<name>` feature

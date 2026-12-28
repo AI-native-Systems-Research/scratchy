@@ -72,16 +72,12 @@ fn fetch_pg_essays() -> Result<String> {
 // Tokenizer helpers
 // ---------------------------------------------------------------------------
 
-fn encode_and_trim(text: &str, max_tokens: usize, tokenizer: &Tokenizer) -> Result<String> {
-    let ids = tokenizer
-        .encode(text, false)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+fn encode_and_trim(text: &str, max_tokens: usize, tokenizer: &Tokenizer) -> String {
+    let ids = tokenizer.encode(text, false);
     if ids.len() > max_tokens {
-        tokenizer
-            .decode(&ids[..max_tokens], false)
-            .map_err(|e| anyhow::anyhow!("{e}"))
+        tokenizer.decode(&ids[..max_tokens], false)
     } else {
-        Ok(text.to_string())
+        text.to_string()
     }
 }
 
@@ -180,7 +176,7 @@ fn generate_niah_context(
         result.push(needle.as_str());
     }
     result.extend_from_slice(&sentences[insertion_point..]);
-    let context_text = encode_and_trim(&result.join("."), adjusted, tokenizer)?;
+    let context_text = encode_and_trim(&result.join("."), adjusted, tokenizer);
 
     let query_indices: Vec<usize> = (0..num_needle_q.min(num_needle_k)).collect();
     let query_keys: Vec<String> = query_indices.iter().map(|&i| keys[i].clone()).collect();
@@ -287,7 +283,7 @@ fn generate_vt_context(
         }
     }
 
-    let context = encode_and_trim(&sentences.join("\n"), adjusted, tokenizer)?;
+    let context = encode_and_trim(&sentences.join("\n"), adjusted, tokenizer);
     let initial_value = chains[0][0].split('=').nth(1).unwrap().trim();
     let prompt = format!(
         "Memorize and track the chain(s) of variable assignment hidden in the following text.\n\n{}\nQuestion: Find all variables that are assigned the value {} in the text above.",

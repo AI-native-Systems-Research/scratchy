@@ -160,7 +160,7 @@ impl InProcessEmbeddingProvider {
 
     /// Probe the in-process engine to detect embedding dimensions.
     pub fn probe_dimensions(embedder: &dyn TokenEmbedder, tokenizer: &Tokenizer) -> Result<usize> {
-        let token_ids = tokenizer.encode("probe", false)?;
+        let token_ids = tokenizer.encode("probe", false);
         let vecs = embedder.embed_tokens(vec![token_ids])?;
         vecs.first()
             .map(|v| v.len())
@@ -179,12 +179,8 @@ impl leann_core::embedding::EmbeddingProvider for InProcessEmbeddingProvider {
         // Tokenize each chunk
         let token_id_seqs: Vec<Vec<u32>> = chunks
             .iter()
-            .map(|text| {
-                self.tokenizer
-                    .encode(text, false)
-                    .map_err(|e| anyhow::anyhow!("tokenization failed: {e}"))
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .map(|text| self.tokenizer.encode(text, false))
+            .collect();
 
         // Embed via the in-process engine
         let vecs = self.embedder.embed_tokens(token_id_seqs)?;

@@ -137,3 +137,18 @@ fn place(tokens: TokenStream, blobs: &Blobs) -> TokenStream {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_is_not_there_is_named() {
+        let nowhere = source::Source::File("nowhere.json".to_string());
+        let Err(Fail::File(why)) = build("static NOWHERE", &nowhere) else {
+            panic!("there is no such file");
+        };
+        assert!(why.starts_with("could not read"), "{why}");
+        assert!(why.contains("nowhere.json"), "{why}");
+    }
+}

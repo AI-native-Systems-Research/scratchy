@@ -679,7 +679,7 @@ async fn tokenize(
     // A prompt adds the special tokens unless told not to. A chat prompt is rendered and encoded
     // as the prefill does (#214): the tools, the kwargs over the server's defaults, and the
     // prefill's special tokens unless the client names its own.
-    let encoded = if let Some(prompt) = &request.prompt {
+    let token_ids = if let Some(prompt) = &request.prompt {
         tokenizer.encode(prompt, request.add_special_tokens.unwrap_or(true))
     } else if let Some(messages) = &request.messages {
         let rendered = state.engine.render_chat(
@@ -709,7 +709,7 @@ async fn tokenize(
         };
         match request.add_special_tokens {
             Some(add_special) => tokenizer.encode(&text, add_special),
-            None => tokenizer.encode_chat(&text, &[]).map(|(ids, _)| ids),
+            None => tokenizer.encode_chat(&text, &[]).0,
         }
     } else {
         return Json(protocol::ErrorResponse::new(
@@ -720,33 +720,18 @@ async fn tokenize(
         .into_response();
     };
 
-    match encoded {
-        Ok(token_ids) => {
-            let token_strs = if request.return_token_strs.unwrap_or(false) {
-                Some(
-                    token_ids
-                        .iter()
-                        .map(|&id| tokenizer.id_to_token(id).unwrap_or_default())
-                        .collect(),
-                )
-            } else {
-                None
-            };
-            Json(protocol::TokenizeResponse {
-                count: token_ids.len(),
-                max_model_len: state.engine.max_model_len(),
-                tokens: token_ids,
-                token_strs,
-            })
-            .into_response()
-        }
-        Err(e) => Json(protocol::ErrorResponse::new(
-            format!("Tokenization failed: {e}"),
-            "InternalError",
-            500,
-        ))
-        .into_response(),
-    }
+    let token_strs = request.return_token_strs.unwrap_or(false).then(|| {
+        (token_ids.iter())
+            .map(|&id| tokenizer.id_to_token(id).unwrap_or_default())
+            .collect()
+    });
+    Json(protocol::TokenizeResponse {
+        count: token_ids.len(),
+        max_model_len: state.engine.max_model_len(),
+        tokens: token_ids,
+        token_strs,
+    })
+    .into_response()
 }
 
 /// POST /detokenize
@@ -766,15 +751,8 @@ async fn detokenize(
         }
     };
 
-    match tokenizer.decode(&request.tokens, false) {
-        Ok(text) => Json(protocol::DetokenizeResponse { prompt: text }).into_response(),
-        Err(e) => Json(protocol::ErrorResponse::new(
-            format!("Detokenization failed: {e}"),
-            "InternalError",
-            500,
-        ))
-        .into_response(),
-    }
+    let prompt = tokenizer.decode(&request.tokens, false);
+    Json(protocol::DetokenizeResponse { prompt }).into_response()
 }
 
 /// GET /metrics — Prometheus metrics endpoint.

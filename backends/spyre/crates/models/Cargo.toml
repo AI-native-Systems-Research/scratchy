@@ -82,8 +82,9 @@ scratchy-layers = { path = "../../../../crates/layers" }
 scratchy-state-decoder-gdn = { workspace = true }
 scratchy-tensors = { path = "../../../../crates/tensors" }
 scratchy-quantizations = { path = "../../../../crates/models/quantization" }
-# The `BakedTokenizer`s the build bakes register against.
+# The tokenizers the build compiles in, and what they are registered as.
 scratchy-core-model = { workspace = true }
+scratchy-tokenizer = { path = "../../../../crates/tokenizer" }
 anyhow = { workspace = true }
 
 [build-dependencies]

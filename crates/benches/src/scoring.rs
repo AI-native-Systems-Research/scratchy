@@ -6,13 +6,9 @@
 //! token F1 they report beside it. Each was written out in every benchmark; they are the same rule,
 //! and a test below holds each to the behaviour the benchmark had on its own.
 
-/// Tokens in `text` under the model's tokenizer, 0 where it does not encode: how the dataset
-/// benchmarks size a prompt.
+/// Tokens in `text` under the model's tokenizer: how the dataset benchmarks size a prompt.
 pub(crate) fn token_len(text: &str, tokenizer: &scratchy_serving_api::Tokenizer) -> usize {
-    tokenizer
-        .encode(text, false)
-        .map(|ids| ids.len())
-        .unwrap_or(0)
+    tokenizer.encode(text, false).len()
 }
 
 /// Lowercase alphanumeric runs: the tokens F1 compares.

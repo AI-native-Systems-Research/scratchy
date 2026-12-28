@@ -181,6 +181,15 @@ jobs:
       - name: The published crates package
         run: cargo publish --workspace --dry-run --no-verify
 
+      # The tokenizer compiler's own tests, and every small tokenizer in its `tests/data` against
+      # Hugging Face's `tokenizers`, which is in `parity`'s lockfile and no other. The checkpoints'
+      # tokenizers `parity` also has are features: each is read from a Hugging Face cache.
+      - name: Tokenizer tests
+        run: cargo test -p scratchy-tokenizer -p scratchy-tokenizer-core -p scratchy-tokenizer-macros
+      - name: Tokenizer parity (fixtures)
+        run: cargo test --release --no-default-features
+        working-directory: crates/tokenizer/parity
+
       # The scheduler is backend-neutral — its tests need no hardware, and no
       # other step runs them (deps of `-p` test steps don't run transitively,
       # and the workspace clippy is lib+bins only). Includes the multi-wave
@@ -847,7 +856,7 @@ jobs:
             backends/spyre -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Doctests (compile_fail error codes)
-        run: cargo +nightly test --doc -p scratchy-tensors
+        run: cargo +nightly test --doc -p scratchy-tensors -p scratchy-tokenizer
       - name: Doctests (compile_fail error codes, spyre workspace)
         working-directory: backends/spyre
         run: cargo +nightly test --doc -p ktir-core --features snt1p0

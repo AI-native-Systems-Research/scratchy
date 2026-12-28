@@ -30,7 +30,7 @@ mod arch_spec;
 mod cfg;
 pub mod codegen;
 pub mod config;
-pub use config::{Scope, selected_config_paths, total_models_emitted};
+pub use config::{Scope, selected_config_paths, selected_text_config_paths, total_models_emitted};
 pub mod fuf;
 pub mod handoff;
 // The DSL front end: a `dsl/<arch>.py` carrier → `Ast`.

@@ -85,7 +85,7 @@ fn run_transparency(model: &str, prompt_text: &str) {
 
     let block_size = 16;
     let tokenizer = llm.tokenizer().expect("tokenizer should be available");
-    let token_ids = tokenizer.encode(prompt_text, false).expect("encode");
+    let token_ids = tokenizer.encode(prompt_text, false);
 
     // Pad to block boundary so annotations align.
     let mut padded = token_ids.clone();
@@ -178,8 +178,8 @@ fn test_relocatable_cache_hit_produces_same_output() {
     let doc_text = "Document about the history of computing and Charles Babbage";
     let query_text = "Summarize:";
 
-    let doc_ids = tokenizer.encode(doc_text, false).expect("encode doc");
-    let query_ids = tokenizer.encode(query_text, false).expect("encode q");
+    let doc_ids = tokenizer.encode(doc_text, false);
+    let query_ids = tokenizer.encode(query_text, false);
 
     // Pad each to block boundary.
     let pad_to = |ids: &[u32]| -> Vec<u32> {
@@ -265,7 +265,7 @@ fn test_relocatable_recombination_reuse_matches_fresh() {
     let block_size = 16;
     let tokenizer = llm.tokenizer().expect("tokenizer should be available");
     let pad_to = |s: &str| -> Vec<u32> {
-        let mut v = tokenizer.encode(s, false).expect("encode");
+        let mut v = tokenizer.encode(s, false);
         let rem = v.len() % block_size;
         if rem > 0 {
             v.resize(v.len() + (block_size - rem), 0);
@@ -396,12 +396,10 @@ fn run_first_ttft_bench(model: &str, default_lens: &[usize]) {
 
     let block_size = 16;
     let tokenizer = llm.tokenizer().expect("tokenizer");
-    let base = tokenizer
-        .encode(
-            "The quick brown fox jumps over the lazy dog near the riverbank. ",
-            false,
-        )
-        .expect("encode");
+    let base = tokenizer.encode(
+        "The quick brown fox jumps over the lazy dog near the riverbank. ",
+        false,
+    );
 
     let lens: Vec<usize> = std::env::var("SPANS_TTFT_LENS")
         .ok()

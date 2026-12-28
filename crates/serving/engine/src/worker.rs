@@ -328,15 +328,6 @@ pub trait Worker: Send {
     /// grammars must keep it.
     fn set_grammar_vocab(&mut self, vocab: Option<&crate::grammar_vocab::GrammarVocab>);
 
-    /// Take the pre-loaded tokenizer, if one was loaded during `load_model()`.
-    ///
-    /// Workers that support parallel tokenizer loading will parse `tokenizer.json`
-    /// on a background thread during weight loading. This method retrieves (and
-    /// consumes) that tokenizer so the caller can avoid a redundant load.
-    fn take_preloaded_tokenizer(&mut self) -> Option<tokenizers::Tokenizer> {
-        None
-    }
-
     /// Return the resolved model architecture name (e.g. "LlamaForCausalLM").
     ///
     /// Available after `load_model()` has been called.

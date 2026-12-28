@@ -7,7 +7,7 @@ repository.workspace = true
 description = "A HuggingFace Hub model as a local snapshot for scratchy: from the HF cache, and with `fetch` downloaded (weights and configs) with progress"
 
 # Its own crate, not a scratchy-core-model module: every build script links core-model (the
-# tokenizer bake, the weight helpers), and a module here would bring the downloader's HTTP and TLS
+# compiled tokenizers, the weight helpers), and a module here would bring the downloader's HTTP and TLS
 # stack onto the host with it. Only the runtime downloads.
 [features]
 # The network half: whatever the cache lacks, downloaded from the Hub with progress bars. Off by

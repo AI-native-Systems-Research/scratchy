@@ -589,15 +589,25 @@ pub fn total_models_emitted() -> usize {
 
 /// Process-wide set of the base configs (`configs/<arch>/<stem>.json`) whose model feature this
 /// build enables, across every arch directory processed so far — the scope anything else baked
-/// per model (its tokenizer) follows. Read after every `load_dir`/`load_dir_vision` has run.
-fn selected_configs() -> &'static std::sync::Mutex<std::collections::BTreeSet<PathBuf>> {
-    static SELECTED: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>> =
-        std::sync::OnceLock::new();
+/// per model (its tokenizer) follows — and whether each is a drafter's (`head_targets`), which
+/// reads its target's tokens. Read after every `load_dir`/`load_dir_vision` has run.
+fn selected_configs() -> &'static std::sync::Mutex<std::collections::BTreeMap<PathBuf, bool>> {
+    static SELECTED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<PathBuf, bool>>,
+    > = std::sync::OnceLock::new();
     SELECTED.get_or_init(Default::default)
 }
 
 pub fn selected_config_paths() -> Vec<PathBuf> {
-    selected_configs().lock().unwrap().iter().cloned().collect()
+    selected_configs().lock().unwrap().keys().cloned().collect()
+}
+
+/// Those of [`selected_config_paths`] that are read text: all but the drafters'.
+pub fn selected_text_config_paths() -> Vec<PathBuf> {
+    (selected_configs().lock().unwrap().iter())
+        .filter(|(_, drafter)| !**drafter)
+        .map(|(path, _)| path.clone())
+        .collect()
 }
 
 /// What a build selects: the one fact every config-loading pass reads — which models, which
@@ -993,7 +1003,8 @@ fn load_dir_mode(
         {
             continue;
         }
-        selected_configs().lock().unwrap().insert(p.clone());
+        let drafter = spec.head_targets.iter().any(|(config, _)| *config == stem);
+        (selected_configs().lock().unwrap()).insert(p.clone(), drafter);
         let (raw, mut json) = read_json_file(p)?;
         if ["scheme", "quantization", "quantization_config"]
             .iter()

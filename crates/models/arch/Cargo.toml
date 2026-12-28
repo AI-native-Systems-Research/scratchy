@@ -717,6 +717,8 @@ mtp = ["mtp-heads"]
 # huggingface.co (one tag search per compiled arch, then one `config.json` per
 # candidate to verify shape + quant family), which is hundreds of HTTPS
 # requests at `all` scope — about 100 and ~1 s at one-model scope, networked.
+# For a model with no checkpoint in the Hugging Face cache it also downloads a
+# matching repo's `tokenizer.json`, which the binary has compiled in.
 # The CLIs turn it ON (`scr`/`spyre` default features name
 # `model/hf-completions`; the query is a build-dependency, never linked into
 # the binary, cache-first out of the target dir), which means the CI steps

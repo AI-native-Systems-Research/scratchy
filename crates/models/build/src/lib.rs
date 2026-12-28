@@ -6,7 +6,7 @@
 //! (`scratchy_forward_compiler_macro::compile_carrier`) over it against that arch's own
 //! `configs/<name>/` with the calling target's emitter, and writes the emitted modules to
 //! `$OUT_DIR/<mod>.rs` — plus `$OUT_DIR/modules.rs` declaring each as `pub mod <mod>`, and the
-//! baked tokenizers of the selected models (`$OUT_DIR/baked_tokenizers.rs`).
+//! tokenizers of the selected models (`$OUT_DIR/compiled_tokenizers.rs`).
 //!
 //! The scope (which models, heads and quant presets) is the model crate's (`scratchy-models`,
 //! whose features name them): a target's models crate reads it from that crate's build metadata
@@ -14,10 +14,13 @@
 
 use proc_macro2::{Group, Ident, Punct, Spacing, Span, TokenStream, TokenTree};
 use rayon::prelude::*;
+use scratchy_core_model::compiled_tokenizer;
 use scratchy_forward_compiler_macro::target::TargetEmitter;
 use scratchy_forward_compiler_macro::{
     CarrierError, Scope, compile_carrier, parse_python_file, render_tokens,
 };
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -31,6 +34,9 @@ pub struct ScopeMetadata {
     pub mtp: bool,
     pub mtp_heads: bool,
     pub presets: Vec<String>,
+    /// Where `scratchy-models`' build put the tokenizer files of the checkpoints it fetched them
+    /// for, a directory each, if it fetched any.
+    pub tokenizers: Option<PathBuf>,
 }
 
 impl ScopeMetadata {
@@ -42,6 +48,14 @@ impl ScopeMetadata {
         println!("cargo::metadata=mtp={}", self.mtp);
         println!("cargo::metadata=mtp_heads={}", self.mtp_heads);
         println!("cargo::metadata=presets={}", self.presets.join(","));
+        let tokenizers = self
+            .tokenizers
+            .as_ref()
+            .map(|dir| dir.display().to_string());
+        println!(
+            "cargo::metadata=tokenizers={}",
+            tokenizers.unwrap_or_default()
+        );
     }
 
     /// Read it back in the build script of a crate depending on `scratchy-models`.
@@ -65,6 +79,9 @@ impl ScopeMetadata {
             mtp: var("MTP") == "true",
             mtp_heads: var("MTP_HEADS") == "true",
             presets: list(var("PRESETS")),
+            tokenizers: Some(var("TOKENIZERS"))
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from),
         }
     }
 
@@ -360,7 +377,7 @@ pub fn build(build: &ModelsBuild<'_>) -> Built {
         })
         .collect();
     write_if_changed(&build.out_dir.join("modules.rs"), &modules);
-    bake_tokenizers(build.out_dir);
+    compile_tokenizers(build.out_dir, build.metadata.tokenizers.as_deref());
 
     if scratchy_forward_compiler_macro::total_models_emitted() == 0 {
         panic!(
@@ -389,12 +406,6 @@ pub fn write_if_changed(out: &Path, text: &str) {
     }
 }
 
-fn write_if_changed_bytes(out: &Path, bytes: &[u8]) {
-    if std::fs::read(out).ok().as_deref() != Some(bytes) {
-        std::fs::write(out, bytes).expect("write a baked tokenizer");
-    }
-}
-
 /// A checkpoint config's identity for matching: its architecture and shape (hidden size, layers,
 /// vocab size; the text decoder's when `text_config` nests it).
 fn config_shape(path: &Path) -> Option<(String, u64, u64, u64)> {
@@ -416,88 +427,148 @@ fn config_shape(path: &Path) -> Option<(String, u64, u64, u64)> {
     ))
 }
 
-/// Write `$OUT_DIR/baked_tokenizers.rs`: a `BakedTokenizer` for the tokenizer of every checkpoint
-/// in the Hub cache that is a model this build compiles — its `config.json` has a selected
-/// config's architecture and shape — baked from its `tokenizer.json`
-/// (`scratchy_core_model::baked_tokenizer`). A tokenizer `bake` refuses is reported and loads
-/// from `tokenizer.json` at runtime as before, as does any checkpoint the cache does not hold.
-fn bake_tokenizers(out_dir: &Path) {
+/// The snapshots of every repository in the Hub's cache on this machine.
+pub fn cached_snapshots() -> Vec<PathBuf> {
     println!("cargo:rerun-if-env-changed=HF_HUB_CACHE");
     println!("cargo:rerun-if-env-changed=HF_HOME");
-    let compiled: BTreeSet<_> = scratchy_forward_compiler_macro::selected_config_paths()
-        .iter()
-        .filter_map(|config| config_shape(config))
-        .collect();
     let root = hf_hub_downloader::cache::default_root();
     if root.is_dir() {
-        // A model pulled after this build bakes on the next.
+        // A checkpoint pulled after this build is seen by the next.
         println!("cargo:rerun-if-changed={}", root.display());
     }
-    let snapshots = std::fs::read_dir(&root)
+    let mut snapshots: Vec<PathBuf> = std::fs::read_dir(&root)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|repo| std::fs::read_dir(repo.path().join("snapshots")).ok())
         .flatten()
         .flatten()
-        .map(|snapshot| snapshot.path());
-    let mut bakes = BTreeMap::new();
-    for snapshot in snapshots {
-        let tokenizer = snapshot.join("tokenizer.json");
-        if !config_shape(&snapshot.join("config.json")).is_some_and(|s| compiled.contains(&s)) {
-            continue;
-        }
-        let Some(digest) = scratchy_core_model::baked_tokenizer::cached_digest(&tokenizer) else {
+        .map(|snapshot| snapshot.path())
+        .collect();
+    snapshots.sort();
+    snapshots
+}
+
+/// Write `$OUT_DIR/compiled_tokenizers.rs`: a `tokenizer!` of the `tokenizer.json` of every
+/// checkpoint in the Hub's cache that is a model this build compiles (its `config.json` has a
+/// selected config's architecture and shape), and of those `scratchy-models`' build fetched for
+/// a model the cache has no checkpoint of; each registered as a
+/// `scratchy_core_model::compiled_tokenizer::CompiledTokenizer`. A file `scratchy-tokenizer` has no
+/// stage for does not compile, and the error names the stage.
+fn compile_tokenizers(out_dir: &Path, fetched: Option<&Path>) {
+    let mut wanted: BTreeMap<_, String> =
+        scratchy_forward_compiler_macro::selected_text_config_paths()
+            .iter()
+            .filter_map(|config| {
+                let stem = config.file_stem()?.to_string_lossy().into_owned();
+                Some((config_shape(config)?, stem))
+            })
+            .collect();
+    let compiled: BTreeSet<_> = wanted.keys().cloned().collect();
+    let fetched = fetched.and_then(|dir| std::fs::read_dir(dir).ok());
+    let mut checkpoints = cached_snapshots();
+    checkpoints.extend(fetched.into_iter().flatten().flatten().map(|e| e.path()));
+
+    let mut found = BTreeSet::new();
+    let mut code = String::new();
+    for dir in checkpoints {
+        let shape = config_shape(&dir.join("config.json"));
+        let Some(shape) = shape.filter(|shape| compiled.contains(shape)) else {
             continue;
         };
-        if bakes.contains_key(&digest) {
+        // The file itself and not the link to it, which a later pull of the repository may move.
+        let Ok(file) = dir.join(compiled_tokenizer::TOKENIZER).canonicalize() else {
+            continue;
+        };
+        wanted.remove(&shape);
+        let text = std::fs::read(&file).expect("read a checkpoint's tokenizer.json");
+        let sha256 = compiled_tokenizer::hex(&Sha256::digest(&text));
+        let registered = compiled_tokenizer::registered(&dir);
+        let grammar = registering(&text, &registered);
+        let added: &[String] = grammar.as_ref().map_or(&[], |(_, added)| added);
+        if !found.insert((sha256.clone(), added.to_vec())) {
             continue;
         }
-        let json = std::fs::read_to_string(&tokenizer).expect("read a cached tokenizer.json");
-        match scratchy_core_model::baked_tokenizer::bake(&json, &digest) {
-            Ok(bake) => {
-                bakes.insert(digest, bake);
-            }
-            Err(why) => println!("cargo:warning={} is not baked: {why}", tokenizer.display()),
-        }
-    }
-    // Checkpoints whose `tokenizer.json`s differ only outside the BPE model (fine-tunes of one
-    // base) bake the same tables: they share one copy, named by the first digest baking it.
-    let mut tables: BTreeMap<&[u8], String> = BTreeMap::new();
-    let mut code = String::new();
-    for (digest, bake) in &bakes {
-        let owner = tables.entry(bake.tables.as_slice()).or_insert_with(|| {
-            let owner = format!("TOKENIZER_TABLES_{}", digest.to_uppercase());
-            write_if_changed_bytes(&out_dir.join(format!("tokenizer-{digest}.bin")), &bake.tables);
-            code += &format!(
-                "static {owner}: ::scratchy_core_model::baked_tokenizer::Aligned<[u8; {len}]> = \
-                 ::scratchy_core_model::baked_tokenizer::Aligned(*include_bytes!(concat!(env!(\"OUT_DIR\"), \"/tokenizer-{digest}.bin\")));\n",
-                len = bake.tables.len(),
-            );
-            owner
+        let git_sha1 = compiled_tokenizer::hex(&{
+            let mut hash = Sha1::new_with_prefix(format!("blob {}\0", text.len()));
+            hash.update(&text);
+            hash.finalize()
         });
-        write_if_changed(
-            &out_dir.join(format!("tokenizer-{digest}.json")),
-            &bake.pipeline,
-        );
-        let pieces = match &bake.pieces {
-            Some(pieces) => {
-                write_if_changed_bytes(&out_dir.join(format!("tokenizer-{digest}.pieces")), pieces);
-                format!(
-                    "Some(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/tokenizer-{digest}.pieces\")))"
-                )
+        let name = format!("TOKENIZER_{}", found.len());
+        let file = match &grammar {
+            Some((grammar, _)) => {
+                let file = out_dir.join(format!("{}.json", name.to_lowercase()));
+                write_if_changed(&file, grammar);
+                file
             }
-            None => "None".to_string(),
+            None => file,
         };
         code += &format!(
-            "::scratchy_forward_compiler::inventory::submit! {{\n    \
-             ::scratchy_core_model::baked_tokenizer::BakedTokenizer {{\n        \
-             digest: \"{digest}\",\n        \
-             tables: &{owner},\n        \
-             pipeline: include_str!(concat!(env!(\"OUT_DIR\"), \"/tokenizer-{digest}.json\")),\n        \
-             pieces: {pieces},\n    \
-             }}\n}}\n"
+            "::scratchy_tokenizer::tokenizer!(static {name} = file({file:?}));\n\
+             ::scratchy_forward_compiler::inventory::submit! {{\n    \
+             ::scratchy_core_model::compiled_tokenizer::CompiledTokenizer {{\n        \
+             sha256: {sha256:?},\n        \
+             git_sha1: {git_sha1:?},\n        \
+             registered: &{added:?},\n        \
+             tokenizer: &{name},\n    \
+             }}\n}}\n",
+            file = file.display().to_string(),
         );
     }
-    write_if_changed(&out_dir.join("baked_tokenizers.rs"), &code);
+    write_if_changed(&out_dir.join("compiled_tokenizers.rs"), &code);
+    if !wanted.is_empty() {
+        let models: Vec<String> = wanted.into_values().collect();
+        println!(
+            "cargo:warning=no checkpoint of {} is in the Hugging Face cache, so this binary has \
+             no tokenizer for it and will refuse one: pull a checkpoint and build again",
+            models.join(", ")
+        );
+    }
+}
+
+/// `tokenizer`, a `tokenizer.json`, with the special tokens among `wanted` that it has not, and
+/// which those are; nothing if it has them all. A token the model's vocabulary has keeps its id,
+/// and one it has not is given the next, as `transformers` gives it.
+fn registering(tokenizer: &[u8], wanted: &[String]) -> Option<(String, Vec<String>)> {
+    use serde_json::{Value, json};
+    if wanted.is_empty() {
+        return None;
+    }
+    let mut doc: Value = serde_json::from_slice(tokenizer).expect("a tokenizer.json is JSON");
+    let special = |token: &Value| token["special"] == json!(true);
+    let added = doc["added_tokens"].as_array().cloned().unwrap_or_default();
+    let missing: Vec<String> = (wanted.iter())
+        .filter(|name| {
+            !added
+                .iter()
+                .any(|t| t["content"] == json!(name) && special(t))
+        })
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let vocab = doc["model"]["vocab"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let ids = (added.iter().map(|token| &token["id"])).chain(vocab.values());
+    let mut next = ids.filter_map(Value::as_u64).max().map_or(0, |id| id + 1);
+    let mut tokens = added;
+    for name in &missing {
+        let known = (tokens.iter().find(|t| t["content"] == json!(name)))
+            .and_then(|t| t["id"].as_u64())
+            .or_else(|| vocab.get(name).and_then(Value::as_u64));
+        let id = known.unwrap_or_else(|| {
+            next += 1;
+            next - 1
+        });
+        tokens.retain(|token| token["content"] != json!(name));
+        tokens.push(json!({
+            "id": id, "content": name, "single_word": false, "lstrip": false, "rstrip": false,
+            "normalized": false, "special": true,
+        }));
+    }
+    doc["added_tokens"] = Value::Array(tokens);
+    Some((doc.to_string(), missing))
 }

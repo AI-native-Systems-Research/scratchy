@@ -68,21 +68,16 @@ pub mod tables {
 ///
 /// A file whose model this crate does not have: the compiler cannot find
 /// `scratchy_tokenizer::model::Unigram`.
-/// ```compile_fail
+/// ```compile_fail,E0425
 /// scratchy_tokenizer::tokenizer!(static UNIGRAM = file("tests/data/unigram.json"));
 /// ```
 ///
 /// A file whose normalizer this crate does not have: `scratchy_tokenizer::normalizer::Lowercase`.
-/// ```compile_fail
+/// ```compile_fail,E0425
 /// scratchy_tokenizer::tokenizer!(static LOWERCASE = file("tests/data/lowercase.json"));
 /// ```
 ///
-/// A file that is not there.
-/// ```compile_fail
-/// scratchy_tokenizer::tokenizer!(static NOWHERE = file("tests/data/nowhere.json"));
-/// ```
-///
-/// The same invocation of a file this crate can read compiles, so the three above fail for the
+/// The same invocation of a file this crate can read compiles, so the two above fail for the
 /// reasons given and not for their form.
 /// ```
 /// scratchy_tokenizer::tokenizer!(static BYTES = file("tests/data/bytes.json"));

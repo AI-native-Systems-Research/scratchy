@@ -147,6 +147,10 @@ cd backends/metal && cargo build --release -p scratchy-target-metal-cli --featur
   features run the query (bounded, ~1 s networked); every step that names
   scratchy-models features directly stays network-free. So `fetch` is purely
   additive.
+- Tokenizers are compiled in (`crates/tokenizer`): the build turns the `tokenizer.json` of each
+  Hub-cache checkpoint of the models it names into Rust, and nothing parses one at run time. The
+  `hf-completions` query fetches one for a model the cache has no checkpoint of. A checkpoint whose
+  tokenizer the binary doesn't have is refused at launch, so pull the model first, then build.
 - List cached models with `scr model ls`; run a model in-process with
   `scr chat -m <model> -q "..."` (no image arg — images need the
   HTTP server, i.e. the `serve` feature + `scr serve ... --kv-cache-dtype ...`).

@@ -15,7 +15,7 @@
 //!
 //! The emitted Rust names the config files it reads by absolute path; the checkout's own path is
 //! written as `<checkout>` before hashing, so the digests do not depend on where the tree is.
-//! The baked tokenizers are not hashed: they come from the Hub cache of the machine that builds.
+//! The compiled-in tokenizers are not hashed: they come from the Hub cache of the machine that builds.
 //!
 //! A change meant to move the artifacts updates the scope's file in the same commit, from the
 //! built list this test prints on a mismatch.

@@ -22,7 +22,7 @@ name = "hf_hub_downloader"
 [features]
 # The network half: `Client`, `Repo`, ranged fetches into the cache. Off by default, so a crate
 # that only looks the cache up (`cache::default_root`, `cache::cached_path`), like a build script
-# finding the tokenizers it bakes, compiles no HTTP or TLS stack; every crate that downloads
+# finding the tokenizers it compiles in, compiles no HTTP or TLS stack; every crate that downloads
 # names it.
 fetch = ["dep:ureq", "dep:scratchy-tls", "dep:sha2", "dep:sha1", "dep:hex", "dep:serde"]
 

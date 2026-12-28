@@ -64,3 +64,4 @@
 1	crates/tensors/src/tensor.rs	GpuTensor::narrow_dim0
 1	crates/tensors/src/tensor.rs	GpuTensor::reshape
 1	crates/tensors/src/tensor.rs	dims
+1	crates/tokenizer/core/src/lib.rs	<Tokenized as Words>::part
