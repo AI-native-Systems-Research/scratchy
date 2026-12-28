@@ -30,6 +30,7 @@ const KNOWN: f64 = 1.0 - 1e-3;
 
 /// The block of a program that merges a word's symbols and gives out what is left, and
 /// the tables it reads.
+#[derive(Clone)]
 pub struct Merging {
     /// The name of the block.
     pub block: usize,
@@ -38,7 +39,14 @@ pub struct Merging {
     pub unmap: usize,
 }
 
-pub fn lower(grammar: &Grammar, derived: &Derived, numbers: &Numbers) -> (Program, Merging) {
+/// The program a grammar is, as it reads: where it looks a word up among its tokens, one of
+/// `near` bytes or fewer is kept as a short one.
+pub fn lower(
+    grammar: &Grammar,
+    derived: &Derived,
+    numbers: &Numbers,
+    near: u64,
+) -> (Program, Merging) {
     let mut b = Build::default();
     let len = var(LEN);
     // A word that is a token is that token, where the grammar says so.
@@ -46,7 +54,7 @@ pub fn lower(grammar: &Grammar, derived: &Derived, numbers: &Numbers) -> (Progra
         let pieces: Vec<Option<&[u8]>> = (0..grammar.ids)
             .map(|id| grammar.insertable[id].then(|| &grammar.pieces[id][..]))
             .collect();
-        let words = Words::write(&mut b, &pieces);
+        let words = Words::write(&mut b, &pieces, near);
         let id = words.get(&mut b);
         b.when(
             id.clone().differs(c(NONE)).odds(Odds::Token {

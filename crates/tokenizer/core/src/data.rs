@@ -2,11 +2,17 @@
 //! The tables a tokenizer reads, as the bytes they are in the binary.
 //!
 //! A table is a byte string the macro wrote, read in place: nothing is copied or built when a
-//! program starts. Integers are little-endian and read a byte at a time, so a table needs no
-//! alignment and reading one needs no `unsafe`.
+//! program starts. Integers are little-endian and read a byte at a time, so reading one needs
+//! no `unsafe`.
 
 /// The slot of a table that holds nothing, and the id of a token that does not exist.
 pub const EMPTY: u32 = u32::MAX;
+
+/// The bytes of a table, starting where a line of the cache does: an entry the compiler
+/// laid out to be within one line of the table is then within one line of the cache, and
+/// is one read of memory and not two.
+#[repr(C, align(64))]
+pub struct Lined<const N: usize>(pub [u8; N]);
 
 /// An array of `u32`s.
 #[derive(Clone, Copy)]

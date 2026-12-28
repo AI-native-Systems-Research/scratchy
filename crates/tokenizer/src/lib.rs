@@ -52,7 +52,9 @@ pub mod added_tokens {
 /// The tables the macro writes.
 #[doc(hidden)]
 pub mod tables {
-    pub use scratchy_tokenizer_core::data::{Bits, EMPTY, Pieces, U32s, u16_at, u32_at, u64_at};
+    pub use scratchy_tokenizer_core::data::{
+        Bits, EMPTY, Lined, Pieces, U32s, u16_at, u32_at, u64_at,
+    };
     pub use scratchy_tokenizer_core::dfa::Dfa;
 }
 

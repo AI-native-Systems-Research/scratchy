@@ -42,12 +42,14 @@ fn write(b: &mut Build, words: &Words, body: &mut dyn FnMut(&mut Build)) {
 }
 
 /// `program` with what the grammar knows tabulated: the words, unless it looks them up
-/// already, and the stretches of a word, where it is run on those.
+/// already, and the stretches of a word, where it is run on those. A token of `near` bytes
+/// or fewer is kept as a short one.
 pub fn tabulate(
     program: &Program,
     grammar: &Grammar,
     derived: &Derived,
     (whole, stretches): (bool, bool),
+    near: u64,
 ) -> Option<Program> {
     let body = program.body.clone();
     if (whole && grammar.ignore_merges) || (stretches && !nested(&body)) {
@@ -61,7 +63,7 @@ pub fn tabulate(
     let pieces: Vec<Option<&[u8]>> = (0..grammar.ids)
         .map(|id| made(id).then(|| &grammar.pieces[id][..]))
         .collect();
-    let words = Words::write(&mut b, &pieces);
+    let words = Words::write(&mut b, &pieces, near);
     let mut inner = |b: &mut Build| {
         b.copy(&body, &mut |b, stmt| match stmt {
             Stmt::Within(from, to, inner) if stretches && !nested(inner) => {

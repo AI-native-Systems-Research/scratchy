@@ -16,27 +16,31 @@ pub fn byte(text: &[u8], at: usize, end: usize, index: usize) -> u64 {
 
 /// The eight bytes of the word `text[at..end]` from `index`, as a register, the first the
 /// lowest: zeros for those past its end. They are read from the text, which mostly goes on
-/// past the word, and those that are not the word's are cut off.
+/// past the word, and those that are not the word's are cut off: so eight bytes are read
+/// whether the word has them or not, and nothing is asked of how long it is that a text
+/// could not foretell.
 #[inline(always)]
 pub fn eight(text: &[u8], at: usize, end: usize, index: usize) -> u64 {
-    let Some(place) = at.checked_add(index).filter(|place| *place < end) else {
-        return 0;
-    };
-    let rest = text.get(place..).unwrap_or(&[]);
-    let read = match rest.first_chunk::<8>() {
+    let place = at.saturating_add(index);
+    let read = match text.get(place..).and_then(|rest| rest.first_chunk::<8>()) {
         Some(eight) => u64::from_le_bytes(*eight),
-        None => {
-            let mut eight = [0u8; 8];
-            for (to, byte) in eight.iter_mut().zip(rest) {
-                *to = *byte;
-            }
-            u64::from_le_bytes(eight)
-        }
+        None => last(text, place),
     };
-    match end - place {
+    match end.saturating_sub(place) {
         8.. => read,
         bytes => read & ((1u64 << (8 * bytes)) - 1),
     }
+}
+
+/// The bytes of `text` from `place`, where there are fewer than eight: zeros for the rest.
+#[cold]
+#[inline(never)]
+fn last(text: &[u8], place: usize) -> u64 {
+    let mut eight = [0u8; 8];
+    for (to, byte) in eight.iter_mut().zip(text.get(place..).unwrap_or(&[])) {
+        *to = *byte;
+    }
+    u64::from_le_bytes(eight)
 }
 
 /// As many zeros as a memory is: asked of the system as zeros, which hands such memory out a

@@ -116,11 +116,13 @@ fn build(
         .enumerate()
         .map(|(i, table)| {
             let (len, table) = (table.len(), Blobs::name(i));
-            format!("static B{i}: [u8; {len}] = *{table};\n")
+            format!(
+                "static B{i}: {HOME}::tables::Lined<{len}> = {HOME}::tables::Lined(*{table});\n"
+            )
         })
         .collect();
     // Every table, for `Tokenizer::load` to read.
-    let all: String = (0..blobs.0.len()).map(|i| format!("&B{i}, ")).collect();
+    let all: String = (0..blobs.0.len()).map(|i| format!("&B{i}.0, ")).collect();
     let statics = format!(
         "{statics}static TABLES: [&[u8]; {}] = [{all}];\n",
         blobs.0.len()

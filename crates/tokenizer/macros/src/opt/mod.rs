@@ -13,6 +13,7 @@ use crate::grammar::Grammar;
 use crate::ir::{Expr, Odds, Program, Stmt};
 use crate::lower::Merging;
 use crate::machine::Machine;
+use crate::maps::Words;
 use crate::passes::derive::Derived;
 use crate::passes::number::Numbers;
 use crate::passes::prove::Joins;
@@ -63,13 +64,40 @@ const TAKEN: usize = 3;
 const CLOSE: f64 = 1.01;
 
 pub fn optimize(
-    (program, merging): (Program, Merging),
+    lowered: &dyn Fn(u64) -> (Program, Merging),
     (grammar, derived, numbers, joins): (&Grammar, &Derived, &Numbers, Option<&Joins>),
     machine: &Machine,
     text: &Text,
 ) -> Program {
     let grammar_of = (grammar, derived, numbers);
     let on = (machine, text);
+    // How long a token may be that is kept as a short one: what looking a word up costs
+    // with each says, of the program as it reads where it looks its words up itself, and
+    // with what it is run on tabulated where it does not.
+    let first = lowered(Words::NEAR[0]);
+    let nears = Words::NEAR.map(|near| {
+        let lowered = match grammar.ignore_merges && near != Words::NEAR[0] {
+            true => lowered(near),
+            false => first.clone(),
+        };
+        // What is looked up is a word where a text is split into words, and a stretch
+        // of the text where it is not.
+        let looked = match (grammar.ignore_merges, grammar.splits) {
+            (true, _) => Some(lowered.0.clone()),
+            (false, true) => tabulate::tabulate(&lowered.0, grammar, derived, (true, false), near),
+            (false, false) => cut::cut(&lowered.0, joins)
+                .and_then(|cut| tabulate::tabulate(&cut, grammar, derived, (false, true), near)),
+        };
+        let cycles = looked.map_or(f64::MAX, |looked| {
+            cost::estimate(&looked, machine, text).cycles
+        });
+        (cycles, near, lowered)
+    });
+    let Some((_, near, (program, merging))) =
+        (nears.into_iter()).min_by(|a, b| a.0.total_cmp(&b.0))
+    else {
+        unreachable!("there is more than one length to choose from")
+    };
     // The program as it was, and with the words searched that are as long as each of these.
     let search = search::search(&program, &merging, grammar_of, on);
     let searched = (search.iter())
@@ -81,7 +109,7 @@ pub fn optimize(
             true => cut::cut(base, joins)?,
             false => base.clone(),
         };
-        tabulate::tabulate(&cut, grammar, derived, (form.whole, form.stretches))
+        tabulate::tabulate(&cut, grammar, derived, (form.whole, form.stretches), near)
     };
     // A word a program has worked out is kept, and so is a stretch of a word, so how it
     // works one out is what it does for those that are new, and which those are depends

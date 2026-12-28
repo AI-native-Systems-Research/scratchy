@@ -434,9 +434,9 @@ pub fn stages(doc: &Value, profile: Option<&str>, blobs: &mut Blobs) -> Result<S
         }
         None => Text::assumed(&grammar, &derived),
     };
-    let lowered = lower::lower(&grammar, &derived, &numbers);
+    let lowered = |near: u64| lower::lower(&grammar, &derived, &numbers, near);
     let program = opt::optimize(
-        lowered,
+        &lowered,
         (&grammar, &derived, &numbers, joins.as_ref()),
         &machine::host(),
         &text,

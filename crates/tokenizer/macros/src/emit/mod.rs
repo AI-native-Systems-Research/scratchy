@@ -28,7 +28,7 @@ impl Blobs {
             self.0.push(bytes);
             self.0.len() - 1
         });
-        format!("B{index}")
+        format!("B{index}.0")
     }
 
     /// [`Self::table`] as a slice.
