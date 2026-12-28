@@ -14,7 +14,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
 use crate::grammar::Grammar;
-use crate::ir::{Kept, Keys, Sought};
+use crate::ir::{Given, Kept, Keys, Sought};
 use crate::passes::derive::{self, Derived};
 use crate::passes::number::Numbers;
 use crate::passes::prove::Joins;
@@ -36,12 +36,15 @@ const STARTS: usize = 4;
 const PARTED: [u32; 7] = [4, 8, 16, 32, 64, 128, 256];
 
 /// What is known of the units a block is run on: how many bytes one is, how many tokens it
-/// has, and how likely it has just the one.
+/// has, how likely it has just the one, how many characters it is, and how many of those
+/// are one byte.
 #[derive(Clone, Copy)]
 pub struct Kind {
     pub len: f64,
     pub tokens: f64,
     pub one: f64,
+    pub chars: f64,
+    pub plain: f64,
 }
 
 /// The units of one number of bytes and one of tokens.
@@ -56,6 +59,9 @@ struct Cell {
     share: f64,
     len: f64,
     tokens: f64,
+    /// How many characters one of them is, and how many of more than one byte.
+    chars: f64,
+    wide: f64,
 }
 
 /// Some of the units of a text: so many of each number of bytes and of tokens.
@@ -75,15 +81,20 @@ impl Part {
                 len: 1.0,
                 tokens: 1.0,
                 one: 1.0,
+                chars: 1.0,
+                plain: 1.0,
             };
         }
         let mean = |of: &dyn Fn(&Cell) -> f64| {
             self.0.iter().map(|cell| cell.share * of(cell)).sum::<f64>() / share
         };
+        let chars = mean(&|cell| cell.chars).max(1.0);
         Kind {
             len: mean(&|cell| cell.len),
             tokens: mean(&|cell| cell.tokens),
             one: mean(&|cell| (cell.many <= 1) as u8 as f64),
+            chars,
+            plain: (1.0 - mean(&|cell| cell.wide) / chars).clamp(0.0, 1.0),
         }
     }
 
@@ -138,8 +149,6 @@ struct Looked {
 pub struct Units {
     /// How many a text has.
     pub count: f64,
-    /// How many bytes one is.
-    pub len: f64,
     all: Part,
     /// A sample's units in the order they came: what the bytes of each mix to, which of
     /// the numbers of bytes and tokens it has, and how many bytes. None where there is no
@@ -285,11 +294,9 @@ impl Units {
     }
 
     fn of(count: f64, cells: Vec<Cell>, order: Vec<(u64, u32, u32)>, runs: Vec<usize>) -> Self {
-        let all = Part(cells);
         Units {
             count,
-            len: all.kind().len,
-            all,
+            all: Part(cells),
             order,
             runs,
             looked: RefCell::new(HashMap::new()),
@@ -305,6 +312,8 @@ impl Units {
             share: 1.0,
             len,
             tokens,
+            chars: len,
+            wide: 0.0,
         };
         Units::of(count, vec![cell], Vec::new(), Vec::new())
     }
@@ -333,6 +342,8 @@ impl Units {
                         share: of_len * of_tokens,
                         len,
                         tokens,
+                        chars: len,
+                        wide: 0.0,
                     });
                 }
             }
@@ -372,6 +383,8 @@ impl Units {
                     share: 0.0,
                     len: 0.0,
                     tokens: 0.0,
+                    chars: 0.0,
+                    wide: 0.0,
                 });
                 cells.len() as u32 - 1
             });
@@ -379,11 +392,17 @@ impl Units {
             cell.share += 1.0;
             cell.len += unit.len() as f64;
             cell.tokens += many as f64;
+            // A character is as many bytes as are not one that goes on with it.
+            let leads = unit.iter().filter(|byte| !(0x80..0xC0).contains(*byte));
+            cell.chars += leads.clone().count() as f64;
+            cell.wide += leads.filter(|byte| **byte >= 0x80).count() as f64;
             order.push((hash, at, key.0));
         }
         for cell in &mut cells {
             cell.len /= cell.share;
             cell.tokens /= cell.share;
+            cell.chars /= cell.share;
+            cell.wide /= cell.share;
             cell.share /= count;
         }
         Units::of(count / runs.len().max(1) as f64, cells, order, runs)
@@ -531,12 +550,34 @@ impl Pairs {
     }
 }
 
+/// Of the words of a sample that reach a block: how many they are, how many characters and
+/// how many stretches they have between them, and how many of them are one stretch.
+#[derive(Clone, Copy, Default)]
+pub struct Cuts {
+    pub words: f64,
+    pub chars: f64,
+    pub stretches: f64,
+    pub whole: f64,
+}
+
+/// The words of a sample that reach a block: their stretches, in the order they came, and
+/// how those of each length [`PARTED`] tells apart are cut.
+struct Reached {
+    units: Rc<Units>,
+    cuts: Vec<Cuts>,
+}
+
 pub struct Text {
     /// What the model is handed as words: the text itself, where nothing splits it.
-    pub words: Units,
+    pub words: Rc<Units>,
     /// The stretches of those words between the places no merge reaches across, where
     /// that is known.
-    pub stretches: Option<Units>,
+    pub stretches: Option<Rc<Units>>,
+    /// Where among a sample's stretches those of each of its words start, and after them
+    /// where the last one's end.
+    spans: Vec<u32>,
+    /// The words that reach a block, for each such block there was.
+    reached: RefCell<HashMap<Vec<Given>, Rc<Reached>>>,
     pub pairs: Pairs,
     /// The same of a tokenizer that has only just started, where a sample says.
     pub start: Option<Box<Text>>,
@@ -561,8 +602,10 @@ impl Text {
     /// one: what a program costs for such a word is what it costs for that text.
     pub fn of_words(&self, len: f64, tokens: f64) -> Self {
         Text {
-            words: Units::alike(self.words.count, len, tokens),
+            words: Rc::new(Units::alike(self.words.count, len, tokens)),
             stretches: None,
+            spans: Vec::new(),
+            reached: RefCell::new(HashMap::new()),
             pairs: self.pairs.clone(),
             start: None,
             reuses: Vec::new(),
@@ -631,9 +674,109 @@ impl Text {
         })
     }
 
-    /// What a model is run on when a word is cut into its stretches.
-    pub fn pieces(&self) -> &Units {
-        self.stretches.as_ref().unwrap_or(&self.words)
+    /// What a block is run on that is run on each stretch of a word, where it is reached
+    /// for the words `given` says, each in turn of those the one before it leaves: the
+    /// stretches of the words of a sample that reach it, in the order they came. Where
+    /// there is no sample, or nothing is known of where a word is cut, the stretches of
+    /// every word, or the words.
+    pub fn reaching(&self, given: &[Given]) -> Rc<Units> {
+        match (self.reached(given), &self.stretches) {
+            (Some(reached), _) => reached.units.clone(),
+            (None, Some(stretches)) => stretches.clone(),
+            (None, None) => self.words.clone(),
+        }
+    }
+
+    /// How the words of `len` bytes that reach a block for the words `given` says are
+    /// cut, where a sample has such words.
+    pub fn cuts(&self, given: &[Given], len: f64) -> Option<Cuts> {
+        let class = PARTED.iter().filter(|bound| len > **bound as f64).count();
+        let cuts = *self.reached(given)?.cuts.get(class)?;
+        (cuts.words > 0.0).then_some(cuts)
+    }
+
+    fn reached(&self, given: &[Given]) -> Option<Rc<Reached>> {
+        let stretches = self.stretches.as_ref().filter(|_| !self.spans.is_empty())?;
+        if let Some(reached) = self.reached.borrow().get(given) {
+            return Some(reached.clone());
+        }
+        let reached = Rc::new(self.reach(stretches, given));
+        (self.reached.borrow_mut()).insert(given.to_vec(), reached.clone());
+        Some(reached)
+    }
+
+    /// Each word of the sample taken through `given`: a word that is found where words
+    /// are kept goes no further, and one that is not is put there.
+    fn reach(&self, stretches: &Units, given: &[Given]) -> Reached {
+        let words = &self.words;
+        let mut places: Vec<Vec<u64>> = (given.iter())
+            .map(|given| match given {
+                Given::Fresh(kept) => vec![0; 1 << kept.bits.min(BITS)],
+                _ => Vec::new(),
+            })
+            .collect();
+        let mut counts = vec![0.0f64; stretches.all.0.len()];
+        let mut cuts = vec![Cuts::default(); PARTED.len() + 1];
+        let (mut order, mut runs, mut run) = (Vec::new(), Vec::new(), 0u64);
+        for (at, (hash, cell, long)) in words.order.iter().enumerate() {
+            if words
+                .runs
+                .get(run as usize)
+                .is_some_and(|start| *start <= at)
+            {
+                run += 1;
+                runs.push(order.len());
+            }
+            let cell = &words.all.0[*cell as usize];
+            let many = cell.many;
+            let (from, to) = (self.spans[at] as usize, self.spans[at + 1] as usize);
+            let reaches = given.iter().zip(&mut places).all(|(given, places)| {
+                let kept = match *given {
+                    Given::Longer(bytes) => return *long >= bytes,
+                    Given::Shorter(bytes) => return *long < bytes,
+                    Given::Several => return many > 1,
+                    Given::Parts => return to - from > 1,
+                    Given::Fresh(kept) => kept,
+                };
+                if *long <= kept.above || *long > kept.bytes || many < kept.least {
+                    return true;
+                }
+                // What a place holds says which text put it there.
+                let unit = (*hash >> 8) | (run << 56);
+                let place = &mut places[(*hash >> (63 - kept.bits.min(BITS)) >> 1) as usize];
+                let found = *place == unit && many <= kept.tokens;
+                *place = if many <= kept.tokens { unit } else { 0 };
+                !found
+            });
+            if reaches {
+                let class = PARTED.iter().filter(|bound| *long > **bound).count();
+                let cuts = &mut cuts[class];
+                cuts.words += 1.0;
+                cuts.chars += cell.chars;
+                cuts.stretches += (to - from) as f64;
+                cuts.whole += (to - from <= 1) as u8 as f64;
+                for stretch in &stretches.order[from..to] {
+                    counts[stretch.1 as usize] += 1.0;
+                    order.push(*stretch);
+                }
+            }
+        }
+        let all = order.len().max(1) as f64;
+        let cells = (stretches.all.0.iter().zip(&counts))
+            .map(|(cell, count)| Cell {
+                share: count / all,
+                ..*cell
+            })
+            .collect();
+        Reached {
+            units: Rc::new(Units::of(
+                all / runs.len().max(1) as f64,
+                cells,
+                order,
+                runs,
+            )),
+            cuts,
+        }
     }
 
     pub fn assumed(grammar: &Grammar, derived: &Derived) -> Self {
@@ -651,8 +794,10 @@ impl Text {
             false => Units::assumed(1.0, len * count, 1.5 * count),
         };
         Text {
-            words,
-            stretches: (!grammar.splits).then(|| Units::assumed(count, len, 1.5)),
+            words: Rc::new(words),
+            stretches: (!grammar.splits).then(|| Rc::new(Units::assumed(count, len, 1.5))),
+            spans: Vec::new(),
+            reached: RefCell::new(HashMap::new()),
             pairs: Pairs::assumed(grammar),
             start: None,
             reuses: Vec::new(),
@@ -730,15 +875,17 @@ impl Text {
         let classes = (classes.iter())
             .map(|class| (class.reads > 0).then(|| class.reuse()))
             .collect();
-        let mut starts = Vec::new();
+        let (mut starts, mut spans) = (Vec::new(), Vec::new());
         let stretches: Option<Vec<&[u8]>> = joins.map(|joins| {
             let mut stretches = Vec::new();
             for (at, word) in words.iter().enumerate() {
                 if runs.contains(&at) {
                     starts.push(stretches.len());
                 }
-                stretches.extend(joins.stretches(word, grammar.byte_level));
+                spans.push(stretches.len() as u32);
+                stretches.extend(joins.stretches(word));
             }
+            spans.push(stretches.len() as u32);
             stretches
         });
         let mut tokens = |unit: &[u8]| {
@@ -770,8 +917,10 @@ impl Text {
             (Keys::Units, met.reuse()),
         ];
         Text {
-            words,
-            stretches,
+            words: Rc::new(words),
+            stretches: stretches.map(Rc::new),
+            spans,
+            reached: RefCell::new(HashMap::new()),
             pairs,
             start: None,
             reuses,

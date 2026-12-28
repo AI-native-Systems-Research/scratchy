@@ -38,7 +38,7 @@ pub enum Op {
 }
 
 /// When a block is reached.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Given {
     /// When what the program is run on was not found where such are kept.
     Fresh(Kept),
@@ -47,12 +47,14 @@ pub enum Given {
     Longer(u32),
     /// For a word of more than one token.
     Several,
+    /// For a word that is more than one stretch.
+    Parts,
 }
 
 /// Where the words of more than `above` bytes, of no more than `bytes` bytes and of `least`
 /// to `tokens` tokens, are kept with their tokens: each at the one of `1 << bits` places
 /// its bytes say.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Kept {
     pub above: u32,
     pub bits: u32,
@@ -88,6 +90,16 @@ pub enum Odds {
     Eights,
     /// As likely as what the program is run on is found where such are kept.
     Found(Kept),
+    /// Once in as many times as what the program is run on has characters.
+    Ends,
+    /// As often as a character of what the program is run on is the last of a stretch.
+    Cut,
+    /// As often as a stretch of what the program is run on is all of it.
+    Alone,
+    /// As likely as a character of what the program is run on is one byte.
+    Plain,
+    /// As likely as what the program is run on is one stretch.
+    Whole,
     /// As likely as what the program is run on, having this many tokens or more, has more.
     More(u32),
     /// As likely as two neighbouring symbols both have a number below this.
@@ -248,13 +260,12 @@ pub struct Array {
     pub places: Option<Places>,
 }
 
-/// What an array keeps of words, each at the place its bytes say: which words, how many
-/// entries a place is, and whether a word is a stretch of the words the text has.
+/// What an array keeps of words, each at the place its bytes say: which words, and how
+/// many entries a place is.
 #[derive(Clone, Copy, Debug)]
 pub struct Places {
     pub kept: Kept,
     pub entries: usize,
-    pub stretches: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -410,6 +421,74 @@ impl Build {
                 other => self.push(other.clone()),
             }
         }
+    }
+
+    /// `block` with locals of its own: every local it sets is a new one.
+    pub fn apart(&mut self, block: &[Stmt]) -> Vec<Stmt> {
+        fn sets(block: &[Stmt], new: &mut Vec<(Var, Var)>, vars: &mut usize) {
+            for stmt in block {
+                match stmt {
+                    Stmt::Set(var, _) if !new.iter().any(|(old, _)| old == var) => {
+                        new.push((*var, *vars));
+                        *vars += 1;
+                    }
+                    Stmt::If(_, then, otherwise) => {
+                        sets(then, new, vars);
+                        sets(otherwise, new, vars);
+                    }
+                    Stmt::Loop(body)
+                    | Stmt::Scope(_, body)
+                    | Stmt::Within(_, _, body)
+                    | Stmt::Given(_, body) => sets(body, new, vars),
+                    _ => {}
+                }
+            }
+        }
+        fn expr(of: &Expr, new: &[(Var, Var)]) -> Expr {
+            let boxed = |of: &Expr| Box::new(expr(of, new));
+            match of {
+                Expr::Const(value) => Expr::Const(*value),
+                Expr::Var(var) => {
+                    let found = new.iter().find(|(old, _)| old == var);
+                    Expr::Var(found.map_or(*var, |(_, new)| *new))
+                }
+                Expr::Bin(op, left, right) => Expr::Bin(*op, boxed(left), boxed(right)),
+                Expr::Select(condition, then, otherwise) => {
+                    Expr::Select(boxed(condition), boxed(then), boxed(otherwise))
+                }
+                Expr::Byte(index) => Expr::Byte(boxed(index)),
+                Expr::Eight(index) => Expr::Eight(boxed(index)),
+                Expr::Likely(value, odds) => Expr::Likely(boxed(value), *odds),
+                Expr::Load(table, index) => Expr::Load(*table, boxed(index)),
+                Expr::Read(array, index) => Expr::Read(*array, boxed(index)),
+            }
+        }
+        fn stmts(block: &[Stmt], new: &[(Var, Var)]) -> Vec<Stmt> {
+            let of = |of: &Expr| expr(of, new);
+            let each = |stmt: &Stmt| match stmt {
+                Stmt::Set(var, value) => {
+                    let found = new.iter().find(|(old, _)| old == var);
+                    Stmt::Set(found.map_or(*var, |(_, new)| *new), of(value))
+                }
+                Stmt::Store(array, index, value) => Stmt::Store(*array, of(index), of(value)),
+                Stmt::Grow(array, len) => Stmt::Grow(*array, of(len)),
+                Stmt::If(condition, then, otherwise) => {
+                    Stmt::If(of(condition), stmts(then, new), stmts(otherwise, new))
+                }
+                Stmt::Loop(body) => Stmt::Loop(stmts(body, new)),
+                Stmt::Scope(name, body) => Stmt::Scope(*name, stmts(body, new)),
+                Stmt::Within(from, to, body) => Stmt::Within(of(from), of(to), stmts(body, new)),
+                Stmt::Given(given, body) => Stmt::Given(*given, stmts(body, new)),
+                Stmt::Emit(id) => Stmt::Emit(of(id)),
+                Stmt::Break => Stmt::Break,
+                Stmt::Exit(name) => Stmt::Exit(*name),
+                Stmt::Return => Stmt::Return,
+            };
+            block.iter().map(each).collect()
+        }
+        let mut new = Vec::new();
+        sets(block, &mut new, &mut self.program.vars);
+        stmts(block, &new)
     }
 
     /// `body`, of which it is known when it is reached.

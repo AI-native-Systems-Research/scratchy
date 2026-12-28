@@ -7,6 +7,11 @@
 //! side merge as they would with nothing on the other, in whatever order the two sides
 //! take turns. So the tokens of the word are the tokens of what is before the two
 //! characters' meeting and then the tokens of what is after.
+//!
+//! A grammar of bytes has tokens that end or start inside a character. One that ends where
+//! a character does, and is not all of it, ends every character that ends in its last byte,
+//! and one that starts a character and is not all of it starts every character of its first
+//! byte: what such a merge joins is known by those two bytes alone.
 
 use std::collections::HashSet;
 
@@ -22,14 +27,43 @@ pub fn character(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(four)
 }
 
+/// How many bytes the character is that starts with `lead`.
+pub fn wide(lead: u8) -> usize {
+    match lead {
+        ..0x80 => 1,
+        0x80..0xE0 => 2,
+        0xE0..0xF0 => 3,
+        _ => 4,
+    }
+}
+
+/// The character `piece` starts with, where it has all of it.
+fn first(piece: &[u8]) -> Option<&[u8]> {
+    let lead = *piece.first()?;
+    let whole = !(0x80..0xC0).contains(&lead) && piece.len() >= wide(lead);
+    whole.then(|| &piece[..wide(lead)])
+}
+
+/// The character `piece` ends in, where it has all of it.
+fn last(piece: &[u8]) -> Option<&[u8]> {
+    let from = (piece.len().saturating_sub(4)..piece.len())
+        .rev()
+        .find(|at| !(0x80..0xC0).contains(&piece[*at]))?;
+    (wide(piece[from]) == piece.len() - from).then(|| &piece[from..])
+}
+
 pub struct Joins {
     /// The pairs of characters some merge reaches across: an end of its left token and a
-    /// start of its right one. For a byte-level grammar a character is a byte.
+    /// start of its right one.
     pub pairs: HashSet<(u32, u32)>,
+    /// The same of a merge whose left token does not end in all of a character, or whose
+    /// right one does not start with all of one: the last byte of the one and the first of
+    /// the other.
+    pub bytes: HashSet<(u8, u8)>,
     /// The characters of one byte that are a symbol of their own in every word: any other
     /// may be no symbol, or one with its neighbour, and what is on its two sides then meets.
     pub firm: [bool; 256],
-    /// Whether a character of more than one byte is always a symbol of its own.
+    /// Whether a character of more than one byte is always symbols of its own.
     pub wide_firm: bool,
 }
 
@@ -41,23 +75,18 @@ impl Joins {
             _ => self.wide_firm,
         };
         let pair = (character(before), character(after));
-        self.pairs.contains(&pair) || !firm(before) || !firm(after)
+        let ends = (before[before.len() - 1], after[0]);
+        self.pairs.contains(&pair) || self.bytes.contains(&ends) || !firm(before) || !firm(after)
     }
 
     /// `word` as the stretches no merge reaches out of.
-    pub fn stretches<'w>(&self, word: &'w [u8], byte_level: bool) -> Vec<&'w [u8]> {
-        let wide = |at: usize| match (byte_level, word[at]) {
-            (true, _) | (_, ..0x80) => 1,
-            (_, ..0xE0) => 2,
-            (_, ..0xF0) => 3,
-            _ => 4,
-        };
+    pub fn stretches<'w>(&self, word: &'w [u8]) -> Vec<&'w [u8]> {
         let mut stretches = Vec::new();
         let (mut from, mut at) = (0, 0);
         while at < word.len() {
-            let next = (at + wide(at)).min(word.len());
+            let next = (at + wide(word[at])).min(word.len());
             let after = next < word.len();
-            let end = (next + if after { wide(next) } else { 0 }).min(word.len());
+            let end = (next + if after { wide(word[next]) } else { 0 }).min(word.len());
             if !after || !self.joined(&word[at..next], &word[next..end]) {
                 stretches.push(&word[from..next]);
                 from = next;
@@ -72,23 +101,25 @@ impl Joins {
 /// own: then nothing is known of where it reaches.
 pub fn joins(grammar: &Grammar, derived: &Derived) -> Option<Joins> {
     let stand_ins = grammar.stand_ins();
-    let ends = |piece: &[u8]| -> Option<(u32, u32)> {
-        if grammar.byte_level {
-            return Some((*piece.first()? as u32, *piece.last()? as u32));
-        }
-        let text = std::str::from_utf8(piece).ok()?;
-        let (first, last) = (text.chars().next()?, text.chars().next_back()?);
-        let of = |c: char| character(c.encode_utf8(&mut [0; 4]).as_bytes());
-        Some((of(first), of(last)))
-    };
-    let mut pairs = HashSet::new();
+    let (mut pairs, mut bytes) = (HashSet::new(), HashSet::new());
     for (left, right, _) in derived.split.iter().flatten() {
         if stand_ins.contains(left) || stand_ins.contains(right) {
             return None;
         }
-        let (_, last) = ends(&grammar.pieces[*left as usize])?;
-        let (first, _) = ends(&grammar.pieces[*right as usize])?;
-        pairs.insert((last, first));
+        let (left, right) = (
+            &grammar.pieces[*left as usize],
+            &grammar.pieces[*right as usize],
+        );
+        match (last(left), first(right)) {
+            (Some(last), Some(first)) => {
+                pairs.insert((character(last), character(first)));
+            }
+            // In a grammar of characters every token is whole ones.
+            _ if !grammar.byte_level => return None,
+            _ => {
+                bytes.insert((*left.last()?, *right.first()?));
+            }
+        }
     }
     let atom = |byte: usize| {
         (0..grammar.ids).any(|id| derived.atoms[id] && grammar.pieces[id] == [byte as u8])
@@ -98,12 +129,18 @@ pub fn joins(grammar: &Grammar, derived: &Derived) -> Option<Joins> {
     let spelled = grammar.byte_fallback
         && (0..256).all(|byte| grammar.id_of(&format!("<0x{byte:02X}>")) != EMPTY);
     let stands = spelled || (grammar.unk != EMPTY && !grammar.fuse_unk);
+    // The bytes a character of more than one is made of.
+    let wide = (0x80..0xC0).chain(0xC2..0xF5);
     Some(Joins {
         pairs,
+        bytes,
         firm: std::array::from_fn(|byte| match grammar.byte_level {
             true => atom(byte),
             false => byte < 0x80 && (atom(byte) || stands),
         }),
-        wide_firm: !grammar.byte_level && stands,
+        wide_firm: match grammar.byte_level {
+            true => wide.into_iter().all(atom),
+            false => stands,
+        },
     })
 }

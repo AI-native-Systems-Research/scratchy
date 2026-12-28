@@ -19,6 +19,9 @@
 //! more than one token alone. Keeping those words and no others is one more program: a
 //! word that is a token is then never looked for among the places, nor takes one.
 
+use std::cell::RefCell;
+
+use super::{known, looks};
 use crate::cost;
 use crate::ir::{
     Build, Expr, Given, Kept, LEN, Life, Odds, Places, Program, Stmt, c, eight, read, select, var,
@@ -69,32 +72,6 @@ fn region(block: &[Stmt]) -> Option<&[Stmt]> {
         Stmt::Loop(body) | Stmt::Scope(_, body) | Stmt::Given(_, body) => region(body),
         _ => None,
     })
-}
-
-/// Where `body` gives out the token of a word that is one, and leaves.
-fn known(body: &[Stmt]) -> Option<usize> {
-    let one = |odds: &Odds| {
-        *odds
-            == Odds::Token {
-                one: 1.0,
-                more: 0.0,
-            }
-    };
-    body.iter().position(|stmt| match stmt {
-        Stmt::If(Expr::Likely(_, odds), then, otherwise) => {
-            let leaves = matches!(then.last(), Some(Stmt::Return | Stmt::Exit(_)));
-            one(odds) && leaves && otherwise.is_empty()
-        }
-        _ => false,
-    })
-}
-
-/// Whether what is run on a word, `body`, first gives out the token of a word that is one.
-fn looks(body: &[Stmt]) -> bool {
-    match body {
-        [Stmt::Scope(_, inner)] if known(body).is_none() => looks(inner),
-        body => known(body).is_some(),
-    }
 }
 
 /// What a place holds: `1 << bits` places for the words of more than `above` bytes and of
@@ -155,14 +132,11 @@ impl Open {
     }
 }
 
-fn memoized(program: &Program, shapes: &[Shape]) -> Program {
-    let body = program.body.clone();
-    let mut b = Build::on(program.clone());
-    // What the region is run on: the words, or the stretches a word was cut into.
-    let stretches = region(&body).is_some();
+/// `body` with what it works out kept in places of `shapes`.
+fn place(b: &mut Build, body: &[Stmt], shapes: &[Shape]) {
     // The words of one token are kept too, unless the program gives them out first and
     // the places are shaped for the others.
-    let all = !looks(region(&body).unwrap_or(&body)) || shapes.iter().all(|shape| shape.least <= 1);
+    let all = !looks(body) || shapes.iter().all(|shape| shape.least <= 1);
     let least = if all { 1 } else { 2 };
     let memos: Vec<(usize, Shape)> = (shapes.iter())
         .map(|shape| Shape { least, ..*shape })
@@ -176,26 +150,35 @@ fn memoized(program: &Program, shapes: &[Shape]) -> Program {
             b.program.arrays[memo].places = Some(Places {
                 kept: shape.kept(),
                 entries: shape.entries() as usize,
-                stretches,
             });
             (memo, shape)
         })
         .collect();
-    let place = |b: &mut Build, inner: &[Stmt]| match all {
-        true => b.scope(|b, done| write(b, inner, &memos, done)),
-        false => after(b, inner, &memos),
-    };
-    if region(&body).is_none() {
-        place(&mut b, &body);
-        return b.finish();
+    match all {
+        true => b.scope(|b, done| write(b, body, &memos, done)),
+        false => after(b, body, &memos),
     }
+}
+
+/// `program` with the stretches of a word it works out kept in places of `shapes`.
+fn stretched(program: &Program, shapes: &[Shape]) -> Program {
+    let body = program.body.clone();
+    let mut b = Build::on(program.clone());
     b.copy(&body, &mut |b, stmt| match stmt {
         Stmt::Within(from, to, inner) if region(inner).is_none() => {
-            b.within(from.clone(), to.clone(), |b| place(b, inner));
+            b.within(from.clone(), to.clone(), |b| place(b, inner, shapes));
             true
         }
         _ => false,
     });
+    b.finish()
+}
+
+/// `program` with the words it works out kept in places of `shapes`.
+fn worded(program: &Program, shapes: &[Shape]) -> Program {
+    let body = program.body.clone();
+    let mut b = Build::on(program.clone());
+    place(&mut b, &body, shapes);
     b.finish()
 }
 
@@ -369,7 +352,8 @@ fn write(b: &mut Build, body: &[Stmt], memos: &[(usize, Shape)], done: usize) {
             _ => long(b, *memo, *shape, done),
         })
         .collect();
-    let count = b.local(c(0));
+    // How many tokens the word has so far, and the one before.
+    let (count, last) = (b.local(c(0)), b.local(c(0)));
     // What is run is run on the words that none of the places had.
     fn fresh(b: &mut Build, open: &[Open], body: &mut dyn FnMut(&mut Build)) {
         match open.split_first() {
@@ -395,13 +379,14 @@ fn write(b: &mut Build, body: &[Stmt], memos: &[(usize, Shape)], done: usize) {
                     {
                         let room = count.clone().lt(c(shape.tokens));
                         b.when(fits.clone().and(room), |b| {
+                            // Two tokens to an entry: the first of them, and then both.
                             let at = place.clone() + c(1 + shape.keys) + (count.clone() >> c(1));
-                            let at = b.local(at);
                             let first = (count.clone() & c(1)).not();
-                            let both = read(*memo, at.clone()) | (id.clone() << c(32));
+                            let both = last.clone() | (id.clone() << c(32));
                             b.store(*memo, at, select(first, id.clone(), both));
                         });
                     }
+                    b.set(&last, id);
                     b.set(&count, count.clone() + c(1));
                     true
                 }
@@ -421,89 +406,177 @@ fn write(b: &mut Build, body: &[Stmt], memos: &[(usize, Shape)], done: usize) {
     }
 }
 
-/// The places a program keeps the words it has worked out in: none, or those of one shape,
+/// The places a program keeps what it has worked out in: of the words, and of the
+/// stretches of a word that is worked out. Of each there are none, or those of one shape,
 /// or of two.
-pub struct Memo(Vec<Shape>);
+#[derive(Clone, Default)]
+pub struct Memo {
+    words: Vec<Shape>,
+    stretches: Vec<Shape>,
+}
 
-/// `program` with the words it works out kept in `memo`'s places.
+/// `program`, which keeps nothing yet, with what it works out kept in `memo`'s places. A
+/// stretch is kept before a word is, so that the tokens of a stretch that was kept are the
+/// word's as much as those of one that was not.
 pub fn with(program: &Program, memo: &Memo) -> Program {
-    let pure = pure(program, region(&program.body).unwrap_or(&program.body));
-    match pure && !memo.0.is_empty() {
-        true => memoized(program, &memo.0),
+    let stretches = (region(&program.body))
+        .filter(|region| !memo.stretches.is_empty() && pure(program, region))
+        .map(|_| stretched(program, &memo.stretches));
+    let words = !memo.words.is_empty() && pure(program, &program.body);
+    let program = stretches.as_ref().unwrap_or(program);
+    match words {
+        true => worded(program, &memo.words),
         false => program.clone(),
     }
 }
 
-/// `program` memoized as is cheapest, or as it was if that is: what it costs, it, and
-/// the places it keeps words in.
-pub fn memoize(program: Program, machine: &Machine, text: &Text) -> (f64, Program, Memo) {
-    let plain = cost::estimate(&program, machine, text).cycles;
-    let region = region(&program.body).unwrap_or(&program.body);
-    if !pure(&program, region) {
-        return (plain, program, Memo(Vec::new()));
-    }
+/// The places `program`, which keeps nothing yet, keeps its words in, or with `stretches`
+/// the stretches of a word, shaped as is cheapest with the other places `memo` has: what
+/// the program then costs, and all the places. They are looked for from those `from` has,
+/// where it has such.
+pub fn shaped(
+    program: &Program,
+    (memo, from): (&Memo, &Memo),
+    stretches: bool,
+    (machine, text): (&Machine, &Text),
+) -> (f64, Memo) {
+    let all = |shapes: &[Shape]| match stretches {
+        true => Memo {
+            stretches: shapes.to_vec(),
+            ..memo.clone()
+        },
+        false => Memo {
+            words: shapes.to_vec(),
+            ..memo.clone()
+        },
+    };
+    // What a program costs with places of some shapes, worked out once for each.
+    let known: RefCell<Vec<(Vec<Shape>, f64)>> = RefCell::new(Vec::new());
+    let cost = |shapes: &[Shape]| {
+        if let Some((_, cycles)) = known.borrow().iter().find(|(of, _)| of == shapes) {
+            return *cycles;
+        }
+        let cycles = cost::estimate(&with(program, &all(shapes)), machine, text).cycles;
+        known.borrow_mut().push((shapes.to_vec(), cycles));
+        cycles
+    };
+    let kept = match stretches {
+        true => region(&program.body),
+        false => Some(&program.body[..]),
+    };
+    let plain = cost(&[]);
+    let Some(kept) = kept.filter(|kept| pure(program, kept)) else {
+        return (plain, all(&[]));
+    };
+    let from = match stretches {
+        true => &from.stretches,
+        false => &from.words,
+    };
     // Every word kept, and where the program looks the tokens up first, those of more
     // than one token alone: the places shaped from what they are for every word.
-    let every = placed(&program, plain, (1, &[]), (machine, text));
-    let several = looks(region).then(|| placed(&program, plain, (2, &every.2), (machine, text)));
-    let (cycles, kept, shapes) = match several {
+    let every = placed(&cost, plain, (1, from));
+    let several = looks(kept).then(|| {
+        let from = if every.1.is_empty() { from } else { &every.1 };
+        placed(&cost, plain, (2, from))
+    });
+    let (cycles, shapes) = match several {
         Some(several) if several.0 < every.0 => several,
         _ => every,
     };
-    (cycles, kept.unwrap_or(program), Memo(shapes))
+    (cycles, all(&shapes))
 }
 
-/// `program` with the words of `least` tokens or more kept as is cheapest, if that is
-/// cheaper than `plain`, which it costs as it is: what it costs, it, and the places. The
-/// places are looked for from `from`, where there are such.
-fn placed(
-    program: &Program,
-    plain: f64,
-    (least, from): (u32, &[Shape]),
-    (machine, text): (&Machine, &Text),
-) -> (f64, Option<Program>, Vec<Shape>) {
-    let mut best = (plain, None);
-    // The cheapest of `shapes`, each with the places `with` there are already, where it
-    // is cheaper than what there is.
-    let mut cheapest = |with: &[Shape], shapes: &mut dyn Iterator<Item = Shape>| {
-        let mut found = None;
-        for shape in shapes {
-            let all: Vec<Shape> = with.iter().copied().chain([shape]).collect();
-            let candidate = memoized(program, &all);
-            let cycles = cost::estimate(&candidate, machine, text).cycles;
-            if cycles < best.0 {
-                best = (cycles, Some(candidate));
-                found = Some(shape);
-            }
-        }
-        found
-    };
-    // How many places and what one holds, each the cheapest for the other in turn, from
-    // `first`, until neither is other than it was: the shape, if any is cheaper than none.
-    let mut settle = |with: &[Shape], first: Shape, bits: (u32, u32), sizes: &[(u64, u64)]| {
-        let (mut shape, mut taken) = (first, None);
-        loop {
-            let before = shape;
-            let mut many = (bits.0..=bits.1).map(|bits| Shape { bits, ..shape });
-            if let Some(found) = cheapest(with, &mut many) {
-                (shape, taken) = (found, Some(found));
-            }
-            let mut sized = (sizes.iter()).map(|(entries, keys)| shape.sized(*entries, *keys));
-            if let Some(found) = cheapest(with, &mut sized) {
-                (shape, taken) = (found, Some(found));
-            }
-            if shape == before {
-                return taken;
-            }
-        }
-    };
-    let sizes = |entries: &[u64], keys: &dyn Fn(u64) -> Vec<u64>| -> Vec<(u64, u64)> {
+/// How many entries a place may be, and how many of them the word's, for the places of
+/// short words and for those of long ones.
+fn sizes(long: bool) -> Vec<(u64, u64)> {
+    let of = |entries: &[u64], keys: &dyn Fn(u64) -> Vec<u64>| -> Vec<(u64, u64)> {
         (entries.iter())
             .flat_map(|entries| keys(*entries).into_iter().map(move |keys| (*entries, keys)))
             .collect()
     };
-    let small = sizes(&[4, 8, 16], &|entries| (1..entries - 1).collect());
-    let mut shapes = Vec::new();
+    match long {
+        false => of(&[4, 8, 16], &|entries| (1..entries - 1).collect()),
+        true => of(&[32, 64], &|entries| {
+            vec![entries / 4, entries / 2, entries * 3 / 4]
+        }),
+    }
+}
+
+/// The sizes next to that of `shape`: as many entries with the next fewer and the next
+/// more of them the word's, and half and twice as many entries with as many the word's or
+/// as large a part of them.
+fn beside(sizes: &[(u64, u64)], shape: Shape) -> Vec<(u64, u64)> {
+    let (entries, keys) = (shape.entries(), shape.keys);
+    let of = |entries: u64| sizes.iter().filter(move |size| size.0 == entries);
+    let nearest = |entries: u64, keys: u64| of(entries).min_by_key(|size| size.1.abs_diff(keys));
+    let mut found: Vec<(u64, u64)> = Vec::new();
+    found.extend(of(entries).filter(|size| size.1 < keys).max());
+    found.extend(of(entries).filter(|size| size.1 > keys).min());
+    for other in [entries / 2, entries * 2] {
+        found.extend(nearest(other, keys));
+        found.extend(nearest(other, keys * other / entries.max(1)));
+    }
+    found.dedup();
+    found
+}
+
+/// The shape places are cheapest with by `cost`, with the places `with` there are
+/// already, found from `first` by going to whatever next to a shape is cheaper than it:
+/// more or fewer places, or a place of another size. What it costs, and the shape.
+fn settle(
+    cost: &dyn Fn(&[Shape]) -> f64,
+    with: &[Shape],
+    first: Shape,
+    bits: (u32, u32),
+    sizes: &[(u64, u64)],
+) -> (f64, Shape) {
+    let at = |shape: Shape| {
+        let all: Vec<Shape> = with.iter().copied().chain([shape]).collect();
+        cost(&all)
+    };
+    let mut best = (at(first), first);
+    loop {
+        let before = best.1;
+        for more in [true, false] {
+            loop {
+                let next = Shape {
+                    bits: match more {
+                        true => best.1.bits + 1,
+                        false => best.1.bits.saturating_sub(1),
+                    },
+                    ..best.1
+                };
+                if !(bits.0..=bits.1).contains(&next.bits) || next == best.1 {
+                    break;
+                }
+                let cycles = at(next);
+                if cycles >= best.0 {
+                    break;
+                }
+                best = (cycles, next);
+            }
+        }
+        for (entries, keys) in beside(sizes, best.1) {
+            let next = best.1.sized(entries, keys);
+            let cycles = at(next);
+            if cycles < best.0 {
+                best = (cycles, next);
+            }
+        }
+        if best.1 == before {
+            return best;
+        }
+    }
+}
+
+/// The places for what has `least` tokens or more, shaped as is cheapest, if any are
+/// cheaper than none, which costs `plain`: what they cost by `cost`, and the places. They
+/// are looked for from `from`, where there are such.
+fn placed(
+    cost: &dyn Fn(&[Shape]) -> f64,
+    plain: f64,
+    (least, from): (u32, &[Shape]),
+) -> (f64, Vec<Shape>) {
     let first = |above: u64, bits: u32| Shape {
         above,
         bits,
@@ -520,14 +593,15 @@ fn placed(
         None => otherwise,
     };
     let start = from(0, 0, first(0, 12).sized(8, 2));
-    if let Some(shape) = settle(&[], start, (6, 24), &small) {
-        shapes.push(shape);
-        let large = sizes(&[32, 64], &|entries| {
-            vec![entries / 4, entries / 2, entries * 3 / 4]
-        });
-        let above = shape.keys * 8;
-        let start = from(1, above, first(above, 8).sized(32, 16));
-        shapes.extend(settle(&[shape], start, (4, 12), &large));
+    let (short, shape) = settle(cost, &[], start, (6, 24), &sizes(false));
+    if short >= plain {
+        return (plain, Vec::new());
     }
-    (best.0, best.1, shapes)
+    let above = shape.keys * 8;
+    let start = from(1, above, first(above, 8).sized(32, 16));
+    let (long, other) = settle(cost, &[shape], start, (4, 12), &sizes(true));
+    match long < short {
+        true => (long, vec![shape, other]),
+        false => (short, vec![shape]),
+    }
 }
