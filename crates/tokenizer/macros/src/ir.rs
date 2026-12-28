@@ -73,6 +73,9 @@ pub enum Odds {
         one: f64,
         more: f64,
     },
+    /// As likely as what the program is run on is one token, where a branch before went the
+    /// same way for all but this part of what is more than one.
+    Foretold(f64),
     /// Once in as many times as what the program is run on has merges, and once more:
     /// it has as many symbols as this local is expected to be, and is left with its tokens.
     Merged(Var),

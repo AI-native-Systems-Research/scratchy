@@ -9,8 +9,8 @@
 //! as it was if it is not.
 
 use crate::grammar::Grammar;
-use crate::ir::{Build, Odds, Program, Stmt, c};
-use crate::maps::{NONE, Words};
+use crate::ir::{Build, Program, Stmt};
+use crate::maps::{Near, Words};
 use crate::passes::derive::Derived;
 
 /// What is run on each stretch of a word: whether `block` has such a block in it.
@@ -27,29 +27,23 @@ fn nested(block: &[Stmt]) -> bool {
 fn write(b: &mut Build, words: &Words, body: &mut dyn FnMut(&mut Build)) {
     b.scope(|b, done| {
         let id = words.get(b);
-        b.when(
-            id.clone().differs(c(NONE)).odds(Odds::Token {
-                one: 1.0,
-                more: 0.0,
-            }),
-            |b| {
-                b.push(Stmt::Emit(id));
-                b.push(Stmt::Exit(done));
-            },
-        );
+        b.when(words.is(&id), |b| {
+            b.push(Stmt::Emit(id));
+            b.push(Stmt::Exit(done));
+        });
         body(b);
     });
 }
 
 /// `program` with what the grammar knows tabulated: the words, unless it looks them up
-/// already, and the stretches of a word, where it is run on those. A token of `near` bytes
-/// or fewer is kept as a short one.
+/// already, and the stretches of a word, where it is run on those. The short
+/// tokens are kept as `near` says.
 pub fn tabulate(
     program: &Program,
     grammar: &Grammar,
     derived: &Derived,
     (whole, stretches): (bool, bool),
-    near: u64,
+    near: Near,
 ) -> Option<Program> {
     let body = program.body.clone();
     if (whole && grammar.ignore_merges) || (stretches && !nested(&body)) {

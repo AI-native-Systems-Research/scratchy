@@ -82,7 +82,8 @@ impl Pairs {
         }
         let grid = b.keyed(Keys::Pairs, 4, le32(&grid));
         let low = (1 << (2 * bits)) - 1;
-        let slots = (!apart.is_empty()).then(|| Once::write(b, Keys::Pairs, (0, low), &apart));
+        let slots =
+            (!apart.is_empty()).then(|| Once::write(b, Keys::Pairs, (0, low), &apart, false));
         Pairs {
             side: side as u64,
             grid,
@@ -144,7 +145,9 @@ impl Pairs {
 /// when the table is written, with which every one of its keys mixes to a slot no other
 /// key has. A key is so found, or found not to be there, in one read of the turns, which
 /// are a byte a bucket and few, and one read of the slots: there is no search, no second
-/// place to look in, and nothing to choose between that a text could not foretell. A slot
+/// place to look in, and nothing to choose between that a text could not foretell. Beside
+/// its turn a bucket may have eight marks, one for every eighth of what its keys mix to: a
+/// key that is not marked is not there, which is known before the slots are read. A slot
 /// is the key, as many entries as it has, and after it what is kept with it, which is not
 /// zero; it is as many entries as a power of two, and so within a line of the table.
 #[derive(Clone, Copy)]
@@ -158,6 +161,8 @@ struct Once {
     keys: u64,
     /// The bits of what is kept that it is told apart by.
     low: u64,
+    /// Where a turn has marks beside it: how likely a key that is not there is marked.
+    marked: Option<f64>,
 }
 
 const FOLD: u64 = 0xFF51_AFD7_ED55_8CCD;
@@ -169,6 +174,11 @@ impl Once {
 
     fn slot(mixed: u64, turn: u64, bits: u32) -> usize {
         ((mixed ^ turn.wrapping_mul(TURN)).wrapping_mul(FOLD) >> (64 - bits)) as usize
+    }
+
+    /// Which of its bucket's marks a key has.
+    fn mark(mixed: u64, buckets: u32) -> u64 {
+        (mixed >> (61 - buckets)) & 7
     }
 
     /// The turn of each of `1 << buckets` buckets and which of the keys, each what it
@@ -215,6 +225,7 @@ impl Once {
         read: Keys,
         (keys, low): (u64, u64),
         entries: &[(u64, Vec<u64>, u64)],
+        marked: bool,
     ) -> Self {
         let mixed: Vec<u64> = entries.iter().map(|(mixed, ..)| *mixed).collect();
         let count = entries.len().max(1);
@@ -244,8 +255,20 @@ impl Once {
                 slots[at + keys as usize] = *kept;
             }
         }
+        let mut marks = vec![0u16; turns.len()];
+        for mixed in &mixed {
+            marks[(mixed >> (64 - buckets)) as usize] |= 1 << Self::mark(*mixed, buckets);
+        }
+        let set: u32 = marks.iter().map(|marks| marks.count_ones()).sum();
+        let share = set as f64 / (8 * marks.len()) as f64;
+        let beside = (turns.iter().zip(&marks))
+            .flat_map(|(turn, marks)| (*turn as u16 | marks << 8).to_le_bytes());
         Once {
-            turns: b.keyed(read, 1, turns),
+            turns: match marked {
+                true => b.keyed(read, 2, beside.collect()),
+                false => b.keyed(read, 1, turns),
+            },
+            marked: marked.then_some(share),
             slots: b.keyed(
                 read,
                 8,
@@ -261,8 +284,35 @@ impl Once {
     /// What is kept with the key `key`, which mixes to `mixed`, where the low bits of
     /// what is kept are `low`; or zero.
     fn get(&self, b: &mut Build, mixed: &Expr, key: &[Expr], low: &Expr) -> Expr {
-        let stride = (self.keys + 1).next_power_of_two();
         let turn = load(self.turns, mixed.clone() >> c(64 - self.buckets as u64));
+        self.slot_of(b, (mixed, turn), key, low)
+    }
+
+    /// The turn of the bucket a key that mixes to `mixed` is in, and whether the key is
+    /// marked, where there are marks.
+    fn turn(&self, b: &mut Build, mixed: &Expr) -> (Expr, Option<Expr>) {
+        let turn = load(self.turns, mixed.clone() >> c(64 - self.buckets as u64));
+        let Some(share) = self.marked else {
+            return (turn, None);
+        };
+        let turn = b.local(turn);
+        let mark = (mixed.clone() >> c(61 - self.buckets as u64)) & c(7);
+        let marked = ((turn.clone() >> (mark + c(8))) & c(1)).odds(Odds::Token {
+            one: 1.0,
+            more: share,
+        });
+        (turn & c(0xFF), Some(marked))
+    }
+
+    /// [`Self::get`] with the turn of the key's bucket.
+    fn slot_of(
+        &self,
+        b: &mut Build,
+        (mixed, turn): (&Expr, Expr),
+        key: &[Expr],
+        low: &Expr,
+    ) -> Expr {
+        let stride = (self.keys + 1).next_power_of_two();
         let slot = ((mixed.clone() ^ (turn * c(TURN))) * c(FOLD)) >> c(64 - self.bits as u64);
         let at = b.local(slot << c(stride.trailing_zeros() as u64));
         let entry = |nth: u64| match nth {
@@ -287,12 +337,30 @@ impl Once {
 /// id. Whether a word is one of the short ones is all a text has to be right about before
 /// the word is looked for: with sixteen there is seldom a word that is not, and with eight
 /// a slot is half as large.
+///
+/// Whether a word is a token is not foretold by the words before it, and is known once the
+/// slot it would be in is read, which is far. With marks beside the turns, most of the
+/// words that are none are known by those.
 pub struct Words {
     short: Once,
     near: u64,
     /// What the first eight bytes are multiplied by, for which no two tokens mix alike.
     seed: u64,
     long: Option<Long>,
+}
+
+/// How the short tokens are kept: how many bytes one is at most, and whether there are
+/// marks beside the turns.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Near {
+    bytes: u64,
+    marked: bool,
+}
+
+impl Near {
+    const fn of(bytes: u64, marked: bool) -> Self {
+        Near { bytes, marked }
+    }
 }
 
 struct Long {
@@ -327,12 +395,21 @@ fn mixed(piece: &[u8], seed: u64) -> u64 {
 }
 
 impl Words {
-    /// The numbers of bytes a short token may be at most.
-    pub const NEAR: [u64; 2] = [8, 16];
+    /// The ways a short token may be kept.
+    pub const NEAR: [Near; 4] = [
+        Near::of(8, false),
+        Near::of(16, false),
+        Near::of(8, true),
+        Near::of(16, true),
+    ];
 
     /// Writes the tables for the tokens that have `pieces`, by id; `None` is no token a
-    /// word can be. A token of `near` bytes or fewer is a short one.
-    pub fn write(b: &mut Build, pieces: &[Option<&[u8]>], near: u64) -> Self {
+    /// word can be, with the short ones kept as `near` says.
+    pub fn write(b: &mut Build, pieces: &[Option<&[u8]>], near: Near) -> Self {
+        let Near {
+            bytes: near,
+            marked,
+        } = near;
         let known = |id: usize| pieces[id].filter(|piece| !piece.is_empty());
         let piece = |id: &usize| pieces[*id].unwrap_or_default();
         let all: Vec<usize> = (0..pieces.len())
@@ -361,6 +438,7 @@ impl Words {
             Keys::Units,
             (keys, 0xffff_ffff),
             &entries.collect::<Vec<_>>(),
+            marked,
         );
 
         let long = (!long.is_empty()).then(|| {
@@ -374,7 +452,7 @@ impl Words {
             });
             let entries: Vec<_> = entries.collect();
             Long {
-                slots: Once::write(b, Keys::Units, (1, 0xffff_ffff), &entries),
+                slots: Once::write(b, Keys::Units, (1, 0xffff_ffff), &entries, false),
                 longest: long.iter().map(|id| piece(id).len()).max().unwrap_or(0) as u64,
                 starts: b.keyed(Keys::Units, 4, le32(&starts)),
                 pool: b.keyed(
@@ -392,6 +470,17 @@ impl Words {
         }
     }
 
+    /// Whether `id`, which [`Self::get`] gave, is a token's.
+    pub fn is(&self, id: &Expr) -> Expr {
+        id.clone().differs(c(NONE)).odds(match self.short.marked {
+            Some(share) => Odds::Foretold(share),
+            None => Odds::Token {
+                one: 1.0,
+                more: 0.0,
+            },
+        })
+    }
+
     /// The id of the token that is the word, or [`NONE`]: a new local.
     pub fn get(&self, b: &mut Build) -> Expr {
         let len = var(LEN);
@@ -406,10 +495,17 @@ impl Words {
         }
         let first = b.local(first);
         let near = |b: &mut Build| {
-            let kept = self.short.get(b, &first, &key, &len);
-            let kept = b.local(kept);
-            let id = select(kept.clone().differs(c(0)), kept >> c(32), c(NONE));
-            b.set(&found, id);
+            let (turn, marked) = self.short.turn(b, &first);
+            let look = |b: &mut Build| {
+                let kept = self.short.slot_of(b, (&first, turn), &key, &len);
+                let kept = b.local(kept);
+                let id = select(kept.clone().differs(c(0)), kept >> c(32), c(NONE));
+                b.set(&found, id);
+            };
+            match marked {
+                Some(marked) => b.when(marked, look),
+                None => look(b),
+            }
         };
         let short = len
             .clone()

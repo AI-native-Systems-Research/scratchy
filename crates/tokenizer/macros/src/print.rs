@@ -76,16 +76,19 @@ pub fn model(program: &Program, byte_level: bool, blobs: &mut Blobs) -> String {
         }}
 
         impl Model {{
-            /// The tokens of the word `text[at..end]`.
+            /// Writes the tokens of the word `text[at..end]` at `to` of `ids`: how far they
+            /// are then written.
             {inline}
             fn word(
                 text: &[u8],
                 at: usize,
                 end: usize,
                 memory: &mut Memory,
-                out: &mut {rt}::Out<'_>,
-            ) {{
+                ids: &mut [u32],
+                mut to: usize,
+            ) -> usize {{
                 {body}
+                to
             }}
             {apart}
         }}
@@ -98,16 +101,18 @@ pub fn model(program: &Program, byte_level: bool, blobs: &mut Blobs) -> String {
             fn words(
                 &self,
                 text: &[u8],
-                from: usize,
+                (from, last): (usize, usize),
                 ends: impl ::core::iter::Iterator<Item = usize>,
                 memory: &mut Memory,
                 out: &mut {rt}::Out<'_>,
             ) {{
+                let (ids, mut to) = out.room(last.saturating_sub(from));
                 let mut at = from;
                 for end in ends {{
-                    Self::word(text, at, end.min(text.len()), memory, out);
+                    to = Self::word(text, at, end, memory, ids, to);
                     at = end;
                 }}
+                out.written(to);
             }}
         }}
         "
@@ -155,9 +160,36 @@ impl Printer<'_> {
     }
 
     fn block(&mut self, block: &[Stmt]) {
-        for stmt in block {
-            self.stmt(stmt);
+        let mut rest = block;
+        while let [stmt, after @ ..] = rest {
+            rest = match (stmt, after) {
+                // Two eights of the word that follow one another are read at once.
+                (Stmt::Set(first, Expr::Eight(one)), [Stmt::Set(second, Expr::Eight(two)), ..])
+                    if let (Expr::Const(one), Expr::Const(two)) = (&**one, &**two)
+                        && one + 8 == *two
+                        && self.once(*first)
+                        && self.once(*second) =>
+                {
+                    let _ = writeln!(
+                        self.code,
+                        "let (v{first}, v{second}) = \
+                         {HOME}::model::sixteen(text, at, end, {one} as usize);"
+                    );
+                    self.declared[*first] = true;
+                    self.declared[*second] = true;
+                    &after[1..]
+                }
+                _ => {
+                    self.stmt(stmt);
+                    after
+                }
+            };
         }
+    }
+
+    /// Whether a local is set here and nowhere else.
+    fn once(&self, var: Var) -> bool {
+        self.sets[var] == 1 && !self.declared[var]
     }
 
     /// `body` as a function that is given the locals `given`, and the call of it.
@@ -191,17 +223,18 @@ impl Printer<'_> {
                 (text, at, end): (&[u8], usize, usize),
                 ({takes}): ({}),
                 memory: &mut Memory,
-                out: &mut {HOME}::model::Out<'_>,
-            ) {{
+                (ids, mut to): (&mut [u32], usize),
+            ) -> usize {{
                 let v0: u64 = end.saturating_sub(at) as u64;
                 {}
+                to
             }}",
             "u64, ".repeat(gives.matches(',').count()),
             inner.code
         );
         let _ = writeln!(
             self.code,
-            "Self::rest((text, at, end), ({gives}), memory, out);"
+            "to = Self::rest((text, at, end), ({gives}), memory, (ids, to));"
         );
     }
 
@@ -281,12 +314,12 @@ impl Printer<'_> {
                 let here = (self.inside.as_ref()).is_none_or(|inside| inside.contains(name));
                 let _ = match here {
                     true => writeln!(self.code, "break 's{name};"),
-                    false => writeln!(self.code, "return;"),
+                    false => writeln!(self.code, "return to;"),
                 };
             }
             Stmt::Emit(id) => {
                 let id = self.expr(id);
-                let _ = writeln!(self.code, "out.push({id} as u32);");
+                let _ = writeln!(self.code, "to = {HOME}::model::push(ids, to, {id} as u32);");
             }
             Stmt::Give(count, ids) => {
                 let count = self.expr(count);
@@ -294,9 +327,12 @@ impl Printer<'_> {
                     .map(|id| format!("{} as u32", self.expr(id)))
                     .collect();
                 let ids = ids.join(", ");
-                let _ = writeln!(self.code, "out.give([{ids}], {count} as usize);");
+                let _ = writeln!(
+                    self.code,
+                    "to = {HOME}::model::give(ids, to, [{ids}], {count} as usize);"
+                );
             }
-            Stmt::Return => self.code += "return;\n",
+            Stmt::Return => self.code += "return to;\n",
         }
     }
 

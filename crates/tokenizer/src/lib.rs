@@ -30,7 +30,7 @@ pub mod pre_tokenizer {
 /// `"model"`: what the code `tokenizer!` writes for a model is written in terms of.
 pub mod model {
     pub use scratchy_tokenizer_core::Model;
-    pub use scratchy_tokenizer_core::bpe::{Out, byte, eight, zeroed};
+    pub use scratchy_tokenizer_core::bpe::{Out, byte, eight, give, push, sixteen, zeroed};
     pub use scratchy_tokenizer_core::pre::{Bytes, Text};
 }
 

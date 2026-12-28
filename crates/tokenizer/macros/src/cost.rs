@@ -25,6 +25,8 @@ const BYTE: f64 = 3.0;
 /// The operations eight bytes of the word are read in: whether the text has them, how many
 /// are the word's, and the rest cut off; and how long after the read they are cut.
 const EIGHT: f64 = 10.0;
+/// And for the eight that come after eight it has read, which are read with them.
+const NEXT: f64 = 4.0;
 const CUT: f64 = 1.0;
 
 /// How many times a loop goes round when nothing says.
@@ -722,7 +724,14 @@ impl<'a> Walk<'a> {
                     return *ready;
                 }
                 let ready = self.expr(index, state);
-                self.spend(state, EIGHT);
+                let before = |read: &(u64, f64)| Some(read.0 + 8) == place;
+                self.spend(
+                    state,
+                    match state.eights.iter().any(before) {
+                        true => NEXT,
+                        false => EIGHT,
+                    },
+                );
                 let ready = ready.max(state.now) + near + CUT;
                 state.eights.extend(place.map(|place| (place, ready)));
                 ready
@@ -869,7 +878,11 @@ impl<'a> Walk<'a> {
                     },
                 };
                 self.spend(state, 1.0);
-                let wrong = odds.min(1.0 - odds);
+                let wrong = match condition {
+                    // Those the branch before did not tell apart are what is left.
+                    Expr::Likely(_, Odds::Foretold(rest)) => odds.min((1.0 - odds) * rest),
+                    _ => odds.min(1.0 - odds),
+                };
                 let lost = self.machine.mispredict + (known - state.now).max(0.0);
                 self.wait(state, wrong * lost);
                 let (near, cost) = (state.near.clone(), state.cost);
@@ -1015,6 +1028,7 @@ impl<'a> Walk<'a> {
             }
             Odds::Is(odds) => odds,
             Odds::Token { one: this, more } => one * this + (1.0 - one) * more,
+            Odds::Foretold(_) => one,
             // A local that is not known how large to expect is as the word's bytes.
             Odds::Merged(symbols) => {
                 1.0 / ((state.expect[symbols].unwrap_or(len) - tokens).max(0.0) + 1.0)

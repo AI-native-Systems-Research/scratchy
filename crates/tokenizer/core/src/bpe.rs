@@ -32,7 +32,24 @@ pub fn eight(text: &[u8], at: usize, end: usize, index: usize) -> u64 {
     }
 }
 
-/// The bytes of `text` from `place`, where there are fewer than eight: zeros for the rest.
+/// [`eight`] at `index` and at eight more, read at once and cut by the one shift: how many
+/// bits of an eight are the word's is the same number for both, less a whole eight.
+#[inline(always)]
+pub fn sixteen(text: &[u8], at: usize, end: usize, index: usize) -> (u64, u64) {
+    let place = at.saturating_add(index);
+    let read = match text.get(place..).and_then(|rest| rest.first_chunk::<16>()) {
+        Some(sixteen) => u128::from_le_bytes(*sixteen),
+        None => last(text, place) as u128 | (last(text, place.saturating_add(8)) as u128) << 64,
+    };
+    let bytes = end.saturating_sub(place);
+    let cut = !u64::MAX.wrapping_shl(8 * bytes as u32);
+    let first = if bytes < 8 { cut } else { u64::MAX };
+    let second = if bytes < 16 { cut } else { u64::MAX };
+    let second = if bytes < 8 { 0 } else { second };
+    (read as u64 & first, (read >> 64) as u64 & second)
+}
+
+/// The bytes of `text` from `place`, as many as eight: zeros for those it does not have.
 #[cold]
 #[inline(never)]
 fn last(text: &[u8], place: usize) -> u64 {
@@ -52,13 +69,20 @@ pub fn zeroed<T: Clone + Default, const N: usize>() -> Box<[T; N]> {
     }
 }
 
-/// Where ids are written: a `Vec` whose length is kept ahead of what has been written to it,
-/// so that the ids of a word are stored where they belong with nothing asked of the `Vec`, and
-/// how many there are is counted in a register. [`Self::finish`] cuts it to what was written.
+/// Where ids are written: a `Vec` whose length is kept ahead of what has been written to it.
+/// [`Self::finish`] cuts it to what was written.
+///
+/// A model is given [`Self::room`] for all the words of a stretch of text at once, and writes
+/// their ids there with [`push`] and [`give`]: with nothing asked of the `Vec`, and how far it
+/// is written a number that goes from word to word in a register.
 pub struct Out<'v> {
     ids: &'v mut Vec<u32>,
     at: usize,
 }
+
+/// How many ids more than a stretch of text has bytes there is room for: [`give`] writes
+/// that many more than it gives, at most.
+const SPARE: usize = 64;
 
 impl<'v> Out<'v> {
     pub fn new(ids: &'v mut Vec<u32>) -> Self {
@@ -66,14 +90,20 @@ impl<'v> Out<'v> {
         Out { ids, at }
     }
 
-    /// Room for `N` ids after the first `at`: more than the ids of one word may be written
-    /// there, and those past its last are written over by the next.
+    /// Room for the ids of `bytes` bytes of text, and how far it is written already: what is
+    /// written after is told by [`Self::written`].
     #[inline(always)]
-    pub fn room<const N: usize>(&mut self, at: usize) -> Option<&mut [u32; N]> {
-        if self.ids.len() < at + N {
-            self.grow(at + N);
+    pub fn room(&mut self, bytes: usize) -> (&mut [u32], usize) {
+        let to = self.at + bytes + SPARE;
+        if self.ids.len() < to {
+            self.grow(to);
         }
-        self.ids.get_mut(at..)?.first_chunk_mut::<N>()
+        (self.ids, self.at)
+    }
+
+    #[inline(always)]
+    pub fn written(&mut self, to: usize) {
+        self.at = to;
     }
 
     /// Makes the `Vec` at least `to` long, and as much longer as it has been written to: it
@@ -89,24 +119,38 @@ impl<'v> Out<'v> {
 
     #[inline(always)]
     pub fn push(&mut self, id: u32) {
-        if let Some([to]) = self.room::<1>(self.at) {
-            *to = id;
-            self.at += 1;
-        }
-    }
-
-    /// The first `count` of `ids`: all are written, whatever `count` is, and those past it
-    /// are written over by what comes next.
-    #[inline(always)]
-    pub fn give<const N: usize>(&mut self, ids: [u32; N], count: usize) {
-        if let Some(to) = self.room::<N>(self.at) {
-            *to = ids;
-            self.at += count.min(N);
-        }
+        let (ids, at) = self.room(1);
+        self.at = push(ids, at, id);
     }
 
     /// Cuts the `Vec` to the ids that were written.
     pub fn finish(self) {
         self.ids.truncate(self.at);
+    }
+}
+
+/// Writes `id` at `at` of `ids`: how far they are then written.
+#[inline(always)]
+pub fn push(ids: &mut [u32], at: usize, id: u32) -> usize {
+    match ids.get_mut(at) {
+        Some(to) => {
+            *to = id;
+            at + 1
+        }
+        None => at,
+    }
+}
+
+/// Writes the first `count` of `all` at `at` of `ids`: how far they are then written. All are
+/// written, whatever `count` is, and those past it are written over by what comes next.
+#[inline(always)]
+pub fn give<const N: usize>(ids: &mut [u32], at: usize, all: [u32; N], count: usize) -> usize {
+    const { assert!(N <= SPARE) };
+    match ids.get_mut(at..).and_then(|ids| ids.first_chunk_mut::<N>()) {
+        Some(to) => {
+            *to = all;
+            at + count
+        }
+        None => at,
     }
 }

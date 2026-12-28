@@ -17,7 +17,7 @@ use crate::grammar::Grammar;
 use crate::ir::{
     Build, Expr, Keys, LEN, Life, Odds, Program, Stmt, Var, byte, c, eight, load, read, select, var,
 };
-use crate::maps::{Characters, NONE, Pairs, Words, le32};
+use crate::maps::{Characters, NONE, Near, Pairs, Words, le32};
 use crate::passes::derive::Derived;
 use crate::passes::number::Numbers;
 
@@ -51,13 +51,13 @@ pub struct Spelled {
     pub count: Var,
 }
 
-/// The program a grammar is, as it reads: where it looks a word up among its tokens, one of
-/// `near` bytes or fewer is kept as a short one.
+/// The program a grammar is, as it reads: where it looks a word up among its tokens, the
+/// short ones are kept as `near` says.
 pub fn lower(
     grammar: &Grammar,
     derived: &Derived,
     numbers: &Numbers,
-    near: u64,
+    near: Near,
 ) -> (Program, Merging) {
     let mut b = Build::default();
     let len = var(LEN);
@@ -68,16 +68,10 @@ pub fn lower(
             .collect();
         let words = Words::write(&mut b, &pieces, near);
         let id = words.get(&mut b);
-        b.when(
-            id.clone().differs(c(NONE)).odds(Odds::Token {
-                one: 1.0,
-                more: 0.0,
-            }),
-            |b| {
-                b.push(Stmt::Emit(id));
-                b.push(Stmt::Return);
-            },
-        );
+        b.when(words.is(&id), |b| {
+            b.push(Stmt::Emit(id));
+            b.push(Stmt::Return);
+        });
     }
 
     // What a word is before any merge: the token of each byte, or of each character.

@@ -26,12 +26,12 @@ pub trait Model {
     type Alphabet;
     /// What the model keeps between words, and between texts.
     type Memory: Default + Send + 'static;
-    /// The tokens of the words of `text` that start at `from` and end, one after another,
-    /// `from` and each of `ends`.
+    /// The tokens of the words of `text` that start at the first of `within` and end, one
+    /// after another, at each of `ends`, none of which is past the second.
     fn words(
         &self,
         text: &[u8],
-        from: usize,
+        within: (usize, usize),
         ends: impl Iterator<Item = usize>,
         memory: &mut Self::Memory,
         out: &mut bpe::Out<'_>,
@@ -273,16 +273,17 @@ impl<'a, M: Model> pre::Words<'a> for Tokenized<'_, 'a, '_, M> {
             Some(end) if end <= text.len() => (text, at),
             _ => (word, 0),
         };
-        let ends = std::iter::once(at + word.len());
-        self.model.words(text, at, ends, self.memory, self.out)
+        let to = at + word.len();
+        let ends = std::iter::once(to);
+        (self.model).words(text, (at, to), ends, self.memory, self.out)
     }
 
     #[inline(always)]
     fn part(&mut self, text: &'a str, from: usize, to: usize) {
         debug_assert!(text.is_char_boundary(from) && text.is_char_boundary(to));
-        let ends = std::iter::once(to.max(from));
-        self.model
-            .words(text.as_bytes(), from, ends, self.memory, self.out)
+        let to = to.max(from);
+        let ends = std::iter::once(to);
+        (self.model).words(text.as_bytes(), (from, to), ends, self.memory, self.out)
     }
 
     #[inline(always)]
@@ -292,14 +293,15 @@ impl<'a, M: Model> pre::Words<'a> for Tokenized<'_, 'a, '_, M> {
             starts &= starts.wrapping_sub(1);
             end
         });
-        self.model
-            .words(text.as_bytes(), from, ends, self.memory, self.out)
+        // Every start is within 64 bytes of `base`.
+        let to = base + 64;
+        (self.model).words(text.as_bytes(), (from, to), ends, self.memory, self.out)
     }
 
     #[inline(always)]
     fn parts(&mut self, text: &'a str, from: usize, ends: &[bitcannon::Span]) {
+        let to = from + ends.last().map_or(0, |span| span.end as usize);
         let ends = ends.iter().map(|span| from + span.end as usize);
-        self.model
-            .words(text.as_bytes(), from, ends, self.memory, self.out)
+        (self.model).words(text.as_bytes(), (from, to), ends, self.memory, self.out)
     }
 }

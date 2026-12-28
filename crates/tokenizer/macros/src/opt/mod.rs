@@ -15,7 +15,7 @@ use crate::grammar::Grammar;
 use crate::ir::{Expr, Odds, Program, Stmt};
 use crate::lower::Merging;
 use crate::machine::Machine;
-use crate::maps::Words;
+use crate::maps::{Near, Words};
 use crate::passes::derive::Derived;
 use crate::passes::number::Numbers;
 use crate::passes::prove::Joins;
@@ -23,12 +23,10 @@ use crate::text::Text;
 
 /// Where `body` gives out the token of a word that is one, and leaves.
 fn known(body: &[Stmt]) -> Option<usize> {
-    let one = |odds: &Odds| {
-        *odds
-            == Odds::Token {
-                one: 1.0,
-                more: 0.0,
-            }
+    let one = |odds: &Odds| match odds {
+        Odds::Token { one, more } => (*one, *more) == (1.0, 0.0),
+        Odds::Foretold(_) => true,
+        _ => false,
     };
     body.iter().position(|stmt| match stmt {
         Stmt::If(Expr::Likely(_, odds), then, otherwise) => {
@@ -66,15 +64,15 @@ const TAKEN: usize = 3;
 const CLOSE: f64 = 1.01;
 
 pub fn optimize(
-    lowered: &dyn Fn(u64) -> (Program, Merging),
+    lowered: &dyn Fn(Near) -> (Program, Merging),
     (grammar, derived, numbers, joins): (&Grammar, &Derived, &Numbers, Option<&Joins>),
     machine: &Machine,
     text: &Text,
 ) -> Program {
     let grammar_of = (grammar, derived, numbers);
     let on = (machine, text);
-    // How long a token may be that is kept as a short one: what looking a word up costs
-    // with each says, of the program as it reads where it looks its words up itself, and
+    // How long a token may be that is kept as a short one, and whether there are marks of
+    // which there are: what looking a word up costs with each says, of the program as it reads where it looks its words up itself, and
     // with what it is run on tabulated where it does not.
     let first = lowered(Words::NEAR[0]);
     let nears = Words::NEAR.map(|near| {

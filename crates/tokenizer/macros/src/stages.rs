@@ -10,6 +10,7 @@ use crate::HOME;
 use crate::dfa;
 use crate::emit::{Blobs, le, quote, set};
 use crate::grammar::Grammar;
+use crate::maps::Near;
 use crate::passes::{derive, number, prove};
 use crate::text::Text;
 use crate::{lower, machine, opt, print, profile};
@@ -434,7 +435,7 @@ pub fn stages(doc: &Value, profile: Option<&str>, blobs: &mut Blobs) -> Result<S
         }
         None => Text::assumed(&grammar, &derived),
     };
-    let lowered = |near: u64| lower::lower(&grammar, &derived, &numbers, near);
+    let lowered = |near: Near| lower::lower(&grammar, &derived, &numbers, near);
     let program = opt::optimize(
         &lowered,
         (&grammar, &derived, &numbers, joins.as_ref()),
