@@ -33,13 +33,12 @@
 //! they lie, so which is cheaper depends on how long the word is: from what length words
 //! are searched is one program for each, and the cheapest is taken.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::cost;
 use crate::grammar::Grammar;
 use crate::ir::{
-    Build, Expr, Given, Keys, LEN, Life, Odds, Program, Sought, Stmt, byte, c, load, read, select,
-    var,
+    Build, Expr, Given, Keys, LEN, Life, Odds, Program, Sought, Stmt, byte, c, load, read, var,
 };
 use crate::lower::Merging;
 use crate::machine::Machine;
@@ -47,9 +46,6 @@ use crate::maps::{NONE, Pairs, le32};
 use crate::passes::derive::Derived;
 use crate::passes::number::Numbers;
 use crate::text::Text;
-
-const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
-const FOLD: u64 = 0xFF51_AFD7_ED55_8CCD;
 
 /// What the grammar's tokens are laid out as, where the analysis holds.
 struct Tokens {
@@ -68,6 +64,17 @@ struct Tokens {
     halves: Vec<(u32, u32)>,
     /// Whether some merge that makes it is named before a half of that merge is made.
     odd: Vec<bool>,
+    /// By start: how often a text is taken to come to it where no sample says, a token
+    /// being as frequent as its merge is early. One more than there are starts: the last
+    /// is the start of nothing, which every token starts with.
+    often: Vec<f64>,
+}
+
+impl Tokens {
+    /// The start of nothing.
+    fn root(&self) -> u32 {
+        self.often.len() as u32 - 1
+    }
 }
 
 /// Lays the tokens out, if every byte is one token and no two tokens are the same text.
@@ -110,6 +117,7 @@ fn tokens(grammar: &Grammar, derived: &Derived, numbers: &Numbers) -> Option<Tok
     let mut starts: HashMap<&[u8], u32> = HashMap::new();
     let mut steps = Vec::new();
     let (mut lens, mut shorter) = (Vec::new(), Vec::new());
+    let mut came: Vec<(u32, f64)> = Vec::new();
     for number in 0..made {
         let piece = piece(number);
         let (mut before, mut last) = (NONE as u32, NONE as u32);
@@ -129,6 +137,7 @@ fn tokens(grammar: &Grammar, derived: &Derived, numbers: &Numbers) -> Option<Tok
             if node < made && node != number {
                 last = node;
             }
+            came.push((node, 1.0 / (number as f64 + 1.0)));
             before = node;
         }
         lens.push(piece.len() as u32);
@@ -136,9 +145,13 @@ fn tokens(grammar: &Grammar, derived: &Derived, numbers: &Numbers) -> Option<Tok
     }
     steps.sort_unstable();
     steps.dedup();
-    // A start and a byte are one number of 32 bits where a slot holds them.
-    if made as usize + starts.len() >= 1 << 24 {
+    // A start and a byte are one number of 32 bits where a sample counts them.
+    if made as usize + starts.len() >= (1 << 24) - 1 {
         return None;
+    }
+    let mut often = vec![0.0; made as usize + starts.len() + 1];
+    for (node, share) in came {
+        often[node as usize] += share;
     }
     Some(Tokens {
         first: first?,
@@ -148,42 +161,119 @@ fn tokens(grammar: &Grammar, derived: &Derived, numbers: &Numbers) -> Option<Tok
         shorter,
         halves,
         odd,
+        often,
     })
 }
 
 /// The tables the search reads.
 struct Tables {
-    first: usize,
-    /// The slots of the steps, and how many there are.
-    steps: (usize, u64),
-    made: u64,
+    steps: usize,
     lens: usize,
     shorter: usize,
     halves: usize,
 }
 
-/// The slots of the steps. A step is in the first free slot from where the bytes of the
-/// longer start say, so where it is depends on nothing that is read on the way to it.
-fn slots(tokens: &Tokens, bytes: impl Fn(u32) -> Vec<u8>) -> Vec<u64> {
-    let count = (tokens.steps.len() * 2).next_power_of_two().max(2);
-    let mut slots = vec![u64::MAX; count];
-    for (before, byte, node) in &tokens.steps {
-        let hash =
-            (bytes(*node).iter()).fold(MIX, |hash, byte| (hash ^ *byte as u64).wrapping_mul(FOLD));
-        let mut at = (hash >> (64 - count.trailing_zeros())) as usize;
-        while slots[at] != u64::MAX {
-            at = (at + 1) & (count - 1);
-        }
-        slots[at] = ((*before as u64) << 8 | *byte as u64) | (*node as u64) << 32;
+/// A start that goes on to no longer one is counted from here, and no other is: so no slot
+/// read from here is a step.
+const LAST: u32 = 1;
+/// Of a slot: the byte it is the step of, with a bit above it that every step has set;
+/// above those, in so many bits, where the start it reaches is counted from; and in the
+/// rest the longest token that start starts with, which may be the start itself.
+const BYTE: u64 = 0x1ff;
+const STEP: u64 = 0x100;
+const BASE: u32 = 23;
+
+/// Where the steps are in their table.
+struct Laid {
+    /// By start: what the slots of its steps are counted from, the slot of each being
+    /// its byte further on. No two starts that go on are counted from the same slot, so
+    /// a slot is the step of one start and one byte alone.
+    bases: Vec<u32>,
+    slots: Vec<u64>,
+}
+
+/// Lays the steps out: a step is read at a place its start names, with no search for it,
+/// and the starts a text comes to most, `heat`, are laid first and so together, in the
+/// fewest lines a cache has to hold.
+fn laid(tokens: &Tokens, heat: &[u64]) -> Option<Laid> {
+    let root = tokens.root() as usize;
+    // The steps of each start: they are in the order of what each is from.
+    let mut of = vec![(0, 0); root + 1];
+    let mut at = 0;
+    while at < tokens.steps.len() {
+        let before = tokens.steps[at].0;
+        let end = at + tokens.steps[at..].partition_point(|step| step.0 == before);
+        of[before as usize] = (at, end);
+        at = end;
     }
-    slots
+    let mut order: Vec<usize> = (0..root).filter(|node| of[*node].1 > of[*node].0).collect();
+    order.sort_by(|a, b| {
+        (heat[*b].cmp(&heat[*a]))
+            .then(tokens.often[*b].total_cmp(&tokens.often[*a]))
+            .then(a.cmp(b))
+    });
+    // The start of nothing goes on with every byte, from the first slot.
+    let mut bases = vec![LAST; root + 1];
+    bases[root] = 0;
+    let mut taken = vec![true; 256];
+    let mut used: HashSet<u32> = HashSet::from([0, LAST]);
+    // The slots that are free before the last that is taken.
+    let mut holes: BTreeSet<u32> = BTreeSet::new();
+    for node in order {
+        let steps = &tokens.steps[of[node].0..of[node].1];
+        let lead = steps[0].1 as u32;
+        let free = |slot: u32| taken.get(slot as usize).is_none_or(|taken| !taken);
+        // The first free slot its first step fits with the rest of them free as well.
+        let base = (holes.iter().copied())
+            .chain(taken.len() as u32..)
+            .filter(|slot| *slot >= lead)
+            .map(|slot| slot - lead)
+            .find(|base| {
+                !used.contains(base) && steps[1..].iter().all(|step| free(base + step.1 as u32))
+            })?;
+        if base >> BASE != 0 {
+            return None;
+        }
+        used.insert(base);
+        bases[node] = base;
+        for (_, byte, _) in steps {
+            let slot = base + *byte as u32;
+            if slot as usize >= taken.len() {
+                holes.extend(taken.len() as u32..slot);
+                taken.resize(slot as usize + 1, false);
+            }
+            taken[slot as usize] = true;
+            holes.remove(&slot);
+        }
+    }
+    // A read from any start is of a slot there is: the last start's 256th is.
+    let mut slots = vec![0u64; taken.len() + 256];
+    let slot = |byte: u8, node: u32, best: u32| {
+        byte as u64 | STEP | (bases[node as usize] as u64) << 9 | (best as u64) << 32
+    };
+    let mut left: Vec<(u32, u32)> = Vec::new();
+    for byte in 0..=255u8 {
+        let node = tokens.first[byte as usize];
+        slots[byte as usize] = slot(byte, node, node);
+        left.push((node, node));
+    }
+    while let Some((node, best)) = left.pop() {
+        let (from, to) = of[node as usize];
+        for (_, byte, longer) in &tokens.steps[from..to] {
+            let best = if *longer < tokens.made { *longer } else { best };
+            slots[(bases[node as usize] + *byte as u32) as usize] = slot(*byte, *longer, best);
+            left.push((*longer, best));
+        }
+    }
+    Some(Laid { bases, slots })
 }
 
 /// What a search of a word does, as the program [`seek`] writes does it: each step it
 /// takes, and each thing it decides. It reads what that program's tables are written from.
 struct Sample<'t> {
     tokens: &'t Tokens,
-    slots: &'t [u64],
+    /// What each start and byte go on to.
+    longer: HashMap<(u32, u8), u32>,
     /// What each two tokens make.
     made: HashMap<(u32, u32), u32>,
     /// Below what number two tokens are both of a low number.
@@ -192,6 +282,8 @@ struct Sample<'t> {
 }
 
 impl Sample<'_> {
+    /// The longest token `word` goes on with from `from`. Each read of the table is
+    /// said as the start it is from and the byte, as one number.
     fn longest(
         &self,
         word: &[u8],
@@ -199,38 +291,22 @@ impl Sample<'_> {
         step: &mut dyn FnMut(u64),
         say: &mut dyn FnMut(Sought, bool),
     ) -> u32 {
+        step((self.tokens.root() as u64) << 8 | word[from] as u64);
         let mut node = self.tokens.first[word[from] as usize];
         let mut best = node;
-        let mut hash = (MIX ^ word[from] as u64).wrapping_mul(FOLD);
         let mut at = from + 1;
         loop {
-            let next = word.get(at).copied().unwrap_or(0) as u64;
-            hash = (hash ^ next).wrapping_mul(FOLD);
-            let key = (node as u64) << 8 | next;
-            let mut place = (hash >> (64 - self.slots.len().trailing_zeros())) as usize;
-            let mut longer = NONE as u32;
-            step(key);
-            loop {
-                let slot = self.slots[place];
-                say(Sought::Free, slot == u64::MAX);
-                if slot == u64::MAX {
-                    break;
-                }
-                say(Sought::Step, slot & 0xffff_ffff == key);
-                if slot & 0xffff_ffff == key {
-                    longer = (slot >> 32) as u32;
-                    break;
-                }
-                place = (place + 1) & (self.slots.len() - 1);
-            }
-            let ended = at >= word.len() || longer == NONE as u32;
+            let next = word.get(at).copied().unwrap_or(0);
+            step((node as u64) << 8 | next as u64);
+            let longer = self.longer.get(&(node, next));
+            let ended = at >= word.len() || longer.is_none();
             say(Sought::Ended, ended);
-            if ended {
+            let Some(longer) = longer.filter(|_| !ended) else {
                 return best;
-            }
-            node = longer;
-            if longer < self.tokens.made {
-                best = longer;
+            };
+            node = *longer;
+            if node < self.tokens.made {
+                best = node;
             }
             at += 1;
         }
@@ -340,7 +416,6 @@ impl Sample<'_> {
 
 impl Tables {
     fn write(b: &mut Build, tokens: &Tokens, slots: &[u64]) -> Self {
-        let count = slots.len();
         // How long a token is, and above that a bit for one of which nothing is known.
         let lens: Vec<u32> = (tokens.lens.iter().zip(&tokens.odd))
             .map(|(len, odd)| len | (*odd as u32) << 31)
@@ -348,57 +423,32 @@ impl Tables {
         let halves = (tokens.halves.iter())
             .flat_map(|(left, right)| (*left as u64 | (*right as u64) << 32).to_le_bytes())
             .collect();
+        let steps = slots.iter().flat_map(|slot| slot.to_le_bytes()).collect();
         Tables {
-            first: b.table(4, le32(&tokens.first)),
-            steps: (
-                b.keyed(
-                    Keys::Steps,
-                    8,
-                    slots.iter().flat_map(|slot| slot.to_le_bytes()).collect(),
-                ),
-                count as u64,
-            ),
-            made: tokens.made as u64,
+            steps: b.keyed(Keys::Steps, 8, steps),
             lens: b.keyed(Keys::Tokens, 4, le32(&lens)),
             shorter: b.keyed(Keys::Tokens, 4, le32(&tokens.shorter)),
             halves: b.keyed(Keys::Tokens, 8, halves),
         }
     }
 
-    /// The longest token the word goes on with from `from`: a new local.
+    /// The longest token the word goes on with from `from`: a new local. A slot names the
+    /// longest token its start starts with, so the last step taken says it.
     fn longest(&self, b: &mut Build, from: &Expr) -> Expr {
-        let (steps, count) = self.steps;
-        let lead = b.local(byte(from.clone()));
-        let node = b.local(load(self.first, lead.clone()));
-        let best = b.local(node.clone());
-        let hash = b.local((c(MIX) ^ lead) * c(FOLD));
+        let base = |slot: &Expr| (slot.clone() >> c(9)) & c((1 << BASE) - 1);
+        let slot = b.local(load(self.steps, byte(from.clone())));
+        let best = b.local(slot.clone() >> c(32));
+        let from_slot = b.local(base(&slot));
         let at = b.local(from.clone() + c(1));
         b.repeat(|b| {
-            let next = b.local(byte(at.clone()));
-            b.set(&hash, (hash.clone() ^ next.clone()) * c(FOLD));
-            let key = b.local((node.clone() << c(8)) | next);
-            let place = b.local(hash.clone() >> c(64 - count.trailing_zeros() as u64));
-            let longer = b.local(c(NONE));
-            b.repeat(|b| {
-                let slot = b.local(load(steps, place.clone()));
-                b.leave_if(
-                    slot.clone()
-                        .is(c(u64::MAX))
-                        .odds(Odds::Sought(Sought::Free)),
-                );
-                let same = (slot.clone() & c(0xffff_ffff)).is(key.clone());
-                b.when(same.odds(Odds::Sought(Sought::Step)), |b| {
-                    b.set(&longer, slot.clone() >> c(32));
-                    b.push(Stmt::Break);
-                });
-                b.set(&place, (place.clone() + c(1)) & c(count - 1));
-            });
             // Past the word's end a byte reads as zero, which some token may go on with.
-            let ended = at.clone().lt(var(LEN)).not() | longer.clone().is(c(NONE));
+            let next = b.local(byte(at.clone()));
+            let slot = b.local(load(self.steps, from_slot.clone() + next.clone()));
+            let step = (slot.clone() & c(BYTE)).is(next | c(STEP));
+            let ended = at.clone().lt(var(LEN)).not() | step.not();
             b.leave_if(ended.odds(Odds::Sought(Sought::Ended)));
-            b.set(&node, longer.clone());
-            let token = longer.clone().lt(c(self.made));
-            b.set(&best, select(token, longer, best.clone()));
+            b.set(&best, slot.clone() >> c(32));
+            b.set(&from_slot, base(&slot));
             b.set(&at, at.clone() + c(1));
         });
         best
@@ -612,36 +662,36 @@ pub fn search(
     (machine, text): (&Machine, &Text),
 ) -> Option<Search> {
     let tokens = tokens(grammar, derived, numbers)?;
-    // The bytes of a start, which is a token or what one starts with.
-    let mut starts: HashMap<u32, (u32, usize)> = HashMap::new();
-    for number in 0..tokens.made {
-        starts.insert(number, (number, tokens.lens[number as usize] as usize));
-    }
-    let piece = |number: u32| &grammar.pieces[numbers.unmap[number as usize] as usize][..];
-    for number in 0..tokens.made {
-        // A start that is no token is some token's bytes up to a step that reaches it.
-        let piece = piece(number);
-        let mut node = tokens.first[piece[0] as usize];
-        for end in 2..=piece.len() {
-            let Ok(step) = (tokens.steps)
-                .binary_search_by_key(&(node, piece[end - 1]), |(before, byte, _)| {
-                    (*before, *byte)
-                })
-            else {
-                break;
-            };
-            node = tokens.steps[step].2;
-            starts.entry(node).or_insert((number, end));
-        }
-    }
-    let bytes = |node: u32| {
-        let (token, len) = starts[&node];
-        piece(token)[..len].to_vec()
+    let made = (tokens.halves.iter().zip(0..))
+        .filter(|((left, right), number)| (left, right) != (number, number))
+        .map(|((left, right), number)| ((*left, *right), number));
+    let mut sample = Sample {
+        tokens: &tokens,
+        longer: (tokens.steps.iter())
+            .map(|(before, byte, longer)| ((*before, *byte), *longer))
+            .collect(),
+        made: made.collect(),
+        side: merging.pairs.side() as u32,
+        tries: 0,
     };
-    let slots = slots(&tokens, bytes);
+    // A word that is a token is not searched where the grammar has it stand for itself.
+    let whole: HashSet<&[u8]> = (0..grammar.ids)
+        .filter(|id| grammar.ignore_merges && grammar.insertable[*id])
+        .map(|id| &grammar.pieces[id][..])
+        .collect();
+    // How often a search of the sample's new words reads from each start.
+    let mut heat = vec![0u64; tokens.often.len()];
+    for word in text.fresh().filter(|word| !whole.contains(word)) {
+        sample.seek(
+            word,
+            &mut |step| heat[(step >> 8) as usize] += 1,
+            &mut |_, _| {},
+        );
+    }
+    let laid = laid(&tokens, &heat)?;
     let body = program.body.clone();
     let mut b = Build::on(program.clone());
-    let tables = Tables::write(&mut b, &tokens, &slots);
+    let tables = Tables::write(&mut b, &tokens, &laid.slots);
     let mut search = Search {
         tabled: b.finish(),
         body,
@@ -656,26 +706,17 @@ pub fn search(
     // As many tries as cost what merging a word of that length does.
     let tries = (LONG.0 * LONG.0 * tried / merged.max(1.0)).log2().ceil();
     search.tries = tries.clamp(0.0, 32.0) as u64;
-    // What a search of each word of the sample that is new does.
-    let made = (tokens.halves.iter().zip(0..))
-        .filter(|((left, right), number)| (left, right) != (number, number))
-        .map(|((left, right), number)| ((*left, *right), number));
-    let sample = Sample {
-        tokens: &tokens,
-        slots: &slots,
-        made: made.collect(),
-        side: merging.pairs.side() as u32,
-        tries: search.tries,
+    sample.tries = search.tries;
+    // What a search of each word of the sample that is new does, each read it makes said
+    // as the line of the table it is of.
+    let line = |step: u64| {
+        let slot = laid.bases[(step >> 8) as usize] as u64 + (step & 0xff);
+        slot * 8 / machine.line as u64
     };
-    // A word that is a token is not searched where the grammar has it stand for itself.
-    let whole: HashSet<&[u8]> = (0..grammar.ids)
-        .filter(|id| grammar.ignore_merges && grammar.insertable[*id])
-        .map(|id| &grammar.pieces[id][..])
-        .collect();
     for text in std::iter::once(text).chain(text.start.as_deref()) {
         text.searched(|word, step, say| {
             if !whole.contains(word) {
-                sample.seek(word, step, say);
+                sample.seek(word, &mut |read| step(line(read)), say);
             }
         });
     }

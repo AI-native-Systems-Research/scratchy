@@ -3,6 +3,7 @@
 //! an analysis proves it does. Which of them are taken is what [`crate::cost`] says is
 //! cheapest of the programs they give between them.
 
+mod chars;
 mod cut;
 mod memoize;
 mod search;
@@ -97,6 +98,12 @@ pub fn optimize(
         (nears.into_iter()).min_by(|a, b| a.0.total_cmp(&b.0))
     else {
         unreachable!("there is more than one length to choose from")
+    };
+    // A character that is a token from the start is taken so where that costs less.
+    let cost = |program: &Program| cost::estimate(program, machine, text).cycles;
+    let program = match chars::chars(&program, &merging, grammar_of, text) {
+        Some(whole) if cost(&whole) < cost(&program) => whole,
+        _ => program,
     };
     // The program as it was, and with the words searched that are as long as each of these.
     let search = search::search(&program, &merging, grammar_of, on);

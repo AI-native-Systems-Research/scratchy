@@ -179,7 +179,9 @@ fn texts(case: &Case) -> Vec<String> {
     for block in (0..0x11_0000u32).step_by(128) {
         let mut text = String::new();
         for character in (block..block + 128).filter_map(char::from_u32) {
-            text.extend(['a', character, 'a', ' ', '1', character, '1', ' ', character, ' ']);
+            text.extend([
+                'a', character, 'a', ' ', '1', character, '1', ' ', character, ' ',
+            ]);
         }
         texts.push(text);
     }
@@ -208,6 +210,29 @@ fn texts(case: &Case) -> Vec<String> {
         }
         texts.push(text);
     }
+    // The tokenizer's own tokens: each alone, which is what its own text merges into, and
+    // then side by side at random, where the bytes of one meet those of another. Those of
+    // more than one byte to a character are half of what is put side by side: a token may
+    // end or start inside such a character.
+    let tokens: Vec<&str> = (0..case.compiled.vocab_size() as u32)
+        .filter(|id| !case.compiled.is_special(*id))
+        .filter_map(|id| case.compiled.piece(id))
+        .filter_map(|piece| std::str::from_utf8(piece).ok())
+        .filter(|text| !text.is_empty())
+        .collect();
+    texts.extend(tokens.iter().map(|token| token.to_string()));
+    let wide: Vec<&str> = (tokens.iter().copied())
+        .filter(|token| !token.is_ascii())
+        .collect();
+    for of in [&tokens, &wide] {
+        for _ in 0..if of.is_empty() { 0 } else { 30_000 } {
+            let mut text = String::new();
+            for _ in 0..2 + random.below(5) {
+                text += random.pick(of);
+            }
+            texts.push(text);
+        }
+    }
     // Characters at random, side by side: every script's bytes beside every other's.
     const RANGES: &[(u32, u32)] = &[
         (0x20, 0x7F),
@@ -231,7 +256,9 @@ fn texts(case: &Case) -> Vec<String> {
                 0 => RANGES[random.below(RANGES.len())],
                 _ => narrow,
             };
-            text.extend(char::from_u32(from + random.below((to - from) as usize) as u32));
+            text.extend(char::from_u32(
+                from + random.below((to - from) as usize) as u32,
+            ));
         }
         texts.push(text);
     }

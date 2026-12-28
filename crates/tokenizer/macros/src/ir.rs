@@ -73,11 +73,12 @@ pub enum Odds {
         one: f64,
         more: f64,
     },
-    /// Once in as many times as what the program is run on has merges, and once more.
-    Merged,
-    /// Once in as many times as a quarter of the bytes and tokens of what the program is
-    /// run on, and once more: half the symbols it has while it merges.
-    Shifted,
+    /// Once in as many times as what the program is run on has merges, and once more:
+    /// it has as many symbols as this local is expected to be, and is left with its tokens.
+    Merged(Var),
+    /// Once in as many times as half of what this local is expected to be, and once more:
+    /// half the symbols a word has.
+    Shifted(Var),
     /// Once in as many times as what the program is run on has tokens, and once more.
     Tokens,
     /// Once in as many times as a token of what the program is run on has bytes, and once
@@ -128,10 +129,6 @@ pub enum Sought {
     Shorter,
     /// There is no token before to take back.
     Stuck,
-    /// A slot read for a step is free.
-    Free,
-    /// A slot read for a step, and not free, is that step.
-    Step,
     /// A start goes on to no longer one with the word's next byte.
     Ended,
     /// Two tokens asked after both have a low number.
@@ -149,15 +146,15 @@ pub enum Sought {
 }
 
 impl Sought {
-    pub const COUNT: usize = 17;
+    pub const COUNT: usize = 15;
 
     pub fn assumed(self) -> Odds {
         match self {
             Sought::Done => Odds::Tokens,
-            Sought::Free | Sought::Ended => Odds::Bytes,
+            Sought::Ended => Odds::Bytes,
             Sought::Spent | Sought::Odd | Sought::Stuck => Odds::Is(0.0),
             Sought::Next | Sought::Fits | Sought::Shorter => Odds::Is(0.9),
-            Sought::Meets | Sought::Step => Odds::Is(0.7),
+            Sought::Meets => Odds::Is(0.7),
             Sought::Later => Odds::Is(0.5),
             Sought::Both | Sought::Whole => Odds::Is(0.3),
             Sought::Made => Odds::Is(0.2),
@@ -218,7 +215,9 @@ pub struct Table {
 
 /// What a table is read at, as far as it says how often a read is of what was read before:
 /// two symbols of a word that are neighbours, a token, the word itself, a step from the
-/// start of one token to the start of a longer one, or what nothing is known of.
+/// start of one token to the start of a longer one, or what nothing is known of. Of the
+/// steps a sample counts the lines of the table that are read, the table being laid out
+/// by what the sample reads; of the others, what each read is at.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Keys {
     #[default]
@@ -445,7 +444,16 @@ impl Build {
                 }
                 Expr::Byte(index) => Expr::Byte(boxed(index)),
                 Expr::Eight(index) => Expr::Eight(boxed(index)),
-                Expr::Likely(value, odds) => Expr::Likely(boxed(value), *odds),
+                Expr::Likely(value, odds) => {
+                    let found = |var: &Var| new.iter().find(|(old, _)| old == var);
+                    let renamed = |var: &Var| found(var).map_or(*var, |(_, new)| *new);
+                    let odds = match odds {
+                        Odds::Merged(var) => Odds::Merged(renamed(var)),
+                        Odds::Shifted(var) => Odds::Shifted(renamed(var)),
+                        odds => *odds,
+                    };
+                    Expr::Likely(boxed(value), odds)
+                }
                 Expr::Load(table, index) => Expr::Load(*table, boxed(index)),
                 Expr::Read(array, index) => Expr::Read(*array, boxed(index)),
             }

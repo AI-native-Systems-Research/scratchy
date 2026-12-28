@@ -132,6 +132,10 @@ fn held(
         .map(|table| text.reuse(table.keys))
         .chain(program.arrays.iter().map(|_| None))
         .collect();
+    let lined: Vec<bool> = (program.tables.iter())
+        .map(|table| table.keys == Keys::Steps)
+        .chain(program.arrays.iter().map(|_| false))
+        .collect();
     let harmonic = |lines: f64| lines.max(1.0).ln() + 0.577;
     // Of `reads` reads of a table of `size` lines, where nothing says how they come again:
     // the lines read more than once among them.
@@ -144,6 +148,8 @@ fn held(
     let touched = |which: usize, reads: f64| {
         let size = sizes[which];
         let lines = match reuse[which] {
+            // What a sample counts of the reads is the lines they are of.
+            Some(reuse) if lined[which] => different(which, reuse, reads),
             // As many different things as the reads are of, each on a line as likely any
             // of the table's as another.
             Some(reuse) => size * (1.0 - (-different(which, reuse, reads) / size).exp()),
@@ -897,7 +903,7 @@ impl<'a> Walk<'a> {
     /// must both hold, one is taken to hold no less often for the other holding.
     fn chance(&self, expr: &Expr, state: &State) -> Option<f64> {
         match expr {
-            Expr::Likely(_, odds) => Some(self.odds(*odds)),
+            Expr::Likely(_, odds) => Some(self.odds(*odds, state)),
             Expr::Var(var) => state.chance[*var],
             Expr::Const(value) => Some((*value != 0) as u8 as f64),
             Expr::Bin(Op::Eq, value, zero) if matches!(**zero, Expr::Const(0)) => {
@@ -914,11 +920,12 @@ impl<'a> Walk<'a> {
     }
 
     /// How often a search of what the program is run on decides `which`.
-    fn sought(&self, which: Sought) -> f64 {
-        (self.text.sought(self.kind.len, which)).unwrap_or_else(|| self.odds(which.assumed()))
+    fn sought(&self, which: Sought, state: &State) -> f64 {
+        (self.text.sought(self.kind.len, which))
+            .unwrap_or_else(|| self.odds(which.assumed(), state))
     }
 
-    fn odds(&self, odds: Odds) -> f64 {
+    fn odds(&self, odds: Odds, state: &State) -> f64 {
         let Kind {
             len,
             tokens,
@@ -951,8 +958,11 @@ impl<'a> Walk<'a> {
             }
             Odds::Is(odds) => odds,
             Odds::Token { one: this, more } => one * this + (1.0 - one) * more,
-            Odds::Merged => 1.0 / ((len - tokens).max(0.0) + 1.0),
-            Odds::Shifted => 1.0 / ((len + tokens) / 4.0 + 1.0),
+            // A local that is not known how large to expect is as the word's bytes.
+            Odds::Merged(symbols) => {
+                1.0 / ((state.expect[symbols].unwrap_or(len) - tokens).max(0.0) + 1.0)
+            }
+            Odds::Shifted(symbols) => 1.0 / (state.expect[symbols].unwrap_or(len) / 2.0 + 1.0),
             Odds::Tokens => 1.0 / (tokens + 1.0),
             Odds::Bytes => 1.0 / (len / tokens.max(1.0) + 1.0),
             Odds::Eights => 1.0 / (len / 8.0 + 1.0),
@@ -960,7 +970,7 @@ impl<'a> Walk<'a> {
             Odds::Found(kept) => self.units.found(&self.part, kept),
             Odds::More(tokens) => self.part.more(tokens),
             Odds::Near(side) => self.text.pairs.near(side),
-            Odds::Sought(which) => self.sought(which),
+            Odds::Sought(which) => self.sought(which, state),
         }
     }
 

@@ -633,6 +633,11 @@ impl Text {
         }
     }
 
+    /// The words of a sample that are new where they come, each once.
+    pub fn fresh(&self) -> impl Iterator<Item = &[u8]> {
+        self.fresh.iter().map(|word| &word[..])
+    }
+
     /// Takes what a search does from `search`, which is given each new word of the sample,
     /// and says each step it takes for it and each thing it decides.
     pub fn searched(

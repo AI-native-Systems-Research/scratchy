@@ -15,7 +15,7 @@ use scratchy_tokenizer_core::data::EMPTY;
 
 use crate::grammar::Grammar;
 use crate::ir::{
-    Build, Expr, Keys, LEN, Life, Odds, Program, Stmt, byte, c, eight, load, read, select, var,
+    Build, Expr, Keys, LEN, Life, Odds, Program, Stmt, Var, byte, c, eight, load, read, select, var,
 };
 use crate::maps::{Characters, NONE, Pairs, Words, le32};
 use crate::passes::derive::Derived;
@@ -37,6 +37,18 @@ pub struct Merging {
     pub pairs: Pairs,
     /// The vocabulary's id of each number.
     pub unmap: usize,
+    /// Where a word of bytes is given its symbols, one for each byte.
+    pub spelled: Option<Spelled>,
+}
+
+/// The block in which a word is given its first symbols: its name, the token of each byte,
+/// and where the symbols are put and counted.
+#[derive(Clone)]
+pub struct Spelled {
+    pub block: usize,
+    pub atoms: usize,
+    pub symbols: usize,
+    pub count: Var,
 }
 
 /// The program a grammar is, as it reads: where it looks a word up among its tokens, one of
@@ -90,6 +102,7 @@ pub fn lower(
     let pairs = Pairs::write(&mut b, &made, numbers.made as usize, SIDE);
 
     let mut block = 0;
+    let mut spelled = None;
     b.scope(|b, name| {
         block = name;
         let symbols = b.array("the word's symbols", 4, Life::Scratch);
@@ -97,16 +110,27 @@ pub fn lower(
         b.push(Stmt::Grow(symbols, len.clone()));
         b.push(Stmt::Grow(makes, len.clone()));
         let count = b.local(c(0));
+        let Expr::Var(counted) = count else {
+            unreachable!("a local is a local")
+        };
         let push = |b: &mut Build, token: Expr| {
             b.store(symbols, count.clone(), token);
             b.set(&count, count.clone() + c(1));
         };
         if grammar.byte_level {
             // A byte that is no token is no symbol.
-            b.each(c(0), len, |b, i| {
-                let atom = b.local(load(atoms, byte(i.clone())));
-                b.when(atom.clone().differs(c(NONE)).likely(KNOWN), |b| {
-                    push(b, atom)
+            b.scope(|b, name| {
+                spelled = Some(Spelled {
+                    block: name,
+                    atoms,
+                    symbols,
+                    count: counted,
+                });
+                b.each(c(0), len, |b, i| {
+                    let atom = b.local(load(atoms, byte(i.clone())));
+                    b.when(atom.clone().differs(c(NONE)).likely(KNOWN), |b| {
+                        push(b, atom)
+                    });
                 });
             });
         } else {
@@ -128,18 +152,18 @@ pub fn lower(
                 b.set(&least, select(lower.clone(), made, least.clone()));
                 b.set(&place, select(lower, before, place.clone()));
             });
-            b.leave_if(least.clone().is(c(NONE)).odds(Odds::Merged));
+            b.leave_if(least.clone().is(c(NONE)).odds(Odds::Merged(counted)));
             b.store(symbols, place.clone(), least);
             // What came after the symbol that is gone moves up.
             let (from, to) = (place.clone() + c(1), count.clone() - c(1));
-            b.each_ending(from, to, Some(Odds::Shifted), |b, i| {
+            b.each_ending(from, to, Some(Odds::Shifted(counted)), |b, i| {
                 b.store(symbols, i.clone(), read(symbols, i.clone() + c(1)));
                 b.store(makes, i.clone(), read(makes, i.clone() + c(1)));
             });
             b.set(&count, count.clone() - c(1));
             b.store(makes, place.clone(), c(NONE));
             // The merge is as likely anywhere in the word.
-            let (first, last) = (Odds::Shifted, Odds::Shifted);
+            let (first, last) = (Odds::Shifted(counted), Odds::Shifted(counted));
             b.when(
                 (place.clone() + c(1))
                     .lt(count.clone())
@@ -173,6 +197,7 @@ pub fn lower(
         block,
         pairs,
         unmap,
+        spelled,
     };
     (b.finish(), merging)
 }
