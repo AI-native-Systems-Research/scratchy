@@ -7,7 +7,7 @@
 //! read it are constants of the code that reads it.
 
 use crate::data::{Bits, EMPTY, U32s};
-use crate::pre::Kind;
+use crate::kind::Kind;
 
 /// What keys are multiplied by.
 pub const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -94,10 +94,13 @@ impl Once {
         }
     }
 
-    /// The slot a key is in if it is in the table.
+    /// The slot a key is in if it is in the table; or, where the key's mark says it is not, the
+    /// first slot, which is not the key's either and is at hand, as the key's own seldom is.
     #[inline(always)]
     fn find(&self, mixed: u64) -> usize {
-        Self::slot(mixed, self.turn(mixed).0, self.bits)
+        let (turn, marks) = self.turn(mixed);
+        let slot = Self::slot(mixed, turn, self.bits);
+        slot & (marks as usize & 1).wrapping_neg()
     }
 
     /// [`Self::find`], or nothing where the key's mark says it is not there.
@@ -197,13 +200,14 @@ impl Pairs {
     #[inline(always)]
     pub fn make(&self, left: u32, right: u32) -> u32 {
         if (left | right) < Self::SIDE {
-            return self.grid.get((left * Self::SIDE + right) as usize);
-        }
-        let slot = eight_at(self.slots.slots, self.slots.find(Self::mixed(left, right)));
-        if slot & ((1 << (2 * NUMBER)) - 1) == Self::pair(left, right) {
-            (slot >> (2 * NUMBER)) as u32
+            self.grid.get((left * Self::SIDE + right) as usize)
         } else {
-            EMPTY
+            let slot = eight_at(self.slots.slots, self.slots.find(Self::mixed(left, right)));
+            if slot & ((1 << (2 * NUMBER)) - 1) == Self::pair(left, right) {
+                (slot >> (2 * NUMBER)) as u32
+            } else {
+                EMPTY
+            }
         }
     }
 }

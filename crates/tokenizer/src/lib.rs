@@ -21,7 +21,7 @@ pub mod normalizer {
 /// `"pre_tokenizer"`.
 pub mod pre_tokenizer {
     pub use scratchy_tokenizer_core::pre::{
-        Any, Ascii, ByteLevel, Cl100k, Gpt2, IndividualDigits, Isolated, Kimi, Kind, Literal,
+        Any, Ascii, ByteLevel, Cl100k, Gpt2, IndividualDigits, Isolated, Kimi, Known, Literal,
         MergedWithPrevious, O200k, Pattern, PreTokenize, Program, Qwen, Qwen35, SplitLiteral,
         SplitRegex, Tekken, Then, Walked, Whole, Words, among, before, bits, character,
     };
@@ -30,7 +30,8 @@ pub mod pre_tokenizer {
 /// `"model"`.
 pub mod model {
     pub use scratchy_tokenizer_core::Model;
-    pub use scratchy_tokenizer_core::bpe::{Bpe, Grammar, Others};
+    pub use scratchy_tokenizer_core::bpe::{Bpe, Grammar, Lanes, Others, Searched};
+    pub use scratchy_tokenizer_core::kind::{Each, KeptFirst, Kind, Other, Part, TokensFirst};
     pub use scratchy_tokenizer_core::pre::{Bytes, Text};
 }
 
@@ -55,6 +56,7 @@ pub mod tables {
     pub use scratchy_tokenizer_core::data::{Bits, Lined, Pieces, U32s};
     pub use scratchy_tokenizer_core::dfa::Dfa;
     pub use scratchy_tokenizer_core::keyed::{Characters, Joins, Once, Pairs, Words};
+    pub use scratchy_tokenizer_core::search::Tokens;
 }
 
 /// What does not compile, and why it should not.

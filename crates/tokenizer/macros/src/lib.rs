@@ -13,8 +13,10 @@ mod emit;
 mod grammar;
 mod passes;
 mod scanner;
+mod scripts;
 mod source;
 mod stages;
+mod steps;
 mod tables;
 
 use proc_macro::{Group, Literal, TokenStream, TokenTree};

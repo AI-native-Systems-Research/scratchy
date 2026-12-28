@@ -12,8 +12,10 @@ pub mod data;
 pub mod decode;
 pub mod dfa;
 pub mod keyed;
+pub mod kind;
 pub mod normalizer;
 pub mod pre;
+pub mod search;
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -27,9 +29,9 @@ pub trait Model {
     type Alphabet;
     /// What the model keeps between words, and between texts.
     type Memory: Default + Send + 'static;
-    /// The tokens of the words of `text`, which are of kind `K`, that start at the first of `within` and end, one
+    /// The tokens of the words of `text`, of which `K` is known, that start at the first of `within` and end, one
     /// after another, at each of `ends`, none of which is past the second.
-    fn words<K: pre::Kind>(
+    fn words<K: pre::Known>(
         &self,
         text: &[u8],
         within: (usize, usize),
@@ -288,7 +290,7 @@ impl<'a, M: Model> pre::Words<'a> for Tokenized<'_, 'a, '_, M> {
     }
 
     #[inline(always)]
-    fn between<K: pre::Kind>(&mut self, text: &'a str, from: usize, base: usize, mut starts: u64) {
+    fn between<K: pre::Known>(&mut self, text: &'a str, from: usize, base: usize, mut starts: u64) {
         let ends = std::iter::from_fn(|| {
             let end = (starts != 0).then(|| base + starts.trailing_zeros() as usize);
             starts &= starts.wrapping_sub(1);

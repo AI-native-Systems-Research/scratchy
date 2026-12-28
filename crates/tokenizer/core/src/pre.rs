@@ -12,42 +12,25 @@ pub struct Text;
 /// The alphabet of a byte-level model, whose tokens are bytes.
 pub struct Bytes;
 
-/// A kind of word: what is known of a word by where in the code it was found. What takes
-/// words is compiled for each kind there is, so nothing is asked of a word to know it.
-pub trait Kind {
+/// What is known of a word by where in the code it was found. What takes words is compiled
+/// for each, so nothing is asked of a word to know it.
+pub trait Known {
     /// It is ASCII.
     const ASCII: bool;
-    /// It is a part of a longer word, which no merge reaches out of.
-    const IS_PART: bool;
-    /// What a part of it is. A part of a part is one.
-    type Part: Kind;
 }
 
 /// A word found where the text is ASCII.
 pub struct Ascii;
 
-impl Kind for Ascii {
+impl Known for Ascii {
     const ASCII: bool = true;
-    const IS_PART: bool = false;
-    type Part = Part<Self>;
 }
 
 /// A word of any text.
 pub struct Any;
 
-impl Kind for Any {
+impl Known for Any {
     const ASCII: bool = false;
-    const IS_PART: bool = false;
-    type Part = Part<Self>;
-}
-
-/// A part of a word of kind `K`.
-pub struct Part<K>(PhantomData<K>);
-
-impl<K: Kind> Kind for Part<K> {
-    const ASCII: bool = K::ASCII;
-    const IS_PART: bool = true;
-    type Part = Self;
 }
 
 /// What takes the words of a text, one after another. A closure does; what is called for
@@ -63,10 +46,10 @@ pub trait Words<'a> {
         self.word(&text[from..to])
     }
 
-    /// The words of `text`, which are of kind `K`, that end at each byte from `base` on that
+    /// The words of `text`, of which `K` is known, that end at each byte from `base` on that
     /// has its bit in `starts`, the first of them starting at `from`.
     #[inline(always)]
-    fn between<K: Kind>(&mut self, text: &'a str, from: usize, base: usize, mut starts: u64) {
+    fn between<K: Known>(&mut self, text: &'a str, from: usize, base: usize, mut starts: u64) {
         let mut word = from;
         while starts != 0 {
             let end = base + starts.trailing_zeros() as usize;
@@ -111,7 +94,7 @@ pub trait PreTokenize {
     /// [`Self::split`] the parts of a text that end at each byte from `base` on that has its
     /// bit in `starts`, the first of them starting at `from`.
     #[inline(always)]
-    fn split_between<'a, K: Kind, F: Words<'a>>(
+    fn split_between<'a, K: Known, F: Words<'a>>(
         &self,
         text: &'a str,
         from: usize,
@@ -833,7 +816,7 @@ impl PreTokenize for ByteLevel {
     }
 
     #[inline(always)]
-    fn split_between<'a, K: Kind, F: Words<'a>>(
+    fn split_between<'a, K: Known, F: Words<'a>>(
         &self,
         text: &'a str,
         from: usize,
@@ -883,7 +866,7 @@ impl<'a, B: PreTokenize, W: Words<'a>> Words<'a> for Each<'_, B, W> {
     }
 
     #[inline(always)]
-    fn between<K: Kind>(&mut self, text: &'a str, from: usize, base: usize, starts: u64) {
+    fn between<K: Known>(&mut self, text: &'a str, from: usize, base: usize, starts: u64) {
         self.0
             .split_between::<K, _>(text, from, base, starts, self.1)
     }

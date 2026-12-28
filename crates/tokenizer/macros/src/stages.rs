@@ -419,7 +419,8 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
 
     // The model: the one there is, of the grammar the file is.
     let ids = added.iter().map(|token| token.id);
-    let grammar = Grammar::read(model, ids, byte_level, spelled_with)?;
+    let splits = !pre_type.ends_with("::Whole");
+    let grammar = Grammar::read(model, ids, (byte_level, splits), spelled_with)?;
     let derived = derive::derive(&grammar);
     let numbers = number::number(&grammar, &derived);
     let item = tables::grammar(&grammar, &derived, &numbers, blobs)?;

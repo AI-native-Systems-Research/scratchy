@@ -16,7 +16,9 @@ use std::marker::PhantomData;
 use crate::Model;
 use crate::data::{EMPTY, U32s};
 use crate::keyed::{Characters, Joins, NUMBER, Pairs, Words, character, mix, mix_more};
-use crate::pre::Kind;
+use crate::kind::{Ascii, Ask, Each, Kind, Whole};
+use crate::pre::Known;
+use crate::search::Tokens;
 
 /// One grammar: a vocabulary and a merge list.
 ///
@@ -41,6 +43,13 @@ pub trait Grammar: 'static {
     const JOINS: Option<Joins>;
     /// The id of each number.
     const IDS: U32s;
+    /// The tokens by what each starts with, where every byte is one.
+    const TOKENS: Option<Tokens>;
+    /// Nothing splits a text: it is one word.
+    const WHOLE: bool;
+    /// Hands `each` the kind of the words of the script that has a character whose first two
+    /// bytes are `lead`.
+    fn script<E: Each>(lead: [u8; 2], each: E) -> E::Out;
 }
 
 /// What a character that is no token is.
@@ -93,7 +102,7 @@ impl<G: Grammar> Model for Bpe<G> {
     type Memory = Memory<G>;
 
     #[inline(always)]
-    fn words<K: Kind>(
+    fn words<K: Known>(
         &self,
         text: &[u8],
         (mut from, to): (usize, usize),
@@ -103,11 +112,87 @@ impl<G: Grammar> Model for Bpe<G> {
     ) {
         let (ids, mut at) = out.room(to.saturating_sub(from));
         for end in ends {
-            at = word::<G, K>(rest(text, from), end.saturating_sub(from), memory, ids, at);
+            let (on, len) = (rest(text, from), end.saturating_sub(from));
+            at = if G::WHOLE {
+                word::<G, Whole>(on, len, memory, ids, at)
+            } else if K::ASCII {
+                word::<G, Ascii>(on, len, memory, ids, at)
+            } else {
+                scripted::<G, false>(on, len, memory, ids, at)
+            };
             from = end;
         }
         out.written(at);
     }
+}
+
+/// [`word`] of the kind the word's own script is, or of a `PART` of that kind. Its script is
+/// that of its first character of more than one byte, where it has one early on.
+#[inline(always)]
+fn scripted<G: Grammar, const PART: bool>(
+    on: &[u8],
+    len: usize,
+    memory: &mut Memory<G>,
+    ids: &mut [u32],
+    at: usize,
+) -> usize {
+    let (first, second) = sixteen(on, len as u64, 0);
+    let wide = first & 0x8080_8080_8080_8080;
+    let lead = match wide {
+        // Known to be ASCII only as far as it was looked at.
+        0 if len <= 8 => {
+            return match PART {
+                true => word::<G, <Ascii as Kind>::Part>(on, len, memory, ids, at),
+                false => word::<G, Ascii>(on, len, memory, ids, at),
+            };
+        }
+        0 => [0; 2],
+        wide => {
+            let both = first as u128 | (second as u128) << 64;
+            let both = (both >> (wide.trailing_zeros() & !7)) as u16;
+            both.to_le_bytes()
+        }
+    };
+    let word = Word::<G, PART> {
+        on,
+        len,
+        memory,
+        ids,
+        at,
+    };
+    G::script(lead, word)
+}
+
+/// A word whose kind is being asked.
+struct Word<'w, G, const PART: bool> {
+    on: &'w [u8],
+    len: usize,
+    memory: &'w mut Memory<G>,
+    ids: &'w mut [u32],
+    at: usize,
+}
+
+impl<G: Grammar, const PART: bool> Each for Word<'_, G, PART> {
+    type Out = usize;
+    #[inline(always)]
+    fn of<K: Kind>(self) -> usize {
+        match PART {
+            true => own::<G, K::Part>(self.on, self.len, self.memory, self.ids, self.at),
+            false => own::<G, K>(self.on, self.len, self.memory, self.ids, self.at),
+        }
+    }
+}
+
+/// [`word`], as a function that is that kind's own.
+#[inline(never)]
+fn own<G: Grammar, K: Kind>(
+    on: &[u8],
+    len: usize,
+    memory: &mut Memory<G>,
+    ids: &mut [u32],
+    at: usize,
+) -> usize {
+    word::<G, K>(on, len, memory, ids, at)
 }
 
 /// Whether `id`, as [`Words`] gave it, is what a word is, or a part of one no merge reaches
@@ -125,10 +210,8 @@ fn is_token<G: Grammar, K: Kind>(id: u32) -> bool {
 /// Writes the tokens of the word that is the first `len` bytes of `on` at `at` of `ids`, and
 /// says how far they are then written.
 ///
-/// It is code of its own for each kind of word. A word of ASCII is mostly one token, as is a
-/// part of a longer word, and is asked after among the tokens first. Another is as often
-/// several, which is not foretold by the words before it: it is asked after first where words
-/// are kept, and is kept whether it is one token or more.
+/// It is code of its own for each kind of word, which says what the word is asked after
+/// first.
 #[inline(always)]
 fn word<G: Grammar, K: Kind>(
     on: &[u8],
@@ -144,7 +227,7 @@ fn word<G: Grammar, K: Kind>(
     let mixed = mix(first, second, const { G::WORDS.by }) ^ len as u64;
     let key = [first, second, 0];
     let kept_as = kept_as::<G, K>(len);
-    let kept_first = const { !K::ASCII && !K::IS_PART };
+    let kept_first = K::Ask::KEPT_FIRST;
     if kept_first && let Some((tokens, count)) = memory.short.find(mixed, &key, kept_as) {
         return give(ids, at, tokens, count);
     }
@@ -244,15 +327,80 @@ fn learn<G: Grammar, K: Kind>(
             while cuts != 0 {
                 let end = base + cuts.trailing_zeros() as usize;
                 cuts &= cuts - 1;
-                at = self::word::<G, K::Part>(&on[from..], end - from, memory, ids, at);
+                at = part::<G, K>(&on[from..], end - from, memory, ids, at);
                 from = end;
             }
         }
         if from != 0 {
-            return self::word::<G, K::Part>(&on[from..], len - from, memory, ids, at);
+            return part::<G, K>(&on[from..], len - from, memory, ids, at);
         }
     }
-    merge::<G, K>(word, &mut memory.work, ids, at)
+    K::Merge::merge::<G, K>(word, &mut memory.work, ids, at)
+}
+
+/// [`word`] of a part of a word of kind `K`.
+#[inline(always)]
+fn part<G: Grammar, K: Kind>(
+    on: &[u8],
+    len: usize,
+    memory: &mut Memory<G>,
+    ids: &mut [u32],
+    at: usize,
+) -> usize {
+    match K::MIXED {
+        true => scripted::<G, true>(on, len, memory, ids, at),
+        false => word::<G, K::Part>(on, len, memory, ids, at),
+    }
+}
+
+/// A way to find the tokens of a word that is no token and has no parts.
+pub trait Merge: 'static {
+    /// Writes the tokens of `word` at `at` of `ids`, and says how far they are then written.
+    fn merge<G: Grammar, K: Kind>(
+        word: &[u8],
+        work: &mut Work,
+        ids: &mut [u32],
+        at: usize,
+    ) -> usize;
+}
+
+/// The word is merged, pair by pair.
+pub struct Lanes;
+
+impl Merge for Lanes {
+    fn merge<G: Grammar, K: Kind>(
+        word: &[u8],
+        work: &mut Work,
+        ids: &mut [u32],
+        at: usize,
+    ) -> usize {
+        merge::<G, K>(word, work, ids, at)
+    }
+}
+
+/// Its tokens are found with nothing merged, where the search says what they are. This is for
+/// a script that puts no space between its words, so that a word is a run of them: the search
+/// takes as long as the word is, and merging longer.
+pub struct Searched;
+
+impl Merge for Searched {
+    fn merge<G: Grammar, K: Kind>(
+        word: &[u8],
+        work: &mut Work,
+        ids: &mut [u32],
+        at: usize,
+    ) -> usize {
+        if let Some(tokens) = const { G::TOKENS }
+            && let Some(to) = ids.get_mut(at..at + word.len())
+            && let Some(count) = tokens.search(const { &G::PAIRS }, word, to)
+        {
+            for token in &mut to[..count] {
+                *token = const { G::IDS }.get(*token as usize);
+            }
+            return at + count;
+        }
+        merge::<G, K>(word, work, ids, at)
+    }
 }
 
 /// The tokens `word` merges into.
@@ -381,7 +529,7 @@ fn few<G: Grammar, const N: usize>(
 
 /// What a word of many symbols is merged in, kept so that it is allocated once.
 #[derive(Default)]
-struct Work {
+pub struct Work {
     symbols: Vec<u32>,
     /// Where the symbol before each is, and the one after.
     before: Vec<u32>,

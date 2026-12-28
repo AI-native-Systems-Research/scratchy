@@ -12,6 +12,8 @@ pub struct Numbers {
     pub intern: Vec<u32>,
     /// The vocabulary's id of each of the model's numbers.
     pub unmap: Vec<u32>,
+    /// One more than the last number of a token a word can hold.
+    pub made: u32,
 }
 
 impl Numbers {
@@ -53,5 +55,9 @@ pub fn number(grammar: &Grammar, derived: &Derived) -> Numbers {
     for (number, token) in unmap.iter().enumerate() {
         intern[*token as usize] = number as u32;
     }
-    Numbers { intern, unmap }
+    Numbers {
+        made: unmap.iter().filter(|token| kind(**token).0 < 2).count() as u32,
+        intern,
+        unmap,
+    }
 }

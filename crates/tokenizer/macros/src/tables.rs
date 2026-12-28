@@ -18,7 +18,9 @@ use crate::passes::derive::Derived;
 use crate::passes::number::Numbers;
 use crate::passes::prove;
 use crate::passes::whole;
+use crate::scripts;
 use crate::stages::Fail;
+use crate::steps;
 
 /// The item that is `grammar`, a type named `Grammar`.
 pub fn grammar(
@@ -54,8 +56,10 @@ pub fn grammar(
         }
     };
     let joins = prove::joins(grammar, derived).map(|proved| joins(&proved, blobs));
+    let (types, body) = scripts::kinds(grammar);
     Ok(format!(
-        "pub struct Grammar;
+        "{types}
+        pub struct Grammar;
         impl {HOME}::model::Grammar for Grammar {{
             type Alphabet = {HOME}::model::{alphabet};
             const IGNORE_MERGES: bool = {ignore_merges};
@@ -64,8 +68,14 @@ pub fn grammar(
             const CHARACTERS: {HOME}::tables::Characters = {characters};
             const OTHERS: {HOME}::model::Others = {HOME}::model::Others::{others};
             const PAIRS: {HOME}::tables::Pairs = {pairs};
+            const TOKENS: ::core::option::Option<{HOME}::tables::Tokens> = {tokens};
             const JOINS: ::core::option::Option<{HOME}::tables::Joins> = {joins};
             const IDS: {HOME}::tables::U32s = {ids};
+            const WHOLE: bool = {whole};
+            #[inline(always)]
+            fn script<E: {HOME}::model::Each>(lead: [u8; 2], each: E) -> E::Out {{
+                {body}
+            }}
         }}
         ",
         alphabet = if grammar.byte_level { "Bytes" } else { "Text" },
@@ -74,8 +84,10 @@ pub fn grammar(
         bytes = blobs.u32s(&bytes),
         characters = characters(grammar, derived, numbers, blobs),
         pairs = pairs(derived, numbers, blobs)?,
+        tokens = option(steps::tokens(grammar, derived, numbers, blobs)),
         joins = option(joins),
         ids = blobs.u32s(&numbers.unmap),
+        whole = !grammar.splits,
     ))
 }
 
