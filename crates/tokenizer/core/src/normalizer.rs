@@ -3,11 +3,33 @@
 
 use std::marker::PhantomData;
 
-/// A normalizer. `text` is a stretch of the text being encoded, of which it starts at `start`.
+/// Where in the text being encoded a stretch of it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// At its start.
+    Start,
+    /// After an added token.
+    After,
+    /// Anywhere, of a text that goes on from another.
+    On,
+}
+
+impl Place {
+    /// The place of a stretch that starts at `start` of a text that is all there is.
+    #[inline(always)]
+    pub fn of(start: usize) -> Self {
+        match start {
+            0 => Place::Start,
+            _ => Place::After,
+        }
+    }
+}
+
+/// A normalizer. `text` is a stretch of the text being encoded, which is at `place` in it.
 /// `scratch` is where a changed text is written; text that needs no change is returned as it
 /// came.
 pub trait Normalize {
-    fn normalize<'a>(&self, text: &'a str, start: usize, scratch: &'a mut String) -> &'a str;
+    fn normalize<'a>(&self, text: &'a str, place: Place, scratch: &'a mut String) -> &'a str;
 }
 
 /// No normalizer: `"normalizer": null`.
@@ -15,7 +37,7 @@ pub struct Identity;
 
 impl Normalize for Identity {
     #[inline(always)]
-    fn normalize<'a>(&self, text: &'a str, _: usize, _: &'a mut String) -> &'a str {
+    fn normalize<'a>(&self, text: &'a str, _: Place, _: &'a mut String) -> &'a str {
         text
     }
 }
@@ -71,16 +93,15 @@ pub enum Before {
 }
 
 impl<R: Replacement> Normalize for Replace<R> {
-    fn normalize<'a>(&self, text: &'a str, start: usize, scratch: &'a mut String) -> &'a str {
+    fn normalize<'a>(&self, text: &'a str, place: Place, scratch: &'a mut String) -> &'a str {
         // What is written before a text only where it is not there already is what the text is
         // read as having where it has `FROM`.
         let there = || text.starts_with(R::FROM) || text.starts_with(R::TO);
         let before = match R::BEFORE {
-            Some((before, Before::Every)) if !text.is_empty() => before,
-            Some((before, Before::Without)) if !text.is_empty() && !there() => before,
-            Some((before, Before::FirstWithout)) if !text.is_empty() && start == 0 && !there() => {
-                before
-            }
+            _ if text.is_empty() || place == Place::On => "",
+            Some((before, Before::Every)) => before,
+            Some((before, Before::Without)) if !there() => before,
+            Some((before, Before::FirstWithout)) if place == Place::Start && !there() => before,
             _ => "",
         };
         let first = match find(text, R::FROM) {
@@ -252,7 +273,7 @@ pub struct NFC;
 
 #[cfg(feature = "nfc")]
 impl Normalize for NFC {
-    fn normalize<'a>(&self, text: &'a str, _: usize, scratch: &'a mut String) -> &'a str {
+    fn normalize<'a>(&self, text: &'a str, _: Place, scratch: &'a mut String) -> &'a str {
         use unicode_normalization_alignments::{IsNormalized, UnicodeNormalization, is_nfc_quick};
         // Nothing composes with what is before an ASCII character, and nothing in ASCII needs
         // composing. So the text is composed a stretch at a time, a stretch being a run of other

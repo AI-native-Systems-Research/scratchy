@@ -13,6 +13,7 @@ pub mod decode;
 pub mod dfa;
 pub mod keyed;
 pub mod kind;
+pub mod names;
 pub mod normalizer;
 pub mod pre;
 pub mod search;
@@ -23,6 +24,7 @@ use std::marker::PhantomData;
 
 use added::{Added, AddedToken, AddedTokens, Segment};
 use data::{Bits, Pieces};
+use normalizer::{Normalize, Place};
 
 /// A model: the tokens of words.
 pub trait Model {
@@ -81,6 +83,11 @@ pub trait Vocabulary {
     const SPECIAL: Bits;
     /// The ids of the `<0xNN>` tokens, whose piece is a byte of a character.
     const RAW: Bits;
+    /// How the file writes its tokens, and those it writes otherwise.
+    const NAMES: names::Names;
+    const OTHERWISE: &'static [(u32, &'static str)];
+    /// The most bytes one token adds to a text.
+    const LONGEST: usize;
     /// Every table the tokenizer reads, as the binary holds them.
     const TABLES: &'static [&'static [u8]];
 }
@@ -146,6 +153,23 @@ pub trait Tokenizer: Sync {
         ids: &mut Vec<u32>,
     ) -> Vec<usize>;
 
+    /// The ids of `text` as it goes on from other text, appended to `ids`: with nothing around it,
+    /// and without the space some tokenizers put before a text they read (`Prepend`, `Metaspace`).
+    fn encode_on(&self, text: &str, scratch: &mut Scratch, ids: &mut Vec<u32>);
+
+    /// How many tokens [`Specials::With`] puts around a text.
+    fn frame(&self) -> usize;
+
+    /// The most bytes one token adds to the text it is decoded into, whatever is beside it.
+    fn longest(&self) -> usize;
+
+    /// Token `id` as the `tokenizer.json` writes it (`Ġthe`), which is not the text it is.
+    fn name(&self, id: u32) -> Option<String>;
+
+    /// The id of the token the `tokenizer.json` writes `name`: a search of the vocabulary, which is
+    /// for a name now and then and not for encoding.
+    fn id(&self, name: &str) -> Option<u32>;
+
     /// Reads the tokenizer's tables into memory, and says how many bytes they are.
     ///
     /// Nothing has to call this: the tables are part of the binary, and the system reads a
@@ -196,7 +220,7 @@ impl<V, A, N, B, P, M, D> Tokenizer for Pipeline<V, A, N, B, P, M, D>
 where
     V: Vocabulary,
     A: AddedTokens,
-    N: normalizer::Normalize + Sync,
+    N: Normalize + Sync,
     B: AddedTokens,
     P: pre::PreTokenize<Alphabet = M::Alphabet> + Sync,
     M: Model + Sync,
@@ -212,20 +236,46 @@ where
         if specials == Specials::With {
             ids.extend_from_slice(V::PREFIX);
         }
-        let Scratch { normalized, memory } = scratch;
-        let memory = kept::<M::Memory>(memory);
-        let mut out = bpe::Out::new(ids);
-        self.added.split(text, &mut |segment| match segment {
-            Segment::Token(id, _) => out.push(id),
-            Segment::Text(text, start) => {
-                let text = self.normalizer.normalize(text, start, normalized);
-                self.stretch(text, memory, &mut out);
-            }
-        });
-        out.finish();
+        self.tokens(text, Place::of, scratch, ids);
         if specials == Specials::With {
             ids.extend_from_slice(V::SUFFIX);
         }
+    }
+
+    fn encode_on(&self, text: &str, scratch: &mut Scratch, ids: &mut Vec<u32>) {
+        self.tokens(text, |_| Place::On, scratch, ids);
+    }
+
+    fn frame(&self) -> usize {
+        V::PREFIX.len() + V::SUFFIX.len()
+    }
+
+    fn longest(&self) -> usize {
+        V::LONGEST
+    }
+
+    fn name(&self, id: u32) -> Option<String> {
+        if let Some(token) = V::ADDED.iter().find(|token| token.id == id) {
+            return Some(token.content.to_string());
+        }
+        if let Some((_, name)) = V::OTHERWISE.iter().find(|(other, _)| *other == id) {
+            return Some(name.to_string());
+        }
+        let piece = V::PIECES.get(id).filter(|piece| !piece.is_empty())?;
+        V::NAMES.name(piece, V::RAW.get(id))
+    }
+
+    fn id(&self, name: &str) -> Option<u32> {
+        if let Some(id) = self.added_token(name) {
+            return Some(id);
+        }
+        if let Some((id, _)) = V::OTHERWISE.iter().find(|(_, other)| *other == name) {
+            return Some(*id);
+        }
+        let piece = V::NAMES.piece(name)?;
+        (0..V::PIECES.len() as u32)
+            .filter(|id| V::PIECES.get(*id) == Some(&piece[..]))
+            .find(|id| self.name(*id).as_deref() == Some(name))
     }
 
     fn encode_through(
@@ -262,7 +312,9 @@ where
                 }
                 Segment::Text(stretch, start) => (stretch, start),
             };
-            let read = self.normalizer.normalize(stretch, start, normalized);
+            let read = self
+                .normalizer
+                .normalize(stretch, Place::of(start), normalized);
             let mut out = bpe::Out::new(ids);
             self.stretch(read, memory, &mut out);
             out.finish();
@@ -273,11 +325,13 @@ where
                     upto -= 1;
                 }
                 // The mark in the text as it is read.
-                let upto = (self.normalizer).normalize(&stretch[..upto], start, &mut before);
+                let upto =
+                    (self.normalizer).normalize(&stretch[..upto], Place::of(start), &mut before);
                 // Tokens are the bytes they decode to, in the order they are in the text. What
                 // is between two of them is of no token: a byte the vocabulary does not have.
                 // One that is not in what is left before the mark reaches past it, as does,
                 // for all that is known, one that stands for a character no token spells.
+                let (read, upto) = (V::NAMES.decoded(read), V::NAMES.decoded(upto));
                 let mut left = read.as_bytes()[..upto.len().min(read.len())].iter();
                 let fits = ids[from..].iter().take_while(|id| {
                     let mut piece = V::PIECES.get(**id).unwrap_or(&[]).iter();
@@ -338,10 +392,35 @@ where
 
 impl<V, A, N, B, P, M, D> Pipeline<V, A, N, B, P, M, D>
 where
+    A: AddedTokens,
+    N: Normalize,
     B: AddedTokens,
     P: pre::PreTokenize<Alphabet = M::Alphabet>,
     M: Model,
 {
+    /// The ids of `text` alone, appended to `ids`; `place` says where a stretch of it is by where
+    /// it starts.
+    #[inline(always)]
+    fn tokens(
+        &self,
+        text: &str,
+        place: impl Fn(usize) -> Place,
+        scratch: &mut Scratch,
+        ids: &mut Vec<u32>,
+    ) {
+        let Scratch { normalized, memory } = scratch;
+        let memory = kept::<M::Memory>(memory);
+        let mut out = bpe::Out::new(ids);
+        self.added.split(text, &mut |segment| match segment {
+            Segment::Token(id, _) => out.push(id),
+            Segment::Text(text, start) => {
+                let text = self.normalizer.normalize(text, place(start), normalized);
+                self.stretch(text, memory, &mut out);
+            }
+        });
+        out.finish();
+    }
+
     /// Writes the ids of `text`, which is normalized, to `out`.
     #[inline(always)]
     fn stretch(&self, text: &str, memory: &mut M::Memory, out: &mut bpe::Out<'_>) {

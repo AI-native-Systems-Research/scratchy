@@ -17,6 +17,9 @@ tokenizer!(pub static CHARS = file("../tests/data/chars.json"));
 tokenizer!(pub static INVERTED = file("../tests/data/inverted.json"));
 tokenizer!(pub static PREFIXED = file("../tests/data/prefixed.json"));
 tokenizer!(pub static METASPACE = file("../tests/data/metaspace.json"));
+// Words with no merges between them, some of which only look like the token of a byte.
+tokenizer!(pub static WORDS = file("../tests/data/sentencepiece.json"));
+tokenizer!(pub static WORDS_STRIP = file("../tests/data/sentencepiece_strip.json"));
 
 macro_rules! cases {
     ($($feature:literal $name:ident = hub($repo:literal, $digest:literal);)*) => {
@@ -33,6 +36,8 @@ macro_rules! cases {
                 Case { name: "inverted", compiled: &INVERTED, file: data.join("inverted.json") },
                 Case { name: "prefixed", compiled: &PREFIXED, file: data.join("prefixed.json") },
                 Case { name: "metaspace", compiled: &METASPACE, file: data.join("metaspace.json") },
+                Case { name: "words", compiled: &WORDS, file: data.join("sentencepiece.json") },
+                Case { name: "words_strip", compiled: &WORDS_STRIP, file: data.join("sentencepiece_strip.json") },
                 $(
                     #[cfg(feature = $feature)]
                     Case { name: $feature, compiled: &$name, file: hub($repo, $digest) },

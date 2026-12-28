@@ -7,6 +7,9 @@ use scratchy_tokenizer::{Scratch, Specials, Stream, Tokenizer, tokenizer};
 
 tokenizer!(static BYTES = file("tests/data/bytes.json"));
 tokenizer!(static CHARS = file("tests/data/chars.json"));
+// `CHARS`'s model, with a space put before every stretch of a text, and before the first alone.
+tokenizer!(static PREFIXED = file("tests/data/prefixed.json"));
+tokenizer!(static METASPACE = file("tests/data/metaspace.json"));
 
 const SAMPLE: &str = include_str!("data/sample.txt");
 
@@ -197,4 +200,30 @@ fn a_mark_is_after_the_tokens_that_end_by_it() {
             }
         }
     }
+}
+
+/// Text that goes on from other text is not put a space before, and is not framed.
+#[test]
+fn text_that_goes_on_is_encoded_as_it_is() {
+    let ids = |tokenizer: &dyn Tokenizer, text: &str| {
+        let mut ids = Vec::new();
+        tokenizer.encode_on(text, &mut Scratch::default(), &mut ids);
+        ids
+    };
+    for text in ["the end", " the end", "a<|start|>b", ""] {
+        let mut plain = Vec::new();
+        CHARS.encode_into(text, Specials::Without, &mut plain);
+        for tokenizer in [&CHARS as &dyn Tokenizer, &PREFIXED, &METASPACE] {
+            assert_eq!(ids(tokenizer, text), plain, "{text:?}");
+        }
+    }
+    // Where the text starts, it is.
+    let start = PREFIXED.id("<|start|>").expect("a token");
+    let spaced = |text: &str| [&[start], &ids(&CHARS, text)[..]].concat();
+    assert_eq!(PREFIXED.encode("the end"), spaced(" the end"));
+    assert_eq!(METASPACE.encode("the end"), spaced(" the end"));
+    assert_eq!(PREFIXED.encode(" the end"), spaced("  the end"));
+    assert_eq!(METASPACE.encode(" the end"), spaced(" the end"));
+    assert_eq!(PREFIXED.decode(&PREFIXED.encode("the end")[1..]), "the end");
+    assert_eq!((CHARS.frame(), BYTES.frame()), (1, 0));
 }

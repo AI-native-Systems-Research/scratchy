@@ -16,7 +16,7 @@ pub mod normalizer {
     #[cfg(feature = "nfc")]
     pub use scratchy_tokenizer_core::normalizer::NFC;
     pub use scratchy_tokenizer_core::normalizer::{
-        Before, Identity, Normalize, Replace, Replacement,
+        Before, Identity, Normalize, Place, Replace, Replacement,
     };
 }
 
@@ -42,6 +42,7 @@ pub mod model {
 /// `"post_processor"`.
 pub mod post_processor {
     pub use scratchy_tokenizer_core::Vocabulary;
+    pub use scratchy_tokenizer_core::names::Names;
 }
 
 /// `"decoder"`.

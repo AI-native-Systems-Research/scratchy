@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use scratchy_tokenizer_core::data::EMPTY;
+use scratchy_tokenizer_core::names::bytes_of;
 use serde_json::Value;
 
 use crate::stages::{Fail, flag, kind, missing};
@@ -40,25 +41,11 @@ pub struct Grammar<'d> {
     pub fuse_unk: bool,
 }
 
-/// The character the byte-level alphabet writes each byte as: itself where that is a printable
-/// character, and the characters from U+0100 on, in order, where it is not.
-pub fn byte_alphabet() -> [char; 256] {
-    let mut next = 256u32;
-    std::array::from_fn(|byte| {
-        let printable = matches!(byte, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF);
-        let code = if printable { byte as u32 } else { next };
-        next += !printable as u32;
-        char::from_u32(code).expect("below U+0200")
-    })
-}
-
 /// What a model reads a token written `token` as: its bytes, for a byte-level model, and its
 /// text otherwise. A token the byte-level alphabet cannot spell is one no word can be.
 fn spell(byte_level: bool, spelled_with: Option<(char, char)>, token: &str) -> Option<Vec<u8>> {
     if byte_level {
-        let alphabet = byte_alphabet();
-        let byte_of = |c: char| alphabet.iter().position(|other| *other == c);
-        token.chars().map(|c| Some(byte_of(c)? as u8)).collect()
+        bytes_of(token)
     } else if let Some((from, to)) = spelled_with {
         (!token.contains(from)).then(|| {
             token

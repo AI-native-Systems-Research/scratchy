@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The stages of one `tokenizer.json`, each written as the type that is that stage.
 
+use std::collections::HashSet;
+
+use scratchy_tokenizer_core::names::Names;
 use serde_json::Value;
 
 use crate::HOME;
@@ -682,6 +685,35 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
     for token in added.iter().filter(|token| token.special) {
         set(&mut special, token.id);
     }
+    // How a token's name follows from what it decodes to, and the names that do not.
+    let written = (replaces.iter()).find_map(|(from, to)| one(to).zip(one(from)));
+    let (scheme, written_as) = match byte_level {
+        true => (Names::Bytes, "Bytes".to_string()),
+        false => (Names::Text(written), format!("Text({written:?})")),
+    };
+    let is_raw = |id: usize| raw[id >> 3] >> (id & 7) & 1 == 1;
+    let of_added: HashSet<u32> = added.iter().map(|token| token.id).collect();
+    let mut otherwise: Vec<(u32, &str)> = (vocab.iter())
+        .filter(|(_, id)| !of_added.contains(id))
+        .filter(|(name, id)| {
+            let id = **id as usize;
+            decoded[id].is_empty()
+                || scheme.name(&decoded[id], is_raw(id)).as_deref() != Some(*name)
+                || scheme.piece(name).as_ref() != Some(&decoded[id])
+        })
+        .map(|(name, id)| (*id, *name))
+        .collect();
+    otherwise.sort_unstable();
+    // A byte that is no text of its own may be a replacement character, which is three.
+    let adds = |id: usize| -> usize {
+        let bytes = decoded[id].iter();
+        match (byte_level, is_raw(id)) {
+            (true, _) => bytes.map(|byte| if byte.is_ascii() { 1 } else { 3 }).sum(),
+            (false, true) => 3,
+            (false, false) => bytes.len(),
+        }
+    };
+    let longest = (0..ids).map(adds).max().unwrap_or(0);
 
     let (after, before): (Vec<&AddedToken>, Vec<&AddedToken>) =
         added.iter().partition(|token| token.normalized.is_some());
@@ -702,6 +734,9 @@ pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
             const PIECES: {HOME}::tables::Pieces = {};
             const SPECIAL: {HOME}::tables::Bits = {};
             const RAW: {HOME}::tables::Bits = {};
+            const NAMES: {HOME}::post_processor::Names = {HOME}::post_processor::Names::{written_as};
+            const OTHERWISE: &'static [(u32, &'static str)] = &{otherwise:?};
+            const LONGEST: usize = {longest};
             const TABLES: &'static [&'static [u8]] = &TABLES;
         }}
         ",

@@ -470,6 +470,75 @@ fn decodes_as_tokenizers_does() {
     });
 }
 
+#[test]
+fn names_its_tokens_as_tokenizers_does() {
+    every(|case| {
+        let oracle = oracle(case);
+        let compiled = case.compiled;
+        let added = oracle.get_added_tokens_decoder();
+        let mut wrong = Vec::new();
+        for id in 0..compiled.vocab_size() as u32 + 3 {
+            // `tokenizers` names a `normalized` token as it is once normalized, not as written.
+            let written = added.get(&id).map(|token| token.content.clone());
+            let (name, expected) = (compiled.name(id), written.or(oracle.id_to_token(id)));
+            if name != expected {
+                wrong.push(format!(
+                    "  {id}: tokenizers {expected:?}, compiled {name:?}"
+                ));
+            }
+        }
+        let mut random = Random(0x9FB2_1C65_1E98_DF25);
+        let mut names: Vec<String> = (compiled.added_tokens().iter().take(200))
+            .map(|token| token.content.to_string())
+            .collect();
+        names.extend(
+            (0..200).filter_map(|_| oracle.id_to_token(random.below(compiled.vocab_size()) as u32)),
+        );
+        names.extend(
+            [
+                "<0x41>",
+                "<0xZZ>",
+                "Ġthe",
+                "▁the",
+                " the",
+                "",
+                "no such token",
+            ]
+            .map(str::to_string),
+        );
+        for name in names {
+            let (id, expected) = (compiled.id(&name), oracle.token_to_id(&name));
+            if id != expected {
+                wrong.push(format!(
+                    "  {name:?}: tokenizers {expected:?}, compiled {id:?}"
+                ));
+            }
+        }
+        report(case, "names", &wrong)
+    });
+}
+
+/// No run of tokens decodes to more text than [`Tokenizer::longest`] of each.
+///
+/// [`Tokenizer::longest`]: scratchy_tokenizer::Tokenizer::longest
+#[test]
+fn no_token_adds_more_than_the_longest() {
+    every(|case| {
+        let compiled = case.compiled;
+        let mut random = Random(0xC2B2_AE3D_27D4_EB4F);
+        let mut wrong = Vec::new();
+        for _ in 0..20_000 {
+            let ids: Vec<u32> = (0..1 + random.below(6))
+                .map(|_| random.below(compiled.vocab_size()) as u32)
+                .collect();
+            if compiled.decode(&ids).len() > ids.len() * compiled.longest() {
+                wrong.push(format!("  {ids:?}"));
+            }
+        }
+        report(case, "lengths", &wrong)
+    });
+}
+
 /// Pieces pushed one at a time are the bytes of the pieces end to end, read leniently.
 #[test]
 fn a_stream_of_pieces_is_their_bytes() {
