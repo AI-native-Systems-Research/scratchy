@@ -43,8 +43,10 @@ impl<T> Added<T> {
 
 /// A stretch of text between two added tokens, or an added token.
 pub enum Segment<'a> {
-    Text(&'a str),
-    Token(u32),
+    /// The stretch, and where in the text it starts.
+    Text(&'a str, usize),
+    /// The token's id, and where in the text what it took ends.
+    Token(u32, usize),
 }
 
 impl<T: AddedTokens> Added<T> {
@@ -90,13 +92,13 @@ impl<T: AddedTokens> Added<T> {
                 end = text.len() - text[end..].trim_start().len();
             }
             if from < start {
-                each(Segment::Text(&text[from..start]));
+                each(Segment::Text(&text[from..start], from));
             }
-            each(Segment::Token(token.id));
+            each(Segment::Token(token.id, end));
             (from, at) = (end, end);
         }
         if from < bytes.len() {
-            each(Segment::Text(&text[from..]));
+            each(Segment::Text(&text[from..], from));
         }
     }
 }

@@ -4,6 +4,7 @@
 
 use scratchy_tokenizer::{Scratch, Specials, Stream};
 use scratchy_tokenizer_tests::{Case, cases};
+use tokenizers::Normalizer as _;
 
 /// A small generator, so the random texts are the same texts every run.
 struct Random(u64);
@@ -343,6 +344,82 @@ fn encodes_as_tokenizers_does() {
         }
         println!("{}: {} texts encoded", case.name, texts.len());
         report(case, "encodings", &wrong)
+    });
+}
+
+/// [`oracle`], whose offsets are of all a token is: a `ByteLevel` stage may leave the whitespace a
+/// token starts or ends with out of them, which changes no id.
+fn untrimmed(case: &Case) -> tokenizers::Tokenizer {
+    fn keep(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                if let Some(trim) = fields.get_mut("trim_offsets") {
+                    *trim = false.into();
+                }
+                fields.values_mut().for_each(keep);
+            }
+            serde_json::Value::Array(all) => all.iter_mut().for_each(keep),
+            _ => {}
+        }
+    }
+    let file = std::fs::read(&case.file).expect("the file is there");
+    let mut json: serde_json::Value = serde_json::from_slice(&file).expect("the file is JSON");
+    for stage in ["pre_tokenizer", "post_processor"] {
+        keep(&mut json[stage]);
+    }
+    let mut oracle: tokenizers::Tokenizer =
+        json.to_string().parse().expect("tokenizers reads the file");
+    oracle.with_padding(None);
+    oracle.with_truncation(None).expect("no truncation");
+    oracle
+}
+
+#[test]
+fn marks_a_text_where_tokenizers_offsets_do() {
+    every(|case| {
+        let oracle = untrimmed(case);
+        let mut scratch = Scratch::default();
+        let mut wrong = Vec::new();
+        let mut random = Random(0xA076_1D64_78BD_642F);
+        for text in &texts(case) {
+            let mut marks: Vec<usize> = (0..4).map(|_| random.below(text.len() + 1)).collect();
+            for mark in &mut marks {
+                while !text.is_char_boundary(*mark) {
+                    *mark -= 1;
+                }
+            }
+            let expected = oracle
+                .encode(text.as_str(), true)
+                .expect("tokenizers encodes");
+            // A mark between two characters that are read as one is in the middle of a token,
+            // and `tokenizers` says that one ends before the second of them.
+            if let Some(normalizer) = oracle.get_normalizer() {
+                let read = |text: &str| {
+                    let mut text = tokenizers::NormalizedString::from(text);
+                    normalizer.normalize(&mut text).expect("it is normalized");
+                    text.get().to_string()
+                };
+                marks.retain(|mark| read(&text[..*mark]) + &read(&text[*mark..]) == read(text));
+            }
+            let offsets = expected.get_offsets();
+            let past = |mark: &usize| offsets.iter().position(|(_, end)| end > mark);
+            let expected: Vec<usize> = (marks.iter())
+                .map(|mark| past(mark).unwrap_or(offsets.len()))
+                .collect();
+            let through = case.compiled.encode_through(
+                text,
+                Specials::With,
+                &marks,
+                &mut scratch,
+                &mut Vec::new(),
+            );
+            if through != expected {
+                wrong.push(format!(
+                    "  {text:?} at {marks:?}\n    tokenizers {expected:?}\n    compiled   {through:?}"
+                ));
+            }
+        }
+        report(case, "marks", &wrong)
     });
 }
 

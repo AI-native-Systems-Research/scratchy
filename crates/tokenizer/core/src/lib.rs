@@ -129,6 +129,18 @@ pub trait Tokenizer: Sync {
         });
     }
 
+    /// [`Self::encode_with`], and for each of `marks`, which are places in `text` by its bytes, how
+    /// many of the ids it appended come before the first token that reaches past the mark: as
+    /// many ids as are of the text up to there and no further, or all of them where none does.
+    fn encode_through(
+        &self,
+        text: &str,
+        specials: Specials,
+        marks: &[usize],
+        scratch: &mut Scratch,
+        ids: &mut Vec<u32>,
+    ) -> Vec<usize>;
+
     /// Reads the tokenizer's tables into memory, and says how many bytes they are.
     ///
     /// Nothing has to call this: the tables are part of the binary, and the system reads a
@@ -198,22 +210,83 @@ where
         let memory = kept::<M::Memory>(memory);
         let mut out = bpe::Out::new(ids);
         self.added.split(text, &mut |segment| match segment {
-            Segment::Token(id) => out.push(id),
-            Segment::Text(text) => {
+            Segment::Token(id, _) => out.push(id),
+            Segment::Text(text, _) => {
                 let text = self.normalizer.normalize(text, normalized);
-                let mut words = Tokenized {
-                    model: &self.model,
-                    text,
-                    memory: &mut *memory,
-                    out: &mut out,
-                };
-                self.pre.split(text, &mut words);
+                self.stretch(text, memory, &mut out);
             }
         });
         out.finish();
         if specials == Specials::With {
             ids.extend_from_slice(V::SUFFIX);
         }
+    }
+
+    fn encode_through(
+        &self,
+        text: &str,
+        specials: Specials,
+        marks: &[usize],
+        scratch: &mut Scratch,
+        ids: &mut Vec<u32>,
+    ) -> Vec<usize> {
+        let first = ids.len();
+        if specials == Specials::With {
+            ids.extend_from_slice(V::PREFIX);
+        }
+        let Scratch { normalized, memory } = scratch;
+        let memory = kept::<M::Memory>(memory);
+        let mut before = String::new();
+        let mut through: Vec<Option<usize>> = vec![None; marks.len()];
+        self.added.split(text, &mut |segment| {
+            let from = ids.len();
+            // The marks no token has reached past yet, which one of this stretch does.
+            let passed = |end: usize| {
+                move |(mark, through): &(&usize, &mut Option<usize>)| {
+                    through.is_none() && **mark < end
+                }
+            };
+            let (stretch, start) = match segment {
+                Segment::Token(id, end) => {
+                    ids.push(id);
+                    for (_, through) in marks.iter().zip(&mut through).filter(passed(end)) {
+                        *through = Some(from);
+                    }
+                    return;
+                }
+                Segment::Text(stretch, start) => (stretch, start),
+            };
+            let read = self.normalizer.normalize(stretch, normalized);
+            let mut out = bpe::Out::new(ids);
+            self.stretch(read, memory, &mut out);
+            out.finish();
+            let end = start + stretch.len();
+            for (mark, through) in marks.iter().zip(&mut through).filter(passed(end)) {
+                let mut upto = mark.saturating_sub(start);
+                while !stretch.is_char_boundary(upto) {
+                    upto -= 1;
+                }
+                // The mark in the text as it is read.
+                let upto = (self.normalizer).normalize(&stretch[..upto], &mut before);
+                // Tokens are the bytes they decode to, in the order they are in the text. What
+                // is between two of them is of no token: a byte the vocabulary does not have.
+                // One that is not in what is left before the mark reaches past it, as does,
+                // for all that is known, one that stands for a character no token spells.
+                let mut left = read.as_bytes()[..upto.len().min(read.len())].iter();
+                let fits = ids[from..].iter().take_while(|id| {
+                    let mut piece = V::PIECES.get(**id).unwrap_or(&[]).iter();
+                    piece.all(|byte| left.any(|other| other == byte))
+                });
+                *through = Some(from + fits.count());
+            }
+        });
+        if specials == Specials::With {
+            ids.extend_from_slice(V::SUFFIX);
+        }
+        let all = ids.len();
+        (through.iter())
+            .map(|through| through.unwrap_or(all) - first)
+            .collect()
     }
 
     fn load(&self) -> usize {
@@ -254,6 +327,24 @@ where
 
     fn added_tokens(&self) -> &'static [AddedToken] {
         A::TOKENS
+    }
+}
+
+impl<V, A, N, P, M, D> Pipeline<V, A, N, P, M, D>
+where
+    P: pre::PreTokenize<Alphabet = M::Alphabet>,
+    M: Model,
+{
+    /// Writes the ids of `text`, which has no added token in it and is normalized, to `out`.
+    #[inline(always)]
+    fn stretch(&self, text: &str, memory: &mut M::Memory, out: &mut bpe::Out<'_>) {
+        let mut words = Tokenized {
+            model: &self.model,
+            text,
+            memory,
+            out,
+        };
+        self.pre.split(text, &mut words);
     }
 }
 

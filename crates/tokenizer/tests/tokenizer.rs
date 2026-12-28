@@ -169,3 +169,32 @@ fn a_kept_scratch_changes_no_ids() {
         }
     }
 }
+
+/// Of a text's ids, those before a mark are the text up to it, but for a last token that would
+/// reach past it; the ids themselves are [`Tokenizer::encode_with`]'s.
+#[test]
+fn a_mark_is_after_the_tokens_that_end_by_it() {
+    let framed = format!("<|start|>{SAMPLE}<|end|>  tail\u{65}\u{301} \u{1F980}");
+    for (name, tokenizer) in both() {
+        for text in SAMPLE.lines().chain([SAMPLE, &framed, "", " "]) {
+            let marks: Vec<usize> = (0..=text.len())
+                .filter(|at| text.is_char_boundary(*at))
+                .step_by(1 + text.len() / 200)
+                .collect();
+            let (mut scratch, mut ids, mut plain) = (Scratch::default(), vec![7], Vec::new());
+            let through =
+                tokenizer.encode_through(text, Specials::Without, &marks, &mut scratch, &mut ids);
+            tokenizer.encode_with(text, Specials::Without, &mut scratch, &mut plain);
+            assert_eq!(ids[1..], plain, "{name}");
+            for (mark, through) in marks.iter().zip(through) {
+                let long = |ids: &[u32]| -> usize {
+                    let pieces = ids.iter().filter_map(|id| tokenizer.piece(*id));
+                    pieces.map(<[u8]>::len).sum()
+                };
+                assert!(long(&plain[..through]) <= *mark, "{name}: {mark}");
+                let next = plain.get(..through + 1).map_or(usize::MAX, long);
+                assert!(next > *mark, "{name}: {mark}");
+            }
+        }
+    }
+}
