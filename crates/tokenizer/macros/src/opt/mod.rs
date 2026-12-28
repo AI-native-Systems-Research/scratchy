@@ -109,13 +109,18 @@ pub fn optimize(
     };
     // The program as it was, and with its short words merged in lanes: in as many as each
     // choice of these says.
-    let laned = (1..1usize << lanes::LANES.len()).filter_map(|taken| {
+    let laned = |program: &Program, taken: usize| {
         let counts = lanes::LANES.iter().enumerate();
         let counts = counts.filter(|(at, _)| taken >> at & 1 == 1);
         let counts: Vec<usize> = counts.map(|(_, count)| *count).collect();
-        lanes::lanes(&program, &merging, numbers, &counts)
-    });
-    let mut bases: Vec<Program> = std::iter::once(program.clone()).chain(laned).collect();
+        match counts.is_empty() {
+            true => Some(program.clone()),
+            false => lanes::lanes(program, &merging, numbers, &counts),
+        }
+    };
+    let mut bases: Vec<Program> = (0..1usize << lanes::LANES.len())
+        .map_while(|taken| laned(&program, taken))
+        .collect();
     let formed = |base: &Program, form: Form| {
         let cut = match form.cuts {
             true => cut::cut(base, joins)?,
@@ -160,33 +165,47 @@ pub fn optimize(
             forms.extend(places(&program, form, (&words, &none)).map(|memo| (form, memo)));
         }
     }
-    // What each program costs in each form with those places.
-    let costed = |bases: &[Program], from: usize| -> Vec<(f64, usize, usize)> {
-        let each = (bases.iter().enumerate().skip(from))
-            .flat_map(|(at, base)| (0..forms.len()).map(move |form| (at, base, form)));
-        each.filter_map(|(at, base, form)| {
+    // What each of some programs costs in each of some forms with those places.
+    type Costed = (f64, usize, usize);
+    let costed = |bases: &[Program], some: Vec<(usize, usize)>| -> Vec<Costed> {
+        let each = some.into_iter().filter_map(|(at, form)| {
             let (shape, memo) = &forms[form];
-            let kept = memoize::with(&formed(base, *shape)?, memo);
+            let kept = memoize::with(&formed(&bases[at], *shape)?, memo);
             Some((cost::estimate(&kept, machine, text).cycles, at, form))
-        })
-        .collect()
+        });
+        each.collect()
     };
-    let mut found = costed(&bases, 0);
+    let cheapest = |found: &mut Vec<Costed>| found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // The form that is cheapest for the program as it was, and in it every other program.
+    let mut found = costed(&bases, (0..forms.len()).map(|form| (0, form)).collect());
+    cheapest(&mut found);
+    let taken = found.first().map_or(0, |(_, _, form)| *form);
+    let in_it = |bases: std::ops::Range<usize>| bases.map(|at| (at, taken)).collect();
+    found.extend(costed(&bases, in_it(1..bases.len())));
+    cheapest(&mut found);
     // The cheapest of them, and the program as it was, with the words searched that are as
     // long as each of these.
-    let least = found.iter().min_by(|a, b| a.0.total_cmp(&b.0));
-    let least = least.map_or(0, |(_, at, _)| *at);
+    let least = found.first().map_or(0, |(_, at, _)| *at);
     let from = bases.len();
-    for base in BTreeSet::from([0, least]) {
-        let search = search::search(&bases[base], &merging, grammar_of, on);
-        let searched = (search.iter())
-            .flat_map(|search| [0, 16, 32, 64, 128, 256].map(|from| search.from(&merging, from)));
-        bases.extend(searched.flatten());
+    if let Some(search) = search::search(&program, &merging, grammar_of, on) {
+        let tabled = BTreeSet::from([0, least]).into_iter();
+        for tabled in tabled.filter_map(|taken| laned(&search.tabled, taken)) {
+            let searched =
+                [0, 16, 32, 64, 128, 256].map(|from| search.from(&tabled, &merging, from));
+            bases.extend(searched.into_iter().flatten());
+        }
     }
-    found.extend(costed(&bases, from));
+    found.extend(costed(&bases, in_it(from..bases.len())));
+    cheapest(&mut found);
+    // And the few that are cheapest in it, in the other forms.
+    let few: BTreeSet<usize> = found.iter().take(TAKEN).map(|(_, at, _)| *at).collect();
+    let others = (few.into_iter().filter(|at| *at != 0))
+        .flat_map(|at| (0..forms.len()).map(move |form| (at, form)))
+        .filter(|(_, form)| *form != taken);
+    found.extend(costed(&bases, others.collect()));
+    cheapest(&mut found);
     // The few that are cheapest so are each given the places shaped for it, and what it
     // then costs says which is taken.
-    found.sort_by(|a, b| a.0.total_cmp(&b.0));
     let taken = found.iter().take(TAKEN).filter_map(|(_, at, form)| {
         let (form, from) = &forms[*form];
         let words = words(&bases[*at], form.whole, from)?;

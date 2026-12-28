@@ -628,20 +628,20 @@ pub const LONG: (f64, f64) = (64.0, 16.0);
 /// A program whose merging can be searched for: what the search reads is written, and
 /// what is left is from how long a word is searched.
 pub struct Search {
-    /// The program with what the search reads, and nothing it does.
-    tabled: Program,
-    body: Vec<Stmt>,
+    /// The program with what the search reads.
+    pub tabled: Program,
     tables: Tables,
     /// How many tries a search has, as a power of two.
     tries: u64,
 }
 
 impl Search {
-    /// The program, with the words of `from` bytes or more searched.
-    pub fn from(&self, merging: &Merging, from: u32) -> Option<Program> {
-        let mut b = Build::on(self.tabled.clone());
+    /// `program`, which is [`Self::tabled`] or that with its merging rewritten, with the
+    /// words of `from` bytes or more searched.
+    pub fn from(&self, program: &Program, merging: &Merging, from: u32) -> Option<Program> {
+        let mut b = Build::on(program.clone());
         let mut searched = false;
-        b.copy(&self.body, &mut |b, stmt| match stmt {
+        b.copy(&program.body, &mut |b, stmt| match stmt {
             Stmt::Scope(name, reference) if *name == merging.block => {
                 let limits = (from, self.tries);
                 write(b, &self.tables, merging, (*name, reference), limits);
@@ -693,8 +693,7 @@ pub fn search(
     let mut b = Build::on(program.clone());
     let tables = Tables::write(&mut b, &tokens, &laid.slots);
     let mut search = Search {
-        tabled: b.finish(),
-        body,
+        tabled: Program { body, ..b.finish() },
         tables,
         tries: 0,
     };
@@ -702,7 +701,8 @@ pub fn search(
     // and what the search costs as the tokens it tries.
     let long = text.of_words(LONG.0, LONG.1);
     let merged = cost::estimate(program, machine, &long).cycles;
-    let tried = cost::estimate(&search.from(merging, 0)?, machine, &long).cycles / (LONG.1 + 1.0);
+    let tried = cost::estimate(&search.from(&search.tabled, merging, 0)?, machine, &long).cycles
+        / (LONG.1 + 1.0);
     // As many tries as cost what merging a word of that length does.
     let tries = (LONG.0 * LONG.0 * tried / merged.max(1.0)).log2().ceil();
     search.tries = tries.clamp(0.0, 32.0) as u64;
