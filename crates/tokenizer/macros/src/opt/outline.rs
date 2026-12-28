@@ -22,7 +22,7 @@ use crate::text::Text;
 fn locals(block: &[Stmt], sets: &mut BTreeSet<Var>, uses: &mut BTreeSet<Var>) {
     fn expr(of: &Expr, uses: &mut BTreeSet<Var>) {
         match of {
-            Expr::Const(_) => {}
+            Expr::Const(_) | Expr::Least(_) => {}
             Expr::Var(var) => {
                 uses.insert(*var);
             }
@@ -38,6 +38,8 @@ fn locals(block: &[Stmt], sets: &mut BTreeSet<Var>, uses: &mut BTreeSet<Var>) {
             Expr::Byte(of)
             | Expr::Eight(of)
             | Expr::Likely(of, _)
+            | Expr::Lowest(of)
+            | Expr::Highest(of)
             | Expr::Load(_, of)
             | Expr::Read(_, of) => expr(of, uses),
         }
@@ -72,7 +74,7 @@ fn locals(block: &[Stmt], sets: &mut BTreeSet<Var>, uses: &mut BTreeSet<Var>) {
             | Stmt::Scope(_, body)
             | Stmt::Given(_, body)
             | Stmt::Apart(_, body) => locals(body, sets, uses),
-            Stmt::Break | Stmt::Exit(_) | Stmt::Return => {}
+            Stmt::Break | Stmt::Exit(_) | Stmt::Return | Stmt::Fill(..) => {}
         }
     }
 }

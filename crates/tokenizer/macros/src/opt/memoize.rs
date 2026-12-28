@@ -35,13 +35,16 @@ fn pure(program: &Program, region: &[Stmt]) -> bool {
     fn reads(expr: &Expr, kept: &dyn Fn(&usize) -> bool) -> bool {
         match expr {
             Expr::Const(_) | Expr::Var(_) => false,
+            Expr::Least(array) => kept(array),
             Expr::Read(array, index) => kept(array) || reads(index, kept),
             Expr::Bin(_, left, right) => reads(left, kept) || reads(right, kept),
             Expr::Select(condition, then, otherwise) => {
                 reads(condition, kept) || reads(then, kept) || reads(otherwise, kept)
             }
             Expr::Byte(index) | Expr::Eight(index) | Expr::Load(_, index) => reads(index, kept),
-            Expr::Likely(value, _) => reads(value, kept),
+            Expr::Likely(value, _) | Expr::Lowest(value) | Expr::Highest(value) => {
+                reads(value, kept)
+            }
         }
     }
     fn block(stmts: &[Stmt], kept: &dyn Fn(&usize) -> bool) -> bool {
@@ -62,7 +65,7 @@ fn pure(program: &Program, region: &[Stmt]) -> bool {
             Stmt::Within(from, to, body) => {
                 reads(from, kept) || reads(to, kept) || block(body, kept)
             }
-            Stmt::Break | Stmt::Exit(_) | Stmt::Return => false,
+            Stmt::Break | Stmt::Exit(_) | Stmt::Return | Stmt::Fill(..) => false,
         })
     }
     !block(region, &kept)

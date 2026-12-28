@@ -13,7 +13,7 @@
 //! and a block that is reached only by some of them, a [`Given`], for those.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use crate::ir::{Expr, Given, Kept, Keys, LEN, Life, Odds, Op, Program, Sought, Stmt, Var};
@@ -28,6 +28,10 @@ const EIGHT: f64 = 10.0;
 /// And for the eight that come after eight it has read, which are read with them.
 const NEXT: f64 = 4.0;
 const CUT: f64 = 1.0;
+/// The operations it takes to come to an entry of an array that grows: where it is and how
+/// long are read, and the index is asked of; and to one of lanes, whose index is cut.
+const GROWN: f64 = 4.0;
+const LANE: f64 = 1.0;
 
 /// How many times a loop goes round when nothing says.
 const ROUNDS: f64 = 4.0;
@@ -55,7 +59,7 @@ fn run(program: &Program, machine: &Machine, text: &Text) -> f64 {
     // How many of its bytes a text is expected to reach of each array, and in how many
     // places apart.
     let reach = |(array, written): (&crate::ir::Array, &f64)| match (array.life, array.places) {
-        (Life::Scratch, _) => (0, 0.0),
+        (Life::Scratch | Life::Lanes(_), _) => (0, 0.0),
         (Life::Kept(len), None) => (len * array.width, 1.0),
         (Life::Kept(len), Some(places)) => {
             let bytes = written * (places.entries * array.width) as f64;
@@ -67,7 +71,7 @@ fn run(program: &Program, machine: &Machine, text: &Text) -> f64 {
     let (cycles, _, _) = walk(program, machine, text, Some(&held));
     // What is kept is the system's to give, a page at a time as each is first written.
     let pages = |(array, (used, apart)): (&crate::ir::Array, &(usize, f64))| match array.life {
-        Life::Scratch => 0.0,
+        Life::Scratch | Life::Lanes(_) => 0.0,
         Life::Kept(len) => {
             // As many pages as it is, or as its bytes reach in so many places apart.
             let all = ((len * array.width) as f64 / machine.page as f64).ceil();
@@ -132,7 +136,7 @@ fn held(
                 .iter()
                 .zip(reach)
                 .map(|(array, (used, _))| match array.life {
-                    Life::Scratch => 0.0,
+                    Life::Scratch | Life::Lanes(_) => 0.0,
                     Life::Kept(_) => lines(*used),
                 }),
         )
@@ -501,6 +505,103 @@ impl State {
     }
 }
 
+/// What a round of a loop takes from the one before it: the locals it may read before it
+/// sets them, and the arrays it both reads and writes.
+#[derive(Default)]
+struct Carried {
+    vars: BTreeSet<Var>,
+    arrays: BTreeSet<usize>,
+    /// The arrays read and those written, so far.
+    read: BTreeSet<usize>,
+    written: BTreeSet<usize>,
+}
+
+impl Carried {
+    fn of(body: &[Stmt]) -> Self {
+        let mut carried = Carried::default();
+        carried.block(body, &mut BTreeSet::new());
+        carried.arrays = &carried.read & &carried.written;
+        carried
+    }
+
+    fn expr(&mut self, expr: &Expr, set: &BTreeSet<Var>) {
+        match expr {
+            Expr::Const(_) => {}
+            Expr::Var(var) => {
+                if !set.contains(var) {
+                    self.vars.insert(*var);
+                }
+            }
+            Expr::Least(array) => {
+                self.read.insert(*array);
+            }
+            Expr::Read(array, index) => {
+                self.read.insert(*array);
+                self.expr(index, set);
+            }
+            Expr::Bin(_, left, right) => {
+                self.expr(left, set);
+                self.expr(right, set);
+            }
+            Expr::Select(condition, then, otherwise) => {
+                for of in [condition, then, otherwise] {
+                    self.expr(of, set);
+                }
+            }
+            Expr::Byte(of)
+            | Expr::Eight(of)
+            | Expr::Likely(of, _)
+            | Expr::Lowest(of)
+            | Expr::Highest(of)
+            | Expr::Load(_, of) => self.expr(of, set),
+        }
+    }
+
+    /// `set` are the locals the round has set wherever it came from, before `block` and
+    /// then after it.
+    fn block(&mut self, block: &[Stmt], set: &mut BTreeSet<Var>) {
+        for stmt in block {
+            match stmt {
+                Stmt::Set(var, value) => {
+                    self.expr(value, set);
+                    set.insert(*var);
+                }
+                Stmt::Store(array, index, value) => {
+                    self.expr(index, set);
+                    self.expr(value, set);
+                    self.written.insert(*array);
+                }
+                Stmt::Grow(_, of) | Stmt::Emit(of) => self.expr(of, set),
+                Stmt::Give(count, ids) => {
+                    self.expr(count, set);
+                    ids.iter().for_each(|id| self.expr(id, set));
+                }
+                Stmt::If(condition, then, otherwise) => {
+                    self.expr(condition, set);
+                    let mut other = set.clone();
+                    self.block(then, set);
+                    self.block(otherwise, &mut other);
+                    // A way that leaves says nothing of what is set where the two meet.
+                    *set = match (leaves(then), leaves(otherwise)) {
+                        (Some(_), _) => other,
+                        (_, Some(_)) => std::mem::take(set),
+                        _ => &*set & &other,
+                    };
+                }
+                Stmt::Within(from, to, body) => {
+                    self.expr(from, set);
+                    self.expr(to, set);
+                    self.block(body, set);
+                }
+                Stmt::Given(_, body) | Stmt::Apart(_, body) => self.block(body, set),
+                // It may be left anywhere in it.
+                Stmt::Loop(body) | Stmt::Scope(_, body) => self.block(body, &mut set.clone()),
+                Stmt::Fill(..) | Stmt::Break | Stmt::Exit(_) | Stmt::Return => {}
+            }
+        }
+    }
+}
+
 struct Walk<'a> {
     program: &'a Program,
     machine: &'a Machine,
@@ -661,7 +762,7 @@ impl<'a> Walk<'a> {
     fn array(&self, array: usize) -> (f64, usize) {
         let found = &self.program.arrays[array];
         let far = match (found.life, found.places) {
-            (Life::Scratch, _) => self.machine.near(),
+            (Life::Scratch | Life::Lanes(_), _) => self.machine.near(),
             // A word that is found at its place was looked for there before: as lately
             // as it would be found among as many places as a cache holds.
             (Life::Kept(len), Some(places)) => {
@@ -690,6 +791,23 @@ impl<'a> Walk<'a> {
         (far, found.width)
     }
 
+    /// How many operations it takes to come to an entry of an array.
+    fn comes(&self, array: usize) -> f64 {
+        match self.program.arrays[array].life {
+            Life::Scratch => GROWN,
+            Life::Lanes(_) => LANE,
+            Life::Kept(_) => 0.0,
+        }
+    }
+
+    /// How many groups the lanes of an array are worked on in.
+    fn groups(&self, array: usize) -> f64 {
+        match self.program.arrays[array].life {
+            Life::Lanes(len) => (len as f64 / self.machine.lanes).max(1.0),
+            _ => 1.0,
+        }
+    }
+
     /// When `expr` is known.
     fn expr(&mut self, expr: &Expr, state: &mut State) -> f64 {
         let near = self.machine.near();
@@ -701,6 +819,18 @@ impl<'a> Walk<'a> {
                 let ready = self.expr(left, state).max(self.expr(right, state));
                 self.spend(state, 1.0);
                 ready.max(state.now) + if *op == Op::Mul { 3.0 } else { 1.0 }
+            }
+            Expr::Lowest(of) | Expr::Highest(of) => {
+                let ready = self.expr(of, state);
+                self.spend(state, 2.0);
+                ready.max(state.now) + 2.0
+            }
+            Expr::Least(array) => {
+                // The least of each two groups of lanes, down to one group, and of that.
+                let groups = self.groups(*array);
+                self.spend(state, 2.0 * groups + 1.0);
+                let ready = state.arrays[*array].max(state.now);
+                ready + near + 2.0 * groups.log2() + self.machine.across
             }
             Expr::Select(condition, then, otherwise) => {
                 let ready = (self.expr(condition, state))
@@ -752,7 +882,8 @@ impl<'a> Walk<'a> {
                 let cycles = self.read(state, (true, *array), index, self.array(*array));
                 self.spend(
                     state,
-                    1.0 + (cycles - near) * self.machine.width / self.machine.overlap,
+                    1.0 + self.comes(*array)
+                        + (cycles - near) * self.machine.width / self.machine.overlap,
                 );
                 ready.max(state.now) + cycles
             }
@@ -858,11 +989,20 @@ impl<'a> Walk<'a> {
                 let cycles = self.read(state, (true, *array), index, self.array(*array));
                 self.spend(
                     state,
-                    1.0 + (cycles - self.machine.near()) * self.machine.width
-                        / self.machine.overlap,
+                    1.0 + self.comes(*array)
+                        + (cycles - self.machine.near()) * self.machine.width
+                            / self.machine.overlap,
                 );
-                state.write(*array, index, ready.max(state.now) + 1.0);
+                let ready = ready.max(state.now) + 1.0;
+                let all = state.arrays[*array];
+                state.write(*array, index, ready);
+                if matches!(self.program.arrays[*array].life, Life::Lanes(_)) {
+                    // What reads all the lanes waits longer for the write that is done last,
+                    // and what reads this one does not.
+                    state.arrays[*array] = all.max(ready + self.machine.narrow);
+                }
             }
+            Stmt::Fill(array, _) => self.spend(state, self.groups(*array)),
             Stmt::Grow(_, len) => {
                 self.expr(len, state);
                 self.spend(state, 2.0);
@@ -1041,6 +1181,7 @@ impl<'a> Walk<'a> {
             Odds::Found(kept) => self.units.found(&self.part, kept),
             Odds::More(tokens) => self.part.more(tokens),
             Odds::Near(side) => self.text.pairs.near(side),
+            Odds::Makes(side) => self.text.pairs.makes(side),
             Odds::Sought(which) => self.sought(which, state),
         }
     }
@@ -1120,13 +1261,19 @@ impl<'a> Walk<'a> {
 
         // A round is no shorter than what the loop's own values take to come round: those
         // that are known later than the round is done, by as much more each round.
-        let round = |before: &[f64], after: &[f64]| {
-            (before.iter().zip(after))
-                .filter(|(_, after)| **after > second.now)
+        // Only what a round takes from the one before it can hold it up so.
+        let carried = Carried::of(body);
+        let round = |carried: &BTreeSet<usize>, before: &[f64], after: &[f64]| {
+            (carried.iter().map(|at| (before[*at], after[*at])))
+                .filter(|(_, after)| *after > second.now)
                 .map(|(before, after)| after - before)
                 .fold(0.0, f64::max)
         };
-        let around = round(&first.vars, &second.vars).max(round(&first.arrays, &second.arrays));
+        let around = round(&carried.vars, &first.vars, &second.vars).max(round(
+            &carried.arrays,
+            &first.arrays,
+            &second.arrays,
+        ));
         let took = second.now - first.now;
         let each = took.max(around);
         // What a round spends, and as much more as it waits for those values.

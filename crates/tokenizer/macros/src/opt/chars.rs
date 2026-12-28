@@ -16,9 +16,14 @@
 //! comes to where the word of bytes is when the character is whole, and from there the
 //! two are one word.
 //!
+//! A merge that is named too early for that has a left half which ends in some byte, and
+//! is not there where the byte before the character is another: so for each character the
+//! analysis holds, it holds but after some bytes, often none.
+//!
 //! The rewrite reads the word a character at a time. One of more than one byte is looked
-//! up by its number among the characters the analysis holds for, and is its token; any
-//! other is the tokens of its bytes, as before.
+//! up by its number among the characters the analysis holds for, and is its token where
+//! the byte before it is not one of those it does not hold after; any other is the tokens
+//! of its bytes, as before.
 
 use std::collections::HashMap;
 
@@ -45,13 +50,24 @@ fn ends(piece: &[u8]) -> bool {
     lead.is_none_or(|lead| prove::wide(piece[lead]) == piece.len() - lead)
 }
 
-/// The characters that are symbols from the start, each with its token's number.
-fn whole(grammar: &Grammar, derived: &Derived, numbers: &Numbers) -> Vec<(char, u32)> {
+/// A set of bytes, a bit each.
+type Bytes = [u64; 4];
+
+/// Whether `byte` is one of `bytes`.
+fn among(bytes: &Bytes, byte: u8) -> bool {
+    bytes[byte as usize / 64] >> (byte % 64) & 1 == 1
+}
+
+/// The characters that are symbols from the start, each with its token's number and the
+/// bytes it is not one after.
+fn whole(grammar: &Grammar, derived: &Derived, numbers: &Numbers) -> HashMap<char, (u32, Bytes)> {
     // What each two tokens make, and the merge named first of those each token is the
-    // left half of, and the right, with a neighbour of a character as the other half: a
-    // merge is named when what it makes is numbered.
+    // left half of with a neighbour of a character as the other half, and of those it is
+    // the right half of, by the last byte of the left: a merge is named when what it makes
+    // is numbered.
     let mut makes: HashMap<(u32, u32), u32> = HashMap::new();
-    let (mut after, mut before): (HashMap<u32, u32>, HashMap<u32, u32>) = Default::default();
+    let mut after: HashMap<u32, u32> = HashMap::new();
+    let mut before: HashMap<u32, HashMap<u8, u32>> = HashMap::new();
     for (id, split) in derived.split.iter().enumerate() {
         let Some((left, right, _)) = *split else {
             continue;
@@ -59,25 +75,31 @@ fn whole(grammar: &Grammar, derived: &Derived, numbers: &Numbers) -> Vec<(char, 
         // A text is whole characters: what is beside a character ends where one may end,
         // or starts where one starts, so a merge of a token that does not is not one that
         // joins a character to its neighbour.
-        let ends = ends(&grammar.pieces[left as usize]);
+        let piece = &grammar.pieces[left as usize];
+        let end = piece.last().copied().filter(|_| ends(piece));
         let starts = !(0x80..0xC0).contains(&grammar.pieces[right as usize][0]);
         let (left, right, made) = (numbers.of(left), numbers.of(right), numbers.of(id as u32));
         makes.insert((left, right), made);
-        for (first, half, beside) in [(&mut after, left, starts), (&mut before, right, ends)] {
-            if beside {
-                let first = first.entry(half).or_insert(made);
-                *first = (*first).min(made);
-            }
+        let next = starts.then(|| after.entry(left).or_insert(made));
+        let last = end.map(|end| before.entry(right).or_default().entry(end).or_insert(made));
+        for first in next.into_iter().chain(last) {
+            *first = (*first).min(made);
         }
     }
     let atom: HashMap<u8, u32> = (0..grammar.ids)
         .filter(|id| derived.atoms[*id] && grammar.pieces[*id].len() == 1)
         .map(|id| (grammar.pieces[id][0], numbers.of(id as u32)))
         .collect();
-    let later = |first: &HashMap<u32, u32>, token: u32, last: u32| {
-        first.get(&token).is_none_or(|named| *named > last)
+    let later = |token: u32, last: u32| after.get(&token).is_none_or(|named| *named > last);
+    // The bytes after which `token` is the right half of a merge named no later than `last`.
+    let joined = |not: &mut Bytes, token: u32, last: u32| {
+        for (byte, named) in before.get(&token).into_iter().flatten() {
+            if *named <= last {
+                not[*byte as usize / 64] |= 1 << (byte % 64);
+            }
+        }
     };
-    let mut found = Vec::new();
+    let mut found = HashMap::new();
     for (id, piece) in grammar.pieces.iter().enumerate().take(grammar.ids) {
         let token = numbers.of(id as u32);
         let character = std::str::from_utf8(piece).ok().and_then(|text| {
@@ -95,7 +117,7 @@ fn whole(grammar: &Grammar, derived: &Derived, numbers: &Numbers) -> Vec<(char, 
         else {
             continue;
         };
-        let mut apart = true;
+        let (mut apart, mut not) = (true, Bytes::default());
         let mut last = 0;
         while let Some((made, at)) = (parts.windows(2).enumerate())
             .filter_map(|(at, pair)| Some((*makes.get(&(pair[0].0, pair[1].0))?, at)))
@@ -109,29 +131,36 @@ fn whole(grammar: &Grammar, derived: &Derived, numbers: &Numbers) -> Vec<(char, 
             // there for may join the first part to what is before the character, or
             // the last to what is after it.
             let ends = at + 2 == parts.len();
-            apart &= at > 0 || later(&before, parts[0].0, parts[0].1);
-            apart &= !ends || later(&after, parts[at + 1].0, parts[at + 1].1);
+            if at == 0 {
+                joined(&mut not, parts[0].0, parts[0].1);
+            }
+            apart &= !ends || later(parts[at + 1].0, parts[at + 1].1);
             parts[at] = (made, 0);
             parts.remove(at + 1);
         }
         // And none the whole character is a half of is named before the last inside it.
-        apart &= later(&before, token, last) && later(&after, token, last);
+        joined(&mut not, token, last);
+        apart &= later(token, last);
         if parts.len() == 1 && parts[0].0 == token && apart {
-            found.push((character, token));
+            found.insert(character, (token, not));
         }
     }
     found
 }
 
 /// How many of a text's characters of more than one byte are among `found`.
-fn share(found: &HashMap<char, u32>, numbers: &Numbers, text: &Text) -> f64 {
+fn share(found: &HashMap<char, (u32, Bytes)>, numbers: &Numbers, text: &Text) -> f64 {
     let (mut held, mut all) = (0.0, 0.0);
     let fresh = text
         .fresh()
         .filter_map(|word| std::str::from_utf8(word).ok());
-    for character in fresh.flat_map(str::chars).filter(|c| c.len_utf8() > 1) {
-        held += found.contains_key(&character) as u8 as f64;
-        all += 1.0;
+    for word in fresh {
+        for (at, character) in word.char_indices().filter(|(_, c)| c.len_utf8() > 1) {
+            let before = at.checked_sub(1).map(|at| word.as_bytes()[at]);
+            let taken = |(_, not): &(u32, Bytes)| before.is_none_or(|byte| !among(not, byte));
+            held += found.get(&character).is_some_and(taken) as u8 as f64;
+            all += 1.0;
+        }
     }
     if all > 0.0 {
         return held / all;
@@ -139,7 +168,7 @@ fn share(found: &HashMap<char, u32>, numbers: &Numbers, text: &Text) -> f64 {
     // Where no sample says: a token is as frequent as its merge is early, and a character
     // that is no token at all is as one made last.
     let often = |token: &u32| 1.0 / (*token as f64 + 1.0);
-    let held: f64 = found.values().map(often).sum();
+    let held: f64 = found.values().map(|(token, _)| often(token)).sum();
     held / (held + often(&numbers.made))
 }
 
@@ -152,27 +181,45 @@ pub fn chars(
     text: &Text,
 ) -> Option<Program> {
     let spelled = merging.spelled.as_ref()?;
-    let found: HashMap<char, u32> = whole(grammar, derived, numbers).into_iter().collect();
+    let found = whole(grammar, derived, numbers);
     let highest = found.keys().map(|character| *character as u64).max()?;
     let held = share(&found, numbers, text);
     // The table: for each block of characters which of the blocks of tokens is its, the
     // first being that of the blocks that hold none.
+    // A token has with it which of the sets of bytes is of those it is not taken after,
+    // the first being that of none.
+    let mut sets = vec![Bytes::default()];
+    let most = found.values().map(|(token, _)| *token).max()?;
+    let token_bits = u32::BITS - most.leading_zeros();
     let size = 1usize << BLOCK;
     let limit = (highest >> BLOCK) + 1;
     let mut blocks = vec![0u32; limit as usize];
     let mut tokens = vec![NONE as u32; size];
-    for (character, token) in &found {
+    let mut found: Vec<(char, (u32, Bytes))> = found.into_iter().collect();
+    found.sort_unstable();
+    for (character, (token, not)) in &found {
         let point = *character as usize;
+        let set = sets.iter().position(|set| set == not).unwrap_or(sets.len());
+        if set == sets.len() {
+            sets.push(*not);
+        }
         let block = &mut blocks[point >> BLOCK];
         if *block == 0 {
             *block = (tokens.len() / size) as u32;
             tokens.resize(tokens.len() + size, NONE as u32);
         }
-        tokens[*block as usize * size + point % size] = *token;
+        tokens[*block as usize * size + point % size] = token | (set as u32) << token_bits;
+    }
+    if sets.len() >= 1 << (u32::BITS - token_bits) {
+        return None;
     }
     let body = program.body.clone();
     let mut b = Build::on(program.clone());
     let (blocks, tokens) = (b.table(4, le32(&blocks)), b.table(4, le32(&tokens)));
+    let not = (sets.len() > 1).then(|| {
+        let bytes = sets.iter().flatten().flat_map(|bits| bits.to_le_bytes());
+        b.table(1, bytes.collect())
+    });
     let (symbols, count) = (spelled.symbols, var(spelled.count));
     let push = |b: &mut Build, token: Expr| {
         b.store(symbols, count.clone(), token);
@@ -216,10 +263,24 @@ pub fn chars(
                             let block = load(blocks, select(high.clone().lt(c(limit)), high, c(0)));
                             let place = block << c(BLOCK) | point & c(size as u64 - 1);
                             let token = b.local(load(tokens, place));
+                            let mut taken = token.clone().differs(c(NONE));
+                            if let Some(not) = not {
+                                // The word's first character has none before it, and is
+                                // looked at itself: its first byte, which ends no token
+                                // that ends where a character does.
+                                let first = at.clone().is(c(0));
+                                let before = byte(select(first, c(0), at.clone() - c(1)));
+                                let before = b.local(before);
+                                let set = (token.clone() >> c(token_bits as u64)) << c(5);
+                                let eight = load(not, set + (before.clone() >> c(3)));
+                                let one = (eight >> (before & c(7))) & c(1);
+                                taken = taken.and(one.not());
+                            }
+                            let number = token & c((1 << token_bits) - 1);
                             b.either(
-                                token.clone().differs(c(NONE)).likely(held),
+                                taken.likely(held),
                                 |b| {
-                                    push(b, token.clone());
+                                    push(b, number.clone());
                                     b.set(&at, at.clone() + bytes.clone());
                                 },
                                 |b| one(b, &lead, &at),

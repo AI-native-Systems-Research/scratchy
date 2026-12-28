@@ -515,17 +515,27 @@ impl Stream {
     }
 }
 
+/// How likely two neighbours are a merge's, where nothing is known but the grammar.
+const MAKES: f64 = 0.3;
+
 /// What is known of two symbols of a word that are neighbours while it merges.
 #[derive(Clone)]
 pub struct Pairs {
     /// For each power of two: how likely both have a number below it.
     sides: Vec<f64>,
+    /// And how likely two that do not are a merge's.
+    makes: Vec<f64>,
 }
 
 impl Pairs {
     /// How likely two both have a number below `side`.
     pub fn near(&self, side: u32) -> f64 {
         self.sides[(side.max(1).ilog2() as usize).min(self.sides.len() - 1)]
+    }
+
+    /// How likely two that do not both have a number below `side` are a merge's.
+    pub fn makes(&self, side: u32) -> f64 {
+        self.makes[(side.max(1).ilog2() as usize).min(self.makes.len() - 1)]
     }
 
     /// Where nothing is known but the grammar: a token is taken to be as frequent as its
@@ -538,6 +548,7 @@ impl Pairs {
         });
         Pairs {
             sides: sides.collect(),
+            makes: vec![MAKES; 33],
         }
     }
 }
@@ -849,11 +860,13 @@ impl Text {
         // and for each power of two, how many are below it.
         let mut asked = 0.0f64;
         let mut sides = vec![0.0f64; 33];
+        // And of those that are not, how many are a merge's.
+        let mut makes = vec![0.0f64; 33];
         // Whether the units being read are those a word that is new is worked out as.
         let counted = cell::Cell::new(false);
         let (mut paired, mut tokened) = (Stream::default(), Stream::default());
         let mut fresh = Vec::new();
-        let mut pair = |left: u32, right: u32| {
+        let mut pair = |left: u32, right: u32, made: bool| {
             if counted.get() {
                 paired.read((left as u64) << 32 | right as u64);
             }
@@ -863,8 +876,10 @@ impl Text {
             };
             let highest = number(left).max(number(right));
             asked += 1.0;
-            for (power, near) in sides.iter_mut().enumerate() {
-                *near += (highest < 1 << power) as u8 as f64;
+            for (power, (near, makes)) in sides.iter_mut().zip(&mut makes).enumerate() {
+                let both = highest < 1 << power;
+                *near += both as u8 as f64;
+                *makes += (made && !both) as u8 as f64;
             }
         };
         let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
@@ -918,9 +933,13 @@ impl Text {
         let stretches = stretches.map(|stretches| Units::measured(&stretches, starts, &mut tokens));
         counted.set(!cut);
         let words = Units::measured(&words, runs.to_vec(), &mut tokens);
-        let sides = sides.iter().map(|near| near / asked.max(1.0));
+        let makes = (makes.iter().zip(&sides)).map(|(makes, near)| match asked - near {
+            others if others > 0.0 => makes / others,
+            _ => MAKES,
+        });
         let pairs = Pairs {
-            sides: sides.collect(),
+            makes: makes.collect(),
+            sides: sides.iter().map(|near| near / asked.max(1.0)).collect(),
         };
         let reuses = vec![
             (Keys::Pairs, paired.reuse()),

@@ -5,10 +5,13 @@
 
 mod chars;
 mod cut;
+mod lanes;
 mod memoize;
 mod outline;
 mod search;
 mod tabulate;
+
+use std::collections::BTreeSet;
 
 use crate::cost;
 use crate::grammar::Grammar;
@@ -104,12 +107,15 @@ pub fn optimize(
         Some(whole) if cost(&whole) < cost(&program) => whole,
         _ => program,
     };
-    // The program as it was, and with the words searched that are as long as each of these.
-    let search = search::search(&program, &merging, grammar_of, on);
-    let searched = (search.iter())
-        .flat_map(|search| [0, 16, 32, 64, 128, 256].map(|from| search.from(&merging, from)))
-        .flatten();
-    let bases: Vec<Program> = std::iter::once(program.clone()).chain(searched).collect();
+    // The program as it was, and with its short words merged in lanes: in as many as each
+    // choice of these says.
+    let laned = (1..1usize << lanes::LANES.len()).filter_map(|taken| {
+        let counts = lanes::LANES.iter().enumerate();
+        let counts = counts.filter(|(at, _)| taken >> at & 1 == 1);
+        let counts: Vec<usize> = counts.map(|(_, count)| *count).collect();
+        lanes::lanes(&program, &merging, numbers, &counts)
+    });
+    let mut bases: Vec<Program> = std::iter::once(program.clone()).chain(laned).collect();
     let formed = |base: &Program, form: Form| {
         let cut = match form.cuts {
             true => cut::cut(base, joins)?,
@@ -139,9 +145,8 @@ pub fn optimize(
             true => Some(memoize::shaped(&formed(base, form)?, (words, from), true, on).1),
             false => Some(words.clone()),
         };
-    // The programs, each with what it costs with the places shaped for the program as it
-    // was in its form, and those places.
-    let mut found: Vec<(f64, usize, Form, memoize::Memo)> = Vec::new();
+    // The forms, each with the places shaped for the program as it was in it.
+    let mut forms: Vec<(Form, memoize::Memo)> = Vec::new();
     for whole in [false, true] {
         let Some(words) = words(&program, whole, &none) else {
             continue;
@@ -152,23 +157,38 @@ pub fn optimize(
                 cuts,
                 stretches,
             };
-            let Some(memo) = places(&program, form, (&words, &none)) else {
-                continue;
-            };
-            for (at, base) in bases.iter().enumerate() {
-                let Some(candidate) = formed(base, form) else {
-                    continue;
-                };
-                let kept = memoize::with(&candidate, &memo);
-                let cycles = cost::estimate(&kept, machine, text).cycles;
-                found.push((cycles, at, form, memo.clone()));
-            }
+            forms.extend(places(&program, form, (&words, &none)).map(|memo| (form, memo)));
         }
     }
+    // What each program costs in each form with those places.
+    let costed = |bases: &[Program], from: usize| -> Vec<(f64, usize, usize)> {
+        let each = (bases.iter().enumerate().skip(from))
+            .flat_map(|(at, base)| (0..forms.len()).map(move |form| (at, base, form)));
+        each.filter_map(|(at, base, form)| {
+            let (shape, memo) = &forms[form];
+            let kept = memoize::with(&formed(base, *shape)?, memo);
+            Some((cost::estimate(&kept, machine, text).cycles, at, form))
+        })
+        .collect()
+    };
+    let mut found = costed(&bases, 0);
+    // The cheapest of them, and the program as it was, with the words searched that are as
+    // long as each of these.
+    let least = found.iter().min_by(|a, b| a.0.total_cmp(&b.0));
+    let least = least.map_or(0, |(_, at, _)| *at);
+    let from = bases.len();
+    for base in BTreeSet::from([0, least]) {
+        let search = search::search(&bases[base], &merging, grammar_of, on);
+        let searched = (search.iter())
+            .flat_map(|search| [0, 16, 32, 64, 128, 256].map(|from| search.from(&merging, from)));
+        bases.extend(searched.flatten());
+    }
+    found.extend(costed(&bases, from));
     // The few that are cheapest so are each given the places shaped for it, and what it
     // then costs says which is taken.
     found.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let taken = found.iter().take(TAKEN).filter_map(|(_, at, form, from)| {
+    let taken = found.iter().take(TAKEN).filter_map(|(_, at, form)| {
+        let (form, from) = &forms[*form];
         let words = words(&bases[*at], form.whole, from)?;
         let memo = places(&bases[*at], *form, (&words, from))?;
         let kept = memoize::with(&formed(&bases[*at], *form)?, &memo);

@@ -17,6 +17,12 @@ pub struct Machine {
     /// Operations it takes to go into a function that works a word out and come back: the
     /// registers it uses are its caller's, and are put by and taken back.
     pub call: f64,
+    /// Entries of four bytes one operation works on together, and the cycles it takes to
+    /// bring one of its lanes back to where other operations read it.
+    pub lanes: f64,
+    pub across: f64,
+    /// Cycles a read of lanes waits for a write of one of them that is not yet in memory.
+    pub narrow: f64,
     /// Reads that wait on memory at once.
     pub overlap: f64,
     pub line: usize,
@@ -85,6 +91,11 @@ pub fn host() -> Machine {
             mispredict: 13.0,
             // Twelve registers two at a time, the stack, the call and the return.
             call: 20.0,
+            // Measured on an Apple M5: a round that takes the least of 8, 16 or 32 lanes,
+            // reads a table at it and writes three of them takes 35, 31 and 40 cycles.
+            lanes: 4.0,
+            across: 6.0,
+            narrow: 12.0,
             overlap: 10.0,
             line: 64,
             page: 16 << 10,
@@ -103,6 +114,9 @@ pub fn host() -> Machine {
             mispredict: 17.0,
             // Six registers, the stack, the call and the return.
             call: 18.0,
+            lanes: 4.0,
+            across: 5.0,
+            narrow: 12.0,
             overlap: 10.0,
             line: 64,
             page: 4 << 10,

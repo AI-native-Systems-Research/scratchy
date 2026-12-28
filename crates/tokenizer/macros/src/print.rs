@@ -29,6 +29,7 @@ pub fn model(program: &Program, byte_level: bool, blobs: &mut Blobs) -> String {
                 );
                 let _ = writeln!(zeros, "a{index}: ::std::vec::Vec::new(),");
             }
+            Life::Lanes(_) => {}
             Life::Kept(len) => {
                 let _ = writeln!(
                     fields,
@@ -159,6 +160,14 @@ impl Printer<'_> {
         }
     }
 
+    /// How many lanes an array is, if it is one of lanes.
+    fn lanes(&self, array: usize) -> Option<usize> {
+        match self.program.arrays[array].life {
+            Life::Lanes(len) => Some(len),
+            _ => None,
+        }
+    }
+
     fn block(&mut self, block: &[Stmt]) {
         let mut rest = block;
         while let [stmt, after @ ..] = rest {
@@ -254,6 +263,11 @@ impl Printer<'_> {
             }
             Stmt::Store(array, index, value) => {
                 let (index, value) = (self.expr(index), self.expr(value));
+                if let Some(len) = self.lanes(*array) {
+                    let lane = format!("({index}) as usize % {len}");
+                    let _ = writeln!(self.code, "l{array}[{lane}] = {value} as u32;");
+                    return;
+                }
                 let entry = entry(self.program.arrays[*array].width);
                 let _ = writeln!(
                     self.code,
@@ -269,6 +283,11 @@ impl Printer<'_> {
                     "if memory.a{array}.len() < {len} as usize {{ \
                      memory.a{array}.resize({len} as usize, 0); }}"
                 );
+            }
+            Stmt::Fill(array, value) => {
+                if let Some(len) = self.lanes(*array) {
+                    let _ = writeln!(self.code, "let mut l{array} = [{value:#x}u32; {len}];");
+                }
             }
             Stmt::If(condition, then, otherwise) => {
                 let condition = self.expr(condition);
@@ -380,6 +399,14 @@ impl Printer<'_> {
                     _ => format!("{HOME}::tables::u64_at(&{name}, {index} as usize)"),
                 }
             }
+            Expr::Lowest(of) => format!("({}.trailing_zeros() as u64)", self.expr(of)),
+            Expr::Highest(of) => format!("(({} | 1).ilog2() as u64)", self.expr(of)),
+            Expr::Least(array) => format!("{HOME}::model::least(&l{array})"),
+            Expr::Read(array, index) if self.lanes(*array).is_some() => format!(
+                "(l{array}[({}) as usize % {}] as u64)",
+                self.expr(index),
+                self.lanes(*array).unwrap_or(1)
+            ),
             Expr::Read(array, index) => format!(
                 "(memory.a{array}.get({} as usize).copied().unwrap_or(0) as u64)",
                 self.expr(index)

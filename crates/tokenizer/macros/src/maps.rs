@@ -58,6 +58,8 @@ pub struct Pairs {
     grid: usize,
     slots: Option<Once>,
     bits: u64,
+    /// The lowest number of what a pair makes.
+    least: u64,
 }
 
 impl Pairs {
@@ -89,6 +91,11 @@ impl Pairs {
             grid,
             slots,
             bits,
+            least: made
+                .iter()
+                .map(|(.., made)| *made as u64)
+                .min()
+                .unwrap_or(0),
         }
     }
 
@@ -105,16 +112,47 @@ impl Pairs {
     /// What `left` and `right` make, or [`NONE`]: a new local. The two are neighbours
     /// that merging asks after.
     pub fn get(&self, b: &mut Build, left: Expr, right: Expr) -> Expr {
-        self.read(b, (left, right), Odds::Near(self.side as u32))
+        let side = self.side as u32;
+        self.read(b, (left, right), (Odds::Near(side), Odds::Makes(side)))
     }
 
     /// The same, of two tokens a search asks after.
     pub fn asked(&self, b: &mut Build, left: Expr, right: Expr) -> Expr {
-        self.read(b, (left, right), Odds::Sought(Sought::Near))
+        let odds = (Odds::Sought(Sought::Near), Odds::Sought(Sought::Made));
+        self.read(b, (left, right), odds)
     }
 
-    /// What `left` and `right` make: `near` is how likely both have a low number.
-    fn read(&self, b: &mut Build, (left, right): (Expr, Expr), near: Odds) -> Expr {
+    /// Whether [`Self::made`] says what two tokens make: no pair of which one was made is
+    /// in the grid, and none of them is zero.
+    pub fn parted(&self) -> bool {
+        self.slots.is_some() && self.least >= self.side.max(1)
+    }
+
+    /// What `left` and `right` make, one of which was made: every bit is set where they make
+    /// nothing. They make nothing either where `none` is one.
+    pub fn made(&self, b: &mut Build, (left, right): (Expr, Expr), none: Expr) -> Option<Expr> {
+        let slots = self.slots.filter(|_| self.parted())?;
+        let pair = b.local(left.clone() | (right.clone() << c(self.bits)));
+        let mixed = b.local(((left << c(32)) | right) * c(MIX));
+        let turn = load(slots.turns, mixed.clone() >> c(64 - slots.buckets as u64));
+        let (held, same) = slots.kept(b, (&mixed, turn), &[], &pair);
+        let made = b.local(c(!0));
+        let makes = Odds::Makes(self.side as u32);
+        b.when((same & none.not()).odds(makes), |b| {
+            b.set(&made, held >> c(2 * self.bits))
+        });
+        Some(made)
+    }
+
+    /// What `left` and `right` make: `near` is how likely both have a low number, and
+    /// `makes` how likely two that do not make something. Whether they do is a branch: most
+    /// make nothing, and where that is foretold nothing waits for the read that says so.
+    fn read(
+        &self,
+        b: &mut Build,
+        (left, right): (Expr, Expr),
+        (near, makes): (Odds, Odds),
+    ) -> Expr {
         let made = b.local(c(NONE));
         let (side, grid, bits) = (self.side, self.grid, self.bits);
         let near = (left.clone() | right.clone()).lt(c(side)).odds(near);
@@ -129,10 +167,9 @@ impl Pairs {
             |b| {
                 let pair = b.local(left.clone() | (right.clone() << c(bits)));
                 let mixed = b.local(((left << c(32)) | right) * c(MIX));
-                let held = slots.get(b, &mixed, &[], &pair);
-                let held = b.local(held);
-                let found = held.clone().differs(c(0));
-                b.set(&made, select(found, held >> c(2 * bits), c(NONE)));
+                let turn = load(slots.turns, mixed.clone() >> c(64 - slots.buckets as u64));
+                let (held, same) = slots.kept(b, (&mixed, turn), &[], &pair);
+                b.when(same.odds(makes), |b| b.set(&made, held >> c(2 * bits)));
             },
         );
         made
@@ -312,6 +349,19 @@ impl Once {
         key: &[Expr],
         low: &Expr,
     ) -> Expr {
+        let (held, same) = self.kept(b, (mixed, turn), key, low);
+        select(same, held, c(0))
+    }
+
+    /// What is kept at the slot of the key `key`, and whether it is that key's: a slot that
+    /// is no key's is the key's that is all zeros.
+    fn kept(
+        &self,
+        b: &mut Build,
+        (mixed, turn): (&Expr, Expr),
+        key: &[Expr],
+        low: &Expr,
+    ) -> (Expr, Expr) {
         let stride = (self.keys + 1).next_power_of_two();
         let slot = ((mixed.clone() ^ (turn * c(TURN))) * c(FOLD)) >> c(64 - self.bits as u64);
         let at = b.local(slot << c(stride.trailing_zeros() as u64));
@@ -324,7 +374,7 @@ impl Once {
         for (nth, key) in key.iter().enumerate() {
             same = same.and(entry(nth as u64).is(key.clone()));
         }
-        select(same, held, c(0))
+        (held, same)
     }
 }
 

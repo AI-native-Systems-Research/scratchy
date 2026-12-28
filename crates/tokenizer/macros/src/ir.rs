@@ -108,6 +108,8 @@ pub enum Odds {
     More(u32),
     /// As likely as two neighbouring symbols both have a number below this.
     Near(u32),
+    /// As likely as two that do not are a merge's.
+    Makes(u32),
     /// As often as a search of a word decides so.
     Sought(Sought),
 }
@@ -183,6 +185,12 @@ pub enum Expr {
     Load(usize, Box<Expr>),
     /// An entry of an array; zero outside it.
     Read(usize, Box<Expr>),
+    /// The place of the lowest bit that is set, and of the highest: of some bit, where none
+    /// is.
+    Lowest(Box<Expr>),
+    Highest(Box<Expr>),
+    /// The least entry of an array of lanes.
+    Least(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -192,6 +200,8 @@ pub enum Stmt {
     Store(usize, Expr, Expr),
     /// Makes a scratch array at least this many entries.
     Grow(usize, Expr),
+    /// Makes every lane of an array this.
+    Fill(usize, u64),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     Loop(Vec<Stmt>),
     Break,
@@ -243,6 +253,9 @@ pub enum Life {
     Scratch,
     /// Kept from word to word and text to text, zeros at first: this many entries.
     Kept(usize),
+    /// Worth nothing once the block is done that fills it: this many entries of four
+    /// bytes, a power of two, which the machine works on together. An index is cut to it.
+    Lanes(usize),
 }
 
 /// What the program reads and writes: entries of `width` bytes each.
@@ -465,6 +478,9 @@ impl Build {
                 }
                 Expr::Load(table, index) => Expr::Load(*table, boxed(index)),
                 Expr::Read(array, index) => Expr::Read(*array, boxed(index)),
+                Expr::Lowest(of) => Expr::Lowest(boxed(of)),
+                Expr::Highest(of) => Expr::Highest(boxed(of)),
+                Expr::Least(array) => Expr::Least(*array),
             }
         }
         fn stmts(block: &[Stmt], new: &[(Var, Var)]) -> Vec<Stmt> {
@@ -476,6 +492,7 @@ impl Build {
                 }
                 Stmt::Store(array, index, value) => Stmt::Store(*array, of(index), of(value)),
                 Stmt::Grow(array, len) => Stmt::Grow(*array, of(len)),
+                Stmt::Fill(array, value) => Stmt::Fill(*array, *value),
                 Stmt::If(condition, then, otherwise) => {
                     Stmt::If(of(condition), stmts(then, new), stmts(otherwise, new))
                 }
@@ -568,6 +585,14 @@ pub fn load(table: usize, index: Expr) -> Expr {
 
 pub fn read(array: usize, index: Expr) -> Expr {
     Expr::Read(array, Box::new(index))
+}
+
+pub fn lowest(of: Expr) -> Expr {
+    Expr::Lowest(Box::new(of))
+}
+
+pub fn highest(of: Expr) -> Expr {
+    Expr::Highest(Box::new(of))
 }
 
 pub fn select(condition: Expr, then: Expr, otherwise: Expr) -> Expr {

@@ -60,6 +60,12 @@ fn last(text: &[u8], place: usize) -> u64 {
     u64::from_le_bytes(eight)
 }
 
+/// The least of `lanes`.
+#[inline(always)]
+pub fn least<const N: usize>(lanes: &[u32; N]) -> u64 {
+    lanes.iter().fold(u32::MAX, |least, lane| least.min(*lane)) as u64
+}
+
 /// As many zeros as a memory is: asked of the system as zeros, which hands such memory out a
 /// page at a time as each page is first written, so a text of ten words pays for ten places.
 pub fn zeroed<T: Clone + Default, const N: usize>() -> Box<[T; N]> {
