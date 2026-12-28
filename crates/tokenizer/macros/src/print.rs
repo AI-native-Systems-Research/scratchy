@@ -288,6 +288,14 @@ impl Printer<'_> {
                 let id = self.expr(id);
                 let _ = writeln!(self.code, "out.push({id} as u32);");
             }
+            Stmt::Give(count, ids) => {
+                let count = self.expr(count);
+                let ids: Vec<String> = (ids.iter())
+                    .map(|id| format!("{} as u32", self.expr(id)))
+                    .collect();
+                let ids = ids.join(", ");
+                let _ = writeln!(self.code, "out.give([{ids}], {count} as usize);");
+            }
             Stmt::Return => self.code += "return;\n",
         }
     }

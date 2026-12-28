@@ -54,6 +54,10 @@ fn locals(block: &[Stmt], sets: &mut BTreeSet<Var>, uses: &mut BTreeSet<Var>) {
                 expr(value, uses);
             }
             Stmt::Grow(_, of) | Stmt::Emit(of) => expr(of, uses),
+            Stmt::Give(count, ids) => {
+                expr(count, uses);
+                ids.iter().for_each(|id| expr(id, uses));
+            }
             Stmt::If(condition, then, otherwise) => {
                 expr(condition, uses);
                 locals(then, sets, uses);

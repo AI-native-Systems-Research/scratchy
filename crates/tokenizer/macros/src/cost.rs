@@ -20,6 +20,13 @@ use crate::ir::{Expr, Given, Kept, Keys, LEN, Life, Odds, Op, Program, Sought, S
 use crate::machine::Machine;
 use crate::text::{Cuts, Kind, Part, Text, Units};
 
+/// The operations a byte of the word is read in: whether the word has it is asked first.
+const BYTE: f64 = 3.0;
+/// The operations eight bytes of the word are read in: whether the text has them, how many
+/// are the word's, and the rest cut off; and how long after the read they are cut.
+const EIGHT: f64 = 10.0;
+const CUT: f64 = 1.0;
+
 /// How many times a loop goes round when nothing says.
 const ROUNDS: f64 = 4.0;
 
@@ -289,6 +296,7 @@ fn walk(
         expect: vec![None; program.vars],
         chance: vec![None; program.vars],
         near: Vec::new(),
+        eights: Vec::new(),
     };
     // A program that has a function for what it does last is itself written where it is run.
     if !apart(&program.body) {
@@ -365,6 +373,9 @@ struct State {
     chance: Vec<Option<f64>>,
     /// The lines read a moment ago: of which table or array, from which local, how far on.
     near: Vec<(bool, usize, Option<Var>, u64)>,
+    /// The places in the word, known to the compiler, that eight bytes were read from, and
+    /// when they were.
+    eights: Vec<(u64, f64)>,
 }
 
 impl State {
@@ -483,6 +494,7 @@ impl State {
                 .map(|(a, b)| a.filter(|_| a == b))
                 .collect(),
             near,
+            eights: Vec::new(),
         }
     }
 }
@@ -695,10 +707,25 @@ impl<'a> Walk<'a> {
                 self.spend(state, 1.0);
                 ready.max(state.now) + 1.0
             }
-            Expr::Byte(index) | Expr::Eight(index) => {
+            Expr::Byte(index) => {
                 let ready = self.expr(index, state);
-                self.spend(state, 1.0);
+                self.spend(state, BYTE);
                 ready.max(state.now) + near
+            }
+            Expr::Eight(index) => {
+                // Read again from the same place, it is what was read before.
+                let place = match **index {
+                    Expr::Const(place) => Some(place),
+                    _ => None,
+                };
+                if let Some((_, ready)) = state.eights.iter().find(|read| Some(read.0) == place) {
+                    return *ready;
+                }
+                let ready = self.expr(index, state);
+                self.spend(state, EIGHT);
+                let ready = ready.max(state.now) + near + CUT;
+                state.eights.extend(place.map(|place| (place, ready)));
+                ready
             }
             Expr::Load(table, index) => {
                 let ready = self.expr(index, state);
@@ -846,6 +873,7 @@ impl<'a> Walk<'a> {
                 let lost = self.machine.mispredict + (known - state.now).max(0.0);
                 self.wait(state, wrong * lost);
                 let (near, cost) = (state.near.clone(), state.cost);
+                let eights = state.eights.clone();
                 let (mut this, mut other) = (state.clone(), state.clone());
                 this.live *= odds;
                 other.live *= 1.0 - odds;
@@ -858,6 +886,7 @@ impl<'a> Walk<'a> {
                 let from = if all > 0.0 { this.live / all } else { odds };
                 *state = State::blend(this, other, from, near);
                 state.cost = cost + spent;
+                state.eights = eights;
             }
             Stmt::Loop(body) => self.repeat(body, state),
             Stmt::Break | Stmt::Return => state.live = 0.0,
@@ -874,7 +903,10 @@ impl<'a> Walk<'a> {
                 self.expr(from, state);
                 self.expr(to, state);
                 self.spend(state, 2.0);
+                // Another word, for which nothing is read yet.
+                let eights = std::mem::take(&mut state.eights);
                 self.among(self.text.reaching(&self.given), body, state);
+                state.eights = eights;
             }
             Stmt::Given(given, body) => {
                 let part = match *given {
@@ -907,7 +939,15 @@ impl<'a> Walk<'a> {
             }
             Stmt::Apart(_, body) => {
                 self.spend(state, self.machine.call);
+                state.eights.clear();
                 self.block(body, state);
+            }
+            Stmt::Give(count, ids) => {
+                self.expr(count, state);
+                for id in ids {
+                    self.expr(id, state);
+                }
+                self.spend(state, 2.0 + ids.len() as f64 / 2.0);
             }
             Stmt::Emit(id) => {
                 self.expr(id, state);

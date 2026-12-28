@@ -95,6 +95,16 @@ impl<'v> Out<'v> {
         }
     }
 
+    /// The first `count` of `ids`: all are written, whatever `count` is, and those past it
+    /// are written over by what comes next.
+    #[inline(always)]
+    pub fn give<const N: usize>(&mut self, ids: [u32; N], count: usize) {
+        if let Some(to) = self.room::<N>(self.at) {
+            *to = ids;
+            self.at += count.min(N);
+        }
+    }
+
     /// Cuts the `Vec` to the ids that were written.
     pub fn finish(self) {
         self.ids.truncate(self.at);

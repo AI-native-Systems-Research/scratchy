@@ -205,6 +205,9 @@ pub enum Stmt {
     Apart(Vec<Var>, Vec<Stmt>),
     /// Gives out a token: its id in the vocabulary.
     Emit(Expr),
+    /// Gives out as many tokens as the first says of those the rest are: no branch is on
+    /// how many.
+    Give(Expr, Vec<Expr>),
     Return,
 }
 
@@ -479,6 +482,7 @@ impl Build {
                 Stmt::Given(given, body) => Stmt::Given(*given, stmts(body, new)),
                 Stmt::Apart(..) => unreachable!("a block is made a function last of all"),
                 Stmt::Emit(id) => Stmt::Emit(of(id)),
+                Stmt::Give(count, ids) => Stmt::Give(of(count), ids.iter().map(of).collect()),
                 Stmt::Break => Stmt::Break,
                 Stmt::Exit(name) => Stmt::Exit(*name),
                 Stmt::Return => Stmt::Return,

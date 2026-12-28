@@ -21,7 +21,7 @@
 
 use std::cell::RefCell;
 
-use super::{known, looks};
+use super::{CLOSE, known, looks};
 use crate::cost;
 use crate::ir::{
     Build, Expr, Given, Kept, LEN, Life, Odds, Places, Program, Stmt, c, eight, read, select, var,
@@ -47,6 +47,7 @@ fn pure(program: &Program, region: &[Stmt]) -> bool {
     fn block(stmts: &[Stmt], kept: &dyn Fn(&usize) -> bool) -> bool {
         stmts.iter().any(|stmt| match stmt {
             Stmt::Set(_, value) | Stmt::Emit(value) => reads(value, kept),
+            Stmt::Give(count, ids) => reads(count, kept) || ids.iter().any(|id| reads(id, kept)),
             Stmt::Store(array, index, value) => {
                 kept(array) || reads(index, kept) || reads(value, kept)
             }
@@ -80,6 +81,13 @@ fn region(block: &[Stmt]) -> Option<&[Stmt]> {
 /// What a place holds: `1 << bits` places for the words of more than `above` bytes and of
 /// `least` tokens or more, each `keys` eights of a word's bytes and room for `tokens`
 /// tokens.
+///
+/// One entry of a place, its head, says how long the word is and how many tokens it has.
+/// In the places of short words the first token is the head's other half and the others
+/// come after it, two to an entry, so a place is as small as may be: the word first, the
+/// head, and the tokens. In those of long words the other half is what the word mixes to,
+/// by which nearly every other word is told apart at once: the head, the word, and the
+/// tokens.
 #[derive(Clone, Copy, PartialEq)]
 struct Shape {
     above: u64,
@@ -90,10 +98,28 @@ struct Shape {
 }
 
 impl Shape {
-    /// How many entries a place is: one that says how long the word is and how many tokens
-    /// it has, the word, and its tokens two to an entry.
+    /// How many entries a place is.
     fn entries(self) -> u64 {
-        1 + self.keys + self.tokens / 2
+        self.keys + 1 + self.tokens / 2
+    }
+
+    /// Which entry of a place is its head, and which is the first of the word.
+    fn head(self) -> u64 {
+        if self.above == 0 { self.keys } else { 0 }
+    }
+
+    fn word(self) -> u64 {
+        if self.above == 0 { 0 } else { 1 }
+    }
+
+    /// Which entry of a place token `nth` of the word is in, and whether it is the second
+    /// half of it.
+    fn token(self, nth: Expr) -> (Expr, Expr) {
+        let (from, nth) = match self.above {
+            0 => (self.keys, nth + c(1)),
+            _ => (self.keys + 1, nth),
+        };
+        (c(from) + (nth.clone() >> c(1)), nth & c(1))
     }
 
     fn kept(self) -> Kept {
@@ -110,7 +136,7 @@ impl Shape {
     fn sized(self, entries: u64, keys: u64) -> Self {
         Shape {
             keys,
-            tokens: (entries - 1 - keys) * 2,
+            tokens: (entries - 1 - keys) * 2 + (self.above == 0) as u64,
             ..self
         }
     }
@@ -129,14 +155,19 @@ struct Open {
 }
 
 impl Open {
-    /// What the first entry of a word's place says once its `count` tokens are in it.
-    fn head(&self, count: &Expr) -> Expr {
-        (var(LEN) + c(1)) | (count.clone() << c(16)) | self.mark.clone()
+    /// What the head of a word's place says once its `count` tokens, of which `first` is
+    /// the first, are in it.
+    fn head(&self, count: &Expr, first: &Expr) -> Expr {
+        let other = match self.shape.above {
+            0 => first.clone() << c(32),
+            _ => self.mark.clone(),
+        };
+        (var(LEN) + c(1)) | (count.clone() << c(16)) | other
     }
 }
 
 /// `body` with what it works out kept in places of `shapes`.
-fn place(b: &mut Build, body: &[Stmt], shapes: &[Shape]) {
+fn place(b: &mut Build, body: &[Stmt], shapes: &[Shape], last: bool) {
     // The words of one token are kept too, unless the program gives them out first and
     // the places are shaped for the others.
     let all = !looks(body) || shapes.iter().all(|shape| shape.least <= 1);
@@ -158,8 +189,8 @@ fn place(b: &mut Build, body: &[Stmt], shapes: &[Shape]) {
         })
         .collect();
     match all {
-        true => b.scope(|b, done| write(b, body, &memos, done)),
-        false => after(b, body, &memos),
+        true => b.scope(|b, done| write(b, body, &memos, (done, last))),
+        false => after(b, body, &memos, last),
     }
 }
 
@@ -169,7 +200,7 @@ fn stretched(program: &Program, shapes: &[Shape]) -> Program {
     let mut b = Build::on(program.clone());
     b.copy(&body, &mut |b, stmt| match stmt {
         Stmt::Within(from, to, inner) if region(inner).is_none() => {
-            b.within(from.clone(), to.clone(), |b| place(b, inner, shapes));
+            b.within(from.clone(), to.clone(), |b| place(b, inner, shapes, false));
             true
         }
         _ => false,
@@ -181,17 +212,17 @@ fn stretched(program: &Program, shapes: &[Shape]) -> Program {
 fn worded(program: &Program, shapes: &[Shape]) -> Program {
     let body = program.body.clone();
     let mut b = Build::on(program.clone());
-    place(&mut b, &body, shapes);
+    place(&mut b, &body, shapes, true);
     b.finish()
 }
 
 /// `body`, which [`looks`], memoized in `memos` from after it has given out the token of
 /// a word that is one.
-fn after(b: &mut Build, body: &[Stmt], memos: &[(usize, Shape)]) {
+fn after(b: &mut Build, body: &[Stmt], memos: &[(usize, Shape)], last: bool) {
     let Some(at) = known(body) else {
         return match body {
-            [Stmt::Scope(name, inner)] => b.again(*name, |b| after(b, inner, memos)),
-            _ => b.scope(|b, done| write(b, body, memos, done)),
+            [Stmt::Scope(name, inner)] => b.again(*name, |b| after(b, inner, memos, last)),
+            _ => b.scope(|b, done| write(b, body, memos, (done, last))),
         };
     };
     b.scope(|b, done| {
@@ -202,12 +233,15 @@ fn after(b: &mut Build, body: &[Stmt], memos: &[(usize, Shape)]) {
             }
             _ => false,
         });
-        b.given(Given::Several, |b| write(b, &body[at + 1..], memos, done));
+        b.given(Given::Several, |b| {
+            write(b, &body[at + 1..], memos, (done, last))
+        });
     });
 }
 
-/// Looks for a short word: its bytes are so many eights, each a local.
-fn short(b: &mut Build, memo: usize, shape: Shape, done: usize) -> Open {
+/// Looks for a short word: its bytes are so many eights, each a local. With `last` nothing
+/// is done with its tokens but to give them out, and they are given all at once.
+fn short(b: &mut Build, memo: usize, shape: Shape, (done, last): (usize, bool)) -> Open {
     let Shape { bits, keys, .. } = shape;
     let len = var(LEN);
     let bytes = keys as u32 * 8;
@@ -221,41 +255,58 @@ fn short(b: &mut Build, memo: usize, shape: Shape, done: usize) -> Open {
                 hash = hash ^ (chunk.clone() * c(MIX.rotate_left(at as u32 * 8) | 1));
             }
             b.set(&place, (hash >> c(64 - bits as u64)) * c(shape.entries()));
-            let head = b.local(read(memo, place.clone()));
+            let head = b.local(read(memo, place.clone() + c(shape.head())));
             let mut same = (head.clone() & c(0xffff)).is(len.clone() + c(1));
             for (at, chunk) in chunks.iter().enumerate() {
-                let kept = read(memo, place.clone() + c(1 + at as u64));
+                let kept = read(memo, place.clone() + c(shape.word() + at as u64));
                 same = same.and(kept.is(chunk.clone()));
             }
             b.when(same.odds(Odds::Found(shape.kept())), |b| {
-                let count = b.local(head.clone() >> c(16));
+                let count = b.local((head.clone() >> c(16)) & c(0xffff));
+                // Token `nth`: the first is in the head.
+                let token = |nth: u64| {
+                    let entry = match nth {
+                        0 => head.clone(),
+                        nth => {
+                            let after = nth.div_ceil(2);
+                            read(memo, place.clone() + c(shape.head() + after))
+                        }
+                    };
+                    match nth % 2 {
+                        0 => entry >> c(32),
+                        _ => entry & c(0xffff_ffff),
+                    }
+                };
                 // One token after another, for as many as there are.
                 fn give(
                     b: &mut Build,
-                    at: u64,
-                    (memo, place, count): (usize, &Expr, &Expr),
+                    nth: u64,
+                    (token, count): (&dyn Fn(u64) -> Expr, &Expr),
                     shape: Shape,
                 ) {
-                    if at == shape.tokens {
+                    if nth == shape.tokens {
                         return;
                     }
-                    let more = match at {
+                    let more = match nth {
                         0 => Odds::Is(1.0 - 1e-6),
-                        at => Odds::More(at as u32),
+                        nth => Odds::More(nth as u32),
                     };
-                    b.when(c(at).lt(count.clone()).odds(more), |b| {
-                        let pair = read(memo, place.clone() + c(1 + shape.keys + at / 2));
-                        b.push(Stmt::Emit((pair >> c(32 * (at % 2))) & c(0xffff_ffff)));
-                        give(b, at + 1, (memo, place, count), shape);
+                    b.when(c(nth).lt(count.clone()).odds(more), |b| {
+                        b.push(Stmt::Emit(token(nth)));
+                        give(b, nth + 1, (token, count), shape);
                     });
                 }
-                give(b, 0, (memo, &place, &count), shape);
+                match last {
+                    true => b.push(Stmt::Give(count, (0..shape.tokens).map(token).collect())),
+                    false => give(b, 0, (&token, &count), shape),
+                }
                 b.push(Stmt::Exit(done));
             });
             // The place is no word's until this one's tokens are all in it.
-            b.store(memo, place.clone(), c(0));
+            b.store(memo, place.clone() + c(shape.head()), c(0));
             for (at, chunk) in chunks.iter().enumerate() {
-                b.store(memo, place.clone() + c(1 + at as u64), chunk.clone());
+                let entry = c(shape.word() + at as u64);
+                b.store(memo, place.clone() + entry, chunk.clone());
             }
         });
     });
@@ -348,15 +399,15 @@ fn long(b: &mut Build, memo: usize, shape: Shape, done: usize) -> Open {
 }
 
 /// `body`, memoized in `memos`: leaves the block `done` when the word's tokens are given.
-fn write(b: &mut Build, body: &[Stmt], memos: &[(usize, Shape)], done: usize) {
+fn write(b: &mut Build, body: &[Stmt], memos: &[(usize, Shape)], (done, last): (usize, bool)) {
     let open: Vec<Open> = (memos.iter())
         .map(|(memo, shape)| match shape.above {
-            0 => short(b, *memo, *shape, done),
+            0 => short(b, *memo, *shape, (done, last)),
             _ => long(b, *memo, *shape, done),
         })
         .collect();
-    // How many tokens the word has so far, and the one before.
-    let (count, last) = (b.local(c(0)), b.local(c(0)));
+    // How many tokens the word has so far, the one before, and the first.
+    let (count, last, first) = (b.local(c(0)), b.local(c(0)), b.local(c(0)));
     // What is run is run on the words that none of the places had.
     fn fresh(b: &mut Build, open: &[Open], body: &mut dyn FnMut(&mut Build)) {
         match open.split_first() {
@@ -383,12 +434,17 @@ fn write(b: &mut Build, body: &[Stmt], memos: &[(usize, Shape)], done: usize) {
                         let room = count.clone().lt(c(shape.tokens));
                         b.when(fits.clone().and(room), |b| {
                             // Two tokens to an entry: the first of them, and then both.
-                            let at = place.clone() + c(1 + shape.keys) + (count.clone() >> c(1));
-                            let first = (count.clone() & c(1)).not();
+                            let (entry, second) = shape.token(count.clone());
                             let both = last.clone() | (id.clone() << c(32));
-                            b.store(*memo, at, select(first, id.clone(), both));
+                            b.store(
+                                *memo,
+                                place.clone() + entry,
+                                select(second, both, id.clone()),
+                            );
                         });
                     }
+                    let none = count.clone().is(c(0));
+                    b.set(&first, select(none, id.clone(), first.clone()));
                     b.set(&last, id);
                     b.set(&count, count.clone() + c(1));
                     true
@@ -404,7 +460,8 @@ fn write(b: &mut Build, body: &[Stmt], memos: &[(usize, Shape)], done: usize) {
     for open in &open {
         let room = count.clone().lt(c(open.shape.tokens + 1));
         b.when(open.fits.clone().and(room), |b| {
-            b.store(open.memo, open.place.clone(), open.head(&count));
+            let entry = open.place.clone() + c(open.shape.head());
+            b.store(open.memo, entry, open.head(&count, &first));
         });
     }
 }
@@ -498,7 +555,7 @@ fn sizes(long: bool) -> Vec<(u64, u64)> {
             .collect()
     };
     match long {
-        false => of(&[4, 8, 16], &|entries| (1..entries - 1).collect()),
+        false => of(&[4, 8, 16], &|entries| (1..entries).collect()),
         true => of(&[32, 64], &|entries| {
             vec![entries / 4, entries / 2, entries * 3 / 4]
         }),
@@ -603,7 +660,9 @@ fn placed(
     let above = shape.keys * 8;
     let start = from(1, above, first(above, 8).sized(32, 16));
     let (long, other) = settle(cost, &[shape], start, (4, 12), &sizes(true));
-    match long < short {
+    // A sample has few long words, and one that a text repeats costs far more than its
+    // share of them: places for them are done without only where they are known to cost.
+    match long <= short * CLOSE {
         true => (long, vec![shape, other]),
         false => (short, vec![shape]),
     }
