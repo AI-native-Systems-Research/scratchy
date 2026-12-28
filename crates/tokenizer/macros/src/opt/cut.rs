@@ -12,9 +12,11 @@
 
 use super::known;
 use crate::ir::{Build, Expr, Given, LEN, Odds, Program, Stmt, byte, c, eight, load, select, var};
+use crate::mix::{mix_two, two};
 use crate::passes::prove::Joins;
 
-const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+/// How far the second of two characters is turned, to be none of the first's bits.
+const APART: u32 = 32;
 
 /// How many characters are one byte.
 const PLAIN: usize = 128;
@@ -42,7 +44,7 @@ struct Tables {
 
 impl Tables {
     fn place(before: u64, after: u64, shift: u64) -> u64 {
-        ((before.wrapping_mul(MIX)) ^ (after.wrapping_mul(MIX.rotate_left(17) | 1))) >> shift
+        two(before, after, APART) >> shift
     }
 
     fn write(b: &mut Build, joins: &Joins) -> Self {
@@ -125,7 +127,7 @@ fn stretches(b: &mut Build, body: &[Stmt], tables: &Tables) {
                     let before = eight(at.clone()) & mask(bytes.clone());
                     let behind = eight(next.clone()) & mask(wide_of(&after));
                     let (far, shift) = tables.far;
-                    let mixed = (before * c(MIX)) ^ (behind * c(MIX.rotate_left(17) | 1));
+                    let mixed = mix_two(before, behind, APART);
                     let pair = bit(far, mixed >> c(shift));
                     b.set(
                         &joined,

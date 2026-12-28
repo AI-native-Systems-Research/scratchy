@@ -5,28 +5,35 @@
 //! Nothing here is a model. The compiler writes one for each grammar, as the code that is
 //! its tokenizer.
 
-/// Byte `index` of the word `text[at..end]`: zero past its end.
+/// The text from where a word starts on. A word is that and how long it is, so where it is
+/// in the text is asked of once, and not by each read of it.
 #[inline(always)]
-pub fn byte(text: &[u8], at: usize, end: usize, index: usize) -> u64 {
-    match at.checked_add(index) {
-        Some(place) if place < end => text.get(place).copied().unwrap_or(0) as u64,
+pub fn from(text: &[u8], at: usize) -> &[u8] {
+    text.get(at..).unwrap_or(&[])
+}
+
+/// Byte `index` of the word that is the first `len` bytes of `on`: zero past its end.
+#[inline(always)]
+pub fn byte(on: &[u8], len: u64, index: u64) -> u64 {
+    match on.get(index as usize) {
+        Some(byte) if index < len => *byte as u64,
         _ => 0,
     }
 }
 
-/// The eight bytes of the word `text[at..end]` from `index`, as a register, the first the
-/// lowest: zeros for those past its end. They are read from the text, which mostly goes on
-/// past the word, and those that are not the word's are cut off: so eight bytes are read
-/// whether the word has them or not, and nothing is asked of how long it is that a text
-/// could not foretell.
+/// The eight bytes from `index` of the word that is the first `len` bytes of `on`, as a
+/// register, the first the lowest: zeros for those past its end. They are read from the text,
+/// which mostly goes on past the word, and those that are not the word's are cut off: so
+/// eight bytes are read whether the word has them or not, and nothing is asked of how long it
+/// is that a text could not foretell.
 #[inline(always)]
-pub fn eight(text: &[u8], at: usize, end: usize, index: usize) -> u64 {
-    let place = at.saturating_add(index);
-    let read = match text.get(place..).and_then(|rest| rest.first_chunk::<8>()) {
+pub fn eight(on: &[u8], len: u64, index: u64) -> u64 {
+    let at = index as usize;
+    let read = match on.get(at..).and_then(|rest| rest.first_chunk::<8>()) {
         Some(eight) => u64::from_le_bytes(*eight),
-        None => last(text, place),
+        None => last(on, at),
     };
-    match end.saturating_sub(place) {
+    match len.saturating_sub(index) {
         8.. => read,
         bytes => read & ((1u64 << (8 * bytes)) - 1),
     }
@@ -35,13 +42,13 @@ pub fn eight(text: &[u8], at: usize, end: usize, index: usize) -> u64 {
 /// [`eight`] at `index` and at eight more, read at once and cut by the one shift: how many
 /// bits of an eight are the word's is the same number for both, less a whole eight.
 #[inline(always)]
-pub fn sixteen(text: &[u8], at: usize, end: usize, index: usize) -> (u64, u64) {
-    let place = at.saturating_add(index);
-    let read = match text.get(place..).and_then(|rest| rest.first_chunk::<16>()) {
+pub fn sixteen(on: &[u8], len: u64, index: u64) -> (u64, u64) {
+    let at = index as usize;
+    let read = match on.get(at..).and_then(|rest| rest.first_chunk::<16>()) {
         Some(sixteen) => u128::from_le_bytes(*sixteen),
-        None => last(text, place) as u128 | (last(text, place.saturating_add(8)) as u128) << 64,
+        None => last(on, at) as u128 | (last(on, at.saturating_add(8)) as u128) << 64,
     };
-    let bytes = end.saturating_sub(place);
+    let bytes = len.saturating_sub(index);
     let cut = !u64::MAX.wrapping_shl(8 * bytes as u32);
     let first = if bytes < 8 { cut } else { u64::MAX };
     let second = if bytes < 16 { cut } else { u64::MAX };

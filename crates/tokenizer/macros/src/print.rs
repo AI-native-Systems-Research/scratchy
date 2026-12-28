@@ -50,7 +50,11 @@ pub fn model(program: &Program, byte_level: bool, blobs: &mut Blobs) -> String {
         inside: None,
     };
     printer.count(&program.body);
-    printer.code += "let v0: u64 = end.saturating_sub(at) as u64;\n";
+    let _ = writeln!(
+        printer.code,
+        "let on = {HOME}::model::from(text, at);
+        let v0: u64 = end.saturating_sub(at) as u64;"
+    );
     printer.declared[0] = true;
     printer.block(&program.body);
     let (body, apart) = (printer.code, printer.apart);
@@ -182,7 +186,7 @@ impl Printer<'_> {
                     let _ = writeln!(
                         self.code,
                         "let (v{first}, v{second}) = \
-                         {HOME}::model::sixteen(text, at, end, {one} as usize);"
+                         {HOME}::model::sixteen(on, v0, {one});"
                     );
                     self.declared[*first] = true;
                     self.declared[*second] = true;
@@ -229,12 +233,11 @@ impl Printer<'_> {
             "/// The rest of [`Self::word`], for a word it has not given out.
             #[inline(never)]
             fn rest(
-                (text, at, end): (&[u8], usize, usize),
+                (on, v0): (&[u8], u64),
                 ({takes}): ({}),
                 memory: &mut Memory,
                 (ids, mut to): (&mut [u32], usize),
             ) -> usize {{
-                let v0: u64 = end.saturating_sub(at) as u64;
                 {}
                 to
             }}",
@@ -243,7 +246,7 @@ impl Printer<'_> {
         );
         let _ = writeln!(
             self.code,
-            "to = Self::rest((text, at, end), ({gives}), memory, (ids, to));"
+            "to = Self::rest((on, v0), ({gives}), memory, (ids, to));"
         );
     }
 
@@ -332,9 +335,9 @@ impl Printer<'_> {
                 let (from, to) = (self.expr(from), self.expr(to));
                 let _ = writeln!(
                     self.code,
-                    "{{ let (at, end) = (at.saturating_add({from} as usize).min(end), \
-                     at.saturating_add({to} as usize).min(end));\n\
-                     let v0: u64 = end.saturating_sub(at) as u64;"
+                    "{{ let (first, past) = ({from}, {to}.min(v0));\n\
+                     let on = {HOME}::model::from(on, first as usize);\n\
+                     let v0: u64 = past.saturating_sub(first);"
                 );
                 self.block(body);
                 self.code += "}\n";
@@ -382,6 +385,7 @@ impl Printer<'_> {
                     Op::Xor => format!("::core::ops::BitXor::bitxor({left}, {right})"),
                     Op::Shl => format!("{left}.wrapping_shl({right} as u32)"),
                     Op::Shr => format!("{left}.wrapping_shr({right} as u32)"),
+                    Op::Turn => format!("{left}.rotate_left({right} as u32)"),
                     Op::Lt => format!("(({left} < {right}) as u64)"),
                     Op::Eq => format!("(({left} == {right}) as u64)"),
                     Op::Ne => format!("(({left} != {right}) as u64)"),
@@ -394,14 +398,8 @@ impl Printer<'_> {
                 self.expr(otherwise)
             ),
             Expr::Likely(value, _) => self.expr(value),
-            Expr::Byte(index) => format!(
-                "{HOME}::model::byte(text, at, end, {} as usize)",
-                self.expr(index)
-            ),
-            Expr::Eight(index) => format!(
-                "{HOME}::model::eight(text, at, end, {} as usize)",
-                self.expr(index)
-            ),
+            Expr::Byte(index) => format!("{HOME}::model::byte(on, v0, {})", self.expr(index)),
+            Expr::Eight(index) => format!("{HOME}::model::eight(on, v0, {})", self.expr(index)),
             Expr::Load(table, index) => {
                 let (name, index) = (&self.tables[*table], self.expr(index));
                 match self.program.tables[*table].width {

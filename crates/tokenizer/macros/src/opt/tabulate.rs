@@ -8,10 +8,52 @@
 //! stretch, up among those texts, gives out the token if it is one, and runs the program
 //! as it was if it is not.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use crate::grammar::Grammar;
-use crate::ir::{Build, Program, Stmt};
+use crate::ir::{Build, Program, Stmt, Table};
 use crate::maps::{Near, Words};
 use crate::passes::derive::Derived;
+
+/// The words and their tables, which are the first of a program's.
+type Written = Rc<(Words, Vec<Table>)>;
+
+/// What the grammar knows, by its text: the tables are written once for each way to keep the
+/// short tokens, and are the same ones in every program that reads them.
+pub struct Known<'a> {
+    grammar: &'a Grammar<'a>,
+    derived: &'a Derived,
+    written: RefCell<Vec<(Near, Written)>>,
+}
+
+impl<'a> Known<'a> {
+    pub fn of(grammar: &'a Grammar<'a>, derived: &'a Derived) -> Self {
+        Known {
+            grammar,
+            derived,
+            written: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn written(&self, near: Near) -> Written {
+        let before = (self.written.borrow().iter())
+            .find(|(kept, _)| *kept == near)
+            .map(|(_, written)| written.clone());
+        before.unwrap_or_else(|| {
+            let (grammar, derived) = (self.grammar, self.derived);
+            let made = |id: usize| derived.atoms[id] || derived.split[id].is_some();
+            let pieces: Vec<Option<&[u8]>> = (0..grammar.ids)
+                .map(|id| made(id).then(|| &grammar.pieces[id][..]))
+                .collect();
+            let mut b = Build::on(Program::default());
+            let words = Words::write(&mut b, &pieces, near);
+            let written = Rc::new((words, b.finish().tables));
+            self.written.borrow_mut().push((near, written.clone()));
+            written
+        })
+    }
+}
 
 /// What is run on each stretch of a word: whether `block` has such a block in it.
 fn nested(block: &[Stmt]) -> bool {
@@ -40,24 +82,20 @@ fn write(b: &mut Build, words: &Words, body: &mut dyn FnMut(&mut Build)) {
 /// tokens are kept as `near` says.
 pub fn tabulate(
     program: &Program,
-    grammar: &Grammar,
-    derived: &Derived,
+    known: &Known,
     (whole, stretches): (bool, bool),
     near: Near,
 ) -> Option<Program> {
     let body = program.body.clone();
-    if (whole && grammar.ignore_merges) || (stretches && !nested(&body)) {
+    if (whole && known.grammar.ignore_merges) || (stretches && !nested(&body)) {
         return None;
     }
     if !whole && !stretches {
         return Some(program.clone());
     }
     let mut b = Build::on(program.clone());
-    let made = |id: usize| derived.atoms[id] || derived.split[id].is_some();
-    let pieces: Vec<Option<&[u8]>> = (0..grammar.ids)
-        .map(|id| made(id).then(|| &grammar.pieces[id][..]))
-        .collect();
-    let words = Words::write(&mut b, &pieces, near);
+    let written = known.written(near);
+    let words = written.0.after(b.tables(&written.1));
     let mut inner = |b: &mut Build| {
         b.copy(&body, &mut |b, stmt| match stmt {
             Stmt::Within(from, to, inner) if stretches && !nested(inner) => {

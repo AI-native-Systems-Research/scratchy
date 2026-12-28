@@ -32,6 +32,7 @@ use crate::ir::{
     Build, Expr, Given, Kept, LEN, Life, Odds, Places, Program, Stmt, c, eight, read, select, var,
 };
 use crate::machine::Machine;
+use crate::mix::{MIX, TURNED, mix_two};
 use crate::text::Text;
 
 /// Whether what `region` gives out depends on its word alone.
@@ -156,7 +157,8 @@ impl Shape {
 /// this one's.
 const MARKED: f64 = 1.0 - 1e-2;
 
-const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+/// How far what each two eights of a word mix to is turned from the two before.
+const PAIRS: u32 = 17;
 
 /// The array of some places, that of their marks, and their shape.
 type Memory = (usize, Option<usize>, Shape);
@@ -289,8 +291,14 @@ fn short(b: &mut Build, (memo, marks, shape): Memory, (done, last): (usize, bool
         b.given(Given::Shorter(bytes + 1), |b| {
             let chunks: Vec<Expr> = (0..keys).map(|at| b.local(eight(c(at * 8)))).collect();
             let mut hash = c(0);
-            for (at, chunk) in chunks.iter().enumerate() {
-                hash = hash ^ (chunk.clone() * c(MIX.rotate_left(at as u32 * 8) | 1));
+            // Two eights at a time, each two turned from the ones before.
+            for (at, pair) in chunks.chunks(2).enumerate() {
+                let second = pair.get(1).cloned().unwrap_or(c(0));
+                let pair = mix_two(pair[0].clone(), second, TURNED);
+                hash = match at {
+                    0 => pair,
+                    at => hash ^ pair.turned(at as u32 * PAIRS),
+                };
             }
             let hash = match marks {
                 Some(_) => b.local(hash),

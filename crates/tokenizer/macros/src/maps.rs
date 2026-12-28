@@ -3,11 +3,10 @@
 //! that read them: the merges by their two tokens, the vocabulary by a word's bytes.
 
 use crate::ir::{Build, Expr, Keys, LEN, Odds, Sought, Stmt, c, eight, load, select, var};
+use crate::mix::{MIX, TURNED, mix_two, two};
 
 /// What a table says of a key it does not have.
 pub const NONE: u64 = u32::MAX as u64;
-
-const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// How many slots are read to find a key and to find there is none, in a table of slots
 /// where a key is in the first free one from its own: what is known of it once it is
@@ -202,15 +201,20 @@ struct Once {
     marked: Option<f64>,
 }
 
-const FOLD: u64 = 0xFF51_AFD7_ED55_8CCD;
-const TURN: u64 = 0xD6E8_FEB8_6659_FD93;
+/// How far up a turn is added to the multiplier: a turn then moves a key by the lowest bits of
+/// what is multiplied. The highest bits of what it mixes to are put in with those: they say
+/// which bucket it is in, and two keys of one bucket may differ in no others but the few
+/// after them.
+const UNDER: u64 = 40;
+const HALF: u64 = 32;
 
 impl Once {
     /// How many keys a bucket has, at most, where they are spread evenly.
     const BUCKET: usize = 4;
 
     fn slot(mixed: u64, turn: u64, bits: u32) -> usize {
-        ((mixed ^ turn.wrapping_mul(TURN)).wrapping_mul(FOLD) >> (64 - bits)) as usize
+        let folded = mixed ^ (mixed >> HALF);
+        (folded.wrapping_mul(MIX.wrapping_add(turn << UNDER)) >> (64 - bits)) as usize
     }
 
     /// Which of its bucket's marks a key has.
@@ -363,7 +367,8 @@ impl Once {
         low: &Expr,
     ) -> (Expr, Expr) {
         let stride = (self.keys + 1).next_power_of_two();
-        let slot = ((mixed.clone() ^ (turn * c(TURN))) * c(FOLD)) >> c(64 - self.bits as u64);
+        let folded = mixed.clone() ^ (mixed.clone() >> c(HALF));
+        let slot = (folded * (c(MIX) + (turn << c(UNDER)))) >> c(64 - self.bits as u64);
         let at = b.local(slot << c(stride.trailing_zeros() as u64));
         let entry = |nth: u64| match nth {
             0 => load(self.slots, at.clone()),
@@ -391,11 +396,12 @@ impl Once {
 /// Whether a word is a token is not foretold by the words before it, and is known once the
 /// slot it would be in is read, which is far. With marks beside the turns, most of the
 /// words that are none are known by those.
+#[derive(Clone, Copy)]
 pub struct Words {
     short: Once,
     near: u64,
-    /// What the first eight bytes are multiplied by, for which no two tokens mix alike.
-    seed: u64,
+    /// How far the second eight bytes are turned, for which no two tokens mix alike.
+    by: u32,
     long: Option<Long>,
 }
 
@@ -413,6 +419,7 @@ impl Near {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Long {
     slots: Once,
     /// How long the longest token is.
@@ -430,17 +437,12 @@ fn eights(bytes: &[u8]) -> impl Iterator<Item = u64> + '_ {
 }
 
 /// What the bytes of a word mix to: [`Words::get`] works out the same.
-fn mixed(piece: &[u8], seed: u64) -> u64 {
-    (eights(piece).zip((0u64..).step_by(8))).fold(
-        (piece.len() as u64).wrapping_mul(MIX),
-        |mixed, (eight, at)| {
-            mixed
-                ^ eight.wrapping_mul(match at {
-                    0 => seed,
-                    8 => FOLD,
-                    at => MIX.wrapping_add(at << 1),
-                })
-        },
+fn mixed(piece: &[u8], by: u32) -> u64 {
+    let mut eights = eights(piece);
+    let (first, second) = (eights.next().unwrap_or(0), eights.next().unwrap_or(0));
+    (eights.zip((16u64..).step_by(8))).fold(
+        two(first, second, by) ^ piece.len() as u64,
+        |mixed, (eight, at)| mixed ^ eight.wrapping_mul(MIX.wrapping_add(at << 1)),
     )
 }
 
@@ -465,14 +467,14 @@ impl Words {
         let all: Vec<usize> = (0..pieces.len())
             .filter(|id| known(*id).is_some())
             .collect();
-        let seeds = (0..64).map(|nth| TURN.rotate_left(nth) | 1);
-        let apart = |seed: &u64| {
-            let mut all: Vec<u64> = all.iter().map(|id| mixed(piece(id), *seed)).collect();
+        let ways = (0..u64::BITS).map(|nth| (TURNED + nth) % u64::BITS);
+        let apart = |by: &u32| {
+            let mut all: Vec<u64> = all.iter().map(|id| mixed(piece(id), *by)).collect();
             all.sort_unstable();
             all.windows(2).all(|two| two[0] != two[1])
         };
-        let Some(seed) = seeds.into_iter().find(apart) else {
-            unreachable!("tokens that differ mix apart for one of many multipliers")
+        let Some(by) = ways.into_iter().find(apart) else {
+            unreachable!("tokens that differ mix apart for one of many turns")
         };
         let (short, long): (Vec<usize>, Vec<usize>) =
             (all.iter()).partition(|id| piece(id).len() as u64 <= near);
@@ -481,7 +483,7 @@ impl Words {
         let entries = short.iter().map(|id| {
             let mut key: Vec<u64> = eights(piece(id)).collect();
             key.resize(keys as usize, 0);
-            (mixed(piece(id), seed), key, kept(*id))
+            (mixed(piece(id), by), key, kept(*id))
         });
         let short = Once::write(
             b,
@@ -497,7 +499,7 @@ impl Words {
             let entries = long.iter().map(|id| {
                 starts[*id] = pool.len() as u32;
                 pool.extend(eights(piece(id)));
-                let mixed = mixed(piece(id), seed);
+                let mixed = mixed(piece(id), by);
                 (mixed, vec![mixed], kept(*id))
             });
             let entries: Vec<_> = entries.collect();
@@ -515,8 +517,27 @@ impl Words {
         Words {
             short,
             near,
-            seed,
+            by,
             long,
+        }
+    }
+
+    /// These, where their tables are so many further on among a program's.
+    pub fn after(self, tables: usize) -> Self {
+        let once = |once: Once| Once {
+            turns: once.turns + tables,
+            slots: once.slots + tables,
+            ..once
+        };
+        Words {
+            short: once(self.short),
+            long: self.long.map(|long| Long {
+                slots: once(long.slots),
+                starts: long.starts + tables,
+                pool: long.pool + tables,
+                ..long
+            }),
+            ..self
         }
     }
 
@@ -539,11 +560,8 @@ impl Words {
         let key: Vec<Expr> = (0..self.near / 8)
             .map(|nth| b.local(eight(c(nth * 8))))
             .collect();
-        let mut first = (len.clone() * c(MIX)) ^ (key[0].clone() * c(self.seed));
-        if let Some(second) = key.get(1) {
-            first = first ^ (second.clone() * c(FOLD));
-        }
-        let first = b.local(first);
+        let two = |second: Expr| mix_two(key[0].clone(), second, self.by) ^ len.clone();
+        let first = b.local(two(key.get(1).cloned().unwrap_or(c(0))));
         let near = |b: &mut Build| {
             let (turn, marked) = self.short.turn(b, &first);
             let look = |b: &mut Build| {
@@ -567,7 +585,7 @@ impl Words {
         };
         let far = |b: &mut Build| {
             let mixed = b.local(match key.len() {
-                1 => first.clone() ^ (eight(c(8)) * c(FOLD)),
+                1 => two(eight(c(8))),
                 _ => first.clone(),
             });
             let at = b.local(c(16));

@@ -32,6 +32,8 @@ pub enum Op {
     Xor,
     Shl,
     Shr,
+    /// Shifted up, with the bits that are shifted out put in below.
+    Turn,
     Lt,
     Eq,
     Ne,
@@ -358,6 +360,13 @@ impl Build {
         self.program.tables.len() - 1
     }
 
+    /// Tables that were written for another program: how many there were before them.
+    pub fn tables(&mut self, tables: &[Table]) -> usize {
+        let before = self.program.tables.len();
+        self.program.tables.extend_from_slice(tables);
+        before
+    }
+
     pub fn array(&mut self, name: &'static str, width: usize, life: Life) -> usize {
         self.program.arrays.push(Array {
             name,
@@ -636,6 +645,11 @@ pub fn select(condition: Expr, then: Expr, otherwise: Expr) -> Expr {
 impl Expr {
     fn bin(self, op: Op, other: Expr) -> Expr {
         Expr::Bin(op, Box::new(self), Box::new(other))
+    }
+
+    /// This turned up by so many bits.
+    pub fn turned(self, by: u32) -> Expr {
+        self.bin(Op::Turn, c(by as u64))
     }
 
     pub fn lt(self, other: Expr) -> Expr {

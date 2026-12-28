@@ -25,6 +25,7 @@ mod ir;
 mod lower;
 mod machine;
 mod maps;
+mod mix;
 mod opt;
 mod passes;
 mod print;
