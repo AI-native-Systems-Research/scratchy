@@ -54,7 +54,10 @@ fn pure(program: &Program, region: &[Stmt]) -> bool {
             Stmt::If(condition, then, otherwise) => {
                 reads(condition, kept) || block(then, kept) || block(otherwise, kept)
             }
-            Stmt::Loop(body) | Stmt::Scope(_, body) | Stmt::Given(_, body) => block(body, kept),
+            Stmt::Loop(body)
+            | Stmt::Scope(_, body)
+            | Stmt::Given(_, body)
+            | Stmt::Apart(_, body) => block(body, kept),
             Stmt::Within(from, to, body) => {
                 reads(from, kept) || reads(to, kept) || block(body, kept)
             }

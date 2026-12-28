@@ -6,6 +6,7 @@
 mod chars;
 mod cut;
 mod memoize;
+mod outline;
 mod search;
 mod tabulate;
 
@@ -188,5 +189,6 @@ pub fn optimize(
         .filter(|(cycles, _)| *cycles <= least * CLOSE)
         .map(|(_, kept)| (cost::estimate(&kept, machine, &long).cycles, kept));
     let best = close.min_by(|a, b| a.0.total_cmp(&b.0));
-    best.map_or(program, |(_, kept)| kept)
+    let best = best.map_or(program, |(_, kept)| kept);
+    outline::outline(best, machine, text)
 }

@@ -14,6 +14,9 @@ pub struct Machine {
     pub width: f64,
     /// Cycles lost when a branch goes the way it was not taken to.
     pub mispredict: f64,
+    /// Operations it takes to go into a function that works a word out and come back: the
+    /// registers it uses are its caller's, and are put by and taken back.
+    pub call: f64,
     /// Reads that wait on memory at once.
     pub overlap: f64,
     pub line: usize,
@@ -80,6 +83,8 @@ pub fn host() -> Machine {
         Machine {
             width: 8.0,
             mispredict: 13.0,
+            // Twelve registers two at a time, the stack, the call and the return.
+            call: 20.0,
             overlap: 10.0,
             line: 64,
             page: 16 << 10,
@@ -96,6 +101,8 @@ pub fn host() -> Machine {
         Machine {
             width: 6.0,
             mispredict: 17.0,
+            // Six registers, the stack, the call and the return.
+            call: 18.0,
             overlap: 10.0,
             line: 64,
             page: 4 << 10,

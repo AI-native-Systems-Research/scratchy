@@ -6,7 +6,7 @@ use std::fmt::Write;
 
 use crate::HOME;
 use crate::emit::Blobs;
-use crate::ir::{Expr, Life, Op, Program, Stmt};
+use crate::ir::{Expr, LEN, Life, Op, Program, Stmt, Var};
 
 /// The items of the model whose words' tokens `program` finds: its tables go to `blobs`.
 pub fn model(program: &Program, byte_level: bool, blobs: &mut Blobs) -> String {
@@ -45,12 +45,20 @@ pub fn model(program: &Program, byte_level: bool, blobs: &mut Blobs) -> String {
         declared: vec![false; program.vars],
         sets: vec![0; program.vars],
         code: String::new(),
+        apart: String::new(),
+        inside: None,
     };
     printer.count(&program.body);
     printer.code += "let v0: u64 = end.saturating_sub(at) as u64;\n";
     printer.declared[0] = true;
     printer.block(&program.body);
-    let body = printer.code;
+    let (body, apart) = (printer.code, printer.apart);
+    // What is left of a program that has a function for the rest is written where it is run.
+    let inline = if apart.is_empty() {
+        "#[inline]"
+    } else {
+        "#[inline(always)]"
+    };
     let alphabet = if byte_level { "Bytes" } else { "Text" };
     format!(
         "/// The model of this grammar: the code the compiler wrote for it.
@@ -69,7 +77,7 @@ pub fn model(program: &Program, byte_level: bool, blobs: &mut Blobs) -> String {
 
         impl Model {{
             /// The tokens of the word `text[at..end]`.
-            #[inline]
+            {inline}
             fn word(
                 text: &[u8],
                 at: usize,
@@ -79,6 +87,7 @@ pub fn model(program: &Program, byte_level: bool, blobs: &mut Blobs) -> String {
             ) {{
                 {body}
             }}
+            {apart}
         }}
 
         impl {HOME}::model::Model for Model {{
@@ -120,6 +129,10 @@ struct Printer<'p> {
     declared: Vec<bool>,
     sets: Vec<usize>,
     code: String,
+    /// The function that does what the program does last, where it has one.
+    apart: String,
+    /// In that function, the named blocks that are open in it: leaving another returns.
+    inside: Option<Vec<usize>>,
 }
 
 impl Printer<'_> {
@@ -145,6 +158,51 @@ impl Printer<'_> {
         for stmt in block {
             self.stmt(stmt);
         }
+    }
+
+    /// `body` as a function that is given the locals `given`, and the call of it.
+    fn function(&mut self, given: &[Var], body: &[Stmt]) {
+        let vars = self.program.vars;
+        let mut inner = Printer {
+            program: self.program,
+            tables: self.tables,
+            declared: vec![false; vars],
+            sets: vec![0; vars],
+            code: String::new(),
+            apart: String::new(),
+            inside: Some(Vec::new()),
+        };
+        inner.count(body);
+        inner.declared[0] = true;
+        let given: Vec<Var> = given.iter().copied().filter(|var| *var != LEN).collect();
+        let mut takes = String::new();
+        let mut gives = String::new();
+        for var in given {
+            inner.declared[var] = true;
+            let keyword = if inner.sets[var] > 0 { "mut " } else { "" };
+            let _ = write!(takes, "{keyword}v{var}, ");
+            let _ = write!(gives, "v{var}, ");
+        }
+        inner.block(body);
+        self.apart = format!(
+            "/// The rest of [`Self::word`], for a word it has not given out.
+            #[inline(never)]
+            fn rest(
+                (text, at, end): (&[u8], usize, usize),
+                ({takes}): ({}),
+                memory: &mut Memory,
+                out: &mut {HOME}::model::Out<'_>,
+            ) {{
+                let v0: u64 = end.saturating_sub(at) as u64;
+                {}
+            }}",
+            "u64, ".repeat(gives.matches(',').count()),
+            inner.code
+        );
+        let _ = writeln!(
+            self.code,
+            "Self::rest((text, at, end), ({gives}), memory, out);"
+        );
     }
 
     fn stmt(&mut self, stmt: &Stmt) {
@@ -197,7 +255,13 @@ impl Printer<'_> {
             Stmt::Break => self.code += "break;\n",
             Stmt::Scope(name, body) => {
                 let _ = writeln!(self.code, "'s{name}: {{");
+                if let Some(inside) = &mut self.inside {
+                    inside.push(*name);
+                }
                 self.block(body);
+                if let Some(inside) = &mut self.inside {
+                    inside.pop();
+                }
                 self.code += "}\n";
             }
             Stmt::Within(from, to, body) => {
@@ -212,8 +276,13 @@ impl Printer<'_> {
                 self.code += "}\n";
             }
             Stmt::Given(_, body) => self.block(body),
+            Stmt::Apart(given, body) => self.function(given, body),
             Stmt::Exit(name) => {
-                let _ = writeln!(self.code, "break 's{name};");
+                let here = (self.inside.as_ref()).is_none_or(|inside| inside.contains(name));
+                let _ = match here {
+                    true => writeln!(self.code, "break 's{name};"),
+                    false => writeln!(self.code, "return;"),
+                };
             }
             Stmt::Emit(id) => {
                 let id = self.expr(id);

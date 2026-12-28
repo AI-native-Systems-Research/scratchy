@@ -200,6 +200,9 @@ pub enum Stmt {
     Within(Expr, Expr, Vec<Stmt>),
     /// The block, of which it is known when it is reached.
     Given(Given, Vec<Stmt>),
+    /// The block, which is the last thing the program does, as a function of its own that is
+    /// given the values of these locals: leaving any block it is in is returning from it.
+    Apart(Vec<Var>, Vec<Stmt>),
     /// Gives out a token: its id in the vocabulary.
     Emit(Expr),
     Return,
@@ -474,6 +477,7 @@ impl Build {
                 Stmt::Scope(name, body) => Stmt::Scope(*name, stmts(body, new)),
                 Stmt::Within(from, to, body) => Stmt::Within(of(from), of(to), stmts(body, new)),
                 Stmt::Given(given, body) => Stmt::Given(*given, stmts(body, new)),
+                Stmt::Apart(..) => unreachable!("a block is made a function last of all"),
                 Stmt::Emit(id) => Stmt::Emit(of(id)),
                 Stmt::Break => Stmt::Break,
                 Stmt::Exit(name) => Stmt::Exit(*name),

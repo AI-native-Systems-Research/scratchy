@@ -290,12 +290,25 @@ fn walk(
         chance: vec![None; program.vars],
         near: Vec::new(),
     };
+    // A program that has a function for what it does last is itself written where it is run.
+    if !apart(&program.body) {
+        walk.spend(&mut state, machine.call);
+    }
     walk.among(text.words.clone(), &program.body, &mut state);
     (
         state.cost,
         walk.read.into_inner(),
         walk.written.into_inner(),
     )
+}
+
+/// Whether the last thing `block` does is a function of its own.
+fn apart(block: &[Stmt]) -> bool {
+    match block.last() {
+        Some(Stmt::Apart(..)) => true,
+        Some(Stmt::Scope(_, body) | Stmt::Given(_, body)) => apart(body),
+        _ => false,
+    }
 }
 
 /// What an index into an array is counted from: nothing, a local, or what is not known.
@@ -892,6 +905,10 @@ impl<'a> Walk<'a> {
                 *when += state.live * state.now;
                 state.live = 0.0;
             }
+            Stmt::Apart(_, body) => {
+                self.spend(state, self.machine.call);
+                self.block(body, state);
+            }
             Stmt::Emit(id) => {
                 self.expr(id, state);
                 self.spend(state, 1.0);
@@ -998,7 +1015,7 @@ impl<'a> Walk<'a> {
                     inside.pop();
                     left?
                 }
-                Stmt::Within(_, _, body) | Stmt::Given(_, body) => {
+                Stmt::Within(_, _, body) | Stmt::Given(_, body) | Stmt::Apart(_, body) => {
                     self.left(body, state, inside)?
                 }
                 _ => 0.0,
