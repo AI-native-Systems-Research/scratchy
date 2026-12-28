@@ -7,9 +7,6 @@ use scratchy_tokenizer::{Scratch, Specials, Stream, Tokenizer, tokenizer};
 
 tokenizer!(static BYTES = file("tests/data/bytes.json"));
 tokenizer!(static CHARS = file("tests/data/chars.json"));
-// The same two, compiled for a text like the sample.
-tokenizer!(static BYTES_PROFILED = file("tests/data/bytes.json"), profile("tests/data/sample.txt"));
-tokenizer!(static CHARS_PROFILED = file("tests/data/chars.json"), profile("tests/data/sample.txt"));
 
 const SAMPLE: &str = include_str!("data/sample.txt");
 
@@ -169,34 +166,6 @@ fn a_kept_scratch_changes_no_ids() {
             let mut again = Vec::new();
             tokenizer.encode_with(&word, Specials::With, &mut scratch, &mut again);
             assert_eq!(again, fresh, "{name}");
-        }
-    }
-}
-
-/// A profile changes what the compiler chooses, and no id: the sample, a text that is none
-/// of it, and a word longer than any the sample has.
-#[test]
-fn a_profile_changes_no_ids() {
-    let long = "tokenizer".repeat(60);
-    let texts = [
-        SAMPLE,
-        "Hello, tokenizer!",
-        "",
-        "x",
-        "naïve café 東京 \u{1F600} done",
-        &long,
-    ];
-    for (plain, profiled) in [
-        (&BYTES as &dyn Tokenizer, &BYTES_PROFILED as &dyn Tokenizer),
-        (&CHARS, &CHARS_PROFILED),
-    ] {
-        let mut scratch = Scratch::default();
-        for text in texts.iter().chain(&texts) {
-            let mut ids = Vec::new();
-            profiled.encode_with(text, Specials::With, &mut scratch, &mut ids);
-            let mut expected = Vec::new();
-            plain.encode_into(text, Specials::With, &mut expected);
-            assert_eq!(ids, expected, "{text:?}");
         }
     }
 }

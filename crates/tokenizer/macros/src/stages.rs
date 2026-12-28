@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The compiler's driver for one `tokenizer.json`: the stages around the model, each written
-//! as the type that is that stage, and the model, which is compiled: read as a grammar
-//! ([`crate::grammar`]), written as a program ([`crate::lower`]), transformed
-//! ([`crate::opt`]) and printed ([`crate::print`]).
+//! The stages of one `tokenizer.json`, each written as the type that is that stage.
 
 use serde_json::Value;
 
@@ -10,10 +7,8 @@ use crate::HOME;
 use crate::dfa;
 use crate::emit::{Blobs, le, quote, set};
 use crate::grammar::Grammar;
-use crate::maps::Near;
-use crate::passes::{derive, number, prove};
-use crate::text::Text;
-use crate::{lower, machine, opt, print, profile};
+use crate::passes::{derive, number};
+use crate::tables;
 
 /// Why there is no tokenizer.
 pub enum Fail {
@@ -102,8 +97,9 @@ fn pre_tokenizer(stanza: &Value, blobs: &mut Blobs) -> Result<(String, String, b
                 type Program = {home}::{program};
                 const STARTS: bool = {starts_known};
                 #[inline(always)]
-                fn stream<G: FnMut(usize, usize, u64)>(text: &[u8], from: usize, mut give: G) -> usize {{
-                    use {home}::bits;
+                fn stream<'a, F: {home}::Words<'a>>(whole: &'a str, from: usize, each: &mut F) -> usize {{
+                    use {home}::{{Any, Ascii, bits}};
+                    let text = whole.as_bytes();
                     {all_starts}
                 }}
                 const SCANS: bool = {scans};
@@ -132,7 +128,7 @@ fn pre_tokenizer(stanza: &Value, blobs: &mut Blobs) -> Result<(String, String, b
             ",
             program = program(pattern),
             starts_known = starts.is_some(),
-            all_starts = starts.as_deref().unwrap_or("let _ = (text, &mut give, bits); from"),
+            all_starts = starts.as_deref().unwrap_or("let _ = (text, each, bits, Any, Ascii); from"),
             scans = scan.is_some(),
             scan = scan.as_deref().unwrap_or("let _ = (text, at); None"),
             start = words.start,
@@ -360,7 +356,7 @@ fn added_tokens(doc: &Value, normalized_is_raw: bool) -> Result<Vec<AddedToken>,
     Ok(tokens)
 }
 
-pub fn stages(doc: &Value, profile: Option<&str>, blobs: &mut Blobs) -> Result<Stages, Fail> {
+pub fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
     let model = &doc["model"];
     let (normalizer_type, normalizer) = normalizer(&doc["normalizer"])?;
     // A split on what the normalizer has just replaced with something else finds nothing:
@@ -421,40 +417,15 @@ pub fn stages(doc: &Value, profile: Option<&str>, blobs: &mut Blobs) -> Result<S
     let (prefix, suffix) = frame(&doc["post_processor"])?;
     let added = added_tokens(doc, doc["normalizer"].is_null())?;
 
-    // The model: its grammar, through the passes, to its code.
-    let splits = !pre_type.ends_with("::Whole");
+    // The model: the one there is, of the grammar the file is.
     let ids = added.iter().map(|token| token.id);
-    let grammar = Grammar::read(model, ids, (byte_level, splits), spelled_with)?;
+    let grammar = Grammar::read(model, ids, byte_level, spelled_with)?;
     let derived = derive::derive(&grammar);
     let numbers = number::number(&grammar, &derived);
-    let joins = prove::joins(&grammar, &derived);
-    let words = match profile {
-        Some(sample) => Some(profile::words(pre_stanza, sample)?),
-        None => None,
-    };
-    let text = match &words {
-        Some(words) => Text::measured(words, (&grammar, &derived, &numbers), joins.as_ref()),
-        None => Text::assumed(&grammar, &derived, joins.as_ref()),
-    };
-    // The text where some of its cuts are missed.
-    let missing = |missed: &[(u32, u32)]| match (&words, &joins) {
-        (Some(words), Some(joins)) if !missed.is_empty() => {
-            Some(text.missing(words, (&grammar, &derived), joins, missed))
-        }
-        _ => None,
-    };
-    let turn = text.turns.second;
-    let lowered = |near: Near| lower::lower(&grammar, &derived, &numbers, (near, turn));
-    let program = opt::optimize(
-        &lowered,
-        (&grammar, &derived, &numbers, joins.as_ref()),
-        &machine::host(),
-        &text,
-        &missing,
-    );
-    let items = print::model(&program, grammar.byte_level, blobs);
-    blobs.1 += &items;
-    let (model_type, model) = ("Model".to_string(), "Model".to_string());
+    let item = tables::grammar(&grammar, &derived, &numbers, blobs)?;
+    blobs.1 += &item;
+    let model_type = format!("{HOME}::model::Bpe<Grammar>");
+    let model = format!("{HOME}::model::Bpe::NEW");
     let (ids, vocab) = (grammar.ids, &grammar.vocab);
 
     // What each id decodes to. An added token's text is its own, whatever the vocab says of

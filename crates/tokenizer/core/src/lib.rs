@@ -11,6 +11,7 @@ pub mod bpe;
 pub mod data;
 pub mod decode;
 pub mod dfa;
+pub mod keyed;
 pub mod normalizer;
 pub mod pre;
 
@@ -21,14 +22,14 @@ use std::marker::PhantomData;
 use added::{Added, AddedToken, AddedTokens, Segment};
 use data::{Bits, Pieces};
 
-/// A model: the tokens of words. The compiler writes one for each grammar.
+/// A model: the tokens of words.
 pub trait Model {
     type Alphabet;
     /// What the model keeps between words, and between texts.
     type Memory: Default + Send + 'static;
-    /// The tokens of the words of `text` that start at the first of `within` and end, one
+    /// The tokens of the words of `text`, which are of kind `K`, that start at the first of `within` and end, one
     /// after another, at each of `ends`, none of which is past the second.
-    fn words(
+    fn words<K: pre::Kind>(
         &self,
         text: &[u8],
         within: (usize, usize),
@@ -275,7 +276,7 @@ impl<'a, M: Model> pre::Words<'a> for Tokenized<'_, 'a, '_, M> {
         };
         let to = at + word.len();
         let ends = std::iter::once(to);
-        (self.model).words(text, (at, to), ends, self.memory, self.out)
+        (self.model).words::<pre::Any>(text, (at, to), ends, self.memory, self.out)
     }
 
     #[inline(always)]
@@ -283,11 +284,11 @@ impl<'a, M: Model> pre::Words<'a> for Tokenized<'_, 'a, '_, M> {
         debug_assert!(text.is_char_boundary(from) && text.is_char_boundary(to));
         let to = to.max(from);
         let ends = std::iter::once(to);
-        (self.model).words(text.as_bytes(), (from, to), ends, self.memory, self.out)
+        (self.model).words::<pre::Any>(text.as_bytes(), (from, to), ends, self.memory, self.out)
     }
 
     #[inline(always)]
-    fn between(&mut self, text: &'a str, from: usize, base: usize, mut starts: u64) {
+    fn between<K: pre::Kind>(&mut self, text: &'a str, from: usize, base: usize, mut starts: u64) {
         let ends = std::iter::from_fn(|| {
             let end = (starts != 0).then(|| base + starts.trailing_zeros() as usize);
             starts &= starts.wrapping_sub(1);
@@ -295,13 +296,13 @@ impl<'a, M: Model> pre::Words<'a> for Tokenized<'_, 'a, '_, M> {
         });
         // Every start is within 64 bytes of `base`.
         let to = base + 64;
-        (self.model).words(text.as_bytes(), (from, to), ends, self.memory, self.out)
+        (self.model).words::<K>(text.as_bytes(), (from, to), ends, self.memory, self.out)
     }
 
     #[inline(always)]
     fn parts(&mut self, text: &'a str, from: usize, ends: &[bitcannon::Span]) {
         let to = from + ends.last().map_or(0, |span| span.end as usize);
         let ends = ends.iter().map(|span| from + span.end as usize);
-        (self.model).words(text.as_bytes(), (from, to), ends, self.memory, self.out)
+        (self.model).words::<pre::Any>(text.as_bytes(), (from, to), ends, self.memory, self.out)
     }
 }

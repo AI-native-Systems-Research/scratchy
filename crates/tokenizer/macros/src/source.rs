@@ -12,13 +12,11 @@ pub enum Source {
     File(String),
 }
 
-/// `<visibility> static NAME = hub("repo", "digest")` or `… = file("path")`, and then, if
-/// there is one, `, profile("path")`: the declaration up to its name, the source, and the
-/// path of the profile.
-pub fn parse(input: TokenStream) -> Result<(String, Source, Option<String>), String> {
+/// `<visibility> static NAME = hub("repo", "digest")` or `… = file("path")`: the declaration up
+/// to its name, and the source.
+pub fn parse(input: TokenStream) -> Result<(String, Source), String> {
     const FORM: &str = "expected `[pub] static NAME = hub(\"org/repo\", \"digest\")` \
-                        or `[pub] static NAME = file(\"path\")`, \
-                        and then `, profile(\"path\")` or nothing";
+                        or `[pub] static NAME = file(\"path\")`";
     let mut declaration = String::new();
     let mut trees = input.into_iter();
     for tree in trees.by_ref() {
@@ -33,19 +31,10 @@ pub fn parse(input: TokenStream) -> Result<(String, Source, Option<String>), Str
     else {
         return Err(FORM.into());
     };
-    let profile = match (trees.next(), trees.next(), trees.next(), trees.next()) {
-        (None, ..) => None,
-        (
-            Some(TokenTree::Punct(comma)),
-            Some(TokenTree::Ident(name)),
-            Some(TokenTree::Group(path)),
-            None,
-        ) if comma.as_char() == ',' && name.to_string() == "profile" => {
-            Some(string(&path.stream().to_string()).ok_or(FORM)?)
-        }
-        _ => return Err(FORM.into()),
-    };
-    if arguments.delimiter() != Delimiter::Parenthesis || !declaration.contains("static") {
+    if trees.next().is_some()
+        || arguments.delimiter() != Delimiter::Parenthesis
+        || !declaration.contains("static")
+    {
         return Err(FORM.into());
     }
     let strings: Vec<String> = arguments
@@ -63,7 +52,7 @@ pub fn parse(input: TokenStream) -> Result<(String, Source, Option<String>), Str
         ("file", [path]) => Source::File(path.clone()),
         _ => return Err(FORM.into()),
     };
-    Ok((declaration, source, profile))
+    Ok((declaration, source))
 }
 
 /// The text of a plain string literal.

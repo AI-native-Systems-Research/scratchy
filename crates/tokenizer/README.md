@@ -37,8 +37,8 @@ The digest is the name of the blob the snapshot's `tokenizer.json` links to:
   room in the `Vec` and `String` you hand them.
 - **Words are met once.** A `Scratch` remembers the tokens of the words it has encoded, by
   their bytes, so remembering changes how soon an answer comes and never the answer. That is
-  about fourteen megabytes of address space, which the system backs a page at a time as words
-  land in it, and up to eight more for the words longer than 250 bytes that a text has. [`Tokenizer::encode`] and [`Tokenizer::encode_into`] keep one for each thread.
+  about seven megabytes of address space, which the system backs a page at a time as words
+  land in it. [`Tokenizer::encode`] and [`Tokenizer::encode_into`] keep one for each thread.
 - **Exact lookups.** A word is a token when its bytes are that token's bytes. Hashes decide
   where to look and never what was found, so there is no seed to keep secret.
 - **The same ids.** The stages follow Hugging Face's `tokenizers`, and the repository's tests

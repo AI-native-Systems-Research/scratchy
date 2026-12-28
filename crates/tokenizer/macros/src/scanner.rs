@@ -394,11 +394,11 @@ impl Cased {
     }
 }
 
-/// The body of `fn stream(text: &[u8], from: usize, give: G) -> usize`: the matches of a
+/// The body of `fn stream(whole: &str, from: usize, each: &mut F) -> usize`: the matches of a
 /// pattern from `from`, where one starts, sixty-four bytes at a time for as long as the text is
-/// ASCII, and the start of the last one found, whose end is not. `give(word, base, starts)`
-/// is called for each block: matches end at each byte after `base` that has its bit in
-/// `starts`, the first of them having started at `word`.
+/// ASCII, and the start of the last one found, whose end is not. The matches that end in a
+/// block are handed over together, as `Ascii` where that block is and every one before it
+/// back to where the first of them starts, and else as `Any`.
 ///
 /// Every start in a block is said by the bytes around it, all sixty-four at once, and a block
 /// waits on the one before it for a few bits only. `None` for a pattern that is of neither
@@ -790,6 +790,8 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
         let (mut digits, mut in_tail, mut found_ahead) = (0u32, false, 0u64);
         // Whether the block before ended in a character that started a run of others.
         let mut joining = false;
+        // Whether the blocks before are ASCII from where `word` is.
+        let mut open = true;
         {state}
         let mut first = 1u64;
         loop {{
@@ -865,9 +867,16 @@ pub fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String> {
                 starts &= 1u64.checked_shl(sure).map_or(u64::MAX, |bit| bit - 1);
             }}
             starts &= !first;
-            give(word, base, starts);
+            let ascii = text[base..].first_chunk::<64>().is_some_and(|block| block.is_ascii());
+            if open && ascii {{
+                each.between::<Ascii>(whole, word, base, starts);
+            }} else {{
+                each.between::<Any>(whole, word, base, starts);
+            }}
+            open &= ascii;
             if starts != 0 {{
                 word = base + 63 - starts.leading_zeros() as usize;
+                open = ascii;
             }}
             let Some(ahead) = ahead.filter(|_| !last_block) else {{ return word }};
             was = Was {{

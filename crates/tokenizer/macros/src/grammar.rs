@@ -15,8 +15,6 @@ use crate::stages::{Fail, flag, kind, missing};
 pub struct Grammar<'d> {
     /// Whether a word is its bytes (a `ByteLevel` pre-tokenizer), or its characters.
     pub byte_level: bool,
-    /// Whether a pre-tokenizer splits the text into words, or the text is one word.
-    pub splits: bool,
     /// A normalizer's one character written for one ASCII character, which the model is
     /// built as if its tokens were spelled with: the ASCII character, and the other.
     pub spelled_with: Option<(char, char)>,
@@ -75,7 +73,7 @@ impl<'d> Grammar<'d> {
     pub fn read(
         model: &'d Value,
         added: impl Iterator<Item = u32>,
-        (byte_level, splits): (bool, bool),
+        byte_level: bool,
         spelled_with: Option<(char, char)>,
     ) -> Result<Self, Fail> {
         if kind(model) != "BPE" {
@@ -134,7 +132,6 @@ impl<'d> Grammar<'d> {
             .unwrap_or(EMPTY);
         Ok(Grammar {
             byte_level,
-            splits,
             spelled_with,
             vocab,
             ids,

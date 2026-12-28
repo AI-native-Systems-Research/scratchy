@@ -12,6 +12,44 @@ pub struct Text;
 /// The alphabet of a byte-level model, whose tokens are bytes.
 pub struct Bytes;
 
+/// A kind of word: what is known of a word by where in the code it was found. What takes
+/// words is compiled for each kind there is, so nothing is asked of a word to know it.
+pub trait Kind {
+    /// It is ASCII.
+    const ASCII: bool;
+    /// It is a part of a longer word, which no merge reaches out of.
+    const IS_PART: bool;
+    /// What a part of it is. A part of a part is one.
+    type Part: Kind;
+}
+
+/// A word found where the text is ASCII.
+pub struct Ascii;
+
+impl Kind for Ascii {
+    const ASCII: bool = true;
+    const IS_PART: bool = false;
+    type Part = Part<Self>;
+}
+
+/// A word of any text.
+pub struct Any;
+
+impl Kind for Any {
+    const ASCII: bool = false;
+    const IS_PART: bool = false;
+    type Part = Part<Self>;
+}
+
+/// A part of a word of kind `K`.
+pub struct Part<K>(PhantomData<K>);
+
+impl<K: Kind> Kind for Part<K> {
+    const ASCII: bool = K::ASCII;
+    const IS_PART: bool = true;
+    type Part = Self;
+}
+
 /// What takes the words of a text, one after another. A closure does; what is called for
 /// every word of a long text is better a type of its own, whose `word` can be marked to be
 /// compiled into the walk that finds the words.
@@ -25,10 +63,10 @@ pub trait Words<'a> {
         self.word(&text[from..to])
     }
 
-    /// The words of `text` that end at each byte from `base` on that has its bit in `starts`,
-    /// the first of them starting at `from`.
+    /// The words of `text`, which are of kind `K`, that end at each byte from `base` on that
+    /// has its bit in `starts`, the first of them starting at `from`.
     #[inline(always)]
-    fn between(&mut self, text: &'a str, from: usize, base: usize, mut starts: u64) {
+    fn between<K: Kind>(&mut self, text: &'a str, from: usize, base: usize, mut starts: u64) {
         let mut word = from;
         while starts != 0 {
             let end = base + starts.trailing_zeros() as usize;
@@ -73,7 +111,7 @@ pub trait PreTokenize {
     /// [`Self::split`] the parts of a text that end at each byte from `base` on that has its
     /// bit in `starts`, the first of them starting at `from`.
     #[inline(always)]
-    fn split_between<'a, F: Words<'a>>(
+    fn split_between<'a, K: Kind, F: Words<'a>>(
         &self,
         text: &'a str,
         from: usize,
@@ -186,9 +224,9 @@ pub trait Pattern {
     const STARTS: bool;
     /// The matches from `from` of `text`, where one starts, for as long as the text is ASCII,
     /// and the start of the last one found, whose end is not: `from` if none is.
-    /// `give(word, base, starts)` is called a block at a time: matches end at each byte from
-    /// `base` on that has its bit in `starts`, the first of them having started at `word`.
-    fn stream<G: FnMut(usize, usize, u64)>(text: &[u8], from: usize, give: G) -> usize;
+    /// They are handed to `each` a block at a time ([`Words::between`]), as the kind of word
+    /// that block has.
+    fn stream<'a, F: Words<'a>>(text: &'a str, from: usize, each: &mut F) -> usize;
     /// The pattern is written out as code, and [`Self::scan`] is that code.
     const SCANS: bool;
     /// Where the match that starts at `at` of `text` ends, if one does.
@@ -520,9 +558,7 @@ impl<P: Pattern> SplitRegex<P, Isolated> {
             // row the text is taken not to be ASCII.
             let mut alone = 0;
             while P::STARTS && alone < 4 && from < bytes.len() {
-                let word = P::stream(bytes, from, |word, base, starts| {
-                    each.between(text, word, base, starts)
-                });
+                let word = P::stream(text, from, each);
                 if word > from {
                     (from, alone, step) = (word, 0, TAGGED_SMALL);
                 } else if let Some(end) = P::scan(bytes, from).filter(|end| *end > from) {
@@ -797,7 +833,7 @@ impl PreTokenize for ByteLevel {
     }
 
     #[inline(always)]
-    fn split_between<'a, F: Words<'a>>(
+    fn split_between<'a, K: Kind, F: Words<'a>>(
         &self,
         text: &'a str,
         from: usize,
@@ -805,7 +841,7 @@ impl PreTokenize for ByteLevel {
         starts: u64,
         each: &mut F,
     ) {
-        each.between(text, from, base, starts)
+        each.between::<K>(text, from, base, starts)
     }
 
     #[inline(always)]
@@ -847,8 +883,9 @@ impl<'a, B: PreTokenize, W: Words<'a>> Words<'a> for Each<'_, B, W> {
     }
 
     #[inline(always)]
-    fn between(&mut self, text: &'a str, from: usize, base: usize, starts: u64) {
-        self.0.split_between(text, from, base, starts, self.1)
+    fn between<K: Kind>(&mut self, text: &'a str, from: usize, base: usize, starts: u64) {
+        self.0
+            .split_between::<K, _>(text, from, base, starts, self.1)
     }
 
     #[inline(always)]

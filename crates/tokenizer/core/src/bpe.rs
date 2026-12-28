@@ -1,24 +1,588 @@
 // SPDX-License-Identifier: Apache-2.0
-//! What the code `tokenizer!` writes for a model is written in terms of: how the bytes of a
-//! word are read, what a model keeps, and where ids are written.
+//! Byte-pair encoding: a `tokenizer.json`'s `"model": {"type": "BPE"}`.
 //!
-//! Nothing here is a model. The compiler writes one for each grammar, as the code that is
-//! its tokenizer.
+//! A word starts as its atoms (its bytes, or its characters) and is merged pair by pair: of
+//! all the adjacent pairs the merge list names, the one named first is merged, leftmost first,
+//! until none is left. That is the whole algorithm, and [`Bpe`] is it, written once.
+//!
+//! A grammar is a type, [`Grammar`], which the macro writes: everything the file says is a
+//! constant of it. So `Bpe<G>` is compiled for each grammar, by rustc, with that grammar's
+//! constants in it.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::marker::PhantomData;
+
+use crate::Model;
+use crate::data::{EMPTY, U32s};
+use crate::keyed::{Characters, Joins, NUMBER, Pairs, Words, character, mix, mix_more};
+use crate::pre::Kind;
+
+/// One grammar: a vocabulary and a merge list.
+///
+/// Merging knows a token by a number, which is not its id: of two tokens merges make, the one
+/// with the lower number is made by the merge named first.
+pub trait Grammar: 'static {
+    /// What a word is made of: [`crate::pre::Bytes`] or [`crate::pre::Text`].
+    type Alphabet;
+    /// `ignore_merges`: a word that is a token is that token, whatever its text merges into.
+    const IGNORE_MERGES: bool;
+    /// The words that are one token.
+    const WORDS: Words;
+    /// The number of each byte's token, or [`EMPTY`]. In a grammar of characters only a
+    /// character of one byte has one here.
+    const BYTES: U32s;
+    /// The characters of more bytes that are a token from the start.
+    const CHARACTERS: Characters;
+    /// What a character that is no token is.
+    const OTHERS: Others;
+    const PAIRS: Pairs;
+    /// Where a merge may reach across; `None` where that is not known.
+    const JOINS: Option<Joins>;
+    /// The id of each number.
+    const IDS: U32s;
+}
+
+/// What a character that is no token is.
+#[derive(Clone, Copy)]
+pub enum Others {
+    /// The tokens of its bytes, those that have one, by [`Grammar::BYTES`].
+    Bytes,
+    Unknown {
+        /// `byte_fallback`: the number of each byte's token `<0xNN>`, which it is spelled with
+        /// if each of its bytes has one.
+        spelled: Option<U32s>,
+        /// The number of the `unk_token`, which it is otherwise, or [`EMPTY`], and it is
+        /// nothing.
+        token: u32,
+        /// `fuse_unk`: any number of them in a row are one unknown token.
+        fused: bool,
+    },
+}
+
+/// The model of a grammar.
+pub struct Bpe<G>(PhantomData<fn() -> G>);
+
+impl<G> Bpe<G> {
+    pub const NEW: Self = Bpe(PhantomData);
+}
+
+/// What the model of a grammar keeps: words that are more than one token, with their tokens,
+/// and what a long word is merged in. It is of the grammar's type: what one grammar's words
+/// are is nothing another's model can be handed.
+pub struct Memory<G> {
+    short: Short<{ 1 << 15 }>,
+    long: Long<{ 1 << 13 }, { 1 << 20 }>,
+    work: Work,
+    grammar: PhantomData<fn() -> G>,
+}
+
+impl<G> Default for Memory<G> {
+    fn default() -> Self {
+        Memory {
+            short: Short::default(),
+            long: Long::default(),
+            work: Work::default(),
+            grammar: PhantomData,
+        }
+    }
+}
+
+impl<G: Grammar> Model for Bpe<G> {
+    type Alphabet = G::Alphabet;
+    type Memory = Memory<G>;
+
+    #[inline(always)]
+    fn words<K: Kind>(
+        &self,
+        text: &[u8],
+        (mut from, to): (usize, usize),
+        ends: impl Iterator<Item = usize>,
+        memory: &mut Memory<G>,
+        out: &mut Out<'_>,
+    ) {
+        let (ids, mut at) = out.room(to.saturating_sub(from));
+        for end in ends {
+            at = word::<G, K>(rest(text, from), end.saturating_sub(from), memory, ids, at);
+            from = end;
+        }
+        out.written(at);
+    }
+}
+
+/// Whether `id`, as [`Words`] gave it, is what a word is, or a part of one no merge reaches
+/// out of.
+#[inline(always)]
+fn is_token<G: Grammar, K: Kind>(id: u32) -> bool {
+    // An id that is none has every bit set.
+    if G::IGNORE_MERGES && K::IS_PART {
+        id & Words::WHOLE == 0
+    } else {
+        id != EMPTY
+    }
+}
+
+/// Writes the tokens of the word that is the first `len` bytes of `on` at `at` of `ids`, and
+/// says how far they are then written.
+///
+/// It is code of its own for each kind of word. A word of ASCII is mostly one token, as is a
+/// part of a longer word, and is asked after among the tokens first. Another is as often
+/// several, which is not foretold by the words before it: it is asked after first where words
+/// are kept, and is kept whether it is one token or more.
+#[inline(always)]
+fn word<G: Grammar, K: Kind>(
+    on: &[u8],
+    len: usize,
+    memory: &mut Memory<G>,
+    ids: &mut [u32],
+    at: usize,
+) -> usize {
+    if len > 16 {
+        return longer::<G, K>(on, len, memory, ids, at);
+    }
+    let (first, second) = sixteen(on, len as u64, 0);
+    let mixed = mix(first, second, const { G::WORDS.by }) ^ len as u64;
+    let key = [first, second, 0];
+    let kept_as = kept_as::<G, K>(len);
+    let kept_first = const { !K::ASCII && !K::IS_PART };
+    if kept_first && let Some((tokens, count)) = memory.short.find(mixed, &key, kept_as) {
+        return give(ids, at, tokens, count);
+    }
+    let id = const { G::WORDS }.short(mixed, (first, second), len);
+    if is_token::<G, K>(id) {
+        let id = id & !Words::WHOLE;
+        if kept_first {
+            memory.short.keep(mixed, &key, kept_as, &[id]);
+        }
+        return push(ids, at, id);
+    }
+    if !kept_first && let Some((tokens, count)) = memory.short.find(mixed, &key, kept_as) {
+        return give(ids, at, tokens, count);
+    }
+    let to = learn::<G, K>(on, len, memory, ids, at);
+    memory.short.keep(mixed, &key, kept_as, &ids[at..to]);
+    to
+}
+
+/// [`word`] of more than sixteen bytes.
+#[inline(never)]
+fn longer<G: Grammar, K: Kind>(
+    on: &[u8],
+    len: usize,
+    memory: &mut Memory<G>,
+    ids: &mut [u32],
+    at: usize,
+) -> usize {
+    // One this long is a text, not a word to be seen again.
+    const KEPT: usize = 256;
+    let longest = const { G::WORDS.longest };
+    if len > KEPT && len > longest {
+        return learn::<G, K>(on, len, memory, ids, at);
+    }
+    let (first, second) = sixteen(on, len as u64, 0);
+    let mut mixed = mix(first, second, const { G::WORDS.by }) ^ len as u64;
+    let mut last = 0;
+    for place in (16..len).step_by(8) {
+        last = eight(on, len as u64, place as u64);
+        mixed = mix_more(mixed, last, place);
+    }
+    // So many bytes are seldom a token's, and a word of them that comes again is at hand
+    // where it is kept: that is asked first, and a token is kept as any other word is.
+    let word = &on[..len];
+    let kept_as = kept_as::<G, K>(len);
+    let key = [first, second, last];
+    if len <= 24 {
+        if let Some((tokens, count)) = memory.short.find(mixed, &key, kept_as) {
+            return give(ids, at, tokens, count);
+        }
+    } else if let Some(tokens) = memory.long.find(mixed, word, kept_as)
+        && let Some(to) = ids.get_mut(at..at + tokens.len())
+    {
+        to.copy_from_slice(tokens);
+        return at + tokens.len();
+    }
+    let id = match len <= longest {
+        true => const { G::WORDS }.long(mixed, word),
+        false => EMPTY,
+    };
+    let to = match is_token::<G, K>(id) {
+        true => push(ids, at, id & !Words::WHOLE),
+        false => learn::<G, K>(on, len, memory, ids, at),
+    };
+    if len <= 24 {
+        memory.short.keep(mixed, &key, kept_as, &ids[at..to]);
+    } else if len <= KEPT {
+        memory.long.keep(mixed, word, kept_as, &ids[at..to]);
+    }
+    to
+}
+
+/// What a word of `len` bytes is kept as: how long it is, and, where the same bytes may be
+/// other tokens as a word and as a part of one, which of the two it is.
+#[inline(always)]
+fn kept_as<G: Grammar, K: Kind>(len: usize) -> u16 {
+    len as u16 | ((G::IGNORE_MERGES && K::IS_PART) as u16) << 15
+}
+
+/// The tokens of a word that is no token and is not kept: those of each part of it that no
+/// merge reaches out of, a word of its own, and those a word that has no parts merges into.
+#[inline(never)]
+fn learn<G: Grammar, K: Kind>(
+    on: &[u8],
+    len: usize,
+    memory: &mut Memory<G>,
+    ids: &mut [u32],
+    mut at: usize,
+) -> usize {
+    let word = &on[..len];
+    let mut from = 0;
+    if !K::IS_PART
+        && let Some(joins) = const { G::JOINS }
+    {
+        for base in (1..len).step_by(64) {
+            let mut cuts = joins.cuts::<K>(word, base);
+            while cuts != 0 {
+                let end = base + cuts.trailing_zeros() as usize;
+                cuts &= cuts - 1;
+                at = self::word::<G, K::Part>(&on[from..], end - from, memory, ids, at);
+                from = end;
+            }
+        }
+        if from != 0 {
+            return self::word::<G, K::Part>(&on[from..], len - from, memory, ids, at);
+        }
+    }
+    merge::<G, K>(word, &mut memory.work, ids, at)
+}
+
+/// The tokens `word` merges into.
+fn merge<G: Grammar, K: Kind>(word: &[u8], work: &mut Work, ids: &mut [u32], at: usize) -> usize {
+    // A word is no more symbols than it is bytes.
+    if word.len() > 64 {
+        return many::<G, K>(word, work, ids, at);
+    }
+    let (mut symbols, mut count) = ([EMPTY; 64], 0);
+    spell::<G, K>(word, |symbol| {
+        if let Some(to) = symbols.get_mut(count) {
+            *to = symbol;
+            count += 1;
+        }
+    });
+    match count {
+        0..=8 => few::<G, 8>(&symbols, count, ids, at),
+        9..=16 => few::<G, 16>(&symbols, count, ids, at),
+        17..=32 => few::<G, 32>(&symbols, count, ids, at),
+        _ => few::<G, 64>(&symbols, count, ids, at),
+    }
+}
+
+/// Hands `push` the number of each symbol `word` is before any merge.
+#[inline(always)]
+fn spell<G: Grammar, K: Kind>(word: &[u8], mut push: impl FnMut(u32)) {
+    let mut at = 0;
+    let mut after_unknown = false;
+    while let Some(lead) = word.get(at) {
+        let (token, wide) = if K::ASCII || *lead < 0x80 {
+            (const { G::BYTES }.get(*lead as usize), 1)
+        } else {
+            let (character, wide) = character(&word[at..]);
+            let before = at.checked_sub(1).map(|at| word[at]);
+            (const { G::CHARACTERS }.get(character, before), wide)
+        };
+        let bytes = &word[at..word.len().min(at + wide)];
+        at += wide;
+        if token != EMPTY {
+            push(token);
+            after_unknown = false;
+            continue;
+        }
+        match const { G::OTHERS } {
+            Others::Bytes => {
+                for byte in bytes {
+                    let token = const { G::BYTES }.get(*byte as usize);
+                    if token != EMPTY {
+                        push(token);
+                    }
+                }
+            }
+            Others::Unknown {
+                spelled,
+                token,
+                fused,
+            } => {
+                let of = |tokens: U32s, byte: &u8| tokens.get(*byte as usize);
+                let spelled =
+                    spelled.filter(|all| bytes.iter().all(|byte| of(*all, byte) != EMPTY));
+                if let Some(tokens) = spelled {
+                    bytes.iter().for_each(|byte| push(of(tokens, byte)));
+                } else if token != EMPTY && !(fused && after_unknown) {
+                    push(token);
+                }
+                after_unknown = spelled.is_none();
+            }
+        }
+    }
+}
+
+/// Merges the first `count` of `symbols`, which are `N` at most and 64 at most.
+///
+/// Symbols stay where they are: `live` has a bit for each that is there. Each has a lane that
+/// is what it and the next one make, and below that its place: the least of the lanes is the
+/// merge named first, and of equals the leftmost.
+fn few<G: Grammar, const N: usize>(
+    symbols: &[u32; 64],
+    count: usize,
+    ids: &mut [u32],
+    mut at: usize,
+) -> usize {
+    const { assert!(N <= 64 && NUMBER + 6 < u32::BITS) };
+    let mut symbols: [u32; N] = std::array::from_fn(|at| symbols[at]);
+    let lane = |left: u32, right: u32, place: usize| match const { G::PAIRS }.make(left, right) {
+        EMPTY => EMPTY,
+        made => made << 6 | place as u32,
+    };
+    let mut lanes = [EMPTY; N];
+    for place in 1..count.min(N) {
+        lanes[place - 1] = lane(symbols[place - 1], symbols[place], place - 1);
+    }
+    let mut live = (1u128 << count.min(N)).wrapping_sub(1) as u64;
+    loop {
+        let least = lanes.iter().fold(EMPTY, |least, lane| least.min(*lane));
+        if least == EMPTY {
+            break;
+        }
+        let (made, place) = (least >> 6, least as usize % N);
+        let after = live & (!1 << place);
+        // The one after is gone, and what this one now is has other neighbours.
+        let (gone, next) = (
+            after.trailing_zeros() as usize % N,
+            after & after.wrapping_sub(1),
+        );
+        live &= !(1 << gone);
+        lanes[gone] = EMPTY;
+        symbols[place] = made;
+        lanes[place] = match next {
+            0 => EMPTY,
+            next => lane(made, symbols[next.trailing_zeros() as usize % N], place),
+        };
+        let before = live & ((1 << place) - 1);
+        if before != 0 {
+            let before = before.ilog2() as usize % N;
+            lanes[before] = lane(symbols[before], made, before);
+        }
+    }
+    while live != 0 {
+        let symbol = symbols[live.trailing_zeros() as usize % N];
+        at = push(ids, at, const { G::IDS }.get(symbol as usize));
+        live &= live - 1;
+    }
+    at
+}
+
+/// What a word of many symbols is merged in, kept so that it is allocated once.
+#[derive(Default)]
+struct Work {
+    symbols: Vec<u32>,
+    /// Where the symbol before each is, and the one after.
+    before: Vec<u32>,
+    after: Vec<u32>,
+    /// What each symbol and the one after it make, or [`EMPTY`].
+    made: Vec<u32>,
+    /// The merges there may be to make: what each makes, and below that its place.
+    due: BinaryHeap<Reverse<u64>>,
+}
+
+/// [`few`] for a word of any length.
+#[cold]
+#[inline(never)]
+fn many<G: Grammar, K: Kind>(
+    word: &[u8],
+    work: &mut Work,
+    ids: &mut [u32],
+    mut at: usize,
+) -> usize {
+    let Work {
+        symbols,
+        before,
+        after,
+        made,
+        due,
+    } = work;
+    symbols.clear();
+    spell::<G, K>(word, |symbol| symbols.push(symbol));
+    let count = symbols.len();
+    before.clear();
+    before.extend((0..count as u32).map(|at| at.wrapping_sub(1)));
+    after.clear();
+    after.extend(1..=count as u32);
+    made.clear();
+    made.resize(count, EMPTY);
+    due.clear();
+    // What the symbol at `left` and the one at `right` make is due.
+    let pair = |symbols: &[u32], made: &mut [u32], left: usize, right: usize| {
+        made[left] = match symbols.get(right) {
+            Some(right) => const { G::PAIRS }.make(symbols[left], *right),
+            None => EMPTY,
+        };
+        (made[left] != EMPTY).then(|| Reverse((made[left] as u64) << 32 | left as u64))
+    };
+    due.extend((0..count).filter_map(|left| pair(symbols, made, left, left + 1)));
+    while let Some(Reverse(next)) = due.pop() {
+        let (token, place) = ((next >> 32) as u32, next as u32 as usize);
+        // One of the two may have merged since: the symbol then makes something else, or it
+        // is gone and makes nothing.
+        if made[place] != token {
+            continue;
+        }
+        let gone = after[place] as usize;
+        let next = after[gone] as usize;
+        symbols[place] = token;
+        symbols[gone] = EMPTY;
+        made[gone] = EMPTY;
+        after[place] = next as u32;
+        if let Some(before) = before.get_mut(next) {
+            *before = place as u32;
+        }
+        due.extend(pair(symbols, made, place, next));
+        if before[place] != EMPTY {
+            due.extend(pair(symbols, made, before[place] as usize, place));
+        }
+    }
+    for symbol in symbols.iter().filter(|symbol| **symbol != EMPTY) {
+        at = push(ids, at, const { G::IDS }.get(*symbol as usize));
+    }
+    at
+}
+
+/// How many bits say which of `places` a word is kept in.
+const fn bits(places: usize) -> u32 {
+    assert!(places.is_power_of_two());
+    places.trailing_zeros()
+}
+
+/// Words of 24 bytes at most with their tokens, nine at most, each at the one place its bytes
+/// say, where it is kept until another is. A word is found by all of its bytes, so keeping
+/// changes no answer.
+///
+/// A place is a line of the cache: the bytes of the word with zeros after them; then how long
+/// it is and how many tokens it has; then the tokens.
+struct Short<const PLACES: usize> {
+    /// A byte for each place: zero for an empty one, and else some of what the word kept there
+    /// mixes to. They are few enough to be at hand where a place seldom is, and say of most
+    /// words that are not kept that they are not.
+    marks: Box<[u8; PLACES]>,
+    places: Box<[[u32; 16]; PLACES]>,
+}
+
+impl<const PLACES: usize> Default for Short<PLACES> {
+    fn default() -> Self {
+        Short {
+            marks: zeroed(0),
+            places: zeroed([0; 16]),
+        }
+    }
+}
+
+impl<const PLACES: usize> Short<PLACES> {
+    #[inline(always)]
+    fn place(mixed: u64) -> (usize, u8) {
+        let mark = (mixed >> (56 - const { bits(PLACES) })) as u8 | 0x80;
+        ((mixed >> (64 - const { bits(PLACES) })) as usize, mark)
+    }
+
+    /// The tokens kept for the word of `key` and `kept_as`, and how many of them there are.
+    #[inline(always)]
+    fn find(&self, mixed: u64, key: &[u64; 3], kept_as: u16) -> Option<([u32; 9], usize)> {
+        let (place, mark) = Self::place(mixed);
+        if self.marks[place] != mark {
+            return None;
+        }
+        let kept = &self.places[place];
+        let eight = |nth: usize| kept[2 * nth] as u64 | (kept[2 * nth + 1] as u64) << 32;
+        let other = (eight(0) ^ key[0])
+            | (eight(1) ^ key[1])
+            | (eight(2) ^ key[2])
+            | ((kept[6] >> 16) as u64 ^ kept_as as u64);
+        let tokens = kept[7..].first_chunk()?;
+        (other == 0).then_some((*tokens, kept[6] as u16 as usize))
+    }
+
+    /// Keeps `tokens` for the word of `key` and `kept_as`, if a place holds as many.
+    #[inline(always)]
+    fn keep(&mut self, mixed: u64, key: &[u64; 3], kept_as: u16, tokens: &[u32]) {
+        let (place, mark) = Self::place(mixed);
+        let kept = &mut self.places[place];
+        let Some(to) = kept[7..].get_mut(..tokens.len()) else {
+            return;
+        };
+        to.copy_from_slice(tokens);
+        for (to, eight) in kept.as_chunks_mut().0.iter_mut().zip(key) {
+            *to = [*eight as u32, (*eight >> 32) as u32];
+        }
+        kept[6] = (kept_as as u32) << 16 | tokens.len() as u32;
+        self.marks[place] = mark;
+    }
+}
+
+/// Longer words with their tokens, `PLACES` of them at most, in `BYTES` bytes of text between
+/// them: when that is full, all of them are forgotten.
+struct Long<const PLACES: usize, const BYTES: usize> {
+    /// Some of what a word mixes to, where its bytes start, where its tokens do, and how many
+    /// there are of each.
+    places: Box<[[u32; 4]; PLACES]>,
+    text: Vec<u8>,
+    ids: Vec<u32>,
+}
+
+impl<const PLACES: usize, const BYTES: usize> Default for Long<PLACES, BYTES> {
+    fn default() -> Self {
+        Long {
+            places: zeroed([0; 4]),
+            text: Vec::with_capacity(BYTES),
+            ids: Vec::with_capacity(BYTES),
+        }
+    }
+}
+
+impl<const PLACES: usize, const BYTES: usize> Long<PLACES, BYTES> {
+    #[inline(always)]
+    fn place(mixed: u64) -> usize {
+        (mixed >> (64 - const { bits(PLACES) })) as usize
+    }
+
+    fn find(&self, mixed: u64, word: &[u8], kept_as: u16) -> Option<&[u32]> {
+        let [mark, text, ids, both] = self.places[Self::place(mixed)];
+        let (text, ids) = (text as usize, ids as usize);
+        let (as_kept, count) = ((both >> 16) as u16, both as u16 as usize);
+        (mark == (mixed >> 16) as u32
+            && as_kept == kept_as
+            && self.text.get(text..text + word.len())? == word)
+            .then(|| self.ids.get(ids..ids + count))?
+    }
+
+    /// Keeps `tokens`, which are no more than its bytes, for `word`.
+    fn keep(&mut self, mixed: u64, word: &[u8], kept_as: u16, tokens: &[u32]) {
+        if self.text.len() + word.len() > BYTES {
+            self.places.fill([0; 4]);
+            self.text.clear();
+            self.ids.clear();
+        }
+        self.places[Self::place(mixed)] = [
+            (mixed >> 16) as u32,
+            self.text.len() as u32,
+            self.ids.len() as u32,
+            (kept_as as u32) << 16 | tokens.len() as u32,
+        ];
+        self.text.extend_from_slice(word);
+        self.ids.extend_from_slice(tokens);
+    }
+}
 
 /// The text from where a word starts on. A word is that and how long it is, so where it is
 /// in the text is asked of once, and not by each read of it.
 #[inline(always)]
-pub fn from(text: &[u8], at: usize) -> &[u8] {
+fn rest(text: &[u8], at: usize) -> &[u8] {
     text.get(at..).unwrap_or(&[])
-}
-
-/// Byte `index` of the word that is the first `len` bytes of `on`: zero past its end.
-#[inline(always)]
-pub fn byte(on: &[u8], len: u64, index: u64) -> u64 {
-    match on.get(index as usize) {
-        Some(byte) if index < len => *byte as u64,
-        _ => 0,
-    }
 }
 
 /// The eight bytes from `index` of the word that is the first `len` bytes of `on`, as a
@@ -27,7 +591,7 @@ pub fn byte(on: &[u8], len: u64, index: u64) -> u64 {
 /// eight bytes are read whether the word has them or not, and nothing is asked of how long it
 /// is that a text could not foretell.
 #[inline(always)]
-pub fn eight(on: &[u8], len: u64, index: u64) -> u64 {
+fn eight(on: &[u8], len: u64, index: u64) -> u64 {
     let at = index as usize;
     let read = match on.get(at..).and_then(|rest| rest.first_chunk::<8>()) {
         Some(eight) => u64::from_le_bytes(*eight),
@@ -42,7 +606,7 @@ pub fn eight(on: &[u8], len: u64, index: u64) -> u64 {
 /// [`eight`] at `index` and at eight more, read at once and cut by the one shift: how many
 /// bits of an eight are the word's is the same number for both, less a whole eight.
 #[inline(always)]
-pub fn sixteen(on: &[u8], len: u64, index: u64) -> (u64, u64) {
+fn sixteen(on: &[u8], len: u64, index: u64) -> (u64, u64) {
     let at = index as usize;
     let read = match on.get(at..).and_then(|rest| rest.first_chunk::<16>()) {
         Some(sixteen) => u128::from_le_bytes(*sixteen),
@@ -67,16 +631,10 @@ fn last(text: &[u8], place: usize) -> u64 {
     u64::from_le_bytes(eight)
 }
 
-/// The least of `lanes`.
-#[inline(always)]
-pub fn least<const N: usize>(lanes: &[u32; N]) -> u64 {
-    lanes.iter().fold(u32::MAX, |least, lane| least.min(*lane)) as u64
-}
-
 /// As many zeros as a memory is: asked of the system as zeros, which hands such memory out a
 /// page at a time as each page is first written, so a text of ten words pays for ten places.
-pub fn zeroed<T: Clone + Default, const N: usize>() -> Box<[T; N]> {
-    match vec![T::default(); N].into_boxed_slice().try_into() {
+fn zeroed<T: Clone, const N: usize>(zero: T) -> Box<[T; N]> {
+    match vec![zero; N].into_boxed_slice().try_into() {
         Ok(zeros) => zeros,
         Err(_) => unreachable!("a vector of N is N long"),
     }
@@ -144,7 +702,7 @@ impl<'v> Out<'v> {
 
 /// Writes `id` at `at` of `ids`: how far they are then written.
 #[inline(always)]
-pub fn push(ids: &mut [u32], at: usize, id: u32) -> usize {
+fn push(ids: &mut [u32], at: usize, id: u32) -> usize {
     match ids.get_mut(at) {
         Some(to) => {
             *to = id;
@@ -157,7 +715,7 @@ pub fn push(ids: &mut [u32], at: usize, id: u32) -> usize {
 /// Writes the first `count` of `all` at `at` of `ids`: how far they are then written. All are
 /// written, whatever `count` is, and those past it are written over by what comes next.
 #[inline(always)]
-pub fn give<const N: usize>(ids: &mut [u32], at: usize, all: [u32; N], count: usize) -> usize {
+fn give<const N: usize>(ids: &mut [u32], at: usize, all: [u32; N], count: usize) -> usize {
     const { assert!(N <= SPARE) };
     match ids.get_mut(at..).and_then(|ids| ids.first_chunk_mut::<N>()) {
         Some(to) => {

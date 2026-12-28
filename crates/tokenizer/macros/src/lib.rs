@@ -1,39 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `tokenizer!`: a compiler for tokenizer grammars. One `tokenizer.json`, read when the
-//! invoking crate is compiled, is written out as the Rust that is its tokenizer. See
-//! `scratchy-tokenizer`.
+//! `tokenizer!`: one `tokenizer.json`, read when the invoking crate is compiled, written out as
+//! the types that are its tokenizer. See `scratchy-tokenizer`.
 //!
-//! The model is compiled as a program is:
-//!
-//! - The front end ([`grammar`], [`passes`], [`lower`]) reads the file's model as a grammar,
-//!   a vocabulary and a merge list, and writes what the grammar means as a program in the
-//!   intermediate representation ([`ir`]): the plainest program that gives its tokens.
-//! - The transformations ([`opt`]) rewrite that program into ones that give the same tokens
-//!   and cost less: each is an analysis that proves a fact and a rewrite the fact allows,
-//!   taken where the cost model ([`cost`]) says the program is cheaper for it, on the
-//!   machine ([`machine`]) and the text ([`text`]) it is compiled for.
-//! - The back end ([`print`]) writes the program out as Rust.
-//!
-//! The stages around the model are each written as the type that is that stage
-//! ([`stages`]); a split pattern is compiled to its own code ([`scanner`], [`dfa`]).
+//! The macro only transcribes. Each stage the file names is written as the type that is that
+//! stage ([`stages`]), a split pattern as its own code ([`scanner`], [`dfa`]), and the model as
+//! a type of constants ([`tables`]): the grammar the file is ([`grammar`]), with what its merge
+//! list means worked out ([`passes`]). The algorithms are generic Rust in
+//! `scratchy-tokenizer-core`, and rustc compiles them for those types.
 
-mod cost;
 mod dfa;
 mod emit;
 mod grammar;
-mod ir;
-mod lower;
-mod machine;
-mod maps;
-mod mix;
-mod opt;
 mod passes;
-mod print;
-mod profile;
 mod scanner;
 mod source;
 mod stages;
-mod text;
+mod tables;
 
 use proc_macro::{Group, Literal, TokenStream, TokenTree};
 use serde_json::Value;
@@ -52,15 +34,6 @@ const HOME: &str = "::scratchy_tokenizer";
 /// `hub` reads a `tokenizer.json` from the Hugging Face cache of the machine that compiles, and
 /// only the one the cache stores under that digest. `file` reads a path, relative to the crate's
 /// manifest.
-///
-/// ```ignore
-/// tokenizer!(static TUNED = file("tokenizer.json"), profile("sample.txt"));
-/// ```
-///
-/// `profile` names a sample of the text the tokenizer will be given, relative to the crate's
-/// manifest. The compiler reads how long its words are, how many tokens they have and how
-/// often they come again, and chooses by that; with none it takes what the grammar suggests.
-/// The tokens are the same either way.
 #[proc_macro]
 pub fn tokenizer(input: TokenStream) -> TokenStream {
     expand(input).unwrap_or_else(|why| {
@@ -71,8 +44,8 @@ pub fn tokenizer(input: TokenStream) -> TokenStream {
 }
 
 fn expand(input: TokenStream) -> Result<TokenStream, String> {
-    let (declaration, source, profile) = source::parse(input)?;
-    match build(&declaration, &source, profile.as_deref()) {
+    let (declaration, source) = source::parse(input)?;
+    match build(&declaration, &source) {
         Ok(tokens) => Ok(tokens),
         Err(Fail::File(why)) => Err(why),
         // A stage this crate does not have: the static is declared as that stage, and the
@@ -83,11 +56,7 @@ fn expand(input: TokenStream) -> Result<TokenStream, String> {
     }
 }
 
-fn build(
-    declaration: &str,
-    source: &source::Source,
-    profile: Option<&str>,
-) -> Result<TokenStream, Fail> {
+fn build(declaration: &str, source: &source::Source) -> Result<TokenStream, Fail> {
     let path = source.locate()?;
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("could not read {}: {e}", path.display()))?;
@@ -95,22 +64,8 @@ fn build(
         serde_json::from_str(&text).map_err(|e| format!("{} is not JSON: {e}", path.display()))?;
     drop(text);
 
-    // The profile: a sample of the text the tokenizer will be given, beside the manifest.
-    let sample = match profile {
-        None => None,
-        Some(profile) => {
-            let manifest = std::env::var_os("CARGO_MANIFEST_DIR").ok_or("no CARGO_MANIFEST_DIR")?;
-            let at = std::path::PathBuf::from(manifest).join(profile);
-            let sample = std::fs::read_to_string(&at)
-                .map_err(|e| format!("could not read the profile {}: {e}", at.display()))?;
-            Some((at.display().to_string(), sample))
-        }
-    };
-    let sampled = sample.as_ref().map_or(String::new(), |(at, _)| {
-        format!("const _: &[u8] = include_bytes!({at:?});")
-    });
     let mut blobs = Blobs::default();
-    let stages = stages::stages(&doc, sample.as_ref().map(|(_, text)| &**text), &mut blobs)?;
+    let stages = stages::stages(&doc, &mut blobs)?;
     let statics: String = blobs
         .0
         .iter()
@@ -138,7 +93,6 @@ fn build(
         {visibility} mod {module} {{
             // The compiler's word that this module is as old as the file it was read from.
             const _: &[u8] = include_bytes!({path:?});
-            {sampled}
             {statics}
             {items}
             pub type Tokenizer = {HOME}::Pipeline<Vocabulary, AddedTokens, {n}, {p}, {m}, {d}>;

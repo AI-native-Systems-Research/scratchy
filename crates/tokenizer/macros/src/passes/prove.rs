@@ -79,23 +79,6 @@ impl Joins {
         let ends = (before[before.len() - 1], after[0]);
         self.pairs.contains(&pair) || self.bytes.contains(&ends) || !firm(before) || !firm(after)
     }
-
-    /// `word` as the stretches no merge reaches out of.
-    pub fn stretches<'w>(&self, word: &'w [u8]) -> Vec<&'w [u8]> {
-        let mut stretches = Vec::new();
-        let (mut from, mut at) = (0, 0);
-        while at < word.len() {
-            let next = (at + wide(word[at])).min(word.len());
-            let after = next < word.len();
-            let end = (next + if after { wide(word[next]) } else { 0 }).min(word.len());
-            if !after || !self.joined(&word[at..next], &word[next..end]) {
-                stretches.push(&word[from..next]);
-                from = next;
-            }
-            at = next;
-        }
-        stretches
-    }
 }
 
 /// The grammar's joins, unless a merge names a token that stands for text other than its
