@@ -3,7 +3,7 @@
 //! that read them: the merges by their two tokens, the vocabulary by a word's bytes.
 
 use crate::ir::{Build, Expr, Keys, LEN, Odds, Sought, Stmt, c, eight, load, select, var};
-use crate::mix::{MIX, TURNED, mix_two, two};
+use crate::mix::{MIX, eights, mix_two, two};
 
 /// What a table says of a key it does not have.
 pub const NONE: u64 = u32::MAX as u64;
@@ -428,14 +428,6 @@ struct Long {
     pool: usize,
 }
 
-fn eights(bytes: &[u8]) -> impl Iterator<Item = u64> + '_ {
-    bytes.chunks(8).map(|chunk| {
-        let mut eight = [0u8; 8];
-        eight[..chunk.len()].copy_from_slice(chunk);
-        u64::from_le_bytes(eight)
-    })
-}
-
 /// What the bytes of a word mix to: [`Words::get`] works out the same.
 fn mixed(piece: &[u8], by: u32) -> u64 {
     let mut eights = eights(piece);
@@ -456,8 +448,9 @@ impl Words {
     ];
 
     /// Writes the tables for the tokens that have `pieces`, by id; `None` is no token a
-    /// word can be, with the short ones kept as `near` says.
-    pub fn write(b: &mut Build, pieces: &[Option<&[u8]>], near: Near) -> Self {
+    /// word can be, with the short ones kept as `near` says. The second eight bytes are turned
+    /// by `turn`, or by the next it is that mixes no two tokens alike.
+    pub fn write(b: &mut Build, pieces: &[Option<&[u8]>], near: Near, turn: u32) -> Self {
         let Near {
             bytes: near,
             marked,
@@ -467,7 +460,7 @@ impl Words {
         let all: Vec<usize> = (0..pieces.len())
             .filter(|id| known(*id).is_some())
             .collect();
-        let ways = (0..u64::BITS).map(|nth| (TURNED + nth) % u64::BITS);
+        let ways = (0..u64::BITS).map(|nth| (turn + nth) % u64::BITS);
         let apart = |by: &u32| {
             let mut all: Vec<u64> = all.iter().map(|id| mixed(piece(id), *by)).collect();
             all.sort_unstable();

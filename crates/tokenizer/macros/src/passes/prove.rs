@@ -52,6 +52,7 @@ fn last(piece: &[u8]) -> Option<&[u8]> {
     (wide(piece[from]) == piece.len() - from).then(|| &piece[from..])
 }
 
+#[derive(Clone)]
 pub struct Joins {
     /// The pairs of characters some merge reaches across: an end of its left token and a
     /// start of its right one.

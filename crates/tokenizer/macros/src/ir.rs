@@ -30,6 +30,7 @@ pub enum Op {
     And,
     Or,
     Xor,
+    /// Shifted by the lowest six bits of what it is shifted by.
     Shl,
     Shr,
     /// Shifted up, with the bits that are shifted out put in below.
@@ -53,6 +54,8 @@ pub enum Given {
     Several,
     /// For a word that is more than one stretch.
     Parts,
+    /// For a word that has a character of more than one byte in its first eight bytes.
+    Wide,
 }
 
 /// Where the words of more than `above` bytes, of no more than `bytes` bytes and of `least`
@@ -104,10 +107,22 @@ pub enum Odds {
     Cut,
     /// As often as a stretch of what the program is run on is all of it.
     Alone,
+    /// As often as one is not the last of them.
+    Goes,
     /// As likely as a character of what the program is run on is one byte.
     Plain,
-    /// As likely as what the program is run on is one stretch.
-    Whole,
+    /// As likely as one that is more, and is not of fewer bytes than this, is of this many
+    /// and so is the one after it.
+    Pair(u32),
+    /// As likely as what the program is run on has a character of more than one byte in its
+    /// first eight bytes.
+    Wide,
+    /// As likely as what the program is run on is one stretch, or is not cut: where those
+    /// are left as they are that have no character of more than one byte in their first
+    /// eight bytes.
+    Whole {
+        skips: bool,
+    },
     /// As likely as what the program is run on, having this many tokens or more, has more.
     More(u32),
     /// As likely as two neighbouring symbols both have a number below this.

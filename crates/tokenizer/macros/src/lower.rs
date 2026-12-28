@@ -57,7 +57,7 @@ pub fn lower(
     grammar: &Grammar,
     derived: &Derived,
     numbers: &Numbers,
-    near: Near,
+    (near, turn): (Near, u32),
 ) -> (Program, Merging) {
     let mut b = Build::default();
     let len = var(LEN);
@@ -66,7 +66,7 @@ pub fn lower(
         let pieces: Vec<Option<&[u8]>> = (0..grammar.ids)
             .map(|id| grammar.insertable[id].then(|| &grammar.pieces[id][..]))
             .collect();
-        let words = Words::write(&mut b, &pieces, near);
+        let words = Words::write(&mut b, &pieces, near, turn);
         let id = words.get(&mut b);
         b.when(words.is(&id), |b| {
             b.push(Stmt::Emit(id));

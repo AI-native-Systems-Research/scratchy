@@ -15,9 +15,10 @@ use std::rc::Rc;
 
 use crate::grammar::Grammar;
 use crate::ir::{Given, Kept, Keys, Sought};
+use crate::mix::Turns;
 use crate::passes::derive::{self, Derived};
 use crate::passes::number::Numbers;
-use crate::passes::prove::Joins;
+use crate::passes::prove::{Joins, character, wide};
 
 /// The longest and the most tokens a unit is told apart by: all beyond are as one.
 const LENS: u32 = 512;
@@ -50,6 +51,8 @@ pub struct Kind {
     pub one: f64,
     pub chars: f64,
     pub plain: f64,
+    /// How many of the others are of two bytes, and how many of three.
+    pub wide: [f64; 2],
 }
 
 /// The units of one number of bytes and one of tokens.
@@ -67,6 +70,10 @@ struct Cell {
     /// How many characters one of them is, and how many of more than one byte.
     chars: f64,
     wide: f64,
+    /// How many of two bytes, and of three.
+    of: [f64; 2],
+    /// Whether none in their first eight bytes is of more than one.
+    starts: bool,
 }
 
 /// Some of the units of a text: so many of each number of bytes and of tokens.
@@ -88,6 +95,7 @@ impl Part {
                 one: 1.0,
                 chars: 1.0,
                 plain: 1.0,
+                wide: [0.5; 2],
             };
         }
         let mean = |of: &dyn Fn(&Cell) -> f64| {
@@ -100,6 +108,10 @@ impl Part {
             one: mean(&|cell| (cell.many <= 1) as u8 as f64),
             chars,
             plain: (1.0 - mean(&|cell| cell.wide) / chars).clamp(0.0, 1.0),
+            wide: [0, 1].map(|at| match mean(&|cell| cell.wide) {
+                wide if wide > 0.0 => mean(&|cell| cell.of[at]) / wide,
+                _ => 0.5,
+            }),
         }
     }
 
@@ -128,6 +140,19 @@ impl Part {
     /// Those of more than one token.
     pub fn several(&self) -> Part {
         self.only(|cell| cell.many > 1)
+    }
+
+    /// Those that have a character of more than one byte in their first eight bytes, and how
+    /// likely one of them has none.
+    pub fn wide(&self) -> Part {
+        self.only(|cell| !cell.starts)
+    }
+
+    pub fn starts(&self) -> f64 {
+        match self.share() {
+            share if share > 0.0 => 1.0 - self.wide().share() / share,
+            _ => 1.0,
+        }
     }
 
     /// How likely one of them that has `tokens` tokens or more has more.
@@ -330,6 +355,8 @@ impl Units {
             tokens,
             chars: len,
             wide: 0.0,
+            of: [0.0; 2],
+            starts: true,
         };
         Units::of(count, vec![cell], Vec::new(), Vec::new())
     }
@@ -360,6 +387,8 @@ impl Units {
                         tokens,
                         chars: len,
                         wide: 0.0,
+                        of: [0.0; 2],
+                        starts: true,
                     });
                 }
             }
@@ -381,7 +410,7 @@ impl Units {
         let count = units.len().max(1) as f64;
         let mut counted: HashMap<&[u8], (usize, u64)> = HashMap::new();
         let mut cells: Vec<Cell> = Vec::new();
-        let mut places: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut places: HashMap<(u32, u32, bool), u32> = HashMap::new();
         let mut order = Vec::with_capacity(units.len());
         for unit in units {
             let (many, hash) = *counted.entry(unit).or_insert_with(|| {
@@ -390,7 +419,12 @@ impl Units {
                 });
                 (tokens(unit), hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
             });
-            let key = ((unit.len() as u32).min(LENS), (many as u32).min(TOKENS));
+            let starts = unit[..unit.len().min(8)].is_ascii();
+            let key = (
+                (unit.len() as u32).min(LENS),
+                (many as u32).min(TOKENS),
+                starts,
+            );
             let at = *places.entry(key).or_insert_with(|| {
                 cells.push(Cell {
                     at: cells.len() as u32,
@@ -401,6 +435,8 @@ impl Units {
                     tokens: 0.0,
                     chars: 0.0,
                     wide: 0.0,
+                    of: [0.0; 2],
+                    starts,
                 });
                 cells.len() as u32 - 1
             });
@@ -411,7 +447,9 @@ impl Units {
             // A character is as many bytes as are not one that goes on with it.
             let leads = unit.iter().filter(|byte| !(0x80..0xC0).contains(*byte));
             cell.chars += leads.clone().count() as f64;
-            cell.wide += leads.filter(|byte| **byte >= 0x80).count() as f64;
+            cell.wide += leads.clone().filter(|byte| **byte >= 0x80).count() as f64;
+            cell.of[0] += leads.clone().filter(|byte| **byte >> 5 == 6).count() as f64;
+            cell.of[1] += leads.filter(|byte| **byte >> 4 == 14).count() as f64;
             order.push((hash, at, key.0));
         }
         for cell in &mut cells {
@@ -419,6 +457,7 @@ impl Units {
             cell.tokens /= cell.share;
             cell.chars /= cell.share;
             cell.wide /= cell.share;
+            cell.of = cell.of.map(|of| of / cell.share);
             cell.share /= count;
         }
         Units::of(count / runs.len().max(1) as f64, cells, order, runs)
@@ -583,6 +622,7 @@ struct Reached {
     cuts: Vec<Cuts>,
 }
 
+#[derive(Clone)]
 pub struct Text {
     /// What the model is handed as words: the text itself, where nothing splits it.
     pub words: Rc<Units>,
@@ -615,6 +655,11 @@ pub struct Text {
     sought: OnceCell<Vec<[(f64, f64); Sought::COUNT]>>,
     /// The words of a sample that are new, each as it first came.
     fresh: Vec<Box<[u8]>>,
+    /// What mixes fewest of those alike.
+    pub turns: Turns,
+    /// The pairs of neighbouring characters, not both of one byte, that no merge joins, and
+    /// how often each comes: of a sample, or of what the grammar joins others of.
+    pub parted: Vec<((u32, u32), f64)>,
 }
 
 impl Text {
@@ -635,6 +680,39 @@ impl Text {
             stepped: OnceCell::new(),
             sought: OnceCell::new(),
             fresh: Vec::new(),
+            turns: self.turns,
+            parted: Vec::new(),
+        }
+    }
+
+    /// This text, of which `words` are the words, where every pair of `missed` is taken to
+    /// be joined as well: with longer stretches.
+    pub fn missing(
+        &self,
+        words: &[&str],
+        (grammar, derived): (&Grammar, &Derived),
+        joins: &Joins,
+        missed: &[(u32, u32)],
+    ) -> Self {
+        let mut joins = joins.clone();
+        joins.pairs.extend(missed);
+        let merges = derive::Merges::of(grammar, derived);
+        let (mut spans, mut stretches) = (Vec::new(), Vec::new());
+        for word in words {
+            spans.push(stretches.len() as u32);
+            stretches.extend(joins.stretches(word.as_bytes()));
+        }
+        spans.push(stretches.len() as u32);
+        let mut tokens = |unit: &[u8]| merges.merged(unit, &mut |_, _, _| ()).0;
+        Text {
+            stretches: Some(Rc::new(Units::measured(
+                &stretches,
+                Vec::new(),
+                &mut tokens,
+            ))),
+            spans,
+            reached: RefCell::new(HashMap::new()),
+            ..self.clone()
         }
     }
 
@@ -778,6 +856,7 @@ impl Text {
                     Given::Shorter(bytes) => return *long < bytes,
                     Given::Several => return many > 1,
                     Given::Parts => return to - from > 1,
+                    Given::Wide => return !cell.starts,
                     Given::Fresh(kept) => (kept, true),
                     Given::Found(kept) => (kept, false),
                 };
@@ -822,7 +901,7 @@ impl Text {
         }
     }
 
-    pub fn assumed(grammar: &Grammar, derived: &Derived) -> Self {
+    pub fn assumed(grammar: &Grammar, derived: &Derived, joins: Option<&Joins>) -> Self {
         let weighed = (0..grammar.ids).filter_map(|id| {
             let (_, _, rank) = derived.split[id]?;
             Some((grammar.pieces[id].len() as f64, 1.0 / (1.0 + rank as f64)))
@@ -850,6 +929,8 @@ impl Text {
             stepped: OnceCell::new(),
             sought: OnceCell::new(),
             fresh: Vec::new(),
+            turns: Turns::of(grammar.pieces.iter().map(|piece| &piece[..])),
+            parted: joins.map_or(Vec::new(), others),
         }
     }
 
@@ -888,7 +969,7 @@ impl Text {
         // Whether the units being read are those a word that is new is worked out as.
         let counted = cell::Cell::new(false);
         let (mut paired, mut tokened) = (Stream::default(), Stream::default());
-        let mut fresh = Vec::new();
+        let mut fresh: Vec<Box<[u8]>> = Vec::new();
         let mut pair = |left: u32, right: u32, made: bool| {
             if counted.get() {
                 paired.read((left as u64) << 32 | right as u64);
@@ -906,6 +987,7 @@ impl Text {
             }
         };
         let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
+        let parted = joins.map_or(Vec::new(), |joins| parted(&words, joins));
         // A text that starts with nothing has read nothing yet.
         let mut met = Stream::default();
         let mut classes: Vec<Stream> = (0..=PARTED.len()).map(|_| Stream::default()).collect();
@@ -982,9 +1064,56 @@ impl Text {
             steps: OnceCell::new(),
             stepped: OnceCell::new(),
             sought: OnceCell::new(),
+            turns: Turns::of(fresh.iter().map(|word| &word[..])),
             fresh,
+            parted,
         }
     }
+}
+
+/// The pairs of neighbouring characters in `words`, not both of one byte, that no merge
+/// joins, and how often each comes.
+fn parted(words: &[&[u8]], joins: &Joins) -> Vec<((u32, u32), f64)> {
+    let mut counted: HashMap<(u32, u32), f64> = HashMap::new();
+    for word in words.iter().filter(|word| !word.is_ascii()) {
+        let mut at = wide(word[0]).min(word.len());
+        let mut before = &word[..at];
+        while at < word.len() {
+            let next = (at + wide(word[at])).min(word.len());
+            let after = &word[at..next];
+            if before.len().max(after.len()) > 1 {
+                *counted
+                    .entry((character(before), character(after)))
+                    .or_default() += 1.0;
+            }
+            (before, at) = (after, next);
+        }
+    }
+    let bytes = |character: u32| character.to_le_bytes();
+    let mut parted: Vec<_> = (counted.into_iter())
+        .filter(|((before, after), _)| {
+            let (before, after) = (bytes(*before), bytes(*after));
+            let of = |four: &[u8; 4]| wide(four[0]);
+            !joins.joined(&before[..of(&before)], &after[..of(&after)])
+        })
+        .collect();
+    parted.sort_unstable_by_key(|(pair, _)| *pair);
+    parted
+}
+
+/// Where there is no sample: a character some merge joins to another, beside one that some
+/// other merge does, as often as each other.
+fn others(joins: &Joins) -> Vec<((u32, u32), f64)> {
+    const MANY: usize = 1 << 14;
+    let mut pairs: Vec<(u32, u32)> = joins.pairs.iter().copied().collect();
+    pairs.sort_unstable();
+    let (count, step) = (pairs.len(), pairs.len().div_ceil(MANY).max(1));
+    (0..count)
+        .step_by(step)
+        .map(|at| (pairs[at].0, pairs[(at + count / 2) % count].1))
+        .filter(|pair| (pair.0 | pair.1) >= 0x80 && !joins.pairs.contains(pair))
+        .map(|pair| (pair, 1.0))
+        .collect()
 }
 
 /// The texts a tokenizer that has only just started is given, taken from `words`: their

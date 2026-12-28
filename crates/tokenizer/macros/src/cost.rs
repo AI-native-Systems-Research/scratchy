@@ -20,11 +20,16 @@ use crate::ir::{Expr, Given, Kept, Keys, LEN, Life, Odds, Op, Program, Sought, S
 use crate::machine::Machine;
 use crate::text::{Cuts, Kind, Part, Text, Units};
 
-/// The operations a byte of the word is read in: whether the word has it is asked first.
-const BYTE: f64 = 3.0;
-/// The operations eight bytes of the word are read in: whether the text has them, how many
-/// are the word's, and the rest cut off; and how long after the read they are cut.
-const EIGHT: f64 = 10.0;
+/// The operations a byte of the word is read in: whether the word has it, and whether the
+/// text does, are asked first.
+const BYTE: f64 = 4.0;
+/// The operations the first eight bytes of the word are read in: whether the text has them,
+/// how many are the word's, and the rest cut off; and how long after the read they are cut.
+/// Of any others where they start is taken off first, and where that is not known when the
+/// program is written, whether it is in the text is asked as well.
+const EIGHT: f64 = 8.0;
+const LATER: f64 = 2.0;
+const ANYWHERE: f64 = 4.0;
 /// And for the eight that come after eight it has read, which are read with them.
 const NEXT: f64 = 4.0;
 const CUT: f64 = 1.0;
@@ -897,7 +902,14 @@ impl<'a> Walk<'a> {
                     state,
                     match state.eights.iter().any(before) {
                         true => NEXT,
-                        false => EIGHT,
+                        false => {
+                            EIGHT
+                                + match place {
+                                    Some(0) => 0.0,
+                                    Some(_) => LATER,
+                                    None => ANYWHERE,
+                                }
+                        }
                     },
                 );
                 let ready = ready.max(state.now) + near + CUT;
@@ -1072,6 +1084,12 @@ impl<'a> Walk<'a> {
                 let wrong = match condition {
                     // Those the branch before did not tell apart are what is left.
                     Expr::Likely(_, Odds::Foretold(rest)) => odds.min((1.0 - odds) * rest),
+                    // A text is of one script for long, so what is not foretold is where a
+                    // word ends.
+                    Expr::Likely(_, Odds::Pair(_)) => {
+                        let ends = 1.0 / self.kind.chars.max(1.0);
+                        (odds / (1.0 - ends).max(1e-9) * ends).min(0.5)
+                    }
                     _ => odds.min(1.0 - odds),
                 };
                 let again = known.max(state.now) + self.machine.mispredict;
@@ -1118,6 +1136,7 @@ impl<'a> Walk<'a> {
                     Given::Shorter(bytes) => self.part.shorter(bytes),
                     Given::Several => self.part.several(),
                     Given::Parts => self.part.clone(),
+                    Given::Wide => self.part.wide(),
                 };
                 let outer = (
                     state.expect[LEN],
@@ -1194,11 +1213,28 @@ impl<'a> Walk<'a> {
             one,
             chars,
             plain,
+            wide,
         } = self.kind;
         match odds {
             Odds::Ends => 1.0 / chars.max(1.0),
+            Odds::Goes => 1.0 - 1.0 / chars.max(1.0),
             Odds::Plain => plain,
-            Odds::Cut | Odds::Alone | Odds::Whole => {
+            Odds::Pair(bytes) => {
+                let of = match bytes {
+                    2 => wide[0],
+                    _ => (wide[1] / (1.0 - wide[0]).max(1e-9)).min(1.0),
+                };
+                of * (1.0 - 1.0 / chars.max(1.0))
+            }
+            Odds::Wide => 1.0 - self.part.starts(),
+            Odds::Whole { skips: true } => {
+                let starts = self.part.starts();
+                let wide = [&self.given[..], &[Given::Wide]].concat();
+                let len = self.part.wide().kind().len;
+                let cut = |cuts: Cuts| cuts.whole / cuts.words.max(1.0);
+                starts + (1.0 - starts) * self.text.cuts(&wide, len).map_or(0.0, cut)
+            }
+            Odds::Cut | Odds::Alone | Odds::Whole { skips: false } => {
                 // Where no sample says: cut as every word is, and one stretch if it is no
                 // longer than a stretch.
                 let cuts = self.text.cuts(&self.given, len).unwrap_or_else(|| {

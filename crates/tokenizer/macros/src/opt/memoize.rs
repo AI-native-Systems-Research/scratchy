@@ -32,7 +32,7 @@ use crate::ir::{
     Build, Expr, Given, Kept, LEN, Life, Odds, Places, Program, Stmt, c, eight, read, select, var,
 };
 use crate::machine::Machine;
-use crate::mix::{MIX, TURNED, mix_two};
+use crate::mix::{MIX, Turns};
 use crate::text::Text;
 
 /// Whether what `region` gives out depends on its word alone.
@@ -106,6 +106,8 @@ struct Shape {
     least: u32,
     /// Whether there are marks beside the places.
     marked: bool,
+    /// What a short word is mixed with.
+    turns: Turns,
 }
 
 impl Shape {
@@ -156,9 +158,6 @@ impl Shape {
 /// How likely a word that is marked is there: most of the marks another word leaves are not
 /// this one's.
 const MARKED: f64 = 1.0 - 1e-2;
-
-/// How far what each two eights of a word mix to is turned from the two before.
-const PAIRS: u32 = 17;
 
 /// The array of some places, that of their marks, and their shape.
 type Memory = (usize, Option<usize>, Shape);
@@ -290,16 +289,7 @@ fn short(b: &mut Build, (memo, marks, shape): Memory, (done, last): (usize, bool
     b.when(fits.clone(), |b| {
         b.given(Given::Shorter(bytes + 1), |b| {
             let chunks: Vec<Expr> = (0..keys).map(|at| b.local(eight(c(at * 8)))).collect();
-            let mut hash = c(0);
-            // Two eights at a time, each two turned from the ones before.
-            for (at, pair) in chunks.chunks(2).enumerate() {
-                let second = pair.get(1).cloned().unwrap_or(c(0));
-                let pair = mix_two(pair[0].clone(), second, TURNED);
-                hash = match at {
-                    0 => pair,
-                    at => hash ^ pair.turned(at as u32 * PAIRS),
-                };
-            }
+            let hash = shape.turns.mix(&chunks);
             let hash = match marks {
                 Some(_) => b.local(hash),
                 None => hash,
@@ -609,10 +599,10 @@ pub fn shaped(
     };
     // Every word kept, and where the program looks the tokens up first, those of more
     // than one token alone: the places shaped from what they are for every word.
-    let every = placed(&cost, plain, (1, from));
+    let every = placed(&cost, plain, (1, from), text.turns);
     let several = looks(kept).then(|| {
         let from = if every.1.is_empty() { from } else { &every.1 };
-        placed(&cost, plain, (2, from))
+        placed(&cost, plain, (2, from), text.turns)
     });
     let (cycles, shapes) = match several {
         Some(several) if several.0 < every.0 => several,
@@ -716,6 +706,7 @@ fn placed(
     cost: &dyn Fn(&[Shape]) -> f64,
     plain: f64,
     (least, from): (u32, &[Shape]),
+    turns: Turns,
 ) -> (f64, Vec<Shape>) {
     let first = |above: u64, bits: u32| Shape {
         above,
@@ -724,6 +715,7 @@ fn placed(
         tokens: 0,
         least,
         marked: false,
+        turns,
     };
     let from = |tier: usize, above: u64, otherwise: Shape| match from.get(tier) {
         Some(shape) => Shape {

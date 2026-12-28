@@ -24,14 +24,17 @@ type Written = Rc<(Words, Vec<Table>)>;
 pub struct Known<'a> {
     grammar: &'a Grammar<'a>,
     derived: &'a Derived,
+    /// How far a word's second eight bytes are turned.
+    turn: u32,
     written: RefCell<Vec<(Near, Written)>>,
 }
 
 impl<'a> Known<'a> {
-    pub fn of(grammar: &'a Grammar<'a>, derived: &'a Derived) -> Self {
+    pub fn of(grammar: &'a Grammar<'a>, derived: &'a Derived, turn: u32) -> Self {
         Known {
             grammar,
             derived,
+            turn,
             written: RefCell::new(Vec::new()),
         }
     }
@@ -47,7 +50,7 @@ impl<'a> Known<'a> {
                 .map(|id| made(id).then(|| &grammar.pieces[id][..]))
                 .collect();
             let mut b = Build::on(Program::default());
-            let words = Words::write(&mut b, &pieces, near);
+            let words = Words::write(&mut b, &pieces, near, self.turn);
             let written = Rc::new((words, b.finish().tables));
             self.written.borrow_mut().push((near, written.clone()));
             written

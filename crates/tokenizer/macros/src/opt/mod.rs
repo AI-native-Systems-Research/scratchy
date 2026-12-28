@@ -66,19 +66,90 @@ const TAKEN: usize = 3;
 /// this many times what another does is not known to cost more.
 const CLOSE: f64 = 1.03;
 
+/// The cheapest way to cut a word, and the text as it is cut so where that is not as the
+/// grammar's joins say: what a program costs that looks up what it is run on. Of the tables
+/// the model cannot tell apart, the one that misses fewest cuts.
+fn way(
+    program: &Program,
+    (grammar, joins, by_text): (&Grammar, Option<&Joins>, &tabulate::Known),
+    (machine, text): (&Machine, &Text),
+    missing: &dyn Fn(&[cut::Pair]) -> Option<Text>,
+) -> Option<(cut::Way, Option<Text>)> {
+    let near = Words::NEAR[0];
+    let formed = |way: &cut::Way| {
+        let cut = cut::cut(program, joins, Some(way))?;
+        // One that looks its words up itself has nothing left to be tabulated.
+        let tabled = tabulate::tabulate(&cut, by_text, (grammar.splits, true), near);
+        Some(tabled.unwrap_or(cut))
+    };
+    let walk = cut::Walk::default();
+    let tables = cut::Table::all(joins?, &text.parted).into_iter();
+    let mut ways: Vec<cut::Way> = tables.map(|table| cut::Way { table, walk }).collect();
+    ways.sort_by(|a, b| a.table.share.total_cmp(&b.table.share));
+    let none = memoize::Memo::default();
+    let first = formed(ways.first()?)?;
+    let memo = memoize::shaped(&first, (&none, &none), true, (machine, text)).1;
+    let cost = |way: &cut::Way, text: &Text| {
+        let kept = memoize::with(&formed(way)?, &memo);
+        Some(cost::estimate(&kept, machine, text).cycles)
+    };
+    // What one costs that misses no cut is the least it can: one that costs little more
+    // than that with those it misses is no dearer than any other.
+    let least = (ways.iter())
+        .filter_map(|way| cost(way, text))
+        .fold(f64::MAX, f64::min);
+    let mut priced = ways.into_iter().filter_map(|way| {
+        let missed = missing(&way.table.missed);
+        let cycles = cost(&way, missed.as_ref().unwrap_or(text))?;
+        Some((cycles, way, missed))
+    });
+    let mut dearer = Vec::new();
+    let near = priced
+        .by_ref()
+        .find_map(|way| match way.0 <= least * CLOSE {
+            true => Some(way),
+            false => {
+                dearer.push(way);
+                None
+            }
+        });
+    let taken = near.or_else(|| dearer.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)));
+    let (_, way, missed) = taken?;
+    let on = missed.as_ref().unwrap_or(text);
+    let walks = cut::Walk::all(grammar.splits).filter_map(|walk| {
+        let table = way.table.clone();
+        let way = cut::Way { table, walk };
+        Some((cost(&way, on)?, way))
+    });
+    let (_, way) = walks.min_by(|a, b| a.0.total_cmp(&b.0))?;
+    Some((way, missed))
+}
+
 pub fn optimize(
     lowered: &dyn Fn(Near) -> (Program, Merging),
     (grammar, derived, numbers, joins): (&Grammar, &Derived, &Numbers, Option<&Joins>),
     machine: &Machine,
     text: &Text,
+    missing: &dyn Fn(&[cut::Pair]) -> Option<Text>,
 ) -> Program {
     let grammar_of = (grammar, derived, numbers);
+    let by_text = tabulate::Known::of(grammar, derived, text.turns.second);
+    let first = lowered(Words::NEAR[0]);
+    // How a word is cut, and the text as it is cut so: a cut a table misses costs what the
+    // longer stretch does.
+    let chosen = way(
+        &first.0,
+        (grammar, joins, &by_text),
+        (machine, text),
+        missing,
+    );
+    let (way, cut_so) = chosen.map_or((None, None), |(way, text)| (Some(way), text));
+    let text = cut_so.as_ref().unwrap_or(text);
     let on = (machine, text);
-    let by_text = tabulate::Known::of(grammar, derived);
+    let cut = |program: &Program| cut::cut(program, joins, way.as_ref());
     // How long a token may be that is kept as a short one: what looking a word up costs with
     // each says, of the program as it reads where it looks its words up itself, and with what
     // it is run on tabulated where it does not.
-    let first = lowered(Words::NEAR[0]);
     let nears = Words::NEAR.map(|near| {
         let lowered = match grammar.ignore_merges && near != Words::NEAR[0] {
             true => lowered(near),
@@ -89,7 +160,7 @@ pub fn optimize(
         let looked = match (grammar.ignore_merges, grammar.splits) {
             (true, _) => Some(lowered.0.clone()),
             (false, true) => tabulate::tabulate(&lowered.0, &by_text, (true, false), near),
-            (false, false) => cut::cut(&lowered.0, joins)
+            (false, false) => cut(&lowered.0)
                 .and_then(|cut| tabulate::tabulate(&cut, &by_text, (false, true), near)),
         };
         let cycles = looked.map_or(f64::MAX, |looked| {
@@ -124,7 +195,7 @@ pub fn optimize(
         .collect();
     let formed = |base: &Program, form: Form| {
         let cut = match form.cuts {
-            true => cut::cut(base, joins)?,
+            true => cut(base)?,
             false => base.clone(),
         };
         tabulate::tabulate(&cut, &by_text, (form.whole, form.stretches), near)

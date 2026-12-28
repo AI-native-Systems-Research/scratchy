@@ -428,19 +428,29 @@ pub fn stages(doc: &Value, profile: Option<&str>, blobs: &mut Blobs) -> Result<S
     let derived = derive::derive(&grammar);
     let numbers = number::number(&grammar, &derived);
     let joins = prove::joins(&grammar, &derived);
-    let text = match profile {
-        Some(sample) => {
-            let words = profile::words(pre_stanza, sample)?;
-            Text::measured(&words, (&grammar, &derived, &numbers), joins.as_ref())
-        }
-        None => Text::assumed(&grammar, &derived),
+    let words = match profile {
+        Some(sample) => Some(profile::words(pre_stanza, sample)?),
+        None => None,
     };
-    let lowered = |near: Near| lower::lower(&grammar, &derived, &numbers, near);
+    let text = match &words {
+        Some(words) => Text::measured(words, (&grammar, &derived, &numbers), joins.as_ref()),
+        None => Text::assumed(&grammar, &derived, joins.as_ref()),
+    };
+    // The text where some of its cuts are missed.
+    let missing = |missed: &[(u32, u32)]| match (&words, &joins) {
+        (Some(words), Some(joins)) if !missed.is_empty() => {
+            Some(text.missing(words, (&grammar, &derived), joins, missed))
+        }
+        _ => None,
+    };
+    let turn = text.turns.second;
+    let lowered = |near: Near| lower::lower(&grammar, &derived, &numbers, (near, turn));
     let program = opt::optimize(
         &lowered,
         (&grammar, &derived, &numbers, joins.as_ref()),
         &machine::host(),
         &text,
+        &missing,
     );
     let items = print::model(&program, grammar.byte_level, blobs);
     blobs.1 += &items;
