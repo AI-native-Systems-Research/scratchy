@@ -1119,10 +1119,6 @@ mod tests {
         assert!(matches!(cs, CoordinateSet::Points(_)));
     }
 
-    // NOTE: the old `subscript_parses_floordiv_and_mod` /
-    // `subscript_floordiv_mod_bind_tighter_than_add` tests exercised
-    // `parse_sub_expr`, a text-expression parser that no longer exists
-    // anywhere in this crate (KTIR is constructed, never parsed) — deleted
-    // along with the rest of the retired textual-MLIR-parser surface, not
-    // ported.
+    // NOTE: no subscript-expression parsing tests: KTIR is constructed,
+    // never parsed, so this crate has no text-expression parser to test.
 }
