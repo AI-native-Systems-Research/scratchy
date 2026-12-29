@@ -4,11 +4,10 @@
 //! `MetalStreamError` — the metal backend's shared command/execution
 //! error type.
 //!
-//! The `MetalStream` classic-command-buffer wrapper (and `wait_for_completion`)
-//! were removed: production dispatches through the MTL4 path
+//! Production dispatches through the MTL4 path
 //! (`interpreter::metal::run_bucket_mtl4`), and tests and the
-//! cost-sweep profiler use [`crate::mtl4_dispatch`]. Only the error enum
-//! remains, since it is the common `Result` error across the backend.
+//! cost-sweep profiler use [`crate::mtl4_dispatch`]. This module holds only the
+//! error enum, the common `Result` error across the backend.
 
 /// Error types for Metal command/execution operations.
 #[derive(Debug, Clone)]
