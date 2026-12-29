@@ -182,31 +182,6 @@ pub fn assert_coherent_text(text: &str, min_len: usize) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[should_panic(expected = "repeated single token")]
-    fn coherent_rejects_exclamation_spam() {
-        assert_coherent_text("!!!!!!!!!!!!!!!!!!!!", 2);
-    }
-
-    #[test]
-    #[should_panic(expected = "<token_N> fallbacks")]
-    fn coherent_rejects_token_id_fallbacks() {
-        assert_coherent_text("<token_0><token_0><token_0><token_0>", 2);
-    }
-
-    #[test]
-    fn coherent_accepts_real_english() {
-        assert_coherent_text(
-            " home to which country\nFrance\nThe capital of which is",
-            10,
-        );
-    }
-}
-
 /// Assert that a completion response is well-formed.
 pub fn assert_valid_completion_response(resp: &CompletionResponse) {
     assert!(
@@ -420,5 +395,30 @@ pub fn extract_engine_output(
         output_tokens,
         output_text: text,
         logprobs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "repeated single token")]
+    fn coherent_rejects_exclamation_spam() {
+        assert_coherent_text("!!!!!!!!!!!!!!!!!!!!", 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "<token_N> fallbacks")]
+    fn coherent_rejects_token_id_fallbacks() {
+        assert_coherent_text("<token_0><token_0><token_0><token_0>", 2);
+    }
+
+    #[test]
+    fn coherent_accepts_real_english() {
+        assert_coherent_text(
+            " home to which country\nFrance\nThe capital of which is",
+            10,
+        );
     }
 }
