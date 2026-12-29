@@ -13,8 +13,10 @@ mod common;
 use half::bf16;
 use objc2_metal::MTLSize;
 use scratchy_target_metal::aot::{BakedPipeline, baked_pipeline};
+use scratchy_target_metal::cpu_reference::AffineMatmul;
 use scratchy_target_metal::cpu_reference::affine_qmv_b2_bf16_s_bf16;
 use scratchy_target_metal::device::detect_device;
+use scratchy_target_metal::mtl4_dispatch::ThreadgroupGrid;
 use scratchy_target_metal::tape::constants::{ConstSlot, ConstantValue};
 use scratchy_target_metal::tape::ids::{KDimI32, NDimI32, NumExperts, TopK};
 use scratchy_target_metal::tape::kernel_constants::{
@@ -38,7 +40,7 @@ const GS: usize = 64;
 /// gpt-oss's routing program: the F32 linear bias orders the top-4, the biased values are read
 /// back as the scores, softmaxed over the top-4.
 const PROGRAM: RouteProgram = RouteProgram {
-    pre: RoutePre::Bias(LayerId(0)),
+    pre: RoutePre::Bias(LayerId::new(0)),
     scale: None,
     post: RoutePost::Softmax,
     expert_scale: None,
@@ -143,8 +145,8 @@ impl Experts {
     fn constants(&self, rows: GatherRows) -> Vec<ConstantValue> {
         PackedGatherQmvConstants {
             qmv: PackedQmvConstants {
-                k: KDimI32(self.k_in as i32),
-                n: NDimI32(self.n_out as i32),
+                k: KDimI32::new(self.k_in as i32),
+                n: NDimI32::new(self.n_out as i32),
                 codes: CodesLayout::AsWritten,
             },
             rows,
@@ -171,8 +173,8 @@ impl Experts {
     /// linear-bias switch (slot 4).
     fn gated_constants(&self, rows: GatherRows) -> Vec<ConstantValue> {
         let mut c = self.constants(rows);
-        c.push(ConstantValue::int(ConstSlot(3), 2));
-        c.push(ConstantValue::boolean(ConstSlot(4), true));
+        c.push(ConstantValue::int(ConstSlot::new(3), 2));
+        c.push(ConstantValue::boolean(ConstSlot::new(4), true));
         c
     }
 
@@ -180,7 +182,7 @@ impl Experts {
     /// linear-bias switch (slot 6).
     fn combine_constants(&self, rows: GatherRows) -> Vec<ConstantValue> {
         let mut c = self.constants(rows);
-        c.push(ConstantValue::boolean(ConstSlot(6), true));
+        c.push(ConstantValue::boolean(ConstSlot::new(6), true));
         c
     }
 
@@ -227,7 +229,17 @@ struct Dispatch<'a> {
 fn run(device: &common::Device, chain: Vec<Dispatch<'_>>) {
     let mut batch = common::Mtl4DispatchBatch::begin(device).expect("an MTL4 queue");
     for d in &chain {
-        batch.encode(d.pso, &d.buffers, &[], &[], &[], d.groups, d.threads);
+        batch.encode(
+            d.pso,
+            &d.buffers,
+            &[],
+            &[],
+            &[],
+            ThreadgroupGrid {
+                threadgroups: d.groups,
+                threads_per_threadgroup: d.threads,
+            },
+        );
         batch.barrier();
     }
     batch.commit(true);
@@ -316,12 +328,12 @@ impl Block {
             LinearBias::down(device, &mut rng, EXPERTS),
         );
         let (rows, experts) = (
-            GatherRows::Tokens(TopK(TOP_K as u32)),
-            NumExperts(EXPERTS as u32),
+            GatherRows::Tokens(TopK::new(TOP_K as u32)),
+            NumExperts::new(EXPERTS as u32),
         );
         let route = MoeRouteConstants {
             experts,
-            top_k: TopK(TOP_K as u32),
+            top_k: TopK::new(TOP_K as u32),
             program: PROGRAM,
         };
         let mut routed_gated_c = gate.gated_constants(rows);
@@ -542,16 +554,16 @@ fn gpt_oss_linear_biases_match_the_reference() {
         let (n, e) = (p / TOP_K, e as usize);
         let matvec = |proj: &Experts| {
             let (w, s, b) = slab(proj, e);
-            affine_qmv_b2_bf16_s_bf16(
-                w,
-                s,
-                b,
-                &block.x_host[n * HIDDEN..(n + 1) * HIDDEN],
-                1,
-                proj.n_out,
-                proj.k_in,
-                GS,
-            )
+            affine_qmv_b2_bf16_s_bf16(AffineMatmul {
+                packed: w,
+                scales: s,
+                biases: b,
+                x: &block.x_host[n * HIDDEN..(n + 1) * HIDDEN],
+                m: 1,
+                n: proj.n_out,
+                k: proj.k_in,
+                group_size: GS,
+            })
         };
         let (g_raw, u_raw) = (matvec(&block.gate), matvec(&block.up));
         let at = |b: &LinearBias, j: usize| b.host[e * INTER + j].to_f32();
@@ -589,16 +601,16 @@ fn gpt_oss_linear_biases_match_the_reference() {
                 let p = n * TOP_K + k;
                 let e = indices[p] as usize;
                 let (w, s, b) = slab(&block.down, e);
-                let row = affine_qmv_b2_bf16_s_bf16(
-                    w,
-                    s,
-                    b,
-                    &act[p * INTER..(p + 1) * INTER],
-                    1,
-                    HIDDEN,
-                    INTER,
-                    GS,
-                );
+                let row = affine_qmv_b2_bf16_s_bf16(AffineMatmul {
+                    packed: w,
+                    scales: s,
+                    biases: b,
+                    x: &act[p * INTER..(p + 1) * INTER],
+                    m: 1,
+                    n: HIDDEN,
+                    k: INTER,
+                    group_size: GS,
+                });
                 let r = row[col].to_f32() + block.down_bias.host[e * HIDDEN + col].to_f32();
                 acc = f32::mul_add(r, scores[p].to_f32(), acc);
             }

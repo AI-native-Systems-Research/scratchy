@@ -4,7 +4,7 @@
 //! Metal device detection and management.
 
 use crate::tape::ids::GpuCores;
-use crate::targets::MetalTargetProfile;
+use crate::tape::targets::MetalTargetProfile;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::{CFNumber, CFRetained, CFString, CFType};
@@ -53,7 +53,7 @@ pub(crate) fn profile_for_device(device: &Device) -> MetalTargetProfile {
         if !name.contains("Paravirtual") {
             eprintln!("Warning: Unknown Metal device '{name}', defaulting to M1 profile");
         }
-        crate::targets::M1_8CORE
+        crate::tape::targets::M1_8CORE
     })
 }
 
@@ -62,18 +62,18 @@ pub(crate) fn known_profile(device: &ProtocolObject<dyn MTLDevice>) -> Option<Me
     let name = device.name().to_string();
     Some(if name.contains("M1") {
         if name.contains("Max") {
-            crate::targets::M1_MAX
+            crate::tape::targets::M1_MAX
         } else {
-            crate::targets::M1_8CORE
+            crate::tape::targets::M1_8CORE
         }
     } else if name.contains("M2") {
-        crate::targets::M2_10CORE
+        crate::tape::targets::M2_10CORE
     } else if name.contains("M3") {
-        crate::targets::M3_10CORE
+        crate::tape::targets::M3_10CORE
     } else if name.contains("M4") {
-        crate::targets::M4_10CORE
+        crate::tape::targets::M4_10CORE
     } else if name.contains("M5") {
-        crate::targets::M5_10CORE
+        crate::tape::targets::M5_10CORE
     } else {
         return None;
     })
@@ -150,7 +150,10 @@ pub fn gpu_cores(device: &ProtocolObject<dyn MTLDevice>) -> Option<GpuCores> {
         CFRetained::from_raw(property?)
     };
     let cores = property.downcast_ref::<CFNumber>()?.as_i32()?;
-    u32::try_from(cores).ok().filter(|&n| n > 0).map(GpuCores)
+    u32::try_from(cores)
+        .ok()
+        .filter(|&n| n > 0)
+        .map(GpuCores::new)
 }
 
 /// Whether the default Metal device can create an `MTL4Compiler` (a real

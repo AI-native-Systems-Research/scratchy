@@ -240,8 +240,8 @@ impl Proposer for NgramProposer {
 }
 
 /// The draft model and its KV pool, as the worker registers them beside the target's.
-const DRAFT_MODEL: ModelHandle = ModelHandle(1);
-const DRAFT_KV: KvPoolHandle = KvPoolHandle(1);
+const DRAFT_MODEL: ModelHandle = ModelHandle::new(1);
+const DRAFT_KV: KvPoolHandle = KvPoolHandle::new(1);
 
 /// Draft-model proposer. Holds the K-step chain that produces draft
 /// tokens per request.

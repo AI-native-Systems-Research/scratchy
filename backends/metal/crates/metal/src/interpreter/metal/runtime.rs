@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Per-forward runtime buffers that the worker re-binds across forwards.
 //!
-//! Each [`Binding::Runtime`](super::lowered::Binding::Runtime) on the
+//! Each [`Binding::Runtime`](crate::tape::lowered::Binding::Runtime) on the
 //! lowered tape names one of these slots. The worker bakes the
 //! buffer's pointer into the dispatch at recording time — so the buffers themselves
 //! must outlive every call. The engine writes new content into each
@@ -18,7 +18,7 @@
 
 use crate::interpreter::metal::__re::{Buffer, MTLBuffer as _};
 
-use super::lowered::RuntimeBindingKind;
+use crate::tape::lowered::RuntimeBindingKind;
 
 /// Per-worker runtime buffers. The worker reads `&Buffer` for each
 /// runtime binding while baking its bucket dispatchs; the engine refills
@@ -341,7 +341,7 @@ impl RuntimeBindings {
     /// dispatch a paged-cache kernel) or shorter than `layer` — uniform
     /// single-group behavior.
     #[inline]
-    fn group_of(&self, layer: super::ids::LayerId) -> usize {
+    fn group_of(&self, layer: crate::tape::ids::LayerId) -> usize {
         self.layer_to_group
             .get(layer.get() as usize)
             .map(|&g| g as usize)

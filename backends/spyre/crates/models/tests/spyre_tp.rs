@@ -29,12 +29,12 @@ fn granite_ships_one_sharded_world() {
     let tp = &model[0];
     assert!(<Build as World>::SHARDED, "the build names a sharded world");
     assert!(
-        !tp.decode.fp.is_empty(),
+        !tp.decode.get().is_empty(),
         "the sharded decode bundle has a fingerprint"
     );
     let one_rank = &scratchy_target_spyre_models::granite::granite_3_1_2b_instruct::KTIR_BUNDLE;
     assert!(
-        one_rank.decode.iter().all(|d| d.fp != tp.decode.fp),
+        one_rank.decode.iter().all(|d| d.get() != tp.decode.get()),
         "the sharded bundle is its own, not the one-rank one"
     );
     assert!(
@@ -55,7 +55,10 @@ fn granites_sharded_world_carries_its_prefill() {
         .expect("the sharded world bakes a prefill");
     assert!(tp.wirings.prefill.is_some(), "and its wiring");
     assert!(
-        one_rank.prefill.as_ref().is_none_or(|p| p.fp != prefill.fp),
+        one_rank
+            .prefill
+            .as_ref()
+            .is_none_or(|p| p.get() != prefill.get()),
         "the sharded prefill is its own bundle"
     );
 }

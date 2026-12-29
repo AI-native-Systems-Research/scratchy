@@ -66,7 +66,7 @@ impl SourceLayer for SourceSlot {}
 impl Advances for SourceSlot {
     /// A binding's slots run along the iterations of the loops around it, one each.
     fn in_iteration(self, it: Iteration) -> Self {
-        SourceSlot(self.0 + it.ordinal)
+        self.past(it.ordinal)
     }
 }
 
@@ -483,9 +483,6 @@ pub enum KernelId {
     /// Row gather by a runtime u32 index buffer (`embedding_gather.metal`)
     /// — Qwen2.5-VL window permutation / inverse.
     EmbeddingGather,
-    /// 2-D non-overlapping average pool (`avg_pool_2d.metal`) — the
-    /// Gemma3-MM SigLIP→text projector's k×k spatial collapse.
-    AvgPool2d,
     /// Standalone tanh-approx GELU (Qwen3.5-VL ViT MLP / merger MLP).
     /// Maps to `gelu_tanh_{f16,bf16}` (and the erf / quick flavours) in
     /// `activation.metal`. Bindings: `(out @ 0, in @ 1)`, `GeluConstants` baked.
@@ -652,7 +649,6 @@ impl KernelId {
             | Self::VisionRope
             | Self::VisionVarlenAttn
             | Self::EmbeddingGather
-            | Self::AvgPool2d
             | Self::VisionGelu
             | Self::LoadRows
             | Self::ConcatRows
@@ -779,7 +775,6 @@ impl KernelId {
             | Self::VisionLayerNorm
             | Self::VisionRope
             | Self::VisionVarlenAttn
-            | Self::AvgPool2d
             | Self::VisionGelu
             | Self::KvStage
             | Self::AttentionDecodeInt8
@@ -1555,14 +1550,14 @@ impl<L: SourceLayer> CommandTable<L> {
     /// No commands.
     pub const EMPTY: Self = Self {
         commands: &[],
-        symbols: PartArray::of(&[]),
-        constants: PartArray::of(&[]),
-        dispatches: PartArray::of(&[]),
-        bindings: PartArray::of(&[]),
-        gemms: PartArray::of(&[]),
-        gemm_entries: PartArray::of(&[]),
-        gemm_operands: PartArray::of(&[]),
-        gates: PartArray::of(&[]),
+        symbols: PartArray::new(&[]),
+        constants: PartArray::new(&[]),
+        dispatches: PartArray::new(&[]),
+        bindings: PartArray::new(&[]),
+        gemms: PartArray::new(&[]),
+        gemm_entries: PartArray::new(&[]),
+        gemm_operands: PartArray::new(&[]),
+        gates: PartArray::new(&[]),
     };
 
     /// The command at `ix`, its fields read out of the part arrays.
@@ -1736,14 +1731,14 @@ impl<L: SourceLayer> CommandTableParts<L> {
     pub fn leak(self) -> &'static CommandTable<L> {
         Box::leak(Box::new(CommandTable {
             commands: baked(self.commands),
-            symbols: PartArray::of(baked(self.symbols)),
-            constants: PartArray::of(baked(self.constants)),
-            dispatches: PartArray::of(baked(self.dispatches)),
-            bindings: PartArray::of(baked(self.bindings)),
-            gemms: PartArray::of(baked(self.gemms)),
-            gemm_entries: PartArray::of(baked(self.gemm_entries)),
-            gemm_operands: PartArray::of(baked(self.gemm_operands)),
-            gates: PartArray::of(baked(self.gates)),
+            symbols: PartArray::new(baked(self.symbols)),
+            constants: PartArray::new(baked(self.constants)),
+            dispatches: PartArray::new(baked(self.dispatches)),
+            bindings: PartArray::new(baked(self.bindings)),
+            gemms: PartArray::new(baked(self.gemms)),
+            gemm_entries: PartArray::new(baked(self.gemm_entries)),
+            gemm_operands: PartArray::new(baked(self.gemm_operands)),
+            gates: PartArray::new(baked(self.gates)),
         }))
     }
 }
@@ -1809,7 +1804,19 @@ impl<L: SourceLayer> std::hash::Hash for TapeCommands<L> {
 /// A tape's command list, more than a [`CommandIx`] can index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TooManyCommands {
-    pub distinct: usize,
+    distinct: usize,
+}
+
+impl TooManyCommands {
+    /// The refusal of a list of `distinct` commands.
+    pub const fn new(distinct: usize) -> Self {
+        Self { distinct }
+    }
+
+    /// The distinct commands the list holds.
+    pub const fn get(self) -> usize {
+        self.distinct
+    }
 }
 
 /// `v` as a tape holds it: each distinct command once in the table, the list as positions in it.
@@ -2246,7 +2253,7 @@ pub struct GemmDims {
 impl LayerId {
     /// This layer, `by` iterations further into a re-rolled layer loop.
     pub const fn advance(self, by: u32) -> Self {
-        Self(self.0 + by)
+        Self::new(self.get() + by)
     }
 }
 
@@ -2638,7 +2645,7 @@ impl<L: SourceLayer> LoweredMetalTape<L> {
         sampled: crate::tape::ids::SampledRowCount,
     ) -> Option<LogitsOverflow> {
         let holds = self.logits_slot_rows(decode_rows);
-        let writes = self.logits_slot_rows(Some(DecodeRows(sampled.get())));
+        let writes = self.logits_slot_rows(Some(DecodeRows::new(sampled.get())));
         (writes > holds).then_some(LogitsOverflow { writes, holds })
     }
 
@@ -2820,7 +2827,6 @@ impl RowTile {
     /// step's rows (`None`: a kernel this table does not tile, whose logits the buffer holds for
     /// the bucket's every row).
     pub const fn of(kernel: KernelId) -> Option<Self> {
-        const _: () = assert!(crate::quantized::W4A8_TILE_ROWS == 32);
         match kernel {
             KernelId::PackedQmmT | KernelId::PackedQmmW4a8 | KernelId::PackedQmmW8a8 => {
                 Some(Self::Rows32)
@@ -2876,7 +2882,7 @@ pub struct LoweredMetalTape<L: SourceLayer = LayerId> {
     /// hazard pattern across iterations (byte-equivalence is the
     /// compression precondition), so iteration N's body row i
     /// reuses iteration 0's fence at the same position. The bake
-    /// pass propagates this into `Mtl4Step.barrier_before`; the
+    /// pass propagates this into `Launch::barrier_before`; the
     /// runtime never re-derives the analysis.
     pub barrier_before: &'static [Fence],
     /// The layer loops the bake kept ROLLED, OUTERMOST FIRST: `commands[start..start+period]`

@@ -42,9 +42,19 @@ pub use scratchy_core_common::sampled_rows::{EmptySequence, SampledRows};
 /// starting at `1`. Backends are free to assign arbitrary values past `0`;
 /// callers must treat the value as opaque.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ModelHandle(pub u32);
+pub struct ModelHandle(u32);
 
 impl ModelHandle {
+    /// The model handle `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its value.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
     /// Handle of the target model (always registered after `load_model`).
     pub const TARGET: Self = Self(0);
 }
@@ -55,9 +65,19 @@ impl ModelHandle {
 /// (draft) registered via [`SpecDecodeBackend::allocate_kv_pool`] get
 /// successive handles starting at `1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct KvPoolHandle(pub u32);
+pub struct KvPoolHandle(u32);
 
 impl KvPoolHandle {
+    /// The KV pool handle `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its value.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
     /// Handle of the target KV pool (always allocated by `initialize_cache`).
     pub const TARGET: Self = Self(0);
 }
@@ -69,7 +89,19 @@ impl KvPoolHandle {
 /// internal vec, etc.) into the `u64` payload. Callers must round-trip the
 /// handle from submit to await without inspecting it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ForwardHandle(pub u64);
+pub struct ForwardHandle(u64);
+
+impl ForwardHandle {
+    /// The forward handle with payload `v`.
+    pub const fn new(v: u64) -> Self {
+        Self(v)
+    }
+
+    /// Its payload.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
 
 /// Errors a [`SpecDecodeBackend`] method can return.
 #[derive(Debug)]

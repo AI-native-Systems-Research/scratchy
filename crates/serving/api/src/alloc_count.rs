@@ -121,9 +121,11 @@ mod tests {
                 RequestId::mint(),
                 prompt,
                 params,
-                0.0,
-                0,
-                0,
+                scratchy_core_common::Arrival {
+                    arrival_time: 0.0,
+                    client_index: 0,
+                    priority: 0,
+                },
                 None,
                 token_bound,
             ));

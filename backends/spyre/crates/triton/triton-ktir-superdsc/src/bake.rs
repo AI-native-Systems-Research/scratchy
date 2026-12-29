@@ -164,7 +164,7 @@ fn dscs(group: &[(&str, &SdscOp)]) -> Vec<DscIx> {
     group
         .iter()
         .map(|&(_, op)| {
-            let next = DscIx(u32::try_from(seen.len()).expect("a group's program count"));
+            let next = DscIx::new(u32::try_from(seen.len()).expect("a group's program count"));
             *seen.entry(op.dscs_.dsc()).or_insert(next)
         })
         .collect()

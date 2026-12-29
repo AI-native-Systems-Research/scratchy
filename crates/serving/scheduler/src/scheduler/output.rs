@@ -63,33 +63,6 @@ pub struct NewRequestData {
     pub token_bound: TokenBound,
 }
 
-impl NewRequestData {
-    /// Construct `NewRequestData` from the core fields of a request.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        req_id: RequestId,
-        prompt_token_ids: Option<Vec<u32>>,
-        block_ids: Vec<Vec<usize>>,
-        num_computed_tokens: u32,
-        sampling_params: Option<SamplingParams>,
-        mm_data: Option<MultimodalData>,
-        block_annotations: Option<scratchy_core_common::BlockAnnotations>,
-        token_bound: TokenBound,
-    ) -> Self {
-        Self {
-            req_id,
-            prompt_token_ids,
-            block_ids,
-            num_computed_tokens,
-            sampling_params,
-            mm_data,
-            block_annotations,
-            reused_block_idxs: None,
-            token_bound,
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // CachedRequestData
 // ---------------------------------------------------------------------------
@@ -450,16 +423,17 @@ mod tests {
     #[test]
     fn test_new_request_data() {
         let id = RequestId::mint();
-        let nrd = NewRequestData::new(
-            id,
-            Some(vec![1, 2, 3]),
-            vec![vec![0, 1, 2]],
-            10,
-            None,
-            None,
-            None,
-            bound(),
-        );
+        let nrd = NewRequestData {
+            req_id: id,
+            prompt_token_ids: Some(vec![1, 2, 3]),
+            block_ids: vec![vec![0, 1, 2]],
+            num_computed_tokens: 10,
+            sampling_params: None,
+            mm_data: None,
+            block_annotations: None,
+            reused_block_idxs: None,
+            token_bound: bound(),
+        };
         assert_eq!(nrd.req_id, id);
         assert_eq!(nrd.prompt_token_ids.as_ref().unwrap().len(), 3);
         assert_eq!(nrd.num_computed_tokens, 10);
@@ -482,16 +456,17 @@ mod tests {
         num_scheduled.insert(r2, 50);
 
         let so = SchedulerOutput {
-            scheduled_new_reqs: vec![NewRequestData::new(
-                r1,
-                Some(vec![1, 2, 3]),
-                vec![vec![0]],
-                0,
-                None,
-                None,
-                None,
-                bound(),
-            )],
+            scheduled_new_reqs: vec![NewRequestData {
+                req_id: r1,
+                prompt_token_ids: Some(vec![1, 2, 3]),
+                block_ids: vec![vec![0]],
+                num_computed_tokens: 0,
+                sampling_params: None,
+                mm_data: None,
+                block_annotations: None,
+                reused_block_idxs: None,
+                token_bound: bound(),
+            }],
             scheduled_cached_reqs: CachedRequestData {
                 req_ids: vec![r2],
                 resumed_req_ids: HashSet::new(),

@@ -43,7 +43,7 @@ fn at_one(dims: &[i64], axes: &[usize]) -> Vec<i64> {
 pub fn run(module: &mut Module) -> Result<()> {
     let paths: Vec<walk::OpPath> = walk::paths(module)
         .into_iter()
-        .filter(|p| p.0.len() == 2)
+        .filter(|p| p.get().len() == 2)
         .collect();
     let mut ty: HashMap<Ssa, IrType> = HashMap::new();
     for op in module.ops_deep() {

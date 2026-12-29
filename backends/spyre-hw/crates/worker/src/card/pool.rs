@@ -19,7 +19,20 @@ use scratchy_target_spyre::manifest::SengraphBundle;
 /// print; it must not cost.
 #[cfg(feature = "spyre-hw")]
 pub(crate) struct Flags {
-    pub(crate) phase_time: bool,
+    phase_time: bool,
+}
+
+#[cfg(feature = "spyre-hw")]
+impl Flags {
+    /// The flags, timing each phase when `phase_time`.
+    pub(crate) const fn new(phase_time: bool) -> Self {
+        Self { phase_time }
+    }
+
+    /// Whether each phase is timed.
+    pub(crate) const fn get(&self) -> bool {
+        self.phase_time
+    }
 }
 
 #[cfg(feature = "spyre-hw")]
@@ -27,9 +40,7 @@ pub(crate) fn flags() -> &'static Flags {
     static F: std::sync::OnceLock<Flags> = std::sync::OnceLock::new();
     F.get_or_init(|| {
         let on = |k: &str| std::env::var_os(k).is_some();
-        Flags {
-            phase_time: on("SCRATCHY_SDSC_PHASE_TIME"),
-        }
+        Flags::new(on("SCRATCHY_SDSC_PHASE_TIME"))
     })
 }
 

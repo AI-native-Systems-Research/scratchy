@@ -10,7 +10,7 @@
 //! composite decomposition). Coverage is EXPLICIT: a `SubOp` kind not yet mapped is a returned `Err`
 //! naming the node, never a silently-wrong `TileOp`.
 
-use crate::ir::island::tile_op::{TileOp, TileOpKind};
+use ktir_superdsc::ir::island::tile_op::{TileOp, TileOpKind};
 use ktir_superdsc::superdsc_opspec::{Df, ItDim};
 use scratchy_subtile::subtile_ir::{SubOp, SubtileIR, SubtileNode};
 use scratchy_subtile::subtile_tape::{Instr, SubtileTape};

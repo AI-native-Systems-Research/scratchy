@@ -63,7 +63,7 @@ fn a_partial_hit_then_a_continuation_then_a_deep_batched_decode() {
     let want = RowPages::holding(SlotCount::new(769));
     let map = BlockTable::map_row(&hist, &host, want, part).expect("mappable");
     assert_eq!(
-        map.pages().iter().map(|p| p.0).collect::<Vec<_>>(),
+        map.pages().iter().map(|p| p.get()).collect::<Vec<_>>(),
         vec![10, 11, 12, 30],
         "the three cached blocks at pages 0-2, and the page the continuation will write at page 3"
     );
@@ -103,7 +103,7 @@ fn a_partial_hit_then_a_continuation_then_a_deep_batched_decode() {
     assert_eq!(want.get(), 8, "eight logical pages to reach slot 1840");
     let map = BlockTable::map_row(&hist, &host, want, part).expect("mappable");
     check(&map, &hist, want, part, "at the batched decode bind");
-    let phys: Vec<u32> = map.pages().iter().map(|p| p.0).collect();
+    let phys: Vec<u32> = map.pages().iter().map(|p| p.get()).collect();
     assert_eq!(
         &phys[..4],
         &[10, 11, 12, 30],
@@ -111,12 +111,12 @@ fn a_partial_hit_then_a_continuation_then_a_deep_batched_decode() {
     );
     assert_eq!(
         &phys[4..7],
-        &[part.scratch().0; 3],
+        &[part.scratch().get(); 3],
         "the fully-masked hole pages alias the one scratch page"
     );
     assert_ne!(
         phys[7],
-        part.scratch().0,
+        part.scratch().get(),
         "but the page the write slot lands in must have storage of its own"
     );
 
@@ -144,7 +144,7 @@ fn the_deepest_row_maps_entirely_to_its_own_host_blocks() {
     let want = RowPages::holding(SlotCount::new(at.get() + 1));
     let map = BlockTable::map_row(&hist, &host, want, part).expect("mappable");
     assert_eq!(
-        map.pages().iter().map(|p| p.0).collect::<Vec<_>>(),
+        map.pages().iter().map(|p| p.get()).collect::<Vec<_>>(),
         (10..18).collect::<Vec<_>>(),
         "the writer of a shared prefix must see exactly its own blocks, in order, with no scratch and no \
          hole page — anything else means the request that OWNS the keys stopped reading them"
@@ -164,7 +164,7 @@ fn a_cold_prompts_first_chunk_writes_a_real_page() {
     let map = BlockTable::map_row(&hist, &host, want, part).expect("mappable");
     assert_eq!(want.get(), 1, "one page holds slot 0");
     assert_eq!(
-        map.pages()[0].0,
+        map.pages()[0].get(),
         40,
         "the first chunk of a cold prompt must write the host's first block, not the scratch page"
     );

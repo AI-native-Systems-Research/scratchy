@@ -29,6 +29,7 @@
 use super::lower_ktir_to_superdsc::{Error, Region, elementwise, err, transpose};
 use super::{EmittedOp, In, PinRead};
 use crate::extent::Extent;
+use crate::ir::bridge::tiled_op_sdsc_op::OpDecl;
 use crate::ktir_node::Elementwise;
 use crate::placement::BundleLayout;
 use crate::sdsc_abstract::{BlockCols, KindTag, RowBlockedTag, RowCount, Stk};
@@ -436,9 +437,7 @@ pub fn topk_pair<T: crate::collective::Tp, A: RowsWritten>(
         sym_id_base,
         layout,
     )
-    .map_err(|message| Error {
-        message: format!("{name}: {message}"),
-    })?;
+    .map_err(|message| Error::new(format!("{name}: {message}")))?;
     Ok((op, Padded::written(slots, geom.slots, scan.lanes)))
 }
 
@@ -472,9 +471,7 @@ pub fn keep_by_index<T: crate::collective::Tp>(
         sym_id_base,
         layout,
     )
-    .map_err(|message| Error {
-        message: format!("{name}: {message}"),
-    })?;
+    .map_err(|message| Error::new(format!("{name}: {message}")))?;
     Ok((op, Padded::written(kept, geom.candidates, values.lanes)))
 }
 
@@ -490,7 +487,7 @@ impl<A: PadAxes, K: KindTag> Padded<A, Stk<K>> {
     /// refused by name.
     pub(crate) fn col_at(&self, name: &str, lane: u32) -> Result<PinRead, SuperDscError> {
         if lane >= self.lanes {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "{name}: lane {lane} of `{}` is past the {} lanes its writers wrote",
                 self.at.name(),
                 self.lanes
@@ -533,22 +530,24 @@ pub(crate) fn moments_into<T: crate::collective::Tp, D: KindTag>(
                 crate::superdsc_opspec::Df::Fp16,
                 layout.map_or(ReduceDivision::Rows, BundleLayout::reduce_rows),
             )
-            .map_err(SuperDscError)?,
+            .map_err(SuperDscError::new)?,
             ReduceDataLeg::whole(x),
             ReduceAccumLeg::new(&accum, crate::addr::DevOff::ZERO),
             parent,
         )
-        .map_err(SuperDscError)?,
+        .map_err(SuperDscError::new)?,
         sym_id_base,
         layout,
     )?;
     let ops = match split {
         Some(split) => split,
         None => vec![assemble_reduce_seeded(
-            name,
-            "exx2",
-            rows_e,
-            cols_e,
+            OpDecl {
+                op_name: name,
+                op_func: "exx2",
+                rows: rows_e,
+                cols: cols_e,
+            },
             x,
             &accum,
             sym_id_base,
@@ -578,10 +577,12 @@ pub(crate) fn pointwise_onto<
     layout: Option<&BundleLayout>,
 ) -> Written<T, Padded<A, Stk<O>>, SuperDscError> {
     let op = super::pw2(
-        name,
-        op_func,
-        rows,
-        cols,
+        OpDecl {
+            op_name: name,
+            op_func,
+            rows,
+            cols,
+        },
         src.swept(),
         other,
         &out,

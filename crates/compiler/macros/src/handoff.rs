@@ -90,10 +90,16 @@ fn target_model_input(
         .collect();
     let weight_prefixes = (weights.into_iter())
         .map(|(id, index)| {
-            let own =
-                || safetensors_prefix(program.weight_naming(), &model.arch, WeightId(id), index);
+            let own = || {
+                safetensors_prefix(
+                    program.weight_naming(),
+                    &model.arch,
+                    WeightId::new(id),
+                    index,
+                )
+            };
             let prefix = match (lm_head, index) {
-                (Some(head), None) if head == WeightId(id) => {
+                (Some(head), None) if head == WeightId::new(id) => {
                     lent_weight_prefix(program, fuf, model, LentWeight::LmHead).unwrap_or_else(own)
                 }
                 _ => own(),
@@ -117,8 +123,12 @@ fn target_model_input(
             use scratchy_subtile::handoff::{BUNDLE_PREFIX_REWRITES, BUNDLE_TENSOR_LEAVES};
             let leaf =
                 (BUNDLE_TENSOR_LEAVES.iter()).find_map(|&(t, l)| (t == tensor).then_some(l))?;
-            let prefix =
-                safetensors_prefix(program.weight_naming(), &model.arch, WeightId(id), index);
+            let prefix = safetensors_prefix(
+                program.weight_naming(),
+                &model.arch,
+                WeightId::new(id),
+                index,
+            );
             let prefix = (BUNDLE_PREFIX_REWRITES.iter())
                 .find_map(|&(from, to)| {
                     let base = prefix.strip_suffix(from)?;

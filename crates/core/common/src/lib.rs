@@ -41,7 +41,7 @@ pub use kv::{
 };
 pub use multimodal::MultimodalData;
 pub use request::{
-    BlockAnnotations, BlockKind, Request, RequestStatus, STEPS_IN_FLIGHT, StepsInFlight,
+    Arrival, BlockAnnotations, BlockKind, Request, RequestStatus, STEPS_IN_FLIGHT, StepsInFlight,
     TokenBound, TokenWindow, compute_block_flags_rope_on_read,
 };
 pub use request_id::RequestId;

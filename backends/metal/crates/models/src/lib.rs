@@ -1,14 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-// Generated code: the emitted modules mirror model stems and fused weight names, and bring the
-// loader traits into scope whether or not a given model reads them.
-#![allow(unsafe_op_in_unsafe_fn)]
-#![allow(unused_imports)]
-#![allow(non_camel_case_types)]
-#![allow(non_snake_case)]
-#![allow(clippy::missing_safety_doc)]
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
-#![allow(clippy::unnecessary_cast)]
-#![allow(clippy::too_many_arguments)]
 //! The selected models, compiled for metal: one `pub mod <arch>` per arch the scope selects
 //! (`scratchy-models`' features), each holding its models' baked tapes, pools and weights. The
 //! build script runs every selected arch through the shared pipeline with metal's emitter into
@@ -33,11 +23,11 @@ mod baked_tokenizer_tables {
         for (i, a) in baked.iter().enumerate() {
             for b in &baked[i + 1..] {
                 assert!(
-                    a.tables.0 != b.tables.0 || std::ptr::eq(a.tables, b.tables),
+                    a.tables.get() != b.tables.get() || std::ptr::eq(a.tables, b.tables),
                     "{} and {} embed the same {}-byte tables twice",
                     a.digest,
                     b.digest,
-                    a.tables.0.len(),
+                    a.tables.get().len(),
                 );
             }
         }

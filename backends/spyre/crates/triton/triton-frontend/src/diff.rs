@@ -85,7 +85,7 @@ fn attr_text(a: &Attr) -> String {
         Attr::Float(b, t) => {
             let v = crate::ttir::F64Bits::rounded(b.get(), t).get();
             if v.is_nan() {
-                format!("float nan:{:#x} : {t}", b.0)
+                format!("float nan:{:#x} : {t}", b.bits())
             } else {
                 format!("float {v:?} : {t}")
             }

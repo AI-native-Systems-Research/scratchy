@@ -1,5 +1,4 @@
 {
-  "_comment": "Per-(stem, preset) drift: `mlx-community/gemma-4-26b-a4b-it-4bit` is 4-bit/g64 everywhere EXCEPT its router, which it ships 8-bit — the checkpoint says so itself, as 30 per-module `quantization` entries that are all `language_model.model.layers.<l>.router.proj -> {bits: 8, group_size: 64}`. The dense base this variant is synthesized from carries no quantization block, so without this the arch-wide preset would claim 4-bit for the router too. The width is declared here, so the router bundle's load and the fingerprint read one value. NOTE this is NOT `mlx-affine-b4-g64-mlp8-router8`: that preset also claims `mlp.{gate,up,down}_proj: 8`, which this checkpoint's mlp is not.",
   "scheme": {
     "overrides": {
       "router.proj": {

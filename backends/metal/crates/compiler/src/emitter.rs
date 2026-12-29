@@ -102,38 +102,36 @@ impl TargetEmitter for Metal {
             rope_context_init,
             ..
         } = cx;
+        let body = quote! {
+            #packed_splits_prelude
+            #(#lets)*
+            let weights = #weights_ctor {
+                #(#field_shorthand,)*
+                #rope_context_init
+                metal_pool: ::std::sync::OnceLock::new(),
+                metal_guest: ::std::sync::OnceLock::new(),
+            };
+            let class = ::scratchy_target_metal::interpreter::metal::device_class(
+                gw.allocator().device(),
+            )
+            .map_err(|e| ::anyhow::anyhow!("{e}"))?;
+            // SAFETY: this load placed every codes tensor `weights` holds but those it was
+            // lent (stored by their lender), and no command has read one.
+            unsafe {
+                <#weights_ctor as ::scratchy_target_metal::interpreter::metal::BindSources>
+                    ::store_codes(&weights, class)
+            };
+            Ok(weights)
+        };
+        let params = scratchy_forward_compiler_macro::target::load_params(&body);
         quote! {
-            /// The `stream` is `()` and unused; the body shares the canonical's `lets`
-            /// and `field_shorthand`. The
-            /// RoPE tables are not built here but with the pool
-            /// (`rope_tables`), once the KV cache is sized. The packed codes it placed are stored
-            /// as this device's tapes read them before it returns (`BindSources::store_codes`).
-            #[allow(clippy::too_many_lines, unused_variables)]
-            pub fn load(
-                gw: &mut crate::__gpu::weights::GpuWeights,
-                stream: crate::__gpu::LoadStream,
-                max_model_len: usize,
-                tp_rank: u8,
-            ) -> ::anyhow::Result<Weights> {
-                #packed_splits_prelude
-                #(#lets)*
-                let weights = #weights_ctor {
-                    #(#field_shorthand,)*
-                    #rope_context_init
-                    metal_pool: ::std::sync::OnceLock::new(),
-                    metal_guest: ::std::sync::OnceLock::new(),
-                };
-                let class = ::scratchy_target_metal::interpreter::metal::device_class(
-                    gw.allocator().device(),
-                )
-                .map_err(|e| ::anyhow::anyhow!("{e}"))?;
-                // SAFETY: this load placed every codes tensor `weights` holds but those it was
-                // lent (stored by their lender), and no command has read one.
-                unsafe {
-                    <#weights_ctor as ::scratchy_target_metal::interpreter::metal::BindSources>
-                        ::store_codes(&weights, class)
-                };
-                Ok(weights)
+            /// The `stream` is `()`; the body shares the canonical's `lets` and
+            /// `field_shorthand`, and takes only the parameters it reads. The RoPE tables are not
+            /// built here but with the pool (`rope_tables`), once the KV cache is sized. The
+            /// packed codes it placed are stored as this device's tapes read them before it
+            /// returns (`BindSources::store_codes`).
+            pub fn load(#params) -> ::anyhow::Result<Weights> {
+                #body
             }
         }
     }

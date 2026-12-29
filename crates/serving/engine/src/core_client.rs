@@ -467,9 +467,11 @@ impl InprocClient {
             ec_request.request_id,
             prompt_token_ids,
             params,
-            ec_request.arrival_time,
-            ec_request.client_index,
-            ec_request.priority,
+            scratchy_core_common::Arrival {
+                arrival_time: ec_request.arrival_time,
+                client_index: ec_request.client_index,
+                priority: ec_request.priority,
+            },
             ec_request.cache_salt,
             ec_request.token_bound,
         );

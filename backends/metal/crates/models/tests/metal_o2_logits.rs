@@ -10,8 +10,8 @@
 //! prints, per step, the greedy token and a SHA-256 of the full logits row the step produced (the
 //! terminal arena slot). Decoders hash the sampled row; encoders hash every row.
 //!
-//! The printed `O2` lines are the oracle: `/tmp/metal-unify/gate-o2.sh` records them once from a
-//! baseline tree and requires every later tree to print exactly the same lines.
+//! The printed `O2` lines are the oracle: record them once from a baseline tree, and every later
+//! tree must print exactly the same lines.
 //!
 //! `#[ignore]`d: a case needs a Metal 4 GPU and its checkpoint in the local Hub cache. Run one case
 //! per process — the wired KV pool and weights are never torn down between cases:
@@ -34,9 +34,7 @@ use scratchy_core_model::weight::HfModelConfig;
 use scratchy_forward_compiler::{ArchLoad, HfFingerprint, hash_json_value};
 use scratchy_state_decoder_gdn::pool::{GdnSeqSlots, GdnSlot, GdnStatePool};
 use scratchy_target_metal::gdn_state::GDN_SSM_STATE_DTYPE;
-use scratchy_target_metal::interpreter::metal::{
-    BLOCKS_PER_CHUNK, MetalDtype, MetalRungs, TerminalReads,
-};
+use scratchy_target_metal::interpreter::metal::{BLOCKS_PER_CHUNK, MetalDtype, TerminalReads};
 use scratchy_target_metal::kv_cache::KvCachePool;
 use scratchy_target_metal::sparse_kv::{KvMapper, SparseStores};
 use scratchy_target_metal::weights::GpuWeights;
@@ -266,7 +264,7 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
             let linked: Vec<&str> = scratchy_forward_compiler::inventory::iter::<
                 scratchy_target_metal::MetalArchRegistration,
             >()
-            .map(|r| r.0.arch_name)
+            .map(|r| r.get().arch_name)
             .collect();
             let why = match miss {
                 ArchLoad::ArchNotCompiled => "this build compiles no variant of that arch",
@@ -344,7 +342,7 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
         .expect("the first chunk");
     // The block-table width: the model's KV cap rung for the capacity, as the worker sizes it.
     gpu.metal_bucket_max_m = Some(bucket_cap);
-    let rungs = MetalRungs::of(model.metal_rungs()).expect("MetalRungs");
+    let rungs = model.metal_rungs();
     let capacity = max_model_len.div_ceil(BLOCK_SIZE).clamp(1, NUM_BLOCKS);
     let rung = rungs.pick(&device, gpu.metal_bucket_max_m, capacity, gpu.kv_addressing);
     let block_cap = rung.expect("a KV cap rung").cap.get() as usize;
@@ -352,20 +350,22 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
     let calls = std::cell::Cell::new(0usize);
     let mut kv = unsafe {
         KvCachePool::new_chunked(
-            layers,
-            NUM_BLOCKS,
-            BLOCK_SIZE,
-            scratchy_layers::kv_cache::BlockElems::new(kv_heads * BLOCK_SIZE * head_dim),
-            block_cap,
-            if hybrid.is_some() {
-                None
-            } else {
-                per_layer_block_elems.clone()
+            scratchy_target_metal::kv_cache::ChunkedKvLayout {
+                num_layers: layers,
+                num_blocks: NUM_BLOCKS,
+                block_size: BLOCK_SIZE,
+                block: scratchy_layers::kv_cache::BlockElems::new(kv_heads * BLOCK_SIZE * head_dim),
+                max_blocks_per_seq: block_cap,
+                per_layer_block_elems: if hybrid.is_some() {
+                    None
+                } else {
+                    per_layer_block_elems.clone()
+                },
+                layer_to_tensor,
+                dtype: cache_dtype,
+                blocks_per_chunk,
+                initial_chunks: 1,
             },
-            layer_to_tensor,
-            cache_dtype,
-            blocks_per_chunk,
-            1,
             |bytes| {
                 let c = calls.get();
                 calls.set(c + 1);
@@ -385,7 +385,6 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
     let gdn = model.recurrent_state().map(|cfg| {
         unsafe {
             GdnStatePool::new(
-                layers,
                 &cfg.linear_layers,
                 1,
                 // A lane for a model that drafts: its tapes bind one, though this one never does.
@@ -736,8 +735,8 @@ macro_rules! o2_cases {
 }
 
 // The runtime gate. Each case needs the compiled variant that claims its checkpoint, so each runs
-// only under the gate build whose features (and quant preset) select it — see
-// `/tmp/metal-unify/gate-builds.sh`. The suffix names the variant family the checkpoint matches.
+// only under the gate build whose features (and quant preset) select it. The suffix names the
+// variant family the checkpoint matches.
 o2_cases! {
     // Dense (no quant preset).
     "llama/smollm2-135m" => o2_smollm2_135m("HuggingFaceTB/SmolLM2-135M-Instruct", Sampled);

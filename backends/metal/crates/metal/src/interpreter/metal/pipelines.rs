@@ -61,8 +61,8 @@ use crate::specialized_pipeline_cache::{ConstantValue, PipelineKey, SpecializedP
 use crate::stream::MetalStreamError;
 use scratchy_ir::CanonicalParams;
 
-use super::lowered::{DispatchShape, GemmDims, KernelId, LoweredCommand, MetalDtype};
 use crate::tape::constants::TapeVariant;
+use crate::tape::lowered::{DispatchShape, GemmDims, KernelId, LoweredCommand, MetalDtype};
 
 /// Outputs one threadgroup of the dense GEMV computes (MLX's `blockM`): the fewest a GEMV
 /// dispatch covers, its last threadgroup moving back to the last `GEMV_ROWS` rows.
@@ -157,7 +157,7 @@ impl SpecializedPipelines {
     /// Wrap an already-constructed cache, every baked kernel `variant`'s tapes name registered.
     pub fn new(cache: Arc<SpecializedPipelineCache>, variant: TapeVariant) -> Self {
         let has_nax = crate::device::known_profile(cache.device())
-            .is_some_and(|p| crate::targets::is_nax_capable(p.generation));
+            .is_some_and(|p| crate::tape::targets::is_nax_capable(p.generation));
         Self {
             cache,
             variant,
@@ -199,7 +199,7 @@ impl SpecializedPipelines {
         dims: GemmDims,
     ) -> Result<(ComputePipelineState, DispatchShape), PipelineLookupError> {
         let body = gemm_body(dims.m, dims.n, dims.k, self.has_nax);
-        let (key, dispatch) = gemm_pipeline(dtype, dims, body)?;
+        let (key, dispatch) = gemm_pipeline(dtype, dims, body);
         let pipeline = self
             .cache
             .get_or_build(&key)
@@ -230,7 +230,7 @@ pub fn gemm_pipeline(
     dtype: MetalDtype,
     dims: GemmDims,
     body: GemmBody,
-) -> Result<(PipelineKey, DispatchShape), PipelineLookupError> {
+) -> (PipelineKey, DispatchShape) {
     let GemmDims { m, n, k } = dims;
     let gemv = m <= GEMV_MAX_ROWS && n >= GEMV_ROWS;
     // The NAX body's own library and constants: the quantized_qmm_nax kernels read K, N, M as
@@ -252,10 +252,10 @@ pub fn gemm_pipeline(
             ConstantValue::int(1, n as i32),
             ConstantValue::int(2, m as i32),
         ];
-        return Ok((
+        return (
             PipelineKey::new("quantized_qmm_nax", "gemm_nax_bf16_dense", constants),
             dispatch,
-        ));
+        );
     }
     // The kernel, the outputs a threadgroup covers along N (and M), and its threads.
     let (function, tile, threads) = match (dtype, gemv, body) {
@@ -285,7 +285,7 @@ pub fn gemm_pipeline(
         ConstantValue::uint(1, n),
         ConstantValue::uint(2, k),
     ];
-    Ok((PipelineKey::new("gemm", function, constants), dispatch))
+    (PipelineKey::new("gemm", function, constants), dispatch)
 }
 
 #[derive(Debug)]
@@ -352,8 +352,7 @@ mod tests {
                 k: 2048,
             },
             GemmBody::Nax,
-        )
-        .expect("gemm key");
+        );
         assert_eq!(key.library_name, "quantized_qmm_nax");
         assert_eq!(key.kernel_name, "gemm_nax_bf16_dense");
         assert_eq!(
@@ -381,8 +380,7 @@ mod tests {
                 k: 2048,
             },
             GemmBody::Nax,
-        )
-        .expect("gemm key");
+        );
         assert_eq!(key.kernel_name, "gemv_bf16_specialized");
         assert_eq!(shape.threads_per_threadgroup, (256, 1, 1));
         let (key, _) = gemm_pipeline(
@@ -393,8 +391,7 @@ mod tests {
                 k: 2000,
             },
             GemmBody::Nax,
-        )
-        .expect("gemm key");
+        );
         assert_eq!(key.kernel_name, "gemm_bf16_specialized");
         // F16 has no NAX or blocked body: every body's key is the 8×8-tile GEMM's.
         for body in GemmBody::ALL {
@@ -406,15 +403,14 @@ mod tests {
                     k: 2048,
                 },
                 body,
-            )
-            .expect("gemm key");
+            );
             assert_eq!(key.kernel_name, "gemm_f16_specialized");
         }
     }
 
     /// The probes' tape variant: their `MAX_BLOCKS_PER_SEQ`.
     const PROBE_VARIANT: TapeVariant = TapeVariant {
-        cap: crate::tape::ids::MaxBlocksPerSeq(128),
+        cap: crate::tape::ids::MaxBlocksPerSeq::new(128),
     };
 
     // ── Test-only kernel→symbol/constants mapping ─────────────────
@@ -603,7 +599,6 @@ mod tests {
             | KernelId::VisionRope
             | KernelId::VisionVarlenAttn
             | KernelId::EmbeddingGather
-            | KernelId::AvgPool2d
             | KernelId::VisionGelu
             | KernelId::KvAppend
             | KernelId::LoadRows
@@ -649,9 +644,9 @@ mod tests {
         let cv = match kernel {
             KernelId::RmsNorm | KernelId::FusedAddRmsNorm => {
                 crate::tape::kernel_constants::RmsNormConstants {
-                    bucket_m: crate::tape::ids::BucketM(bucket_m),
-                    q_size: crate::tape::ids::QSize(base().q_width()),
-                    rms_norm_eps: crate::tape::ids::RmsNormEps(facts.eps().get()),
+                    bucket_m: crate::tape::ids::BucketM::new(bucket_m),
+                    q_size: crate::tape::ids::QSize::new(base().q_width()),
+                    rms_norm_eps: crate::tape::ids::RmsNormEps::new(facts.eps().get()),
                     weight_offset: facts.norm_offset().get(),
                 }
                 .into()
@@ -715,9 +710,9 @@ mod tests {
                     v.push(ConstantValue::uint(
                         16,
                         crate::tape::ids::DecodeHeads::largest_group(
-                            crate::tape::ids::HeadDim(base().head_dim().get()),
-                            crate::tape::ids::NumQHeads(base().q_heads().get()),
-                            crate::tape::ids::NumKvHeads(base().kv_heads().get()),
+                            crate::tape::ids::HeadDim::new(base().head_dim().get()),
+                            crate::tape::ids::NumQHeads::new(base().q_heads().get()),
+                            crate::tape::ids::NumKvHeads::new(base().kv_heads().get()),
                         )
                         .get(),
                     ));
@@ -806,7 +801,6 @@ mod tests {
             | KernelId::VisionRope
             | KernelId::VisionVarlenAttn
             | KernelId::EmbeddingGather
-            | KernelId::AvgPool2d
             | KernelId::VisionGelu
             | KernelId::KvAppend
             | KernelId::LoadRows
@@ -879,9 +873,9 @@ mod tests {
     fn via_cache_groups(num_q: usize, head_dim: usize, num_kv: usize) -> usize {
         num_q
             / crate::tape::ids::DecodeHeads::largest_group(
-                crate::tape::ids::HeadDim(head_dim as u32),
-                crate::tape::ids::NumQHeads(num_q as u32),
-                crate::tape::ids::NumKvHeads(num_kv as u32),
+                crate::tape::ids::HeadDim::new(head_dim as u32),
+                crate::tape::ids::NumQHeads::new(num_q as u32),
+                crate::tape::ids::NumKvHeads::new(num_kv as u32),
             )
             .get() as usize
     }
@@ -1292,20 +1286,28 @@ mod tests {
         let mut kv_k_cpu = vec![0.0_f32; num_blocks * num_kv * block_size * head_dim];
         let mut kv_v_cpu = vec![0.0_f32; num_blocks * num_kv * block_size * head_dim];
         cpu_golden::rope_append(
-            &q_data,
-            &k_data,
-            &v_data,
+            cpu_golden::QkvRows {
+                q: &q_data,
+                k: &k_data,
+                v: &v_data,
+            },
             &positions,
             &slot_mapping,
-            &cos_table,
-            &sin_table,
+            cpu_golden::RopeTables {
+                cos: &cos_table,
+                sin: &sin_table,
+            },
             &mut q_out_cpu,
-            &mut kv_k_cpu,
-            &mut kv_v_cpu,
-            num_q,
-            num_kv,
-            head_dim,
-            block_size,
+            cpu_golden::PagedKvMut {
+                k: &mut kv_k_cpu,
+                v: &mut kv_v_cpu,
+                block_size,
+            },
+            cpu_golden::Heads {
+                num_q_heads: num_q,
+                num_kv_heads: num_kv,
+                head_dim,
+            },
         );
 
         // Read back f16 buffers and convert to f32 for comparison.
@@ -1528,20 +1530,28 @@ mod tests {
         let mut kv_k_cpu = vec![0.0_f32; num_blocks * num_kv * block_size * head_dim];
         let mut kv_v_cpu = vec![0.0_f32; num_blocks * num_kv * block_size * head_dim];
         cpu_golden::rope_append(
-            &q_b,
-            &k_b,
-            &v_b,
+            cpu_golden::QkvRows {
+                q: &q_b,
+                k: &k_b,
+                v: &v_b,
+            },
             &positions,
             &slot_mapping,
-            &cos_b,
-            &sin_b,
+            cpu_golden::RopeTables {
+                cos: &cos_b,
+                sin: &sin_b,
+            },
             &mut q_out_cpu,
-            &mut kv_k_cpu,
-            &mut kv_v_cpu,
-            num_q,
-            num_kv,
-            head_dim,
-            block_size,
+            cpu_golden::PagedKvMut {
+                k: &mut kv_k_cpu,
+                v: &mut kv_v_cpu,
+                block_size,
+            },
+            cpu_golden::Heads {
+                num_q_heads: num_q,
+                num_kv_heads: num_kv,
+                head_dim,
+            },
         );
 
         fn read_bf16(buf: &Buffer, n: usize) -> Vec<f32> {
@@ -1750,16 +1760,20 @@ mod tests {
         let mut output_cpu = vec![0.0_f32; q_elems];
         cpu_golden::attention_via_cache(
             &q_b,
-            &kv_k_b,
-            &kv_v_b,
-            &block_table,
+            cpu_golden::PagedKv {
+                k: &kv_k_b,
+                v: &kv_v_b,
+                block_table: &block_table,
+                block_size,
+                max_blocks_per_seq,
+            },
             &seq_used_k,
             &mut output_cpu,
-            num_q,
-            num_kv,
-            head_dim,
-            block_size,
-            max_blocks_per_seq,
+            cpu_golden::Heads {
+                num_q_heads: num_q,
+                num_kv_heads: num_kv,
+                head_dim,
+            },
             Llama32_1BProbe::ATTN_SCALE,
         );
 
@@ -1963,20 +1977,28 @@ mod tests {
         let mut kv_k_cpu = vec![0.0_f32; num_blocks * num_kv * block_size * head_dim];
         let mut kv_v_cpu = vec![0.0_f32; num_blocks * num_kv * block_size * head_dim];
         cpu_golden::rope_append(
-            &q_b,
-            &k_b,
-            &v_b,
+            cpu_golden::QkvRows {
+                q: &q_b,
+                k: &k_b,
+                v: &v_b,
+            },
             &positions,
             &slot_mapping,
-            &cos_b,
-            &sin_b,
+            cpu_golden::RopeTables {
+                cos: &cos_b,
+                sin: &sin_b,
+            },
             &mut q_out_cpu,
-            &mut kv_k_cpu,
-            &mut kv_v_cpu,
-            num_q,
-            num_kv,
-            head_dim,
-            block_size,
+            cpu_golden::PagedKvMut {
+                k: &mut kv_k_cpu,
+                v: &mut kv_v_cpu,
+                block_size,
+            },
+            cpu_golden::Heads {
+                num_q_heads: num_q,
+                num_kv_heads: num_kv,
+                head_dim,
+            },
         );
 
         fn read_bf16(buf: &Buffer, n: usize) -> Vec<f32> {
@@ -2210,16 +2232,20 @@ mod tests {
         let mut output_cpu = vec![0.0_f32; batch * num_q * head_dim];
         cpu_golden::attention_via_cache(
             &q_f16,
-            &kv_k_f16,
-            &kv_v_f16,
-            &block_table,
+            cpu_golden::PagedKv {
+                k: &kv_k_f16,
+                v: &kv_v_f16,
+                block_table: &block_table,
+                block_size,
+                max_blocks_per_seq,
+            },
             &seq_used_k,
             &mut output_cpu,
-            num_q,
-            num_kv,
-            head_dim,
-            block_size,
-            max_blocks_per_seq,
+            cpu_golden::Heads {
+                num_q_heads: num_q,
+                num_kv_heads: num_kv,
+                head_dim,
+            },
             TinyLlamaProbe::ATTN_SCALE,
         );
 
@@ -2408,16 +2434,20 @@ mod tests {
         let mut output_cpu = vec![0.0_f32; batch * num_q * head_dim];
         cpu_golden::attention_via_cache(
             &q_b,
-            &kv_k_b,
-            &kv_v_b,
-            &block_table,
+            cpu_golden::PagedKv {
+                k: &kv_k_b,
+                v: &kv_v_b,
+                block_table: &block_table,
+                block_size,
+                max_blocks_per_seq,
+            },
             &seq_used_k,
             &mut output_cpu,
-            num_q,
-            num_kv,
-            head_dim,
-            block_size,
-            max_blocks_per_seq,
+            cpu_golden::Heads {
+                num_q_heads: num_q,
+                num_kv_heads: num_kv,
+                head_dim,
+            },
             Llama32Probe::ATTN_SCALE,
         );
 
@@ -2618,16 +2648,20 @@ mod tests {
         let mut output_cpu = vec![0.0_f32; batch * num_q * head_dim];
         cpu_golden::attention_via_cache(
             &q_b,
-            &kv_k_b,
-            &kv_v_b,
-            &block_table,
+            cpu_golden::PagedKv {
+                k: &kv_k_b,
+                v: &kv_v_b,
+                block_table: &block_table,
+                block_size,
+                max_blocks_per_seq,
+            },
             &seq_used_k,
             &mut output_cpu,
-            num_q,
-            num_kv,
-            head_dim,
-            block_size,
-            max_blocks_per_seq,
+            cpu_golden::Heads {
+                num_q_heads: num_q,
+                num_kv_heads: num_kv,
+                head_dim,
+            },
             Llama32_1BProbe::ATTN_SCALE,
         );
 
@@ -2825,17 +2859,21 @@ mod tests {
         let mut output_cpu = vec![0.0_f32; bucket_m * num_q * head_dim];
         cpu_golden::attention_prefill_paged(
             &q_bf,
-            &k_cache_bf,
-            &v_cache_bf,
+            cpu_golden::PagedKv {
+                k: &k_cache_bf,
+                v: &v_cache_bf,
+                block_table: &block_table,
+                block_size,
+                max_blocks_per_seq,
+            },
             &mut output_cpu,
             &cu_seqlens_q,
             &seq_used_k,
-            &block_table,
-            num_q,
-            num_kv,
-            head_dim,
-            block_size,
-            max_blocks_per_seq,
+            cpu_golden::Heads {
+                num_q_heads: num_q,
+                num_kv_heads: num_kv,
+                head_dim,
+            },
             Llama32Probe::ATTN_SCALE,
         );
 
@@ -3065,9 +3103,11 @@ mod tests {
             &v_contig,
             &mut output_cpu_real,
             &seq_starts,
-            num_q,
-            num_kv,
-            head_dim,
+            cpu_golden::Heads {
+                num_q_heads: num_q,
+                num_kv_heads: num_kv,
+                head_dim,
+            },
             Llama32Probe::ATTN_SCALE,
         );
 

@@ -73,15 +73,15 @@ fn func_names(op: &Op) -> Vec<String> {
     op.dsc()
         .dscs_
         .dsc()
-        .computeOp_
+        .compute_op
         .iter()
-        .map(|c| c.opFuncName.to_string())
+        .map(|c| c.op_func_name.to_string())
         .collect()
 }
 
 fn is_gathered_copy(op: &Op) -> bool {
-    op.dsc().dscs_.dsc().computeOp_.iter().any(|c| {
-        c.opFuncName.to_string() == "identity" && !c.indirectAccessIndexLabeledDs.is_empty()
+    op.dsc().dscs_.dsc().compute_op.iter().any(|c| {
+        c.op_func_name.to_string() == "identity" && !c.indirect_access_index_labeled_ds.is_empty()
     })
 }
 
@@ -89,7 +89,7 @@ fn is_gathered_copy(op: &Op) -> bool {
 fn alloc_bases(op: &Op) -> Vec<u64> {
     op.dsc()
         .placed()
-        .filter(|n| n.nodeType_ == "allocate")
+        .filter(|n| n.node_type == "allocate")
         .map(|n| n.base())
         .collect()
 }
@@ -98,7 +98,7 @@ fn value_tensor_base(op: &Op) -> Option<u64> {
     op.dsc()
         .placed()
         .find(|n| {
-            n.nodeType_ == "allocate"
+            n.node_type == "allocate"
                 && matches!(
                     n.indirection,
                     ktir_superdsc::wire::Indirection::Value { .. }

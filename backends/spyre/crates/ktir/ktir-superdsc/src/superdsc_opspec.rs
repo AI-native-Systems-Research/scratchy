@@ -31,11 +31,7 @@
 //!   file in the frontend.
 //!
 //! The typed core does NOT derive `Serialize`. The wire structs in [`crate::wire`] do;
-//! [`emit_sdsc`](crate::emit::emit_sdsc) is the sole bridge. (That module used to be in the target
-//! crate this leaf must not depend on, so this could not be a link; it has since moved in, so it is
-//! one again.)
-
-#![allow(non_snake_case)]
+//! [`emit_sdsc`](crate::emit::emit_sdsc) is the sole bridge.
 
 use crate::superdsc_error::SuperDscError;
 use crate::wire::Dim;
@@ -89,13 +85,13 @@ pub const DXP_LX_FRAC_AVAIL: f64 = 0.2;
 
 /// LX bytes the frontend may PLAN a per-core tile into. A clearly-named TUNABLE
 /// const so a future double-buffer ping-pong (halve) or 1× start (full pad) is a
-/// one-line change, not a scattered float at the call site. Today =
+/// one-line change, not a scattered float at the call site:
 /// `floor(LX_CAPACITY_BYTES * (1 - DXP_LX_FRAC_AVAIL))` = `floor(2 MiB * 0.8)` =
 /// `1_677_721` B, mirroring torch-spyre `allocator.py:305` exactly. (Start the
 /// fit check at this 0.8× value; if on-card still hits 1535, halve it for the
 /// double-buffer overlap — a tunable, not a structural change. See design risk
 /// #3.)
-pub const USABLE_LX_BYTES: u64 = 1_677_721;
+pub const USABLE_LX_BYTES: u64 = (LX_CAPACITY_BYTES as f64 * (1.0 - DXP_LX_FRAC_AVAIL)) as u64;
 
 /// ⭐ THE KERNEL'S MUTABLE SPAN — the L3 address range one whole-dxp matmul's kernel load walks, in
 /// elements of its operand format: the core's `out` extent times the WHOLE `in`. The kernel is laid
@@ -609,7 +605,7 @@ impl<DF: DataFormat> DeviceTileLayout<DF> {
         host_size: &[u64],
     ) -> Result<Self, SuperDscError> {
         if layout.len() != host_size.len() {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "DeviceTileLayout: layout {layout:?} (rank {}) and host_size {host_size:?} \
                  (rank {}) differ",
                 layout.len(),
@@ -617,11 +613,11 @@ impl<DF: DataFormat> DeviceTileLayout<DF> {
             )));
         }
         let stick_idx = layout.iter().position(|&d| d == stick).ok_or_else(|| {
-            SuperDscError(format!(
+            SuperDscError::new(format!(
                 "DeviceTileLayout: stick '{stick}' not in layout {layout:?}"
             ))
         })?;
-        StickExtent::<DF>::new(host_size[stick_idx] as u32).map_err(SuperDscError)?;
+        StickExtent::<DF>::new(host_size[stick_idx] as u32).map_err(SuperDscError::new)?;
         Ok(Self {
             layout: layout.to_vec(),
             stick,
@@ -753,7 +749,7 @@ impl PackedInt8Scale {
     pub fn new(k_elems: u32, group_size: NonZeroU32) -> Result<Self, SuperDscError> {
         let g = group_size.get();
         if !Self::group_divides(k_elems, group_size) {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "PackedInt8Scale: group_size {g} does not divide k_elems {k_elems} exactly \
                  — a partial final group would leave int8 codes with no scale (or a scale with \
                  no codes). Refusing to construct (GroupDivides witness)."
@@ -830,7 +826,7 @@ impl Fp8W8A8Dequant {
         a_scale_len: u32,
     ) -> Result<Self, SuperDscError> {
         if !Self::scales_well_shaped(m_rows, n_channels, w_scale_len, a_scale_len) {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "Fp8W8A8Dequant: w_scale_len {w_scale_len} must == n_channels {n_channels} (PER-CHANNEL \
                  weight scale) AND a_scale_len {a_scale_len} must == m_rows {m_rows} (PER-TOKEN activation \
                  scale) — a mis-axised scale dequantizes the wrong axis. Refusing to construct."
@@ -1427,7 +1423,7 @@ impl WorkPlan {
         // ever search divisors of the STICK COUNT (TiledStickExtent).
         let stick_count = per_core_out / stk;
         if !per_core_out.is_multiple_of(stk) || stick_count == 0 {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "time_tile_for_lx('{tiled_dim}'): per-core extent {per_core_out} is not a whole \
                  multiple of the {stk}-elem {} stick — a time-tile cannot be derived from a \
                  sub-stick per-core slab (the spatial split should have rejected this; \
@@ -1446,7 +1442,7 @@ impl WorkPlan {
             let out_per_time = (stick_count / time) * stk;
             // Re-assert the DF-stick invariant via the SAME typed constructor the spatial split
             // uses (witness (a) / TiledStickExtent) — a sub-DF-stick slab is a propagated `Err`.
-            assert_df_stick_multiple(out_per_time, df).map_err(SuperDscError)?;
+            assert_df_stick_multiple(out_per_time, df).map_err(SuperDscError::new)?;
             if resident_bytes_fn(self, out_per_time) <= USABLE_LX_BYTES {
                 return Ok(Some(TimeTile {
                     count: time,
@@ -1461,7 +1457,7 @@ impl WorkPlan {
         // fit. That needs K-time PSUM accumulation (Stage 2) — refuse to bake; this Err is the
         // build-time guard for DtException 1535.
         let single_stick_resident = resident_bytes_fn(self, stk);
-        Err(SuperDscError(format!(
+        Err(SuperDscError::new(format!(
             "time_tile_for_lx('{tiled_dim}'): per-core tile does NOT fit the {USABLE_LX_BYTES}-B \
              usable LX scratchpad even after tiling '{tiled_dim}' to single {stk}-elem {} sticks \
              (resident at out_per_time={stk} is {single_stick_resident} B > {USABLE_LX_BYTES} B). \
@@ -1531,7 +1527,7 @@ impl WorkPlan {
     ) -> Result<(WorkPlan, Option<TimeTile>), crate::superdsc_error::SuperDscError> {
         use crate::superdsc_error::SuperDscError;
 
-        let plan = WorkPlan::divide(dims, budget, &splitter).map_err(SuperDscError)?;
+        let plan = WorkPlan::divide(dims, budget, &splitter).map_err(SuperDscError::new)?;
         let refusal = match plan.time_tile_for_lx(&resident_bytes_fn, tiled_dim) {
             Ok(tt) => return Ok((plan, tt)),
             Err(e) => e,
@@ -1562,11 +1558,11 @@ impl WorkPlan {
                 return Ok((cand, tt));
             }
         }
-        Err(SuperDscError(format!(
+        Err(SuperDscError::new(format!(
             "{} A reduction-core split was also tried at every divisor of '{}'s {red_sticks}-stick \
              reduction (2..={}) and none of them fit either — this shape needs K-TIME accumulation, \
              not more K cores.",
-            refusal.0,
+            refusal.get(),
             red.name(),
             red_sticks.min(cap)
         )))
@@ -1867,7 +1863,7 @@ impl Allocation {
         pitched: &[&'static str],
     ) -> Result<(), SuperDscError> {
         if self.is_lx() && !pitched.is_empty() {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "tensor '{view}' is LX-resident and states a pitch on {pitched:?} — no LX back-gap \
                  form is proven on the card (dxp takes an LX gap only uniform across cores, \
                  dsc2.cpp:3946-3953), so a pitched view lives in HBM"
@@ -2888,13 +2884,13 @@ impl Pitch {
             PitchAxis::Stick(df) => {
                 let lanes = df.elems_per_stick();
                 if !declared.is_multiple_of(lanes) {
-                    return Err(SuperDscError(format!(
+                    return Err(SuperDscError::new(format!(
                         "a stick axis declared {declared} elements long — an allocation is whole \
                          {lanes}-element sticks"
                     )));
                 }
                 swept.checked_next_multiple_of(lanes).ok_or_else(|| {
-                    SuperDscError(format!(
+                    SuperDscError::new(format!(
                         "a stick axis swept {swept} elements does not round to whole \
                          {lanes}-element sticks inside u32"
                     ))
@@ -2902,7 +2898,7 @@ impl Pitch {
             }
         };
         let gap = declared.checked_sub(swept).ok_or_else(|| {
-            SuperDscError(format!(
+            SuperDscError::new(format!(
                 "an axis swept {swept} elements at a pitch of {declared} — a pitch shorter than \
                  the extent would land the next step inside this one"
             ))
@@ -2993,6 +2989,20 @@ pub struct TensorArg<const D: usize> {
     device_order: Option<DeviceOrder<D>>,
 }
 
+/// What a [`TensorArg`] is declared with — the fields [`TensorArg::new`] checks and stores: whether
+/// it is an input, its name and role, each dim's scale and iteration symbol, its layout and stick
+/// dim, and where it is allocated.
+pub struct TensorArgDecl<const D: usize> {
+    pub is_input: bool,
+    pub name: String,
+    pub role: Role,
+    pub scale: [Scale; D],
+    pub device_dims: [IterSym; D],
+    pub layout: [&'static str; D],
+    pub stick: &'static str,
+    pub allocation: Allocation,
+}
+
 impl<const D: usize> TensorArg<D> {
     /// The SOLE constructor (fields are private). Enforces the **MaterializedStick**
     /// invariant: `stick` MUST be one of `layout`, and its `scale` MUST be
@@ -3001,24 +3011,25 @@ impl<const D: usize> TensorArg<D> {
     /// "Incorrect chunk size in bytes"). Returns `Err` (a `cargo build` failure)
     /// otherwise — so a non-128-multiple LX chunk is unrepresentable, not a
     /// runtime crash.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        is_input: bool,
-        name: String,
-        role: Role,
-        scale: [Scale; D],
-        device_dims: [IterSym; D],
-        layout: [&'static str; D],
-        stick: &'static str,
-        allocation: Allocation,
+        TensorArgDecl {
+            is_input,
+            name,
+            role,
+            scale,
+            device_dims,
+            layout,
+            stick,
+            allocation,
+        }: TensorArgDecl<D>,
     ) -> Result<TensorArg<D>, SuperDscError> {
         let stick_idx = layout.iter().position(|&d| d == stick).ok_or_else(|| {
-            SuperDscError(format!(
+            SuperDscError::new(format!(
                 "TensorArg '{name}': stick dim '{stick}' is not in layout {layout:?}"
             ))
         })?;
         if matches!(scale[stick_idx], Scale::RedNonStick) {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "TensorArg '{name}': stick dim '{stick}' carries scale RedNonStick (-1), which \
                  collapses it to dimSize=1 — the per-core LX chunk would NOT be a multiple of \
                  bytesPerStick (128) → on-card DtException 1535. A stick dim must materialize \
@@ -3055,16 +3066,16 @@ impl<const D: usize> TensorArg<D> {
         stick: &'static str,
         df: Df,
     ) -> Result<TensorArg<D>, SuperDscError> {
-        let index = TensorArg::new(
-            true,
+        let index = TensorArg::new(TensorArgDecl {
+            is_input: true,
             name,
-            Role::Index,
-            [Scale::Active; D],
+            role: Role::Index,
+            scale: [Scale::Active; D],
             device_dims,
             layout,
             stick,
-            Allocation::Hbm,
-        )?;
+            allocation: Allocation::Hbm,
+        })?;
         Ok(TensorArg { df, ..index })
     }
 
@@ -3076,7 +3087,7 @@ impl<const D: usize> TensorArg<D> {
         order: [&'static str; D],
     ) -> Result<TensorArg<D>, SuperDscError> {
         let not_a_permutation = || {
-            SuperDscError(format!(
+            SuperDscError::new(format!(
                 "TensorArg '{}': device order {order:?} is not a permutation of layout {:?}",
                 self.name, self.layout
             ))
@@ -3132,7 +3143,7 @@ impl<const D: usize> TensorArg<D> {
     /// restating the same df passes.
     fn state_df(&mut self, df: Df) -> Result<(), SuperDscError> {
         if df != self.df && matches!(self.device_extent[self.stick_idx], DeviceAxis::Pitch(_)) {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "TensorArg '{}': the stick axis '{}' states a pitch in {:?} sticks — re-formatting \
                  the view to {df:?} would leave its back gap in another format's sticks; state the \
                  df before the pitch",
@@ -3184,7 +3195,7 @@ impl<const D: usize> TensorArg<D> {
     /// Where `dim` sits in this view's layout — the one lookup every per-axis statement makes.
     fn axis_at(&self, dim: &'static str, what: &str) -> Result<usize, SuperDscError> {
         self.layout.iter().position(|&d| d == dim).ok_or_else(|| {
-            SuperDscError(format!(
+            SuperDscError::new(format!(
                 "TensorArg '{}': {what} dim '{dim}' is not in layout {:?}",
                 self.name, self.layout
             ))
@@ -3196,7 +3207,7 @@ impl<const D: usize> TensorArg<D> {
     fn state_window(&mut self, dim: &'static str, phys_extent: u32) -> Result<(), SuperDscError> {
         let idx = self.axis_at(dim, "device_extent")?;
         if let DeviceAxis::Pitch(p) = self.device_extent[idx] {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "TensorArg '{}': axis '{dim}' already states a pitch of {} — a window of a \
                  {phys_extent}-long allocation is the other device mechanism for the axis, and one \
                  axis states one",
@@ -3220,7 +3231,7 @@ impl<const D: usize> TensorArg<D> {
         let dim = A::NAME;
         let idx = self.axis_at(dim, "pitch")?;
         if let DeviceAxis::Window(p) = self.device_extent[idx] {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "TensorArg '{}': axis '{dim}' already states a window of a {p}-long allocation — a \
                  pitch of {declared} is the other device mechanism for the axis, and one axis \
                  states one",
@@ -3238,7 +3249,11 @@ impl<const D: usize> TensorArg<D> {
         };
         let swept = plan.extent(A::DIM);
         let pitch = Pitch::past(DimName::of::<A>(), axis, swept, declared).map_err(|e| {
-            SuperDscError(format!("TensorArg '{}': axis '{dim}': {}", self.name, e.0))
+            SuperDscError::new(format!(
+                "TensorArg '{}': axis '{dim}': {}",
+                self.name,
+                e.get()
+            ))
         })?;
         if pitch.is_some() {
             self.allocation.carries_pitch_on(&self.name, &[dim])?;
@@ -3366,7 +3381,7 @@ impl ArgView<'_> {
                     .chain(std::iter::once(&self.stick))
                     .eq(self.device_dims_order().iter());
             if !innermost_first {
-                return Err(SuperDscError(format!(
+                return Err(SuperDscError::new(format!(
                     "operand '{}': an input axis the source's own frame lacks (scale \
                      RedNonStick) stated under device order {:?} over layout {:?} — the ONE \
                      proven stated order for a marked input is the layout read innermost-first \
@@ -4891,7 +4906,7 @@ impl GatherIndex {
     /// ⭐⭐⭐⭐⭐ THE TOKEN-PLANE FORM — one entry PER TOKEN ROW, each naming ONE WHOLE KERNEL PLANE:
     /// the prefill-m>1 per-expert batched matmul, where entry `t` is token `t`'s RAW EXPERT ID and the
     /// value operand is the chunk-major expert bank (`e·chunk + χ·E·chunk`, the chunk-major
-    /// bank law). Probe-proven end to end (2026-10-09, `/tmp/prefill-m1-probe-report.md`): this shape
+    /// bank law). Probe-proven end to end (2026-10-09): this shape
     /// schedules to `init_binary` with the gather ENGAGED at both the small (m8, in128) and the 26b
     /// gate (m96, in2816) geometries — `RC=0`, `srcIndirect=YES`, the vendor's own paged loop nest
     /// built by `processHbmPagedTensors`.
@@ -5202,7 +5217,7 @@ impl OpSpec {
         if let Some(want) = arity
             && bound != want
         {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "{}: its DDL template binds exactly {want} input tensor(s), but this op is built \
                  with {bound} ({} operand(s){}). `DdlConversion::matchDdl2Dsc` \
                  (ddl_conversion.cpp:2161) SKIPS a computeOp whose input count differs from the \
@@ -5806,16 +5821,16 @@ mod tests {
         .expect("a rank-3 plan");
         let row = |name: &str, scale: [Scale; 3], layout: [&'static str; 3]| {
             AnyTensorArg::R3(
-                TensorArg::<3>::new(
-                    true,
-                    name.to_string(),
-                    Role::Input,
+                TensorArg::<3>::new(TensorArgDecl {
+                    is_input: true,
+                    name: name.to_string(),
+                    role: Role::Input,
                     scale,
-                    plan3.iter_syms(layout),
+                    device_dims: plan3.iter_syms(layout),
                     layout,
-                    "out",
-                    Allocation::Hbm,
-                )
+                    stick: "out",
+                    allocation: Allocation::Hbm,
+                })
                 .expect("a legitimate broadcast row"),
             )
         };
@@ -5866,16 +5881,16 @@ mod tests {
         // prompt-mask-add form (`a_y_major_op_takes_one_spray_per_core`).
         let spray_layout = ["y", "mb", "out"];
         let spray = AnyTensorArg::R3(
-            TensorArg::<3>::new(
-                true,
-                "mask".to_string(),
-                Role::Input,
-                [Scale::RedNonStick, Scale::Active, Scale::Active],
-                plan3.iter_syms(spray_layout),
-                spray_layout,
-                "out",
-                Allocation::Hbm,
-            )
+            TensorArg::<3>::new(TensorArgDecl {
+                is_input: true,
+                name: "mask".to_string(),
+                role: Role::Input,
+                scale: [Scale::RedNonStick, Scale::Active, Scale::Active],
+                device_dims: plan3.iter_syms(spray_layout),
+                layout: spray_layout,
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
             .expect("the spray row builds")
             .with_device_order(["mb", "y", "out"])
             .expect("the canonical respelling is a permutation"),
@@ -5899,21 +5914,21 @@ mod tests {
         )
         .expect("a rank-4 plan");
         let layout4 = ["mb", "x", "y", "out"];
-        let phantom = TensorArg::<4>::new(
-            true,
-            "w".to_string(),
-            Role::Output,
-            [
+        let phantom = TensorArg::<4>::new(TensorArgDecl {
+            is_input: true,
+            name: "w".to_string(),
+            role: Role::Output,
+            scale: [
                 Scale::Active,
                 Scale::RedNonStick,
                 Scale::Active,
                 Scale::Active,
             ],
-            plan4.iter_syms(layout4),
-            layout4,
-            "out",
-            Allocation::Hbm,
-        )
+            device_dims: plan4.iter_syms(layout4),
+            layout: layout4,
+            stick: "out",
+            allocation: Allocation::Hbm,
+        })
         .expect("the arg builds — the gate is at the law, not the constructor")
         .with_device_order(["y", "out", "x", "mb"])
         .expect("the order is a permutation — the law refuses the COMBINATION");
@@ -5923,28 +5938,28 @@ mod tests {
             .broadcast_order_law()
             .expect_err("the phantom shape refuses");
         assert!(
-            err.0.contains("rung 29"),
+            err.get().contains("rung 29"),
             "the refusal names the measured kill: {}",
-            err.0
+            err.get()
         );
         // The RANK-4 ROW REVERSAL, stick last — admitted by its card proof (#1439: granite-3.1-8b
         // 142/142 and gemma-4-12b 131/131, byte-identical to the per-slot copies).
         let reversal = AnyTensorArg::R4(
-            TensorArg::<4>::new(
-                true,
-                "reversal".to_string(),
-                Role::Input,
-                [
+            TensorArg::<4>::new(TensorArgDecl {
+                is_input: true,
+                name: "reversal".to_string(),
+                role: Role::Input,
+                scale: [
                     Scale::Active,
                     Scale::RedNonStick,
                     Scale::Active,
                     Scale::Active,
                 ],
-                plan4.iter_syms(layout4),
-                layout4,
-                "out",
-                Allocation::Hbm,
-            )
+                device_dims: plan4.iter_syms(layout4),
+                layout: layout4,
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
             .expect("the reversal row builds")
             .with_device_order(["y", "x", "mb", "out"])
             .expect("a permutation with the stick last"),
@@ -5958,21 +5973,21 @@ mod tests {
         // not assumption. It refuses until it arrives with its own card proof.
         let middle_layout = ["mb", "x", "y", "out"];
         let middle = AnyTensorArg::R4(
-            TensorArg::<4>::new(
-                true,
-                "middle".to_string(),
-                Role::Input,
-                [
+            TensorArg::<4>::new(TensorArgDecl {
+                is_input: true,
+                name: "middle".to_string(),
+                role: Role::Input,
+                scale: [
                     Scale::Active,
                     Scale::RedNonStick,
                     Scale::Active,
                     Scale::Active,
                 ],
-                plan4.iter_syms(middle_layout),
-                middle_layout,
-                "out",
-                Allocation::Hbm,
-            )
+                device_dims: plan4.iter_syms(middle_layout),
+                layout: middle_layout,
+                stick: "out",
+                allocation: Allocation::Hbm,
+            })
             .expect("the middle row builds")
             .with_device_order(["x", "y", "mb", "out"])
             .expect("a permutation with the stick unmoved"),
@@ -5982,22 +5997,22 @@ mod tests {
             .broadcast_order_law()
             .expect_err("the unproven middle refuses");
         assert!(
-            err.0.contains("unproven"),
+            err.get().contains("unproven"),
             "the refusal names the unproven form: {}",
-            err.0
+            err.get()
         );
         // And at the one choke point: the emission refuses the op that carries it, whatever
         // route built the arg.
-        let output = TensorArg::<4>::new(
-            false,
-            "expanded".to_string(),
-            Role::Output,
-            [Scale::Active; 4],
-            plan4.iter_syms(layout4),
-            layout4,
-            "out",
-            Allocation::Hbm,
-        )
+        let output = TensorArg::<4>::new(TensorArgDecl {
+            is_input: false,
+            name: "expanded".to_string(),
+            role: Role::Output,
+            scale: [Scale::Active; 4],
+            device_dims: plan4.iter_syms(layout4),
+            layout: layout4,
+            stick: "out",
+            allocation: Allocation::Hbm,
+        })
         .expect("the output builds");
         let op = OpSpec::new(
             OpFunc::Identity,
@@ -6010,9 +6025,9 @@ mod tests {
         let err = crate::emit::emit_sdsc("phantom_o1", &op, &folds, None)
             .expect_err("the emission refuses the phantom shape");
         assert!(
-            err.0.contains("rung 29"),
+            err.get().contains("rung 29"),
             "the choke point names the measured kill: {}",
-            err.0
+            err.get()
         );
     }
 
@@ -6522,14 +6537,14 @@ mod tests {
         )
         .expect_err("no reduction split can shrink the OUTPUT tile");
         assert!(
-            e.0.contains("reduction-core split was also tried"),
+            e.get().contains("reduction-core split was also tried"),
             "the refusal must say the reduction ladder was walked, got: {}",
-            e.0
+            e.get()
         );
         assert!(
-            e.0.contains("K-TIME accumulation"),
+            e.get().contains("K-TIME accumulation"),
             "and must name what the shape actually needs, got: {}",
-            e.0
+            e.get()
         );
     }
 }

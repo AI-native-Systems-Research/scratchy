@@ -28,6 +28,7 @@ use kernel_inputs::{build_cos_sin, pseudo};
 use objc2_metal::{MTLBuffer, MTLSize};
 use scratchy_target_metal::aot::baked_build;
 use scratchy_target_metal::detect_device;
+use scratchy_target_metal::mtl4_dispatch::ThreadgroupGrid;
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
@@ -46,7 +47,7 @@ fn rope_on_read_decode_parity_bench() {
     };
     let device = di.device.clone();
     let (machinery_bar, rot_bar) =
-        if scratchy_target_metal::targets::is_nax_capable(di.profile.generation) {
+        if scratchy_target_metal::tape::targets::is_nax_capable(di.profile.generation) {
             (1.15, 2.0)
         } else {
             (1.35, 3.0)
@@ -146,7 +147,17 @@ fn rope_on_read_decode_parity_bench() {
         };
         let mut batch = Mtl4DispatchBatch::begin(&device)?;
         for _ in 0..PER_CB {
-            batch.encode(pipeline, &binds, &[], &[], &[&k_buf, &v_buf], grid, threads);
+            batch.encode(
+                pipeline,
+                &binds,
+                &[],
+                &[],
+                &[&k_buf, &v_buf],
+                ThreadgroupGrid {
+                    threadgroups: grid,
+                    threads_per_threadgroup: threads,
+                },
+            );
             batch.barrier();
         }
         let t = std::time::Instant::now();

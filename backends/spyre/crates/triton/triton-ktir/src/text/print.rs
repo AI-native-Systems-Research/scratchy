@@ -199,7 +199,7 @@ impl Names {
     fn get(&self, v: Ssa) -> String {
         match self.printed.get(&v) {
             Some(s) => s.clone(),
-            None => format!("undef{}", v.0),
+            None => format!("undef{}", v.get()),
         }
     }
 }

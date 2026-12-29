@@ -16,7 +16,19 @@
 /// after time-tiling, would mean silently-wrong (or DtException'd) on-card
 /// output, so each is a build error here.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SuperDscError(pub String);
+pub struct SuperDscError(String);
+
+impl SuperDscError {
+    /// The error that says `v`.
+    pub fn new(v: String) -> Self {
+        Self(v)
+    }
+
+    /// What it says.
+    pub fn get(&self) -> &str {
+        &self.0
+    }
+}
 
 impl std::fmt::Display for SuperDscError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

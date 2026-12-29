@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! ⭐⭐⭐⭐⭐ THE GATHER'S OP IS **KERNEL-LESS** — THE SHAPE WE SHIP — AND THE CARD IS WHY.
 //!
-//! ⭐ SUPERSEDED IN PART 2026-10-09: the one-matmul card probe (`/tmp/prefill-m1-probe-report.md`)
+//! ⭐ ONE EXCEPTION, FROM THE 2026-10-09 ONE-MATMUL CARD PROBE, which
 //! root-caused the two refusals below to `calculateFlopPerByte`'s CHUNK-PARAM EXPLORATION path only
 //! — a vendor ordering gap (the transfer users it demands are created only AFTER
 //! `addChunkDataStage`) — and ESCAPED them for ONE shape: the TOKEN-PLANE form (entries on `mb`,
 //! one position each — the prefill-m>1 per-expert batched matmul), with
 //! `DISABLE_ABOVE_LX_CHUNK_EXPLORE=1` at bake and the index spelled `indexTensorType_ "index"`
 //! (the wall-#8 law: the vendor's idx2addr conversion computes the addresses, zeroes the value
-//! start, and flips the type to ADDRESS itself). That form now
+//! start, and flips the type to ADDRESS itself). That form
 //! EMITS, pinned by `zz_the_token_plane_gathered_matmul_is_the_probe_form.rs`. The refusals below
 //! remain the true record for every OTHER gathered-KERNEL shape — including the paged-KV forms
 //! this file pins the refusal of — and this file's copy-op laws are untouched: the KERNEL-less
@@ -43,11 +43,11 @@
 //! Neither gathers on a matmul. IBM's paged attention gathers on an elementwise copy and feeds the
 //! RESULT to its matmul.
 //!
-//! ⛔ THIS FILE IS THE SHAPE WE SHIP. The other gather tests in this crate were written against a
-//! matmul, which `emit_sdsc` REFUSES at build time (every gathered-KERNEL shape but the
-//! probe-proven token-plane one) — so they were moved onto `gather_copy_opspec`, the same door
-//! production uses. A descriptor test that exercises a shape the card cannot bake is worse than no
-//! test: it is green, detailed, and about nothing.
+//! ⛔ THIS FILE IS THE SHAPE WE SHIP. `emit_sdsc` REFUSES a gather on a matmul at build time (every
+//! gathered-KERNEL shape but the probe-proven token-plane one) — so every gather test in this crate
+//! that expects a build goes through `gather_copy_opspec`, the same door production uses. A
+//! descriptor test that exercises a shape the card cannot bake is worse than no test: it is green,
+//! detailed, and about nothing.
 
 use ktir_superdsc::emit as superdsc;
 use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::{gather_copy_opspec, matmul_opspec};
@@ -158,7 +158,7 @@ fn a_gather_on_a_matmul_is_refused_at_build_time() {
         .expect("the declaration itself is well formed");
     let folds = SdscFoldSet::new(mm.iter.cores_used());
     let err = match superdsc::emit_sdsc("MatMul_0", &mm, &folds, None) {
-        Err(e) => e.0,
+        Err(e) => e.get().to_owned(),
         Ok(_) => panic!(
             "a gather on a matmul EMITTED. deeptools refuses to schedule it \
              (L3DlOpsScheduler.cpp:2334/2337 via hasDimensionReuse:303 + :1550), measured as a bake \

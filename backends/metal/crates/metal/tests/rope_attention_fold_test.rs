@@ -11,7 +11,7 @@ use half::{bf16, f16};
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions, MTLSize};
 use scratchy_target_metal::aot::baked_build;
 use scratchy_target_metal::detect_device;
-use scratchy_target_metal::mtl4_dispatch::Mtl4DispatchBatch;
+use scratchy_target_metal::mtl4_dispatch::{Mtl4DispatchBatch, ThreadgroupGrid};
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
@@ -251,12 +251,12 @@ fn run(c: &Case, how: Run) -> Option<Left> {
     let out = shared(&device, &vec![0u16; nq * hd]);
 
     let writer_constants: Vec<ConstantValue> = RopeAppendConstants {
-        head_dim: HeadDim(hd as u32),
-        num_q_heads: NumQHeads(nq as u32),
-        num_kv_heads: NumKvHeads(nkv as u32),
-        rot_dim: RotDim(c.rot_dim as u32),
-        block_size: BlockSize(BLOCK_SIZE as u32),
-        blocks_per_chunk: BlocksPerChunk(c.blocks_per_chunk as u32),
+        head_dim: HeadDim::new(hd as u32),
+        num_q_heads: NumQHeads::new(nq as u32),
+        num_kv_heads: NumKvHeads::new(nkv as u32),
+        rot_dim: RotDim::new(c.rot_dim as u32),
+        block_size: BlockSize::new(BLOCK_SIZE as u32),
+        blocks_per_chunk: BlocksPerChunk::new(c.blocks_per_chunk as u32),
         pairing: c.pairing,
         rope_on_read: c.spans.then_some(1),
         int8: c.int8.map(|_| KvInt8Constants),
@@ -378,7 +378,17 @@ fn run(c: &Case, how: Run) -> Option<Left> {
                 (&scales_v, 19),
             ]);
         }
-        batch.encode(&writer, &binds, &[], &[], &resident, tg(1, nq), tg(hd, 1));
+        batch.encode(
+            &writer,
+            &binds,
+            &[],
+            &[],
+            &resident,
+            ThreadgroupGrid {
+                threadgroups: tg(1, nq),
+                threads_per_threadgroup: tg(hd, 1),
+            },
+        );
         batch.barrier();
     }
     let mut binds = vec![
@@ -407,7 +417,17 @@ fn run(c: &Case, how: Run) -> Option<Left> {
                 height: nq / heads,
                 depth: splits + usize::from(how == Run::Fold),
             };
-            batch.encode(&attention, &binds, &[], &[], &resident, grid, tg(hd, 1));
+            batch.encode(
+                &attention,
+                &binds,
+                &[],
+                &[],
+                &resident,
+                ThreadgroupGrid {
+                    threadgroups: grid,
+                    threads_per_threadgroup: tg(hd, 1),
+                },
+            );
             batch.barrier();
             let binds = [(&out, 0), (&partials, 16)];
             batch.encode(
@@ -416,8 +436,10 @@ fn run(c: &Case, how: Run) -> Option<Left> {
                 &[],
                 &[],
                 &[],
-                tg(1, nq),
-                tg(combine_threads, 1),
+                ThreadgroupGrid {
+                    threadgroups: tg(1, nq),
+                    threads_per_threadgroup: tg(combine_threads, 1),
+                },
             );
         }
         None => batch.encode(
@@ -426,8 +448,10 @@ fn run(c: &Case, how: Run) -> Option<Left> {
             &[],
             &[],
             &resident,
-            tg(1, nq / heads),
-            tg(1024, 1),
+            ThreadgroupGrid {
+                threadgroups: tg(1, nq / heads),
+                threads_per_threadgroup: tg(1024, 1),
+            },
         ),
     }
     batch.commit(true);
@@ -490,7 +514,7 @@ fn llama(dtype: Dtype, int8: Option<usize>) -> Case {
         num_q_heads: 24,
         num_kv_heads: 8,
         rot_dim: 128,
-        pairing: RopeLanes::Halves(RopePairOff(64)),
+        pairing: RopeLanes::Halves(RopePairOff::new(64)),
         int8,
         spans: false,
         write_skipped: false,
@@ -580,7 +604,7 @@ fn partial_rope_at_a_block_edge() {
         "partial rope",
         Case {
             rot_dim: 64,
-            pairing: RopeLanes::Halves(RopePairOff(32)),
+            pairing: RopeLanes::Halves(RopePairOff::new(32)),
             ctx: 33,
             ..llama(Dtype::Bf16, Some(3))
         },
@@ -603,7 +627,7 @@ fn glm45_air_dense() {
                 num_q_heads: 96,
                 num_kv_heads: 8,
                 rot_dim: 64,
-                pairing: RopeLanes::Halves(RopePairOff(32)),
+                pairing: RopeLanes::Halves(RopePairOff::new(32)),
                 theta: 1e6,
                 spans: true,
                 ctx,
@@ -623,7 +647,7 @@ fn glm45_air_dense_unbiased_no_spans() {
             num_q_heads: 96,
             num_kv_heads: 8,
             rot_dim: 64,
-            pairing: RopeLanes::Halves(RopePairOff(32)),
+            pairing: RopeLanes::Halves(RopePairOff::new(32)),
             theta: 1e6,
             ..llama(Dtype::Bf16, None)
         },

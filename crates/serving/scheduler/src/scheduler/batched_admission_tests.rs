@@ -60,9 +60,11 @@ fn wave_request(window: TokenWindow, id: RequestId, i: usize) -> Request {
             max_tokens: Some(OUT),
             ..Default::default()
         },
-        i as f64,
-        0,
-        0,
+        scratchy_core_common::Arrival {
+            arrival_time: i as f64,
+            client_index: 0,
+            priority: 0,
+        },
         None,
         window.bound(PROMPT, Some(OUT), false),
     )
@@ -255,9 +257,11 @@ fn a_preempted_request_is_readmitted_as_a_request_that_holds_nothing() {
                 max_tokens: Some(SPAN_OUT),
                 ..Default::default()
             },
-            0.0,
-            0,
-            0,
+            scratchy_core_common::Arrival {
+                arrival_time: 0.0,
+                client_index: 0,
+                priority: 0,
+            },
             None,
             window.bound(16, Some(SPAN_OUT), false),
         )

@@ -210,7 +210,8 @@ void attention_steel_paged_wide(
   // one would (the NAX wide kernel's `sx` contract).
   constexpr int kSPerLane = sgtile_t::kElemsPerTile; // == KQ / 2
   constexpr int kPart = 32 * kSPerLane;              // S elements a warp
-  constexpr int kBufs = 2 * WM * WN * kPart * int(sizeof(AccumType)) <= 32768 ? 2 : 1;
+  constexpr int kBufs =
+      2 * WM * WN * kPart * int(sizeof(AccumType)) <= int(ATTN_PAGED_TG_BYTES) ? 2 : 1;
   threadgroup AccumType sx[kBufs * WM * WN * kPart];
 
   // ── S = Q @ K^T of page group `g` over the whole head: the WN head-dim

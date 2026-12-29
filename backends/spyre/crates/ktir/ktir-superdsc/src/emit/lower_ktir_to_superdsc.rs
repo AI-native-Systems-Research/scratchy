@@ -40,9 +40,13 @@ use super::{
     emit_sdsc_tiled, op_func_from_str, pointwise_chunk_out_offset, pw1, pw2, rb, rb_df, rbo,
 };
 use crate::extent::Extent;
+use crate::ir::bridge::tiled_op_sdsc_op::OpDecl;
 use crate::ir::bridge::tiled_op_sdsc_op::reduce::{
     ReduceAccumLeg, ReduceDataLeg, ReduceDivision, ReduceGeometry, ReduceSplit,
     assemble_reduce_split, partial_accum_handle, reduce_data_handle,
+};
+use crate::ir::bridge::tiled_op_sdsc_op::{
+    MatmulDims, MatmulHandles, MatmulOperands, NamedOperands, RowIsland,
 };
 use crate::ir::bridge::tiled_op_sdsc_op::{
     assemble_matmul_off, assemble_matmul_seeded, assemble_matmul_windowed,
@@ -70,7 +74,19 @@ use ktir_core::opkind::OpKind;
 
 #[derive(Debug)]
 pub struct Error {
-    pub message: String,
+    message: String,
+}
+
+impl Error {
+    /// The error that says `message`.
+    pub fn new(message: String) -> Self {
+        Self { message }
+    }
+
+    /// What it says.
+    pub fn get(&self) -> &str {
+        &self.message
+    }
 }
 
 pub fn err<T>(message: String) -> Result<T, Error> {
@@ -79,7 +95,9 @@ pub fn err<T>(message: String) -> Result<T, Error> {
 
 impl From<crate::superdsc_error::SuperDscError> for Error {
     fn from(e: crate::superdsc_error::SuperDscError) -> Self {
-        Error { message: e.0 }
+        Error {
+            message: e.get().to_owned(),
+        }
     }
 }
 
@@ -105,7 +123,7 @@ pub struct Region {
     /// ⭐ NOT ALWAYS THE TENSOR'S SHAPE, AND THAT IS THE POINT. The rope program views `x` as
     /// `[rows·heads, hd]`, so this states the HEAD DIM directly.
     ///
-    /// ⛔ `v_rows` USED TO BE DROPPED, AND THAT COST THE FIRST GENERATED TOKEN. The prefill lm-head
+    /// ⛔ DROPPING `v_rows` COSTS THE FIRST GENERATED TOKEN. The prefill lm-head
     /// tail's extraction addresses `hidden[mq, hidden]` as the tall-narrow `[(hidden/64)·mq, 64]` it
     /// physically is, and the row it copies is `j·mq + row` — so `mq` is a term of the ADDRESS, not
     /// decoration. Recovering it as `r_start + 1` from the SSOT identity `selector_lastrow_col(m) =
@@ -115,14 +133,14 @@ pub struct Region {
     /// The window the program takes of the buffer (the access tile's corner + `Shape`). Equal to the
     /// whole view when the program reads all of it.
     ///
-    /// ⛔⛔⛔ `r_start` USED TO BE DISCARDED INTO `_r_start`, AND THAT WAS THE DEFECT. The mq>1
+    /// ⛔⛔⛔ DISCARDING `r_start` INTO `_r_start` IS A DEFECT. The mq>1
     /// prefill lm-head tail states its row in the KTIR — the matmul puts
-    /// `selector_lastrow_col(mq)` on its activation access tile as an `arith.constant` — and this
-    /// walk threw it away, so `matmul` built `rb(&a.name(), m, k)` at the BUFFER BASE and the
-    /// vocab-wide tail read the wrong `hidden` bytes. MEASURED, granite-3.1-2b fp8, prompt `hi`
+    /// `selector_lastrow_col(mq)` on its activation access tile as an `arith.constant` — and a
+    /// walk that throws it away makes `matmul` build `rb(&a.name(), m, k)` at the BUFFER BASE, so the
+    /// vocab-wide tail reads the wrong `hidden` bytes. MEASURED, granite-3.1-2b fp8, prompt `hi`
     /// (14 tokens on the m=15 rung): first generated token `yun` where main gives `Hello`, then a
     /// perfectly fluent continuation — and still wrong on `hi there`, which fills the rung EXACTLY
-    /// (`m_used=15 prefill_m=15`), so it was never the zero-padded row it looked like.
+    /// (`m_used=15 prefill_m=15`), so it is not the zero-padded row it looks like.
     ///
     /// Every emitter here addresses the buffer BASE (`rb(name, rows, cols)` takes no offset — which
     /// is precisely why main MATERIALIZES the row, see [`lmlast`]). So a nonzero `r_start` reaching
@@ -2728,11 +2746,13 @@ pub fn elementwise_df<T: crate::collective::Tp>(
         let (mb, out_ext) = (rows_e, Extent::lit(cols));
         let tile_op = pointwise_tile_op_df(mb, out_ext, Extent::lit(1), arity as u32 + 1, df);
         return Ok(vec![assemble_pointwise_broadcast_off_from_tile(
-            &op_name,
+            OpDecl {
+                op_name: &op_name,
+                op_func,
+                rows,
+                cols,
+            },
             &tile_op,
-            op_func,
-            rows,
-            cols,
             &ew,
             &out_h,
             out_off,
@@ -2927,11 +2947,13 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     let (mb, out_ext) = (rows_e, Extent::lit(cols));
     let tile_op = pointwise_tile_op(mb, out_ext, Extent::lit(1), arity as u32 + 1);
     Ok(vec![assemble_pointwise_broadcast_off_from_tile(
-        &op_name,
+        OpDecl {
+            op_name: &op_name,
+            op_func,
+            rows,
+            cols,
+        },
         &tile_op,
-        op_func,
-        rows,
-        cols,
         &ew,
         &out_h,
         out_off,
@@ -3375,11 +3397,13 @@ pub fn int_binary<T: crate::collective::Tp>(
         Df::SenUint32,
     );
     Ok(vec![assemble_pointwise_broadcast_off_from_tile(
-        &op_name,
+        OpDecl {
+            op_name: &op_name,
+            op_func,
+            rows,
+            cols,
+        },
         &tile_op,
-        op_func,
-        rows,
-        cols,
         &ew,
         &out_h,
         // WHOLE-TENSOR by the corner refusal above, not by default.
@@ -3747,11 +3771,13 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
         df,
     );
     Ok(vec![assemble_pointwise_broadcast_off_from_tile(
-        &op_name,
+        OpDecl {
+            op_name: &op_name,
+            op_func,
+            rows,
+            cols,
+        },
         &tile_op,
-        op_func,
-        rows,
-        cols,
         &ew,
         &out_h,
         // WHOLE-TENSOR: [`elementwise`] refuses a column corner on any operand before routing
@@ -3904,11 +3930,13 @@ fn elementwise_y_by_column<T: crate::collective::Tp>(
             })
             .collect();
         ops.push(assemble_pointwise_broadcast_off_from_tile(
-            &format!("{op_func}{j}_o{}", out.tid),
+            OpDecl {
+                op_name: &format!("{op_func}{j}_o{}", out.tid),
+                op_func,
+                rows,
+                cols: stick,
+            },
             &tile_op,
-            op_func,
-            rows,
-            stick,
             &ew,
             &out_h,
             at(out, j),
@@ -4043,14 +4071,16 @@ fn elementwise_by_inner_spray<T: crate::collective::Tp>(
                 })
                 .collect();
             Ok(assemble_pointwise_broadcast_off_from_tile(
-                &match planes {
-                    1 => format!("{op_func}_o{}", out.tid),
-                    _ => format!("{op_func}{c}_o{}", out.tid),
+                OpDecl {
+                    op_name: &match planes {
+                        1 => format!("{op_func}_o{}", out.tid),
+                        _ => format!("{op_func}{c}_o{}", out.tid),
+                    },
+                    op_func,
+                    rows: y,
+                    cols,
                 },
                 &tile_op,
-                op_func,
-                y,
-                cols,
                 &ew,
                 &out_h,
                 at(out, c),
@@ -4194,11 +4224,13 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
             .map(|(h, sp)| In::y_broadcast(h, *sp).ew())
             .collect();
         return Ok(vec![assemble_pointwise_broadcast_off_from_tile(
-            &format!("{op_func}_o{}", out.tid),
+            OpDecl {
+                op_name: &format!("{op_func}_o{}", out.tid),
+                op_func,
+                rows,
+                cols: width,
+            },
             &tile_op,
-            op_func,
-            rows,
-            width,
             &ew,
             &out_h,
             crate::addr::DevOff::ZERO,
@@ -4259,11 +4291,13 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
                 })
                 .collect();
             ops.push(assemble_pointwise_broadcast_off_from_tile(
-                &op_name(0, c),
+                OpDecl {
+                    op_name: &op_name(0, c),
+                    op_func,
+                    rows,
+                    cols: stick,
+                },
                 &tile_op,
-                op_func,
-                rows,
-                stick,
                 &ew,
                 &out_h,
                 at(out, c, 0),
@@ -4299,11 +4333,13 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
                 })
                 .collect();
             ops.push(assemble_pointwise_broadcast_off_from_tile(
-                &op_name(j, c),
+                OpDecl {
+                    op_name: &op_name(j, c),
+                    op_func,
+                    rows: mb,
+                    cols: stick,
+                },
                 &tile_op,
-                op_func,
-                mb,
-                stick,
                 &ew,
                 &out_h,
                 at(out, c, j * mb),
@@ -4542,10 +4578,12 @@ pub fn convert<T: crate::collective::Tp>(
     let in_h = rb_df(&ins[0].name(), rows, cols, in_df);
     let out_h = rb_df(&out.name(), rows, cols, out_df);
     Ok(vec![assemble_convert(
-        &op_name,
-        op_func,
-        Extent::lit(rows),
-        Extent::lit(cols),
+        OpDecl {
+            op_name: &op_name,
+            op_func,
+            rows: Extent::lit(rows),
+            cols: Extent::lit(cols),
+        },
         &in_h,
         &out_h,
         sym_id_base,
@@ -4599,12 +4637,11 @@ pub fn silumul<T: crate::collective::Tp>(
     let up_off = pointwise_chunk_out_offset(up_r.c_start);
     let out_off = pointwise_chunk_out_offset(o.c_start);
     // The FULL tensor width, not this chunk's. `cols` is the chunk extent (the op's view); the
-    // gate/up/tmp/out tensors are the whole intermediate, and a column corner must be taken against
-    // the storage that actually holds it. Passing `cols` made the second chunk of granite-3.1-8b
-    // (start 8192, width 4608 of a 12800-wide intermediate) address column 8192 of a 4608-wide
-    // tensor — caught by the footprint guard. This is the same "op's view standing in for the
-    // tensor's storage" the address module exists to stop, committed inside that module's own
-    // migration.
+    // gate, up, tmp and out tensors are the whole intermediate, and a column corner must be taken
+    // against the storage that actually holds it. Passing `cols` would make the second chunk of
+    // granite-3.1-8b (start 8192, width 4608 of a 12800-wide intermediate) address column 8192 of a
+    // 4608-wide tensor, which the footprint guard catches. That is the "op's view standing in for the
+    // tensor's storage" the address module exists to stop.
     let full_cols = o.c_start + o.c_len.get();
     // ⭐ EACH CORNER IS A [`crate::addr::ColWindow`] (#622): the column pieces of one `[rows, full]`
     // stick-major tensor start on whole sticks (the tiler cuts at `nb = 8192`), so each piece is a
@@ -4617,7 +4654,7 @@ pub fn silumul<T: crate::collective::Tp>(
         })
     };
     let (gate_w, up_w, out_w) = (window(gate_off)?, window(up_off)?, window(out_off)?);
-    // HANDLE-FLOW: bind gate/up/tmp/out once; `tmp` flows from the silu output INTO the mul input.
+    // HANDLE-FLOW: bind gate, up, tmp and out once; `tmp` flows from the silu output INTO the mul input.
     // ⭐ THE HANDLES DECLARE THE **STORAGE**, like the corners above them: each tensor is the WHOLE
     // `[rows, v_cols]` intermediate (the region's own view — `full_cols` is the chunk-relative
     // width the corner arithmetic takes, which for a non-final chunk under-states the view). A
@@ -4629,10 +4666,12 @@ pub fn silumul<T: crate::collective::Tp>(
     let out = rb(&out, rows, o.v_cols.get());
     Ok(vec![
         assemble_pointwise_broadcast_off(
-            &silu_name,
-            "silu",
-            crate::sdsc_abstract::RowCount::of_token_rows(rows_e),
-            crate::sdsc_abstract::BlockCols::of_feature_cols(cols_e),
+            OpDecl {
+                op_name: &silu_name,
+                op_func: "silu",
+                rows: crate::sdsc_abstract::RowCount::of_token_rows(rows_e),
+                cols: crate::sdsc_abstract::BlockCols::of_feature_cols(cols_e),
+            },
             &[In::col_window(&gate, gate_w).ew()],
             &tmp,
             // The WRITE needs the same nest the READS above go through. A raw `cols_start` is the
@@ -4644,10 +4683,12 @@ pub fn silumul<T: crate::collective::Tp>(
             layout,
         )?,
         assemble_pointwise_broadcast_off(
-            &mul_name,
-            "multiply",
-            crate::sdsc_abstract::RowCount::of_token_rows(rows_e),
-            crate::sdsc_abstract::BlockCols::of_feature_cols(cols_e),
+            OpDecl {
+                op_name: &mul_name,
+                op_func: "multiply",
+                rows: crate::sdsc_abstract::RowCount::of_token_rows(rows_e),
+                cols: crate::sdsc_abstract::BlockCols::of_feature_cols(cols_e),
+            },
             &[
                 In::col_window(&tmp, out_w).ew(),
                 In::col_window(&up, up_w).ew(),
@@ -4746,12 +4787,14 @@ pub fn rmsnorm<T: crate::collective::Tp>(
     let t = out.tid;
     let cols_e = out.c_len;
     assemble_rmsnorm(
-        &format!("o{t}"),
-        rows_e,
-        cols_e,
-        &x,
+        RowIsland {
+            prefix: &format!("o{t}"),
+            rows_e,
+            cols_e,
+            x: &x,
+            out_id: crate::place::SynthId::Act(t),
+        },
         &gamma,
-        crate::place::SynthId::Act(t),
         &eps_const,
         ones_const.as_deref(),
         sym_id_base,
@@ -5176,6 +5219,26 @@ fn param_tiles_deep(f: &IRFunction<'static>, ptr: &Ssa) -> usize {
         .count()
 }
 
+/// The value of the float constant `s` splats — `arith.constant` → `tensor.splat`, the one
+/// spelling a splatted constant has in a program — or `None` when `s` is not a splat of a float
+/// constant. Every structural reader of a pinned constant (the norms' epsilons, the scalarmul
+/// scale, the gain offset, the softcap cap, the longhand chains' constants) reads it here.
+pub(crate) fn splat_value(f: &IRFunction<'_>, s: Ssa) -> Option<f64> {
+    let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
+    let sp = def_of(s)?;
+    if sp.op_type != OpKind::TensorSplat {
+        return None;
+    }
+    let c = def_of(*sp.operands.first()?)?;
+    if c.op_type != OpKind::ArithConstant {
+        return None;
+    }
+    c.attributes.iter().find_map(|(k, v)| match (k, v) {
+        (AttrKey::Value, Attr::Float(x)) => Some(*x),
+        _ => None,
+    })
+}
+
 /// The attention multiplier the PROGRAM states, as an immediate: the `arith.constant` splatted into
 /// the `arith.mulf` that scales a `linalg.matmul`'s scores.
 ///
@@ -5227,20 +5290,6 @@ fn param_tiles_deep(f: &IRFunction<'static>, ptr: &Ssa) -> usize {
 /// are part of the door.
 pub fn program_rmsnorm_eps(f: &IRFunction<'static>) -> Option<f32> {
     let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(kk, v)| match (kk, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
     // ONE root op — `math.sqrt` or `math.rsqrt` — or this is not the shape this reading assumes. Two
     // roots means two rmsnorms in one program (or something that is not one at all), and picking
     // either one's epsilon would be a guess about which node is being lowered.
@@ -5259,7 +5308,7 @@ pub fn program_rmsnorm_eps(f: &IRFunction<'static>) -> Option<f32> {
     // The other operand is the mean — `arith.divf` here, `arith.mulf` by a splatted `1/cols` in a
     // producer that folds the divisor — and NEITHER is a splat, so exactly one of the two is. That is
     // the whole discriminator, and it holds for any spelling of the mean.
-    let mut splats = add.operands.iter().filter_map(|&s| splat_value(s));
+    let mut splats = add.operands.iter().filter_map(|&s| splat_value(f, s));
     let eps = splats.next()?;
     if splats.next().is_some() {
         return None;
@@ -5278,21 +5327,6 @@ pub fn program_rmsnorm_eps(f: &IRFunction<'static>) -> Option<f32> {
 /// value is looked up in, by bits, so it must be able to read the same value rather than restate the
 /// reading.
 pub fn program_scalarmul_scale(f: &IRFunction<'static>) -> Option<f32> {
-    let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(kk, v)| match (kk, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
     let mut found: Option<f64> = None;
     for m in f
         .operations
@@ -5300,7 +5334,7 @@ pub fn program_scalarmul_scale(f: &IRFunction<'static>) -> Option<f32> {
         .filter(|o| o.op_type == OpKind::ArithMulf)
     {
         // Exactly one operand of a scalarmul's multiply is the splat; the other is the loaded tile.
-        let mut splats = m.operands.iter().filter_map(|&s| splat_value(s));
+        let mut splats = m.operands.iter().filter_map(|&s| splat_value(f, s));
         let v = splats.next()?;
         if splats.next().is_some() {
             return None;
@@ -5357,20 +5391,6 @@ fn scale_slot(layout: Option<&BundleLayout>, value: f32) -> Option<usize> {
 /// a stated zero-offset addf is a producer bug worth seeing.
 fn program_gain_offset(f: &IRFunction<'static>) -> Option<f32> {
     let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(kk, v)| match (kk, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
     for add in f
         .operations
         .iter()
@@ -5384,7 +5404,7 @@ fn program_gain_offset(f: &IRFunction<'static>) -> Option<f32> {
         if !has_load {
             continue;
         }
-        let mut splats = add.operands.iter().filter_map(|&s| splat_value(s));
+        let mut splats = add.operands.iter().filter_map(|&s| splat_value(f, s));
         let v = splats.next()?;
         if splats.next().is_some() {
             return None;
@@ -5410,20 +5430,6 @@ fn program_gain_offset(f: &IRFunction<'static>) -> Option<f32> {
 /// the reading.
 pub fn program_windowed_eps(f: &IRFunction<'static>) -> Option<f32> {
     let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(kk, v)| match (kk, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
     let mut roots = f
         .operations
         .iter()
@@ -5444,7 +5450,7 @@ pub fn program_windowed_eps(f: &IRFunction<'static>) -> Option<f32> {
         if add.op_type != OpKind::ArithAddf {
             return None;
         }
-        let mut splats = add.operands.iter().filter_map(|&s| splat_value(s));
+        let mut splats = add.operands.iter().filter_map(|&s| splat_value(f, s));
         let eps = splats.next()?;
         if splats.next().is_some() {
             return None;
@@ -5538,20 +5544,6 @@ pub fn program_score_scale(f: &IRFunction<'static>) -> Option<f32> {
 /// wrong constant.
 pub fn program_tanhsoftcap_cap(f: &IRFunction<'static>) -> Option<f32> {
     let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(kk, v)| match (kk, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
     let mut cap: Option<f64> = None;
     for tanh in f
         .operations
@@ -5564,7 +5556,7 @@ pub fn program_tanhsoftcap_cap(f: &IRFunction<'static>) -> Option<f32> {
         }
         // Exactly one operand of the divide is the splatted cap; the other is
         // the tile being capped.
-        let mut splats = div.operands.iter().filter_map(|&s| splat_value(s));
+        let mut splats = div.operands.iter().filter_map(|&s| splat_value(f, s));
         let this = splats.next()?;
         if splats.next().is_some() {
             return None;
@@ -5680,10 +5672,12 @@ pub fn rope_at<T: crate::collective::Tp, const HD: u32>(
     // cos/sin are the worker's head-TILED `[mq, total]` tables (`tile_one` replicates the hd-wide row
     // across `total/hd` heads), so a whole-tensor read sees, for every head, its position's angles.
     ops.push(pw2(
-        &format!("rope_xc_o{t}"),
-        "multiply",
-        rows_all,
-        cols_all,
+        OpDecl {
+            op_name: &format!("rope_xc_o{t}"),
+            op_func: "multiply",
+            rows: rows_all,
+            cols: cols_all,
+        },
         In::full(&rb(&x, mq, total)),
         In::full(&rb(&cos, mq, total)),
         &rb(&xc, mq, total),
@@ -5751,27 +5745,33 @@ pub fn rope_at<T: crate::collective::Tp, const HD: u32>(
         ));
         ops.push(assemble_matmul_off(
             &format!("rope_rot_o{t}"),
-            m,
-            MatN::one_stick(lanes),
-            MatK::one_stick(lanes),
+            MatmulDims {
+                m,
+                n: MatN::one_stick(lanes),
+                k: MatK::one_stick(lanes),
+            },
             crate::sdsc_abstract::MatY::unbatched(),
             crate::ir::bridge::tiled_op_sdsc_op::SharedKernelBmmForm::batch_inner_proven(
                 bmm_site::TapeLoweringSite::witness(),
             ),
-            &rb(&x, m.get(), width),
-            crate::addr::DevOff::ZERO,
-            &Stk::<KernelTag>::kernel(width as usize, width as usize, &p),
-            crate::addr::DevOff::ZERO,
-            &rb(&rot, m.get(), width),
-            crate::addr::DevOff::ZERO,
+            MatmulOperands {
+                a: &rb(&x, m.get(), width),
+                a_at: crate::addr::DevOff::ZERO,
+                w: &Stk::<KernelTag>::kernel(width as usize, width as usize, &p),
+                w_off: crate::addr::DevOff::ZERO,
+                o: &rb(&rot, m.get(), width),
+                o_at: crate::addr::DevOff::ZERO,
+            },
             sym_id_base,
             layout,
         )?);
         ops.push(pw2(
-            &format!("rope_rs_o{t}"),
-            "multiply",
-            rows_all,
-            cols_all,
+            OpDecl {
+                op_name: &format!("rope_rs_o{t}"),
+                op_func: "multiply",
+                rows: rows_all,
+                cols: cols_all,
+            },
             In::full(&rb(&rot, mq, total)),
             In::full(&rb(&sin, mq, total)),
             &rb(&rs, mq, total),
@@ -5782,10 +5782,12 @@ pub fn rope_at<T: crate::collective::Tp, const HD: u32>(
     // ADD, unconditionally: `rs` carries the rotate's sign (in the table, or in P), so there is no
     // first-half/second-half split left to make this op two.
     ops.push(pw2(
-        &format!("rope_out_o{t}"),
-        "add",
-        rows_all,
-        cols_all,
+        OpDecl {
+            op_name: &format!("rope_out_o{t}"),
+            op_func: "add",
+            rows: rows_all,
+            cols: cols_all,
+        },
         In::full(&rb(&xc, mq, total)),
         In::full(&rb(&rs, mq, total)),
         &rb(&out, mq, total),
@@ -5953,15 +5955,21 @@ pub fn lmlast<T: crate::collective::Tp>(
         .flat_map(|(req, row)| (0..hidden / stk).map(move |j| (req, row, j)))
         .map(|(req, row, j)| {
             assemble_pointwise_broadcast_off(
-                // ⛔ NAMED AFTER THE STICK-PLANE ROW THE COPY WRITES — `j·S + r` of the destination's
-                // `[.., stk]` staging, the same row the corner below addresses. At `S = 1` that is
-                // `j` alone, so every name is byte-identical to the single-row law's
-                // `lmlast{j}_o{owner}`; at `S > 1` the plane row is a bijection over `(j, r)`, so
-                // every copy keeps its own name.
-                &format!("lmlast{}_o{owner}", (j * s) as usize + req.get()),
-                "identity",
-                crate::sdsc_abstract::RowCount::of_token_rows(crate::extent::Extent::lit(1)),
-                crate::sdsc_abstract::BlockCols::of_one_stick(crate::sdsc_abstract::Lanes::FP16),
+                OpDecl {
+                    // ⛔ NAMED AFTER THE STICK-PLANE ROW THE COPY WRITES — `j·S + r` of the destination's
+                    // `[.., stk]` staging, the same row the corner below addresses. At `S = 1` that is
+                    // `j` alone, so every name is byte-identical to the single-row law's
+                    // `lmlast{j}_o{owner}`; at `S > 1` the plane row is a bijection over `(j, r)`, so
+                    // every copy keeps its own name.
+                    op_name: &format!("lmlast{}_o{owner}", (j * s) as usize + req.get()),
+                    op_func: "identity",
+                    rows: crate::sdsc_abstract::RowCount::of_token_rows(
+                        crate::extent::Extent::lit(1),
+                    ),
+                    cols: crate::sdsc_abstract::BlockCols::of_one_stick(
+                        crate::sdsc_abstract::Lanes::FP16,
+                    ),
+                },
                 &[In::sliced(
                     &src_name,
                     // row `j*mq + row` of a `[.., stk]` staging — a corner, not a product.
@@ -6081,10 +6089,12 @@ pub fn block_copy<T: crate::collective::Tp>(
     let src_name = rb(&src.name(), rows, c_src_total);
     let dst = rb(&out.name(), rows, c_dst);
     Ok(vec![assemble_pointwise_broadcast_off(
-        name,
-        "identity",
-        crate::sdsc_abstract::RowCount::of_stick_column_rows(sticks, rows),
-        crate::sdsc_abstract::BlockCols::of_one_stick(crate::sdsc_abstract::Lanes::FP16),
+        OpDecl {
+            op_name: name,
+            op_func: "identity",
+            rows: crate::sdsc_abstract::RowCount::of_stick_column_rows(sticks, rows),
+            cols: crate::sdsc_abstract::BlockCols::of_one_stick(crate::sdsc_abstract::Lanes::FP16),
+        },
         &[In::sliced(
             &src_name,
             crate::addr::rc_of(rows, c_src_total, 0, src_off, Df::Fp16),
@@ -6157,7 +6167,19 @@ pub enum OperandOrigin {
 #[derive(Clone, Copy)]
 pub struct HeadmajorOproj {
     /// The o matmul's weight tid, as the bundle's canonical (layer-0) o_proj.
-    pub oproj_wtid: u32,
+    oproj_wtid: u32,
+}
+
+impl HeadmajorOproj {
+    /// The handoff of the o matmul with weight tid `oproj_wtid`.
+    pub const fn new(oproj_wtid: u32) -> Self {
+        Self { oproj_wtid }
+    }
+
+    /// The o matmul weight tid.
+    pub const fn get(self) -> u32 {
+        self.oproj_wtid
+    }
 }
 
 /// THE CALLER-PROVEN FACTS a matmul emission keys on — everything the door knows that the
@@ -6526,13 +6548,17 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
     let op = if whole(&a) && whole(&w) && whole(&out) {
         assemble_matmul_seeded(
             &op_name,
-            mm,
-            nn,
-            kk,
+            MatmulDims {
+                m: mm,
+                n: nn,
+                k: kk,
+            },
             1,
-            &rb(&a.name(), m, k),
-            &Stk::<KernelTag>::kernel(k as usize, n_dev as usize, &w_name),
-            &rb(&out.name(), m, n_dev),
+            MatmulHandles {
+                a: &rb(&a.name(), m, k),
+                w: &Stk::<KernelTag>::kernel(k as usize, n_dev as usize, &w_name),
+                o: &rb(&out.name(), m, n_dev),
+            },
             sym_id_base,
             layout,
         )?
@@ -6564,16 +6590,20 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
         }
         assemble_matmul_windowed(
             &op_name,
-            mm,
-            nn,
-            kk,
-            &rb(&a.name(), m, k),
-            a_off,
-            &Stk::<KernelTag>::kernel(k as usize, n_dev as usize, &w_name),
-            w_off,
+            MatmulDims {
+                m: mm,
+                n: nn,
+                k: kk,
+            },
+            MatmulOperands {
+                a: &rb(&a.name(), m, k),
+                a_at: a_off,
+                w: &Stk::<KernelTag>::kernel(k as usize, n_dev as usize, &w_name),
+                w_off,
+                o: &rb(&out.name(), m, n_dev),
+                o_at: o_off,
+            },
             k_full,
-            &rb(&out.name(), m, n_dev),
-            o_off,
             sym_id_base,
             layout,
         )?
@@ -6695,11 +6725,13 @@ pub fn scalar_binary<T: crate::collective::Tp>(
     let mut tile_op = pointwise_tile_op(Extent::lit(rows), Extent::lit(cols), Extent::lit(1), 2);
     tile_op.kind = TileOpKind::PointwiseOrReduce { n_operands: 2 };
     Ok(vec![assemble_pointwise_broadcast_off_from_tile(
-        &format!("{op_func}_o{}", out.tid),
+        OpDecl {
+            op_name: &format!("{op_func}_o{}", out.tid),
+            op_func,
+            rows,
+            cols,
+        },
         &tile_op,
-        op_func,
-        rows,
-        cols,
         &inputs,
         &out_h,
         crate::addr::OutCorner::ZERO,
@@ -6740,11 +6772,13 @@ pub fn fill<T: crate::collective::Tp>(
     let mut tile_op = pointwise_tile_op(out.r_len, cols_e, Extent::lit(1), 1);
     tile_op.kind = TileOpKind::PointwiseOrReduce { n_operands: 1 };
     Ok(vec![assemble_pointwise_broadcast_off_from_tile(
-        &format!("fill_o{}", out.tid),
+        OpDecl {
+            op_name: &format!("fill_o{}", out.tid),
+            op_func: "identity",
+            rows,
+            cols,
+        },
         &tile_op,
-        "identity",
-        rows,
-        cols,
         &inputs,
         &out_h,
         crate::addr::OutCorner::ZERO,
@@ -6981,7 +7015,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
                 layout,
             )
             .map_err(|e| Error {
-                message: format!("{name}: {}", e.0),
+                message: format!("{name}: {}", e.get()),
             })?,
         );
     }
@@ -7085,30 +7119,33 @@ pub fn gathered_matmul<T: crate::collective::Tp>(
     }
     let op = crate::ir::bridge::tiled_op_sdsc_op::matmul::matmul_opspec_off_operands_phys_gathered::<
         Fp16,
-    >(
-        MatM::of_declared_rows(a.v_rows),
-        MatN::of_declared_features(out.v_cols),
-        MatK::of_declared_features(a.v_cols),
-        crate::sdsc_abstract::MatY::unbatched(),
-        crate::ir::bridge::tiled_op_sdsc_op::SharedKernelBmmForm::batch_inner_proven(
+    >(MatmulDims {
+m: MatM::of_declared_rows(a.v_rows),
+n: MatN::of_declared_features(out.v_cols),
+k: MatK::of_declared_features(a.v_cols),
+},
+crate::sdsc_abstract::MatY::unbatched(),
+crate::ir::bridge::tiled_op_sdsc_op::SharedKernelBmmForm::batch_inner_proven(
             bmm_site::TapeLoweringSite::witness(),
         ),
-        &a.name(),
-        &crate::place::act_name(kernel.bank_tid),
-        &out.name(),
-        0,
-        0,
-        0,
-        Fp16::DF,
-        None,
-        Some(GatherIndex {
+NamedOperands {
+a_name: &a.name(),
+w_name: &crate::place::act_name(kernel.bank_tid),
+o_name: &out.name(),
+a_off: 0,
+w_off: 0,
+o_off: 0,
+},
+Fp16::DF,
+None,
+Some(GatherIndex {
             name: crate::place::act_name(kernel.index.tid()),
             entry_dim: KernelAxis::Batch,
             page: PageExtent::single_position(),
             per_position: None,
             first_entry: kernel.first_entry,
-        }),
-    )
+        })
+)
     .map_err(|message| Error {
         message: format!("{name}: {message}"),
     })?;
@@ -8213,10 +8250,16 @@ pub fn embed_row_gather<T: crate::collective::Tp>(
         None
     } else {
         Some(super::pw1(
-            &format!("{name}_rowflat"),
-            "identity",
-            crate::sdsc_abstract::RowCount::of_token_rows(crate::extent::Extent::lit(width)),
-            crate::sdsc_abstract::BlockCols::of_feature_cols(crate::extent::Extent::lit(hidden)),
+            OpDecl {
+                op_name: &format!("{name}_rowflat"),
+                op_func: "identity",
+                rows: crate::sdsc_abstract::RowCount::of_token_rows(crate::extent::Extent::lit(
+                    width,
+                )),
+                cols: crate::sdsc_abstract::BlockCols::of_feature_cols(crate::extent::Extent::lit(
+                    hidden,
+                )),
+            },
             super::In::full(&rb(&rowg_dest_name, width, hidden)),
             &rb(&out.name(), width, hidden),
             sym_id_base,
@@ -8656,11 +8699,12 @@ pub(crate) fn split_regions(
     Ok((ins, out))
 }
 
-/// The consumer door for `Program::Elementwise` — the op table, and the extent guard that used to be
-/// absent. Every operand shape below is a SHAPE THE PRODUCER ACTUALLY BUILDS, cited to it.
+/// The consumer door for `Program::Elementwise` — the op table, and its extent guard. Every operand
+/// shape below is a SHAPE THE PRODUCER ACTUALLY BUILDS, cited to it.
 #[cfg(test)]
 mod elementwise_tests {
     use super::*;
+    use crate::ir::bridge::tiled_op_sdsc_op::{EwOutput, TiledRows};
     use crate::superdsc_opspec::Scale;
     use crate::wire::Dim;
     use crate::work::EwDivision;
@@ -8998,7 +9042,7 @@ mod elementwise_tests {
         let sdsc = ops[1].op.as_ref().expect("an emitted descriptor");
         let dsc = sdsc.dscs_.dsc();
         assert_eq!(
-            serde_json::to_value(&dsc.scheduleTree_[0].maxDimSizes_).expect("the walk serializes"),
+            serde_json::to_value(&dsc.schedule_tree[0].max_dim_sizes).expect("the walk serializes"),
             serde_json::json!([-1, -1]),
             "a standalone block: dxp rebuilds its own [84, 128]"
         );
@@ -9140,14 +9184,18 @@ mod elementwise_tests {
         let dense = In::full(&dense_h).ew();
         let merged = In::y_broadcast(&merged_h, Spray::outer(4)).ew();
         let op = crate::ir::bridge::tiled_op_sdsc_op::pointwise_broadcast_opspec_from_tile(
-            &pointwise_tile_op(Extent::lit(64), Extent::lit(64), Extent::lit(4), 3),
-            256,
-            64,
+            TiledRows {
+                tile_op: &pointwise_tile_op(Extent::lit(64), Extent::lit(64), Extent::lit(4), 3),
+                rows: 256,
+                cols: 64,
+            },
             op_func_from_str("sub"),
             &[dense, merged],
-            "t7",
-            crate::addr::OutCorner::ZERO,
-            false,
+            EwOutput {
+                o_name: "t7",
+                out_offset: crate::addr::OutCorner::ZERO,
+                head_major: false,
+            },
             None,
             crate::work::CoreDivision::Ew(EwDivision::Law),
         )
@@ -9198,17 +9246,21 @@ mod elementwise_tests {
         let scores_h = rb("t5", 672, 64);
         let mask_h = rb("t6", 21, 64);
         let op = crate::ir::bridge::tiled_op_sdsc_op::pointwise_broadcast_opspec_from_tile(
-            &pointwise_tile_op(Extent::lit(21), Extent::lit(64), Extent::lit(32), 3),
-            672,
-            64,
+            TiledRows {
+                tile_op: &pointwise_tile_op(Extent::lit(21), Extent::lit(64), Extent::lit(32), 3),
+                rows: 672,
+                cols: 64,
+            },
             op_func_from_str("add"),
             &[
                 In::full(&scores_h).ew(),
                 In::y_broadcast(&mask_h, Spray::outer(32)).ew(),
             ],
-            "t7",
-            crate::addr::OutCorner::ZERO,
-            false,
+            EwOutput {
+                o_name: "t7",
+                out_offset: crate::addr::OutCorner::ZERO,
+                head_major: false,
+            },
             None,
             crate::work::CoreDivision::Ew(EwDivision::Law),
         )
@@ -9227,22 +9279,22 @@ mod elementwise_tests {
         let folds = crate::superdsc_opspec::SdscFoldSet::new(op.iter.cores_used());
         let sdsc = crate::emit::emit_sdsc("add_o7", &op, &folds, None).expect("it emits");
         let dsc = &sdsc.dscs_["add_o7"];
-        for n in dsc.scheduleTree_.iter() {
+        for n in dsc.schedule_tree.iter() {
             assert_eq!(
-                n.layoutDimOrder_,
+                n.layout_dim_order,
                 vec![Dim::Mb, Dim::Y, Dim::Out],
                 "{}",
                 n.name()
             );
             assert_eq!(
-                serde_json::to_value(&n.maxDimSizes_).expect("the walk serializes"),
+                serde_json::to_value(&n.max_dim_sizes).expect("the walk serializes"),
                 serde_json::json!([21, 32, 64]),
                 "{}",
                 n.name()
             );
         }
         assert_eq!(
-            dsc.labeledDs_[1].scale_,
+            dsc.labeled_ds[1].scale_,
             vec![Scale::Active, Scale::RedNonStick, Scale::Active],
             "the mask's broadcast `y`, in dxp's order"
         );
@@ -9261,14 +9313,18 @@ mod elementwise_tests {
         let dense = In::full(&dense_h).ew();
         let mask = In::y_broadcast(&mask_h, Spray::inner(4)).ew();
         let op = crate::ir::bridge::tiled_op_sdsc_op::pointwise_broadcast_opspec_from_tile(
-            &pointwise_tile_op(Extent::lit(64), Extent::lit(64), Extent::lit(4), 3),
-            256,
-            64,
+            TiledRows {
+                tile_op: &pointwise_tile_op(Extent::lit(64), Extent::lit(64), Extent::lit(4), 3),
+                rows: 256,
+                cols: 64,
+            },
             op_func_from_str("add"),
             &[dense, mask],
-            "t7",
-            crate::addr::OutCorner::ZERO,
-            false,
+            EwOutput {
+                o_name: "t7",
+                out_offset: crate::addr::OutCorner::ZERO,
+                head_major: false,
+            },
             None,
             crate::work::CoreDivision::Ew(EwDivision::Law),
         )
@@ -9311,17 +9367,21 @@ mod elementwise_tests {
         let a_h = rb("t5", 64, 64);
         let b_h = rb("t6", 64, 64);
         let err = crate::ir::bridge::tiled_op_sdsc_op::pointwise_broadcast_opspec_from_tile(
-            &pointwise_tile_op(Extent::lit(64), Extent::lit(64), Extent::lit(4), 3),
-            256,
-            64,
+            TiledRows {
+                tile_op: &pointwise_tile_op(Extent::lit(64), Extent::lit(64), Extent::lit(4), 3),
+                rows: 256,
+                cols: 64,
+            },
             op_func_from_str("add"),
             &[
                 In::y_broadcast(&a_h, Spray::outer(4)).ew(),
                 In::y_broadcast(&b_h, Spray::inner(4)).ew(),
             ],
-            "t7",
-            crate::addr::OutCorner::ZERO,
-            false,
+            EwOutput {
+                o_name: "t7",
+                out_offset: crate::addr::OutCorner::ZERO,
+                head_major: false,
+            },
             None,
             crate::work::CoreDivision::Ew(EwDivision::Law),
         )
@@ -9340,14 +9400,18 @@ mod elementwise_tests {
         let dense = In::full(&dense_h).ew();
         let merged = In::y_broadcast(&merged_h, Spray::outer(4)).ew();
         let Err(m) = crate::ir::bridge::tiled_op_sdsc_op::pointwise_broadcast_opspec_from_tile(
-            &pointwise_tile_op(Extent::lit(64), Extent::lit(64), Extent::lit(2), 3),
-            256,
-            64,
+            TiledRows {
+                tile_op: &pointwise_tile_op(Extent::lit(64), Extent::lit(64), Extent::lit(2), 3),
+                rows: 256,
+                cols: 64,
+            },
             op_func_from_str("sub"),
             &[dense, merged],
-            "t7",
-            crate::addr::OutCorner::ZERO,
-            false,
+            EwOutput {
+                o_name: "t7",
+                out_offset: crate::addr::OutCorner::ZERO,
+                head_major: false,
+            },
             None,
             crate::work::CoreDivision::Ew(EwDivision::Law),
         ) else {
@@ -9369,14 +9433,18 @@ mod elementwise_tests {
         let dense = In::full(&dense_h).ew();
         let merged = In::y_broadcast(&merged_h, Spray::outer(4)).ew();
         let Err(m) = crate::ir::bridge::tiled_op_sdsc_op::pointwise_broadcast_opspec_from_tile(
-            &pointwise_tile_op(Extent::lit(64), Extent::lit(128), Extent::lit(4), 3),
-            256,
-            128,
+            TiledRows {
+                tile_op: &pointwise_tile_op(Extent::lit(64), Extent::lit(128), Extent::lit(4), 3),
+                rows: 256,
+                cols: 128,
+            },
             op_func_from_str("sub"),
             &[dense, merged],
-            "t7",
-            crate::addr::OutCorner::ZERO,
-            false,
+            EwOutput {
+                o_name: "t7",
+                out_offset: crate::addr::OutCorner::ZERO,
+                head_major: false,
+            },
             None,
             crate::work::CoreDivision::Ew(EwDivision::Law),
         ) else {
@@ -9598,7 +9666,7 @@ mod elementwise_tests {
     //
     // ⭐⭐⭐ THE PROBE'S OWN SHAPE. The sampler's hash adds its per-row seed words against the
     // `[rows, PAD_V]` hash tile: `h = h*C2 + shi + stp` spells three `Col`-broadcast
-    // `addi32toi32` ops over SENUINT32 (the row word is gone from the key — the P3
+    // `addi32toi32` ops over SENUINT32 (the key carries no row word — the P3
     // localization ruling, 2026-10-27), the form this door refused until the int-bcast card leg
     // (a single `[1, 512]` dense i32 + a `[1, 1]` Col-broadcast i32, host-compared bit for bit
     // on nickm2) measures it. The admission routes through the SAME `elementwise_broadcast`
@@ -10090,11 +10158,11 @@ mod elementwise_tests {
     fn walk_of(op: &EmittedOp<crate::collective::TpWorld<1>>, lds: u32) -> serde_json::Value {
         let dsc = op.op.as_ref().expect("a descriptor").dscs_.dsc();
         serde_json::to_value(
-            &dsc.scheduleTree_
+            &dsc.schedule_tree
                 .iter()
-                .find(|n| n.nodeType_ == "allocate" && n.ldsIdx_ == lds)
+                .find(|n| n.node_type == "allocate" && n.lds_idx == lds)
                 .expect("an allocate node per operand")
-                .maxDimSizes_,
+                .max_dim_sizes,
         )
         .expect("the walk serializes")
     }
@@ -10104,12 +10172,12 @@ mod elementwise_tests {
     fn gap_of(op: &EmittedOp<crate::collective::TpWorld<1>>, lds: u32) -> (serde_json::Value, i64) {
         let dsc = op.op.as_ref().expect("a descriptor").dscs_.dsc();
         let node = dsc
-            .scheduleTree_
+            .schedule_tree
             .iter()
-            .find(|n| n.nodeType_ == "allocate" && n.ldsIdx_ == lds)
+            .find(|n| n.node_type == "allocate" && n.lds_idx == lds)
             .expect("an allocate node per operand");
         (
-            serde_json::to_value(node.backGapCore_).expect("the gap serializes"),
+            serde_json::to_value(node.back_gap_core).expect("the gap serializes"),
             i64::from(
                 dsc.space
                     .n()
@@ -10452,7 +10520,7 @@ mod elementwise_tests {
         // The output operand is the LAST allocate node (inputs first, output last).
         let out_node = sdsc
             .placed()
-            .rfind(|n| n.nodeType_ == "allocate")
+            .rfind(|n| n.node_type == "allocate")
             .expect("an allocate node per operand, the output last");
         let start: u64 = out_node.base();
         // The intra-tensor element offset: `(8192/64)·(25·64)` = 128·1600 = 204800 elements = 409600 B.
@@ -10475,7 +10543,7 @@ mod elementwise_tests {
             .as_ref()
             .expect("descriptor")
             .placed()
-            .rfind(|n| n.nodeType_ == "allocate")
+            .rfind(|n| n.node_type == "allocate")
             .expect("output allocate");
         let start0: u64 = out0.base();
         let expect = ((c0 / FP16_ELEMS_PER_STICK) as u64)
@@ -10522,7 +10590,7 @@ mod elementwise_tests {
                 .as_ref()
                 .expect("descriptor")
                 .placed()
-                .filter(|n| n.nodeType_ == "allocate")
+                .filter(|n| n.node_type == "allocate")
                 .map(|n| n.base())
                 .collect()
         };
@@ -10640,7 +10708,7 @@ mod elementwise_tests {
             .as_ref()
             .expect("descriptor")
             .placed()
-            .filter(|n| n.nodeType_ == "allocate")
+            .filter(|n| n.node_type == "allocate")
             .map(|n| n.base())
             .collect()
     }
@@ -10937,8 +11005,15 @@ mod elementwise_tests {
             op.with_attr(a, AttrKey::Shape, Attr::IntList(a.ints(dims)))
                 .with_attr(a, AttrKey::Dtype, Attr::Dtype(dt))
         };
-        let (p_t, p_i, zero, v_t, v_i, tile, load) =
-            (Ssa(0), Ssa(1), Ssa(2), Ssa(3), Ssa(4), Ssa(5), Ssa(6));
+        let (p_t, p_i, zero, v_t, v_i, tile, load) = (
+            Ssa::new(0),
+            Ssa::new(1),
+            Ssa::new(2),
+            Ssa::new(3),
+            Ssa::new(4),
+            Ssa::new(5),
+            Ssa::new(6),
+        );
         let sub = a.expr(AffineExpr::Add(
             a.expr(AffineExpr::Sym(1)),
             a.expr(AffineExpr::Dim(0)),
@@ -11086,10 +11161,10 @@ mod elementwise_tests {
     fn a_chunk_at_corner_zero_keeps_the_seeded_emission() {
         let orders = |ops: &Vec<EmittedOp<crate::collective::TpWorld<1>>>| -> Vec<Vec<Dim>> {
             let dsc = ops[0].op.as_ref().expect("descriptor").dscs_.dsc();
-            dsc.scheduleTree_
+            dsc.schedule_tree
                 .iter()
-                .filter(|n| n.nodeType_ == "allocate")
-                .map(|n| n.layoutDimOrder_.to_vec())
+                .filter(|n| n.node_type == "allocate")
+                .map(|n| n.layout_dim_order.to_vec())
                 .collect()
         };
         let (r0, ..) = mlp_chunks_at_zero();
@@ -11354,12 +11429,14 @@ pub fn rmsnorm_at<T: crate::collective::Tp>(
     let t = out.tid;
     let cols_e = out.c_len;
     assemble_rmsnorm(
-        &format!("o{t}"),
-        rows_e,
-        cols_e,
-        &x,
+        RowIsland {
+            prefix: &format!("o{t}"),
+            rows_e,
+            cols_e,
+            x: &x,
+            out_id: crate::place::SynthId::Act(t),
+        },
         &gamma,
-        crate::place::SynthId::Act(t),
         &eps_const,
         ones_const.as_deref(),
         sym_id_base,
@@ -11423,11 +11500,13 @@ pub fn rmsnorm_unit_at<T: crate::collective::Tp>(
     let t = out.tid;
     let cols_e = out.c_len;
     assemble_rmsnorm_unit(
-        &format!("o{t}"),
-        rows_e,
-        cols_e,
-        &x,
-        crate::place::SynthId::Act(t),
+        RowIsland {
+            prefix: &format!("o{t}"),
+            rows_e,
+            cols_e,
+            x: &x,
+            out_id: crate::place::SynthId::Act(t),
+        },
         &eps_const,
         sym_id_base,
         layout,
@@ -11608,10 +11687,12 @@ pub fn windowed_rmsnorm<T: crate::collective::Tp>(
     let mut ops: Vec<EmittedOp<T>> = Vec::new();
     if let (Some(g), Some(ones), Some(gw)) = (&gamma_h, &ones_h, &gw_h) {
         ops.push(pw2(
-            &format!("rmga_o{t}"),
-            "add",
-            crate::sdsc_abstract::RowCount::of_token_rows(crate::extent::Extent::lit(1)),
-            f_cols,
+            OpDecl {
+                op_name: &format!("rmga_o{t}"),
+                op_func: "add",
+                rows: crate::sdsc_abstract::RowCount::of_token_rows(crate::extent::Extent::lit(1)),
+                cols: f_cols,
+            },
             In::mb(g),
             In::scalar(ones),
             gw,
@@ -11631,10 +11712,12 @@ pub fn windowed_rmsnorm<T: crate::collective::Tp>(
         // 1. sq16 = x² over the head window (out at the window — `pw2`'s ZERO would
         //    make every head overwrite head 0's block).
         ops.push(assemble_pointwise_broadcast_off(
-            &format!("rmsq_{prefix}"),
-            "mul",
-            t_rows,
-            f_cols,
+            OpDecl {
+                op_name: &format!("rmsq_{prefix}"),
+                op_func: "mul",
+                rows: t_rows,
+                cols: f_cols,
+            },
             &[In::sliced(&x_h, win).ew(), In::sliced(&x_h, win).ew()],
             &sq16_h,
             win,
@@ -11671,10 +11754,12 @@ pub fn windowed_rmsnorm<T: crate::collective::Tp>(
             ops.extend(split);
         } else {
             ops.push(assemble_reduce_off(
-                &rmmean_op,
-                "mean",
-                t_rows,
-                f_cols,
+                OpDecl {
+                    op_name: &rmmean_op,
+                    op_func: "mean",
+                    rows: t_rows,
+                    cols: f_cols,
+                },
                 // The data window is head `h`'s `[m, d]` slab of the `[m, full]` square — `col_of`'s
                 // whole-block shift, minted against the buffer's own handle.
                 win_reduce_data(
@@ -11703,10 +11788,12 @@ pub fn windowed_rmsnorm<T: crate::collective::Tp>(
         }
         // 3. mean + eps.
         ops.push(pw2(
-            &format!("rmeps_{prefix}"),
-            "add",
-            t_rows,
-            s_cols,
+            OpDecl {
+                op_name: &format!("rmeps_{prefix}"),
+                op_func: "add",
+                rows: t_rows,
+                cols: s_cols,
+            },
             In::full(&mean_h),
             In::scalar(&eps_h),
             &meps_h,
@@ -11715,10 +11802,12 @@ pub fn windowed_rmsnorm<T: crate::collective::Tp>(
         )?);
         // 4. rinv = rsqrt(mean+eps).
         ops.push(pw1(
-            &format!("rmrsqrt_{prefix}"),
-            "rsqrt",
-            t_rows,
-            s_cols,
+            OpDecl {
+                op_name: &format!("rmrsqrt_{prefix}"),
+                op_func: "rsqrt",
+                rows: t_rows,
+                cols: s_cols,
+            },
             In::full(&meps_h),
             &rinv_h,
             sym_id_base,
@@ -11730,10 +11819,12 @@ pub fn windowed_rmsnorm<T: crate::collective::Tp>(
         //    when the convention states an offset, the stored row when it does not.
         if let Some(g) = &gamma_h {
             ops.push(assemble_pointwise_broadcast_off(
-                &format!("rmxn_{prefix}"),
-                "multiply",
-                t_rows,
-                f_cols,
+                OpDecl {
+                    op_name: &format!("rmxn_{prefix}"),
+                    op_func: "multiply",
+                    rows: t_rows,
+                    cols: f_cols,
+                },
                 &[In::sliced(&x_h, win).ew(), In::col(&rinv_h).ew()],
                 &xn_h,
                 win,
@@ -11742,10 +11833,12 @@ pub fn windowed_rmsnorm<T: crate::collective::Tp>(
             )?);
             let gain = gw_h.as_ref().unwrap_or(g);
             ops.push(assemble_pointwise_broadcast_off(
-                &format!("rmg_{prefix}"),
-                "multiply",
-                t_rows,
-                f_cols,
+                OpDecl {
+                    op_name: &format!("rmg_{prefix}"),
+                    op_func: "multiply",
+                    rows: t_rows,
+                    cols: f_cols,
+                },
                 &[In::sliced(&xn_h, win).ew(), In::mb(gain).ew()],
                 &out_h,
                 win,
@@ -11754,10 +11847,12 @@ pub fn windowed_rmsnorm<T: crate::collective::Tp>(
             )?);
         } else {
             ops.push(assemble_pointwise_broadcast_off(
-                &format!("rmxn_{prefix}"),
-                "multiply",
-                t_rows,
-                f_cols,
+                OpDecl {
+                    op_name: &format!("rmxn_{prefix}"),
+                    op_func: "multiply",
+                    rows: t_rows,
+                    cols: f_cols,
+                },
                 &[In::sliced(&x_h, win).ew(), In::col(&rinv_h).ew()],
                 &out_h,
                 win,
@@ -11810,11 +11905,13 @@ pub fn tanhsoftcap<T: crate::collective::Tp>(
     let x = tensors[0].name();
     let t = out.tid;
     Ok(assemble_tanhsoftcap(
-        &format!("o{t}"),
-        Extent::lit(rows),
-        Extent::lit(cols),
-        &x,
-        crate::place::SynthId::Act(t),
+        RowIsland {
+            prefix: &format!("o{t}"),
+            rows_e: Extent::lit(rows),
+            cols_e: Extent::lit(cols),
+            x: &x,
+            out_id: crate::place::SynthId::Act(t),
+        },
         &cap_const,
         sym_id_base,
         layout,
@@ -11859,10 +11956,14 @@ pub fn scalarweightmul<T: crate::collective::Tp>(
     let out_h = rb(&out.name(), rows, cols);
     let op_name = format!("scalarmul_o{t}");
     Ok(vec![pw2(
-        &op_name,
-        "multiply",
-        crate::sdsc_abstract::RowCount::of_token_rows(crate::extent::Extent::lit(rows)),
-        crate::sdsc_abstract::BlockCols::of_feature_cols(crate::extent::Extent::lit(cols)),
+        OpDecl {
+            op_name: &op_name,
+            op_func: "multiply",
+            rows: crate::sdsc_abstract::RowCount::of_token_rows(crate::extent::Extent::lit(rows)),
+            cols: crate::sdsc_abstract::BlockCols::of_feature_cols(crate::extent::Extent::lit(
+                cols,
+            )),
+        },
         In::full(&x_h),
         In::scalar(&w_h),
         &out_h,
@@ -11991,10 +12092,14 @@ pub fn reshape<T: crate::collective::Tp>(
     for q in 0..n_sticks {
         let base = q * u64::from(stk);
         ops.push(assemble_pointwise_broadcast_off(
-            &format!("reshape{q}_o{}", out.tid),
-            "identity",
-            crate::sdsc_abstract::RowCount::of_token_rows(crate::extent::Extent::lit(1)),
-            crate::sdsc_abstract::BlockCols::of_one_stick(crate::sdsc_abstract::Lanes::FP16),
+            OpDecl {
+                op_name: &format!("reshape{q}_o{}", out.tid),
+                op_func: "identity",
+                rows: crate::sdsc_abstract::RowCount::of_token_rows(crate::extent::Extent::lit(1)),
+                cols: crate::sdsc_abstract::BlockCols::of_one_stick(
+                    crate::sdsc_abstract::Lanes::FP16,
+                ),
+            },
             &[In::sliced(
                 &src_name,
                 crate::addr::rc_of(
@@ -12033,9 +12138,9 @@ pub fn reshape<T: crate::collective::Tp>(
 /// descriptor.
 ///
 /// ⭐ AND THIS IS THE ONLY BODY. [`scalarmul`] DELEGATES here, so the two doors cannot drift about
-/// what a scalarmul emits — only about where its number came from. It used to be a COPY with that
-/// same sentence on it, and the copy drifted in the one arm nothing could reach; see the operand-order
-/// note below for what that cost.
+/// what a scalarmul emits — only about where its number came from. A COPY with that same sentence
+/// on it drifts in the one arm nothing can reach; see the operand-order note below for what that
+/// costs.
 pub fn scalarmul_at<T: crate::collective::Tp>(
     name: &str,
     scale: f32,
@@ -12389,11 +12494,13 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
         .map_err(Error::from);
     }
     Ok(vec![assemble_pointwise_broadcast_off_from_tile(
-        &op_name,
+        OpDecl {
+            op_name: &op_name,
+            op_func: "multiply",
+            rows,
+            cols,
+        },
         &tile_op,
-        "multiply",
-        rows,
-        cols,
         &inputs,
         &out_h,
         corner,
@@ -12410,11 +12517,11 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
 /// kind. A producer whose program states a bare `linalg.reduce` — every Triton `tl.sum(x, 1)` or
 /// `tl.max(x, 1)` that is not part of a recognised rmsnorm — had no entry point at all.
 ///
-/// # ⭐ THE WIDE MULTI-ROW MAX LOWERS — THE REFUSAL THAT USED TO LIVE HERE MISREAD ITS ONE DIAGNOSTIC
+/// # ⭐ THE WIDE MULTI-ROW MAX LOWERS — A REFUSAL HERE WOULD MISREAD ITS ONE DIAGNOSTIC
 ///
-/// This door used to REFUSE `Max` at `rows > 1 && cols > 64` by name, on the reading that the
-/// on-card reduce-MAX "mis-combines the per-stick partial maxima and hands back the seed" inside
-/// exactly that cell. The template's own DDL refutes both halves of that sentence:
+/// This door does NOT refuse `Max` at `rows > 1 && cols > 64`. The reading behind such a refusal —
+/// that the on-card reduce-MAX "mis-combines the per-stick partial maxima and hands back the seed"
+/// inside exactly that cell — is one the template's own DDL refutes in both halves:
 ///
 /// * `summeanmaxexx2.ddl` seeds the identity ITSELF — `negInf`/`posInf`/`zero`/`one`
 ///   `ddl.define_constant`s (`:69-72`) that the PE accumulator LRFs are initialized from (negInf
@@ -12554,17 +12661,19 @@ pub fn reduce<T: crate::collective::Tp>(
                 layout,
             )
             .map_err(|e| Error {
-                message: format!("{name}: {}", e.0),
+                message: format!("{name}: {}", e.get()),
             })?;
             if let Some(ops) = split {
                 return Ok(ops);
             }
             Ok(vec![
                 crate::ir::bridge::tiled_op_sdsc_op::reduce::assemble_reduce_seeded(
-                    &op_name,
-                    kind.op_func(),
-                    data.r_len,
-                    data.c_len,
+                    OpDecl {
+                        op_name: &op_name,
+                        op_func: kind.op_func(),
+                        rows: data.r_len,
+                        cols: data.c_len,
+                    },
                     &rb(&data.name(), rows, cols),
                     &rb(&out.name(), rows, 1),
                     sym_id_base,
@@ -12621,7 +12730,7 @@ pub fn reduce<T: crate::collective::Tp>(
                 layout,
             )
             .map_err(|e| Error {
-                message: format!("{name}: {}", e.0),
+                message: format!("{name}: {}", e.get()),
             })?;
             if let Some(ops) = split {
                 return Ok(ops);
@@ -12738,17 +12847,19 @@ pub fn reduce_df<T: crate::collective::Tp>(
         layout,
     )
     .map_err(|e| Error {
-        message: format!("{name}: {}", e.0),
+        message: format!("{name}: {}", e.get()),
     })?;
     if let Some(ops) = split {
         return Ok(ops);
     }
     Ok(vec![
         crate::ir::bridge::tiled_op_sdsc_op::reduce::assemble_reduce_df(
-            &op_name,
-            kind.op_func(),
-            rows,
-            cols,
+            OpDecl {
+                op_name: &op_name,
+                op_func: kind.op_func(),
+                rows,
+                cols,
+            },
             &data.name(),
             &out.name(),
             df,

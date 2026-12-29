@@ -40,7 +40,7 @@ pub async fn run<C: clap::CommandFactory>(command: Commands) -> anyhow::Result<(
             }
         }
         #[cfg(feature = "bench")]
-        Commands::Bench(cmd) => commands::bench::run_bench(*cmd).await,
+        Commands::Bench(cmd) => scratchy_bench::run_bench(*cmd).await,
         #[cfg(any(feature = "chat", feature = "serve"))]
         Commands::Batch(args) | Commands::RunBatch(args) => commands::batch::run_batch(args).await,
         #[cfg(any(feature = "chat", feature = "fetch"))]

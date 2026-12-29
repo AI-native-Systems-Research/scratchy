@@ -191,9 +191,10 @@ pub fn lower_op<T: ktir_superdsc::collective::Tp>(
     layout: Option<&BundleLayout>,
     quantized: &mut QuantizedActivations,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
-    let k = e.ktir.as_ref().ok_or_else(|| Error {
-        message: format!("{}: no KTIR program to lower", e.op_name),
-    })?;
+    let k = e
+        .ktir
+        .as_ref()
+        .ok_or_else(|| Error::new(format!("{}: no KTIR program to lower", e.op_name)))?;
     let mut ops = lower(k, sym_id_base, layout, quantized)?;
     for o in &mut ops {
         o.tp_consume = e.tp_consume;
@@ -397,13 +398,13 @@ fn rope_at_geometry<T: ktir_superdsc::collective::Tp>(
             core::marker::PhantomData::<T>,
         ),
     )
-    .ok_or_else(|| Error {
-        message: format!(
+    .ok_or_else(|| {
+        Error::new(format!(
             "{name}: head_dim {hd} has no const-generic instantiation. The head dim parameterises \
              the device layout (the rotate's stick and lane factors are functions of head_dim and \
              the lanes), so it must be a const, not a value. The instantiations are read from the \
              model configs in scope ({}); this head dim belongs to none of them.",
             scratchy_subtile::model_geometry::geometry_sources(),
-        ),
+        ))
     })?
 }

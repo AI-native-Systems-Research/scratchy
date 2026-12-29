@@ -65,12 +65,12 @@ mod draft_capture {
         let fuf = unroll_ast(&insert(&ast), &llama(&[1, 3]));
         let adds: Vec<u32> = (fuf.nodes.iter())
             .filter(|n| n.op == OpKind::Add)
-            .map(|n| n.id.0)
+            .map(|n| n.id.get())
             .collect();
         let captured: Vec<u32> = (fuf.nodes.iter())
             .filter(|n| n.op == OpKind::CaptureHidden)
             .map(|n| match n.inputs[0] {
-                FufInput::Tile { id, .. } => id.0,
+                FufInput::Tile { id, .. } => id.get(),
                 ref other => panic!("a capture of {other:?}"),
             })
             .collect();

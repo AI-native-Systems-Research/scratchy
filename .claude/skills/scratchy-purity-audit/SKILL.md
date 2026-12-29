@@ -172,6 +172,7 @@ Anything else, including a second checkpoint check outside that one door, is a v
 - Report counts plus the worst examples, not a list of all of them.
 
 ### P5. Newtypes for every quantity; no raw scalars; no strings
+Enforced, for a float stored as bits in a field (a `*_bits: u32` or `u64` field its crate converts with `from_bits` or `to_bits`), by the `p5_*` lints in `lints/scratchy-purity-lints` (`scripts/purity.sh`); a finding there is the verdict.
 - [P5.a] No naked `u32`/`u64`/`usize`/`f32`/`bool`/`&str` quantity crosses an API: `m`, `n`, `k`, `rows`, `cols`, `head_dim`, `kv_heads`, `top_k`, `bucket_m`, eps and scale are each their own type.
 - [P5.b] A newtype with a `pub` inner field (`struct X(pub u64)`) is not a newtype. The one checking constructor is the only way in, and `get()` is the only exit.
 - [P5.c] Floats stored as bits (`eps_bits: u32`, `theta_bits: u64`) are a raw scalar. Use a newtype that implements `Eq` over its bits internally.
@@ -192,6 +193,7 @@ Anything else, including a second checkpoint check outside that one door, is a v
   - The end state is ONE representation shared by every target and the runtime; a design that adds another copy of the facts is not progress.
 
 ### P7. A real compiler ladder: derived, never declared per model
+Enforced in part by the `p7_*` lint in `lints/scratchy-purity-lints` (`scripts/purity.sh`); a finding there is the verdict.
 - [P7.a] No model, arch or stem names in logic: `match arch`, `.contains(&arch)`, `&[&str]` arch or preset allowlists, `RouteProgram::Qwen*`, `GEMMA_PROGRAM` template flags. Name the math ("top-k, scale, softmax"), never the model.
 - [P7.b] A fact that follows from configs the compiler loads is derived in ONE shared place: no new `overrides.json` hand entries, no arch branches, no model-wide "has X anywhere" proxies.
 - [P7.c] A kernel family covers the general shape space through instantiation, with a rung for off-tile shapes. If coverage is exactly the shapes of the checkpoints in hand, that is the finding: head dims {256, 512}, expert counts {128, 256}, "a tiny parity config's GEMMs sit off the tiles".
@@ -236,6 +238,7 @@ Anything else, including a second checkpoint check outside that one door, is a v
 
 ### P11. Lock and comment hygiene
 Report these as one grouped line after the rules above.
+Enforced by the `p11_*` lints in `lints/scratchy-purity-lints` (`scripts/purity.sh`); a finding there is the verdict.
 - [P11.a] No `#[allow]` anywhere: not at a site, and not in a `[lints]` table. Find the design the lint doesn't flag. (Main's `[lints]` tables only declare check-cfg.)
 - [P11.b] No escape-hatch constructors (`from_untyped`, `conflated_with_*`, a `pub` raw constructor on a checked type).
 - [P11.c] No weakened tests or ratchets ("did the number get smaller?").
@@ -247,6 +250,7 @@ Report these as one grouped line after the rules above.
   That applies to `Cargo.toml` comments too.
 
 ### P12. Proper tests: in-tree Rust, never standing in for a type
+Enforced, for a `compile_fail` doctest that names no error code, by the `p12_*` lints in `lints/scratchy-purity-lints` (`scripts/purity.sh`); a finding there is the verdict.
 - [P12.a] A test is never written where a type could carry the fact (the ranking at the top of §1).
 - [P12.b] Type proofs are `compile_fail` doctests that name their error code. Only nightly rustdoc checks the code (stable ignores it), so they're proved by the nightly run.
 - [P12.c] No out-of-tree gate pipelines (Python or shell comparers, tape dumpers, ad-hoc gate scripts): "we are a rust project; we need proper tests".

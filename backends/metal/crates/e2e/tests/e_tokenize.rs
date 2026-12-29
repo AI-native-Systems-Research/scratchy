@@ -112,7 +112,8 @@ async fn test_detokenize() {
     let detok_resp = client.detokenize(&detok_req).await.unwrap();
 
     assert_eq!(
-        detok_resp.prompt, "The quick brown fox",
+        detok_resp.get(),
+        "The quick brown fox",
         "detokenize should roundtrip back to original text"
     );
 }
@@ -132,7 +133,7 @@ async fn test_detokenize_empty() {
     };
     let resp = client.detokenize(&request).await.unwrap();
     assert!(
-        resp.prompt.is_empty(),
+        resp.get().is_empty(),
         "empty tokens should produce empty text"
     );
 }

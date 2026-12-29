@@ -9,6 +9,7 @@ use half::bf16;
 use objc2_metal::MTLSize;
 use scratchy_target_metal::aot::{BakedPipeline, baked_pipeline};
 use scratchy_target_metal::device::detect_device;
+use scratchy_target_metal::mtl4_dispatch::ThreadgroupGrid;
 use scratchy_target_metal::tape::constants::{ConstSlot, ConstantValue};
 use scratchy_target_metal::tape::ids::{ElementCount, NumExperts, TopK};
 use scratchy_target_metal::tape::kernel_constants::{
@@ -65,7 +66,17 @@ fn run<'a>(
         let mut batch = common::Mtl4DispatchBatch::begin(device).expect("an MTL4 queue");
         for _ in 0..n {
             for d in chain() {
-                batch.encode(d.pso, &d.buffers, &[], &[], &[], d.groups, d.threads);
+                batch.encode(
+                    d.pso,
+                    &d.buffers,
+                    &[],
+                    &[],
+                    &[],
+                    ThreadgroupGrid {
+                        threadgroups: d.groups,
+                        threads_per_threadgroup: d.threads,
+                    },
+                );
                 batch.barrier();
             }
         }
@@ -127,7 +138,7 @@ impl Routing {
             }
         };
         let pairs = n * k;
-        let (experts, top_k) = (NumExperts(e as u32), TopK(k as u32));
+        let (experts, top_k) = (NumExperts::new(e as u32), TopK::new(k as u32));
         let bn = if e > 128 { 64 } else { 32 };
         let pipe = |lib: &'static str, sym: &str, c: Vec<ConstantValue>| {
             baked_pipeline(device, lib, sym, c).expect(lib)
@@ -155,8 +166,9 @@ impl Routing {
             top_k_consts(),
         );
         chain.push((p, Stage::Gather));
-        if let Some(Scale(scale)) = program.scale {
-            let elements = ElementCount(pairs as u32);
+        if let Some(scale) = program.scale {
+            let scale = scale.get();
+            let elements = ElementCount::new(pairs as u32);
             let c = ScalarMulConstants { scale, elements }.into();
             let p = pipe("elementwise", "scalar_mul_bf16_specialized", c);
             chain.push((p, Stage::Scale));
@@ -174,7 +186,7 @@ impl Routing {
             }
         }
         if program.expert_scale.is_some() {
-            let c = vec![ConstantValue::uint(ConstSlot(0), pairs as u32)];
+            let c = vec![ConstantValue::uint(ConstSlot::new(0), pairs as u32)];
             let p = pipe("moe_per_expert_scale", "moe_per_expert_scale_bfloat16", c);
             chain.push((p, Stage::ExpertScale));
         }
@@ -277,9 +289,9 @@ impl Routing {
 
 const GEMMA: RouteProgram = RouteProgram {
     pre: RoutePre::None,
-    scale: Some(Scale(0.018_844_6)),
+    scale: Some(Scale::new(0.018_844_6)),
     post: RoutePost::Softmax,
-    expert_scale: Some(LayerId(0)),
+    expert_scale: Some(LayerId::new(0)),
     post_scale: None,
 };
 const TOP_K_SOFTMAX: RouteProgram = RouteProgram {
@@ -306,7 +318,7 @@ const SHARED_UNNORMED: RouteProgram = RouteProgram {
 /// GLM-4.5's noaux_tc: F32 sigmoid + correction bias ordering the picks, the UNBIASED sigmoids
 /// renormalized as the scores.
 const GLM: RouteProgram = RouteProgram {
-    pre: RoutePre::SigmoidBias(LayerId(0)),
+    pre: RoutePre::SigmoidBias(LayerId::new(0)),
     scale: None,
     post: RoutePost::Renorm,
     expert_scale: None,
@@ -316,14 +328,14 @@ const GLM: RouteProgram = RouteProgram {
 /// AFTER the renorm, which a scale before it would cancel.
 const fn nemotron(routed_scaling_factor: f32) -> RouteProgram {
     RouteProgram {
-        post_scale: Some(Scale(routed_scaling_factor)),
+        post_scale: Some(Scale::new(routed_scaling_factor)),
         ..GLM
     }
 }
 /// gpt-oss's biased router: the F32 linear bias added to each logit orders the top-4 picks, and
 /// the BIASED values are read back as the scores, softmaxed over the top-4.
 const GPT_OSS: RouteProgram = RouteProgram {
-    pre: RoutePre::Bias(LayerId(0)),
+    pre: RoutePre::Bias(LayerId::new(0)),
     scale: None,
     post: RoutePost::Softmax,
     expert_scale: None,
@@ -406,7 +418,8 @@ fn sigmoid_bias_routing_matches_the_reference(
         // compare as the rounded reference, the same bits mlx's bf16 scores hold. The last
         // scale multiplies the stored bf16 score in F32 and rounds again.
         let mut want: Vec<bf16> = unbiased.iter().map(|&f| bf16::from_f32(f)).collect();
-        if let Some(Scale(scale)) = program.post_scale {
+        if let Some(scale) = program.post_scale {
+            let scale = scale.get();
             want = want
                 .iter()
                 .map(|w| bf16::from_f32(w.to_f32() * scale))
@@ -481,7 +494,7 @@ fn gpt_oss_biased_routing_matches_the_reference() {
     }
     // The softmax over those rows, by the standalone kernel the routing kernel's row op shares.
     let c = SoftmaxConstants {
-        row: ScoresRow::TopK(TopK(k as u32)),
+        row: ScoresRow::TopK(TopK::new(k as u32)),
     }
     .into();
     let softmax =
@@ -495,8 +508,10 @@ fn gpt_oss_biased_routing_matches_the_reference() {
         &[],
         &[],
         &[],
-        size(n, 1, 1),
-        size(256, 1, 1),
+        ThreadgroupGrid {
+            threadgroups: size(n, 1, 1),
+            threads_per_threadgroup: size(256, 1, 1),
+        },
     );
     batch.commit(true);
     let want: Vec<u16> = common::read_slice(&want_scores, n * k);

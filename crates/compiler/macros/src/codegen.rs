@@ -1405,14 +1405,14 @@ fn emit_fingerprint_check(
                         if shape.last() != Some(&#cols) {
                             return false;
                         }
-                        __EXPERT_INPUT_SEEN = true;
+                        __expert_input_seen = true;
                     }
                 }
             });
             quote! {
-                let mut __EXPERT_INPUT_SEEN = false;
+                let mut __expert_input_seen = false;
                 #(#probes)*
-                if !__EXPERT_INPUT_SEEN {
+                if !__expert_input_seen {
                     return false;
                 }
             }
@@ -1526,28 +1526,43 @@ fn effective_fingerprint_rows<'a>(
     }
 }
 
+/// The model an emission is for and the target it compiles to: what every
+/// per-model emitter below reads.
+#[derive(Clone, Copy)]
+pub struct ModelEmitCx<'a> {
+    pub program: &'a Program,
+    pub fuf: &'a Fuf,
+    pub model: &'a ModelParams,
+    pub manifest: &'a crate::weights_manifest::WeightsManifest,
+    pub tp_world_size: u8,
+    pub emitter: &'a dyn crate::target::TargetEmitter,
+}
+
 /// Emit the `Weights` struct definition (or alias) + its `load` +
 /// `fingerprint_matches` free fns. Returns the tokens alongside the
 /// packed rows its fingerprint gate actually carries (the canonical's,
 /// for a rowless shim) so the caller can hand them to that variant's
 /// future shims.
-#[allow(clippy::too_many_arguments)]
 fn emit_weights_struct(
-    program: &Program,
-    fuf: &Fuf,
+    cx: ModelEmitCx<'_>,
     // The accessor set, from the SHARED TAPE. `None` (no tape lowered
     // for this variant — a shim, or a target's first pass before the
     // front-end swap) emits a `Weights` with no accessor fields.
     tape_accessors: Option<&[WeightAccessor]>,
     // The fields' typed handles (none for a shim, whose `Weights` is its canonical's).
     dims: &ModelDims,
-    model: &ModelParams,
-    manifest: &crate::weights_manifest::WeightsManifest,
     mode: WeightsEmitMode<'_>,
     emit_fingerprint: bool,
     canonical_packed_rows: Option<&[PackedRow]>,
-    emitter: &dyn crate::target::TargetEmitter,
 ) -> (TokenStream, Vec<PackedRow>) {
+    let ModelEmitCx {
+        program,
+        fuf,
+        model,
+        manifest,
+        emitter,
+        ..
+    } = cx;
     let accessors: Vec<WeightAccessor> = tape_accessors.map(<[_]>::to_vec).unwrap_or_default();
 
     // Group accessors by base for the Vec<T> compression. Layered
@@ -2291,7 +2306,7 @@ pub(crate) fn base_layer(
     field_name: &str,
     layer: Option<UnrollIndex>,
 ) -> (String, Option<UnrollIndex>) {
-    let suffix = layer.map(|n| format!("_{}", n.0));
+    let suffix = layer.map(|n| format!("_{}", n.get()));
     match suffix.as_deref().and_then(|s| field_name.strip_suffix(s)) {
         Some(base) => (base.to_string(), layer),
         None => (field_name.to_string(), None),
@@ -2562,7 +2577,7 @@ impl ModelDims {
             };
             let held: std::collections::BTreeSet<String> = ids.iter().map(weight_marker).collect();
             for id in &ids {
-                dims.weight_markers.insert(id.0, weight_marker(id));
+                dims.weight_markers.insert(id.get(), weight_marker(id));
             }
             let family = match held.iter().collect::<Vec<_>>().as_slice() {
                 [one] => one.to_string(),
@@ -2916,8 +2931,8 @@ pub fn group_accessors_by_base(accessors: &[WeightAccessor]) -> Vec<AccessorGrou
                 (None, false) => {
                     let layers: Vec<UnrollIndex> =
                         tape_index.layered_entries.keys().copied().collect();
-                    let starts_at_zero = layers.first().copied() == Some(UnrollIndex(0));
-                    let contiguous = layers.iter().enumerate().all(|(i, l)| l.0 == i as u64);
+                    let starts_at_zero = layers.first().copied() == Some(UnrollIndex::new(0));
+                    let contiguous = layers.iter().enumerate().all(|(i, l)| l.get() == i as u64);
                     let kind = if starts_at_zero && contiguous {
                         AccessorGroupKind::LayeredContiguous
                     } else {
@@ -2944,6 +2959,22 @@ pub fn group_accessors_by_base(accessors: &[WeightAccessor]) -> Vec<AccessorGrou
             }
         })
         .collect()
+}
+
+/// Each of `n_layers` layers loaded by `expr`, into a `Vec`: the closure names `layer` when `expr`
+/// reads it, and `_` when every layer loads alike.
+fn each_layer(n_layers: u32, expr: &TokenStream) -> TokenStream {
+    let n = proc_macro2::Literal::u32_unsuffixed(n_layers);
+    let [reads] = crate::target::named(expr, ["layer"]);
+    let layer = syn::Ident::new(
+        if reads { "layer" } else { "_" },
+        proc_macro2::Span::call_site(),
+    );
+    quote! {
+        (0u32..#n)
+            .map(|#layer: u32| -> ::anyhow::Result<_> { #expr })
+            .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
+    }
 }
 
 /// The checkpoint name of the tensor whose layer-0 name is `layer0`, at each of `layers` layers:
@@ -3153,7 +3184,6 @@ fn emit_layered_load_body(
     // mixed/dynamic quant, OptiQ); the held arms then load each layer at its own. `None` = uniform.
     per_layer: Option<&[&FieldLoad]>,
 ) -> TokenStream {
-    let n_lit = proc_macro2::Literal::u32_unsuffixed(n_layers);
     // Build the `<root>.0.` form for `layer_names`. `None` for decoder bodies.
     let vision_zero_prefix: Option<String> = vision_layered_root.map(|r| format!("{r}.0."));
     let vision_zero_prefix_ref: Option<&str> = vision_zero_prefix.as_deref();
@@ -3178,11 +3208,7 @@ fn emit_layered_load_body(
                 )
             };
             let expr = crate::stored::norm_load_expr(load, &names);
-            quote! {
-                (0u32..#n_lit)
-                    .map(|layer: u32| -> ::anyhow::Result<_> { #expr })
-                    .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
-            }
+            each_layer(n_layers, &expr)
         }
         FieldLoad::Stored(load) => {
             assert!(
@@ -3198,11 +3224,7 @@ fn emit_layered_load_body(
                 )
             };
             let expr = crate::stored::load_expr(load, &names);
-            quote! {
-                (0u32..#n_lit)
-                    .map(|layer: u32| -> ::anyhow::Result<_> { #expr })
-                    .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
-            }
+            each_layer(n_layers, &expr)
         }
         FieldLoad::Tensor(load) => {
             let names = |path: &str| {
@@ -3214,11 +3236,7 @@ fn emit_layered_load_body(
                 )
             };
             let expr = crate::stored::tensor_load_expr(load, &names);
-            quote! {
-                (0u32..#n_lit)
-                    .map(|layer: u32| -> ::anyhow::Result<_> { #expr })
-                    .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
-            }
+            each_layer(n_layers, &expr)
         }
         FieldLoad::Bundle(load) => {
             let path = |path: &str| {
@@ -3258,11 +3276,7 @@ fn emit_layered_load_body(
                     quote!(match layer { #(#arms)* })
                 }
             };
-            quote! {
-                (0u32..#n_lit)
-                    .map(|layer: u32| -> ::anyhow::Result<_> { #expr })
-                    .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
-            }
+            each_layer(n_layers, &expr)
         }
     }
 }
@@ -3274,10 +3288,10 @@ fn emit_layered_load_body(
 /// Non-layered bases get the same signature for caller uniformity;
 /// the body returns `&self.<base>` and ignores the layer arg.
 ///
-/// Compresses what used to be a 40-arm `match layer` per accessor
-/// into a single slice index — the 578-line `impl Weights { … }`
-/// block on commandr collapses to ~50 lines, and llama's 28k-line
-/// equivalent collapses by the same proportion.
+/// A single slice index per accessor, not a 40-arm `match layer`:
+/// the `impl Weights { … }` block on commandr is ~50 lines rather
+/// than 578, and llama's (28k lines as a `match`) shrinks by the
+/// same proportion.
 ///
 /// Returns an `impl Weights { ... }` block. Empty (zero accessors)
 /// is fine — the impl block is then elided entirely.
@@ -3286,12 +3300,10 @@ fn emit_weights_accessor_methods(accessors: &[WeightAccessor], dims: &ModelDims)
     if groups.is_empty() {
         return TokenStream::new();
     }
-    // Per-method `#[cfg]` / `#[inline]` / `#[allow(dead_code)]` are
-    // redundant — the impl block carries the cfg, the methods are
-    // trivial enough that LLVM inlines them in release without the
-    // hint, and the unused-warning is suppressed at the impl level.
-    // Dropping per-method attrs collapses each accessor from ~7
-    // lines to ~3.
+    // Per-method `#[cfg]` / `#[inline]` are redundant — the impl block
+    // carries the cfg, and the methods are trivial enough that LLVM
+    // inlines them in release without the hint. Dropping per-method
+    // attrs collapses each accessor from ~7 lines to ~3.
     let methods: Vec<TokenStream> = groups
         .iter()
         .map(|g| {
@@ -3317,7 +3329,7 @@ fn emit_weights_accessor_methods(accessors: &[WeightAccessor], dims: &ModelDims)
                         .iter()
                         .map(|(layer, acc)| {
                             let layer_lit = proc_macro2::Literal::u32_unsuffixed(
-                                layer.expect("LayeredSparse entry has Some(layer)").0 as u32,
+                                layer.expect("LayeredSparse entry has Some(layer)").get() as u32,
                             );
                             let fname = &acc.name;
                             quote! { #layer_lit => &self.#fname, }
@@ -3336,7 +3348,6 @@ fn emit_weights_accessor_methods(accessors: &[WeightAccessor], dims: &ModelDims)
         })
         .collect();
     quote! {
-        #[allow(dead_code)]
         impl Weights {
             #(#methods)*
         }
@@ -3590,7 +3601,7 @@ impl KvCacheLayers {
                 crate::fuf::FufInput::Extern {
                     kind: crate::classified::ExternKind::KvCache,
                     index,
-                } => Some(index.map_or(0, |l| u32::try_from(l.0).expect("a u32 layer index"))),
+                } => Some(index.map_or(0, |l| u32::try_from(l.get()).expect("a u32 layer index"))),
                 _ => None,
             })
             .collect();
@@ -4513,7 +4524,7 @@ pub fn emit_recurrent_state_arm_body(
         is_hybrid = true;
         for inp in &node.inputs {
             if let FufInput::Weight { index: Some(l), .. } = inp {
-                let l = l.0 as usize;
+                let l = l.get() as usize;
                 if l < num_hidden_layers {
                     linear[l] = true;
                 }
@@ -4654,7 +4665,7 @@ fn kv_cache_layers_of(node: &crate::fuf::FufNode) -> impl Iterator<Item = usize>
         FufInput::Extern {
             kind: crate::classified::ExternKind::KvCache,
             index: Some(l),
-        } => Some(l.0 as usize),
+        } => Some(l.get() as usize),
         _ => None,
     })
 }
@@ -4696,29 +4707,27 @@ pub(crate) fn mla_of(fuf: &Fuf, model: &ModelParams) -> Option<scratchy_ir::mode
 /// asserted equal where both are in scope (`scratchy_forward_compiler::DFLASH2_BLOCK_LANES`).
 pub const DFLASH2_BLOCK_LANES: u64 = scratchy_forward_compiler::DFLASH2_BLOCK_LANES as u64;
 
-#[allow(clippy::too_many_arguments)]
 pub fn emit_model(
-    program: &Program,
-    model: &ModelParams,
-    fuf: &Fuf,
+    cx: ModelEmitCx<'_>,
     workloads: &WorkloadPoints,
-    manifest: &crate::weights_manifest::WeightsManifest,
     // The arch's traced shapes, which a target's lowering resolves weight shapes by.
     inferred: &crate::shape::Inferred,
     canonical_override: Option<&Ident>,
-    tp_world_size: u8,
     emit_fingerprint: bool,
     // The canonical's packed rows, for a shim whose own accessor set
     // yields none (a shim lowers no tape, so it has no accessors) — its
     // delegated load reads the canonical's widths, so its fingerprint
     // gate must too. `None` for canonicals themselves.
     canonical_packed_rows: Option<&[PackedRow]>,
-    // The build's own output directory for a `superdsc-dump` build (`compile_carrier`'s caller passes
-    // it); `None` writes no dump.
-    dump_dir: Option<&std::path::Path>,
-    // The target this build compiles for: what it bakes per model is its own.
-    emitter: &dyn crate::target::TargetEmitter,
 ) -> (TokenStream, Vec<PackedRow>) {
+    let ModelEmitCx {
+        program,
+        fuf,
+        model,
+        manifest,
+        tp_world_size,
+        emitter,
+    } = cx;
     // Vision encoders have no terminal `gemm(<tile>, lm_head)`; the
     // entire FUF is the backbone. The `BackboneLayout::Encoder` arm
     // (which already covers text-side encoders like ModernBERT)
@@ -4727,32 +4736,19 @@ pub fn emit_model(
     // separate vision flag needed.
 
     if let Some(canonical) = canonical_override {
-        return emit_shim_model(
-            program,
-            fuf,
-            model,
-            manifest,
-            canonical,
-            emit_fingerprint,
-            canonical_packed_rows,
-            emitter,
-        );
+        return emit_shim_model(cx, canonical, emit_fingerprint, canonical_packed_rows);
     }
     // The struct emitter. A target may call it more than once — with no accessors, then with its
     // tape's once it has lowered one. Returns the emitted tokens alongside the packed rows its
     // fingerprint gate carries.
     let emit_struct = |tape_accs: Option<&[WeightAccessor]>, dims: &ModelDims| {
         emit_weights_struct(
-            program,
-            fuf,
+            cx,
             tape_accs,
             dims,
-            model,
-            manifest,
             WeightsEmitMode::Canonical,
             emit_fingerprint,
             None,
-            emitter,
         )
     };
     // The fields' typed handles, from the tape's accessor set: the struct holds them, and a
@@ -4817,7 +4813,6 @@ pub fn emit_model(
         workloads,
         inferred,
         tp_world_size,
-        dump_dir,
         canonical_params_impl: &canonical_params_impl,
         struct_with: &emit_struct,
         dims_of: &model_dims,
@@ -4830,12 +4825,6 @@ pub fn emit_model(
     };
     (tokens, weights_packed_rows)
 }
-
-/// Unused — consumers used to reach this by name from tests.
-/// Retained as a no-op type anchor while the trait-based shim is
-/// being deleted from downstream call sites.
-#[allow(dead_code)]
-fn _unused(_: OpKind) {}
 
 /// Emit a shim variant module: one whose forward-fn bodies are
 /// byte-identical to a canonical sibling's. Instead of re-emitting
@@ -4861,31 +4850,23 @@ fn _unused(_: OpKind) {}
 ///   re-emit. rustc doesn't re-monomorphize `pub use` paths, so
 ///   the canonical's release-optimized forward is called directly
 ///   through this module without additional LLVM work.
-#[allow(clippy::too_many_arguments)]
 fn emit_shim_model(
-    program: &Program,
-    fuf: &Fuf,
-    model: &ModelParams,
-    manifest: &crate::weights_manifest::WeightsManifest,
+    cx: ModelEmitCx<'_>,
     canonical: &Ident,
     emit_fingerprint: bool,
     // The canonical's packed rows — the fallback for this shim's
     // fingerprint gate when its own accessor set yields none.
     canonical_packed_rows: Option<&[PackedRow]>,
-    emitter: &dyn crate::target::TargetEmitter,
 ) -> (TokenStream, Vec<PackedRow>) {
     let (weights, shim_packed_rows) = emit_weights_struct(
-        program,
-        fuf,
+        cx,
         None,
         &ModelDims::default(),
-        model,
-        manifest,
         WeightsEmitMode::Shim { canonical },
         emit_fingerprint,
         canonical_packed_rows,
-        emitter,
     );
+    let emitter = cx.emitter;
 
     // The shim's forward is its canonical's: the target re-exports whatever of the canonical's
     // emission its loaded-model surface names — variant-specific differences (quant format,
@@ -5318,7 +5299,10 @@ mod tests {
                 name: format_ident!("input_layernorm_{}", n),
                 rust_type: ty.clone(),
                 kind: crate::weight_vocab::WeightKind::RmsNorm,
-                source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(n)))],
+                source_weights: vec![(
+                    crate::classified::WeightId::new(0),
+                    Some(UnrollIndex::new(n)),
+                )],
                 leaf: crate::weight_vocab::Leaf::Weight,
             })
             .collect::<Vec<_>>();
@@ -5388,7 +5372,10 @@ mod tests {
                 name: format_ident!("norm_0"),
                 rust_type: ty.clone(),
                 kind: crate::weight_vocab::WeightKind::RmsNorm,
-                source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(0)))],
+                source_weights: vec![(
+                    crate::classified::WeightId::new(0),
+                    Some(UnrollIndex::new(0)),
+                )],
                 leaf: crate::weight_vocab::Leaf::Weight,
             },
         ];
@@ -5405,14 +5392,20 @@ mod tests {
                 name: format_ident!("input_layernorm_0"),
                 rust_type: quote! { crate::__gpu::layers::RmsNorm },
                 kind: crate::weight_vocab::WeightKind::RmsNorm,
-                source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(0)))],
+                source_weights: vec![(
+                    crate::classified::WeightId::new(0),
+                    Some(UnrollIndex::new(0)),
+                )],
                 leaf: crate::weight_vocab::Leaf::Weight,
             },
             WeightAccessor {
                 name: format_ident!("input_layernorm_1"),
                 rust_type: quote! { __stored::InputLayernorm },
                 kind: crate::weight_vocab::WeightKind::Linear,
-                source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(1)))],
+                source_weights: vec![(
+                    crate::classified::WeightId::new(0),
+                    Some(UnrollIndex::new(1)),
+                )],
                 leaf: crate::weight_vocab::Leaf::Weight,
             },
         ];
@@ -5440,7 +5433,10 @@ mod tests {
             kind: crate::weight_vocab::WeightKind::RmsNorm,
             // The layer rides the source weight, as `accessor_base_layer`
             // reads it in production.
-            source_weights: vec![(crate::classified::WeightId(0), layer.map(UnrollIndex))],
+            source_weights: vec![(
+                crate::classified::WeightId::new(0),
+                layer.map(UnrollIndex::new),
+            )],
             leaf: crate::weight_vocab::Leaf::Weight,
         }
     }
@@ -5460,7 +5456,7 @@ mod tests {
         for (i, (layer_opt, _acc)) in g.entries.iter().enumerate() {
             assert_eq!(
                 *layer_opt,
-                Some(UnrollIndex(i as u64)),
+                Some(UnrollIndex::new(i as u64)),
                 "contiguous layers 0..N"
             );
         }
@@ -5528,14 +5524,20 @@ mod tests {
                 name: format_ident!("input_layernorm_0"),
                 rust_type: quote! { crate::__gpu::layers::RmsNorm },
                 kind: crate::weight_vocab::WeightKind::RmsNorm,
-                source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(0)))],
+                source_weights: vec![(
+                    crate::classified::WeightId::new(0),
+                    Some(UnrollIndex::new(0)),
+                )],
                 leaf: crate::weight_vocab::Leaf::Weight,
             },
             WeightAccessor {
                 name: format_ident!("input_layernorm_1"),
                 rust_type: quote! { __stored::InputLayernorm },
                 kind: crate::weight_vocab::WeightKind::Linear,
-                source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(1)))],
+                source_weights: vec![(
+                    crate::classified::WeightId::new(0),
+                    Some(UnrollIndex::new(1)),
+                )],
                 leaf: crate::weight_vocab::Leaf::Weight,
             },
         ];
@@ -5558,7 +5560,7 @@ mod tests {
         // had — no padding/None at the gap.
         assert_eq!(
             g.entries.iter().map(|(l, _)| *l).collect::<Vec<_>>(),
-            vec![Some(UnrollIndex(0)), Some(UnrollIndex(2))]
+            vec![Some(UnrollIndex::new(0)), Some(UnrollIndex::new(2))]
         );
     }
 
@@ -5588,14 +5590,20 @@ mod tests {
                 name: format_ident!("moe_1"),
                 rust_type: quote! { __stored::Moe },
                 kind: crate::weight_vocab::WeightKind::GptOssMoe,
-                source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(1)))],
+                source_weights: vec![(
+                    crate::classified::WeightId::new(0),
+                    Some(UnrollIndex::new(1)),
+                )],
                 leaf: crate::weight_vocab::Leaf::Weight,
             },
             WeightAccessor {
                 name: format_ident!("moe_2"),
                 rust_type: quote! { __stored::Moe },
                 kind: crate::weight_vocab::WeightKind::GptOssMoe,
-                source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(2)))],
+                source_weights: vec![(
+                    crate::classified::WeightId::new(0),
+                    Some(UnrollIndex::new(2)),
+                )],
                 leaf: crate::weight_vocab::Leaf::Weight,
             },
         ];
@@ -5821,7 +5829,7 @@ mod fingerprint_tests {
             let mut weights: Vec<(String, String, Storage)> = Vec::new();
             for input in fuf.nodes.iter().flat_map(|n| &n.inputs) {
                 if let crate::fuf::FufInput::Weight { id, index, storage } = input
-                    && matches!(index.map(|i| i.0), Some(0 | 3))
+                    && matches!(index.map(|i| i.get()), Some(0 | 3))
                 {
                     let prefix =
                         safetensors_prefix(program.weight_naming(), &model.arch, *id, *index);
@@ -6442,7 +6450,7 @@ mod fingerprint_tests {
         );
         assert!(
             squash.contains("\"backbone.layers.87.mixer.experts.0.up_proj.weight\"")
-                && squash.contains("__EXPERT_INPUT_SEEN"),
+                && squash.contains("__expert_input_seen"),
             "the width gate falls through to the per-expert spellings (Nemotron-3 Super's MTP \
              sidecar ships `experts.<e>.up_proj`, no pre-stacked `switch_mlp`): {ts}"
         );
@@ -6962,7 +6970,7 @@ mod fingerprint_tests {
         let fuf = Fuf {
             nodes: vec![
                 FufNode {
-                    id: TileId(0),
+                    id: TileId::new(0),
                     op: OpKind::Embed,
                     inputs: vec![FufInput::Extern {
                         kind: ExternKind::InputIds,
@@ -6971,15 +6979,15 @@ mod fingerprint_tests {
                     outputs: vec![shape_2d()],
                 },
                 FufNode {
-                    id: TileId(1),
+                    id: TileId::new(1),
                     op: OpKind::Gemm,
                     inputs: vec![
                         FufInput::Tile {
-                            id: TileId(0),
+                            id: TileId::new(0),
                             slot: 0,
                         },
                         FufInput::Weight {
-                            id: WeightId(0),
+                            id: WeightId::new(0),
                             index: None,
                             storage: std::sync::Arc::new(Storage::dense()),
                         },
@@ -7021,7 +7029,7 @@ mod fingerprint_tests {
             let program = layout_test_program(&[&["lm_head", "weight"]]);
             let mut nodes = vec![
                 FufNode {
-                    id: TileId(0),
+                    id: TileId::new(0),
                     op: OpKind::Embed,
                     inputs: vec![FufInput::Extern {
                         kind: ExternKind::InputIds,
@@ -7030,15 +7038,15 @@ mod fingerprint_tests {
                     outputs: vec![shape_2d()],
                 },
                 FufNode {
-                    id: TileId(1),
+                    id: TileId::new(1),
                     op: OpKind::Gemm,
                     inputs: vec![
                         FufInput::Tile {
-                            id: TileId(0),
+                            id: TileId::new(0),
                             slot: 0,
                         },
                         FufInput::Weight {
-                            id: WeightId(0),
+                            id: WeightId::new(0),
                             index: None,
                             storage: std::sync::Arc::new(Storage::dense()),
                         },
@@ -7047,11 +7055,11 @@ mod fingerprint_tests {
                 },
             ];
             for (k, op) in post.iter().enumerate() {
-                let id = TileId(2 + k as u32);
+                let id = TileId::new(2 + k as u32);
                 // A scalar `Mul` carries its constant as a bare Scalar input;
                 // that is what distinguishes it from a tensor*tensor Mul.
                 let mut inputs = vec![FufInput::Tile {
-                    id: TileId(1 + k as u32),
+                    id: TileId::new(1 + k as u32),
                     slot: 0,
                 }];
                 if matches!(op, OpKind::Mul) {
@@ -7087,7 +7095,7 @@ mod fingerprint_tests {
         let fuf = Fuf {
             nodes: vec![
                 FufNode {
-                    id: TileId(0),
+                    id: TileId::new(0),
                     op: OpKind::Embed,
                     inputs: vec![FufInput::Extern {
                         kind: ExternKind::InputIds,
@@ -7096,15 +7104,15 @@ mod fingerprint_tests {
                     outputs: vec![shape_2d()],
                 },
                 FufNode {
-                    id: TileId(1),
+                    id: TileId::new(1),
                     op: OpKind::Add,
                     inputs: vec![
                         FufInput::Tile {
-                            id: TileId(0),
+                            id: TileId::new(0),
                             slot: 0,
                         },
                         FufInput::Tile {
-                            id: TileId(0),
+                            id: TileId::new(0),
                             slot: 0,
                         },
                     ],
@@ -7132,7 +7140,7 @@ mod fingerprint_tests {
         let fuf = Fuf {
             nodes: vec![
                 FufNode {
-                    id: TileId(0),
+                    id: TileId::new(0),
                     op: OpKind::Embed,
                     inputs: vec![FufInput::Extern {
                         kind: ExternKind::InputIds,
@@ -7141,15 +7149,15 @@ mod fingerprint_tests {
                     outputs: vec![shape_2d()],
                 },
                 FufNode {
-                    id: TileId(1),
+                    id: TileId::new(1),
                     op: OpKind::Gemm,
                     inputs: vec![
                         FufInput::Tile {
-                            id: TileId(0),
+                            id: TileId::new(0),
                             slot: 0,
                         },
                         FufInput::Weight {
-                            id: WeightId(0),
+                            id: WeightId::new(0),
                             index: None,
                             storage: std::sync::Arc::new(Storage::dense()),
                         },
@@ -7157,10 +7165,10 @@ mod fingerprint_tests {
                     outputs: vec![shape_2d()],
                 },
                 FufNode {
-                    id: TileId(2),
+                    id: TileId::new(2),
                     op: OpKind::AllGather,
                     inputs: vec![FufInput::Tile {
-                        id: TileId(1),
+                        id: TileId::new(1),
                         slot: 0,
                     }],
                     outputs: vec![shape_2d()],
@@ -7187,7 +7195,7 @@ mod fingerprint_tests {
         let fuf = Fuf {
             nodes: vec![
                 FufNode {
-                    id: TileId(0),
+                    id: TileId::new(0),
                     op: OpKind::Embed,
                     inputs: vec![FufInput::Extern {
                         kind: ExternKind::InputIds,
@@ -7196,15 +7204,15 @@ mod fingerprint_tests {
                     outputs: vec![shape_2d()],
                 },
                 FufNode {
-                    id: TileId(1),
+                    id: TileId::new(1),
                     op: OpKind::Gemm,
                     inputs: vec![
                         FufInput::Tile {
-                            id: TileId(0),
+                            id: TileId::new(0),
                             slot: 0,
                         },
                         FufInput::Weight {
-                            id: WeightId(0),
+                            id: WeightId::new(0),
                             index: None,
                             storage: std::sync::Arc::new(Storage::dense()),
                         },
