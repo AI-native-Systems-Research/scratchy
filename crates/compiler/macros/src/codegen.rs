@@ -3274,10 +3274,10 @@ fn emit_layered_load_body(
 /// Non-layered bases get the same signature for caller uniformity;
 /// the body returns `&self.<base>` and ignores the layer arg.
 ///
-/// Compresses what used to be a 40-arm `match layer` per accessor
-/// into a single slice index — the 578-line `impl Weights { … }`
-/// block on commandr collapses to ~50 lines, and llama's 28k-line
-/// equivalent collapses by the same proportion.
+/// A single slice index per accessor, not a 40-arm `match layer`:
+/// the `impl Weights { … }` block on commandr is ~50 lines rather
+/// than 578, and llama's (28k lines as a `match`) shrinks by the
+/// same proportion.
 ///
 /// Returns an `impl Weights { ... }` block. Empty (zero accessors)
 /// is fine — the impl block is then elided entirely.

@@ -33,16 +33,13 @@
 pub use crate::ir::bridge::tiled_op_sdsc_op::matmul_opspec_off;
 // Re-exports: external crates reference these matmul-family functions directly through this
 // module's path (`scratchy-forward-compiler-macro`'s codegen: `superdsc::assemble_matmul`;
-// `scratchy-sdsc`'s emit.rs: `mono::assemble_matmul_split`) — keep those paths resolving after
-// the matmul family's real home moved to `ir::bridge::tiled_op_sdsc_op::matmul`.
+// `scratchy-sdsc`'s emit.rs: `mono::assemble_matmul_split`); the matmul family's home is
+// `ir::bridge::tiled_op_sdsc_op::matmul`.
 //
-// `assemble_matmul_seeded` / `assemble_matmul_off` moved from the private `use` above to this
-// `pub use` (2026-07-28): tests/element_torchspyre_parity.rs calls both through this module path,
-// so a private import made that ENTIRE test target fail to compile with E0603 — it has not built
-// since 57dfac42 (07-26), silently killing 6 tests. One of them,
-// `per_core_start_derives_from_spyre_layout`, is the ONLY thing that pins mb-split per-core start
-// bytes against torch-spyre, i.e. exactly the machinery under suspicion for the composite-m
-// garble. Nothing caught it because CI never builds this crate with `--features superdsc`.
+// `assemble_matmul_seeded` / `assemble_matmul_off` are `pub use` because
+// tests/element_torchspyre_parity.rs calls both through this module path; its
+// `per_core_start_derives_from_spyre_layout` pins mb-split per-core start bytes against
+// torch-spyre.
 pub use crate::ir::bridge::tiled_op_sdsc_op::{
     assemble_matmul, assemble_matmul_off, assemble_matmul_seeded, assemble_matmul_split,
 };
@@ -53,8 +50,8 @@ use ktir_core::opkind::OpKind;
 /// `#[forward]` macro puts in the binary and the runtime reads back.
 pub use scratchy_spyre_bundle as bundle;
 // The PRODUCER half's surface, re-exported so external callers (`scratchy-forward-compiler-macro`'s
-// codegen: `superdsc::graph_wiring`, `superdsc::unroll_layers`) keep resolving through this module's
-// path after the SubtileIR → KTIR construction moved to its own file.
+// codegen: `superdsc::graph_wiring`, `superdsc::unroll_layers`) resolve through this module's
+// path; the SubtileIR → KTIR construction is its own file.
 pub use crate::lower_subtile_tape_to_ktir::{
     BundleWiring, NodeArgs, graph_wiring, lower_graph_to_ktir, lower_graph_to_superdsc,
     lower_subtile_tape_to_ktir,
@@ -71,7 +68,10 @@ pub use crate::lower_subtile_tape_to_ktir::{
 pub use ktir_superdsc::ktir_node::ActiveCap;
 use ktir_superdsc::superdsc_opspec::{Component, DataFormat};
 use scratchy_subtile::subtile_ir::{RopeForm, SubOp, SubtileIR};
+use scratchy_tensors::typed::typenum::{NonZero, U128, U512};
+use scratchy_tensors::typed::{DimN, FitsIn};
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 
 // Re-export the hardware constants from the typed core so the whole emitter
 // shares ONE source of truth (the typed witnesses live in `superdsc_opspec`).
@@ -103,7 +103,7 @@ pub use ktir_superdsc::work::{
 // the measured pedigree of 4204.
 pub use ktir_superdsc::sdsc_abstract::DxGroupCeiling;
 
-// ── EMIT-TIME CONSTANTS THAT USED TO BE ENVIRONMENT READS ───────────────────
+// ── EMIT-TIME CONSTANTS, NEVER ENVIRONMENT READS ─────────────────────────────
 //
 // ⛔⛔⛔ THE EMITTER MUST NOT READ THE SHELL. `#[forward]` compiles
 // `(config.json, math DSL)` into an artifact. An `env::var` in here makes it
@@ -132,19 +132,17 @@ pub use ktir_superdsc::sdsc_abstract::DxGroupCeiling;
 
 // ⭐⭐⭐ THE WIRE LAYER LIVES IN `ktir_superdsc::wire` — `Dsc`, `SdscOp` and the whole
 // `#[derive(Serialize)]` family, the three fp8 nested-fold generators, and the HBM segment
-// constants. The extraction plan claimed these could only move WITH `emit_sdsc`; they could not,
-// because every one is pure data with `pub` fields and the generators take extents plus a
-// `StickLayout`. So the crate owns the SuperDSC TYPE while `emit_sdsc` is still on this side
-// constructing it. Re-exported so every in-file and cross-crate path resolves unchanged.
+// constants. They live apart from `emit_sdsc` because every one is pure data with `pub` fields and
+// the generators take extents plus a `StickLayout`. So the crate owns the SuperDSC TYPE while
+// `emit_sdsc`, on this side, constructs it. Re-exported so every in-file and cross-crate path
+// resolves to it.
 pub use ktir_superdsc::wire::{
     AddrFold, AllocNode, ComputeAttrs, ComputeOp, Dsc, FoldFunc, FoldProp, LabeledDs, LayoutInfo,
     MemOrg, MemPresence, SEGMENT_OFFSETS, SEGMENT_SIZE, SdscFolds, SdscOp, build_coordinates,
     hbm_seg_off, segment_base,
 };
-// `ex_unit` was in the list above and is GONE from the crate, not moved: a stringly `&str -> &str`
-// helper with no caller anywhere, a silent `_ => "sfp"` default, and an answer that CONTRADICTED the
-// typed `OpFunc::ex_unit` on `Transpose`. The re-export is why a grep for callers found none while the
-// name still resolved — it was reachable, just never called. `OpFunc::ex_unit` is the sole producer.
+// `OpFunc::ex_unit` is the sole producer of an op's execution unit: there is no stringly
+// `&str -> &str` twin with a silent `_ => "sfp"` default to contradict it.
 
 // ⛔⛔⛔ AND IT IS THE SAME 16 GiB THE ALLOCATOR CAPS A REGION AT — for two INDEPENDENT reasons, which
 // is why an over-size segment is worse than a failed allocation.
@@ -156,9 +154,8 @@ pub use ktir_superdsc::wire::{
 //     16,945,651,712 in seg1, so `SEGMENT_OFFSETS[1] + off` lands beyond `SEGMENT_OFFSETS[2]` and the
 //     lm_head weight would have been addressed inside the KV segment. Not a fault — wrong logits.
 //
-// So the `audit_layout_addresses` ceiling check is an ADDRESSING guard as much as an allocation one,
-// and this assert is what keeps the number it uses tied to this scheme.
-const _: () = assert!(bundle::MAX_SEGMENT_BYTES == SEGMENT_SIZE);
+// So the `audit_layout_addresses` ceiling check is an ADDRESSING guard as much as an allocation one:
+// `bundle::MAX_SEGMENT_BYTES` and `SEGMENT_SIZE` both read `<Baked as DeviceGen>::MAX_SEGMENT_BYTES`.
 
 // ───────────────────────────────────────────────────────────────────────────
 // GLOBAL bundle memory layout (task #55) — the fix for the multi-op address bug.
@@ -207,7 +204,7 @@ pub use ktir_superdsc::placement::{
     BundleLayout, FlitOffset, KvBank, RetileDescriptor, SegRole, SynthAlloc, TensorPlacement,
     WEIGHT_SPILL_SEGS, WeightTail, align128, syn, synth_footprint_bytes,
 };
-// ⭐⭐⭐ AND THE EMITTER ITSELF NOW LIVES IN `ktir_superdsc::emit` — `emit_sdsc`/`emit_sdsc_tiled`, the
+// ⭐⭐⭐ AND THE EMITTER ITSELF IS `ktir_superdsc::emit` — `emit_sdsc`/`emit_sdsc_tiled`, the
 // whole `assemble_*` family, `pw1`/`pw2`, `ArgBinding`/`EmittedOp`, `bmm_site` and the SFP constant
 // table. What is left in THIS file is the half that reads a `SubtileIR`: `compute_bundle_layout`
 // (liveness → a `BundleLayout`), `audit_layout_addresses`, `bake_layout`, the tape walk, the group
@@ -226,9 +223,8 @@ use ktir_superdsc::emit::EmittedOp;
 /// address: it discovers them as `0xa35e RAS::PCI::BusFence`, which arrives with no host stack, no
 /// statement of which transfer caused it, and a bus that needs resetting.
 ///
-/// I had been asserting these at CB-build time, on the card, against numbers the bake computed —
-/// checking at runtime a fact that was constant. This is the same audit, moved to where the
-/// constants are, where the failure is a `cargo build` error naming the tensor.
+/// These are constants of the bake, so the audit runs where they are: its failure is a `cargo
+/// build` error naming the tensor, never a check on the card at command-buffer build time.
 ///
 /// Each check is a fault mechanism, not a tidiness rule:
 ///
@@ -1390,9 +1386,9 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 
     // ── RMSNorm Newton const [1,stick] ── If the tape has any RmsNorm, place `RMS_HALF_TID` in seg0
     // (ACTIVATION, the session's own segment, bound once at load — never the aliased seg1 weights).
-    // The worker binds 0.5 (EXACT in fp16); the rmsnorm derives 1.0/1.5/−1.0 on-card from it. The old
-    // RMS_SEED_TID seed-floor placement was REMOVED: the amax-normalized reciprocal seed never
-    // underflows, so no floor const is needed. See [`RMS_HALF_TID`].
+    // The worker binds 0.5 (EXACT in fp16); the rmsnorm derives 1.0/1.5/−1.0 on-card from it. There is
+    // no seed-floor placement: the amax-normalized reciprocal seed never underflows, so no floor
+    // const is needed. See [`RMS_HALF_TID`].
     if ir
         .nodes
         .iter()
@@ -2445,8 +2441,8 @@ pub(crate) fn per_layer_output_twins<F: RopeForm>(
 ///
 /// The walk is fed FROM here rather than re-deriving it, so the fact is collected once: the
 /// `External` arm downstream extends this map, it does not rebuild it.
-/// `pub(crate)` for the SPLIT and nothing else: the caller is the rolled entry point, which now
-/// lives in [`crate::lower_subtile_tape_to_ktir`]. Same visibility widening `lower_one_node` took.
+/// `pub(crate)` for the SPLIT and nothing else: the caller is the rolled entry point, in
+/// [`crate::lower_subtile_tape_to_ktir`], as `lower_one_node`'s is.
 pub(crate) fn per_layer_external_tids(
     tape: &scratchy_subtile::subtile_tape::SubtileTape,
 ) -> Vec<std::collections::BTreeMap<u32, Vec<u32>>> {
@@ -3603,7 +3599,7 @@ pub(crate) fn eval_golden_buffers<F: RopeForm>(
     // NOT this gate's to check — that fidelity is the card probe's verdict
     // (FB-NOISE-DONE). The step word is a small constant (7, f16-exact), so
     // the f16-stick rounding hop below leaves every seat image exact; the
-    // row word is GONE from the key (the P3 localization ruling,
+    // key carries NO row word (the P3 localization ruling,
     // 2026-10-27 — the noise is request-owned alone).
     let sample_seat = crate::lower_subtile_tape_to_ktir::sample_seat_of_ir(ir)
         .expect("the golden's seat derivation — the graph is validated, one mint at most");
@@ -4640,7 +4636,7 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     if let Some(seat) = &sample_seat {
         // The greedy law's quadruple `(0, 0, 7, 0)` — one word per table,
         // in the quadruple's own order (the GATE table's 0 IS the law); the
-        // row word is gone from the key (the P3 localization ruling).
+        // key carries no row word (the P3 localization ruling).
         const GREEDY_QUAD: [i32; 4] = [0, 0, 7, 0];
         for (k, &tid) in seat.seed_words.iter().enumerate() {
             let word_bytes: Vec<u8> = (0..seat.rows)
@@ -7243,59 +7239,36 @@ pub fn group_ranges_cover_ok<T: ktir_superdsc::collective::Tp>(
 ///
 /// The `2048` the canonical pod env sets is a THIRD value and the "it tanks throughput" warning attached
 /// to it is about 2048, not about 512 — conflating the two is what kept this a read.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub struct GroupSize(usize);
+///
+/// A group size is a type, `GroupSize<T>`, whose trips `T` are a number rustc holds to its law: at
+/// least one trip, and no more than [`GroupCeiling`]. A group of none, or one past the ceiling, names
+/// no `TRIPS` (E0599 at the use), so no group the emission reads can break it.
+pub struct GroupSize<T>(PhantomData<T>);
 
-impl GroupSize {
-    /// The largest partition measured to bake. It was set by `dxp_standalone`'s per-process thread
-    /// limit; the in-process compile has no such limit, and nothing past 512 has been measured.
-    const CEILING: usize = 512;
+/// The largest partition measured to bake. It was set by `dxp_standalone`'s per-process thread
+/// limit; the in-process compile has no such limit, and nothing past 512 has been measured.
+pub type GroupCeiling = U512;
 
-    /// The ONE value the emission uses. 128 is what an unset variable produced, so this is a pure
-    /// constant-ification of a bare `cargo build` and of CI — no bundle fingerprint moves for them.
-    /// ⛔ It is NOT what the pod wrappers were exporting, so pod headline numbers taken at 512 do not
-    /// describe this build and must be re-measured, not carried over.
-    pub const PRODUCTION: Self = Self::new(128);
-
-    /// Const-evaluated, so an out-of-range group is `error[E0080]` at build time rather than a
-    /// part-way dxp death or a silently different partition.
-    const fn new(trips: usize) -> Self {
-        assert!(trips >= 1, "a launch group holds at least one trip");
-        assert!(
-            trips <= Self::CEILING,
-            "group size exceeds the largest partition measured to bake, see GroupSize::CEILING"
-        );
-        Self(trips)
-    }
-
+impl<T: FitsIn<GroupCeiling> + NonZero> GroupSize<T> {
     /// Trips in one group. `1` = the historical per-op path (each trip its own program), which is the
     /// fault-isolation end of the range.
-    pub const fn trips(self) -> usize {
-        self.0
-    }
+    pub const TRIPS: usize = <T as DimN>::N as usize;
 }
 
-/// ⛔⭐ THIS LINE IS WHAT MAKES THE CEILING A LOCK, AND WITHOUT IT THERE IS NO LOCK AT ALL.
-/// `new`'s asserts alone do NOT fire for [`GroupSize::PRODUCTION`]: an associated const in an inherent
-/// impl is evaluated ON DEMAND, and a read from a runtime expression (`group_size()`) does not demand it
-/// — MEASURED, `Self::new(513)` passed `cargo check` clean and recompiled in 0.40 s with no diagnostic.
-/// A module-level `const _: ()` is a required-const context, so it forces the evaluation and turns an
-/// out-of-range group into `error[E0080]`. Mutation-checked in both directions: 513 is E0080 here, 128 is
-/// clean. Same defect class as [`an-unused-associated-const-is-not-a-static-assert`] — do not remove
-/// this in the belief that the `const fn` covers it.
-const _: () = {
-    assert!(GroupSize::PRODUCTION.trips() >= 1);
-    assert!(GroupSize::PRODUCTION.trips() <= GroupSize::CEILING);
-};
+/// The ONE group size the emission uses. 128 is what an unset variable produced, so this is a pure
+/// constant-ification of a bare `cargo build` and of CI — no bundle fingerprint moves for them.
+/// ⛔ It is NOT what the pod wrappers were exporting, so pod headline numbers taken at 512 do not
+/// describe this build and must be re-measured, not carried over.
+pub type ProductionGroupSize = GroupSize<U128>;
 
-/// Medium-grain fusion group size (trips per concrete dxp bundle) — [`GroupSize::PRODUCTION`].
+/// Medium-grain fusion group size (trips per concrete dxp bundle) — [`ProductionGroupSize`].
 /// Stays a function so the pure `group_ranges` takes it as an argument and CBMC keeps its bound
 /// (see `plan_capped`); it no longer reads the environment.
 pub fn group_size() -> usize {
     // Decode is ~100% launch-count bound (measured ~3640 launches/tok @ ~41µs); fusing consecutive ops
     // into ≤g groups collapses that. 2048 was too aggressive — a fp8-dynamic granite prefill body fused
     // 512-trip groups fine but a dxp_standalone `vector::_M_range_check` crash surfaced once fusion pushed
-    // past that. `GroupSize::new(1)` is the per-op fault-isolation end, reached by a source edit.
+    // past that. `GroupSize<U1>` is the per-op fault-isolation end, reached by a source edit.
     //
     // ⛔ THE CLAIM THAT STOOD HERE — "forwarded by each arch build.rs (rerun-if-env-changed +
     // rustc-env) so a change recompiles" — WAS FALSE. No build.rs mentioned the variable; nothing
@@ -7309,7 +7282,7 @@ pub fn group_size() -> usize {
     // ⭐ AND IT IS FREE AT RUNTIME. MEASURED on granite-3.1-8b fp8: neither TTFT nor ITL moves between
     // 512 and 128 — consistent with the recorded bs=1 result that a launch is essentially free, and with
     // the earlier 128-vs-512 comparison that found slow-mode ITL identical to within 0.1 ms.
-    GroupSize::PRODUCTION.trips()
+    ProductionGroupSize::TRIPS
 }
 
 /// Expand one [`EmittedOp`] into its CONCRETE per-trip [`SdscOp`]s. A time=1 op
@@ -8967,10 +8940,9 @@ fn tiled_trips_alias<T: ktir_superdsc::collective::Tp>(e: &EmittedOp<T>) -> bool
 // from `scr chat` via the AoT bake — never a hand CLI.
 // ───────────────────────────────────────────────────────────────────────────
 
-// `SuperDscError` now lives in the shared leaf module [`ktir_superdsc::superdsc_error`]
-// so the typed core (`superdsc_opspec::WorkPlan::time_tile_for_lx`) and this wire
-// module raise the SAME build-time error without a module cycle. Re-exported here
-// so every existing `superdsc::SuperDscError` path keeps resolving.
+// `SuperDscError` is the shared leaf module's [`ktir_superdsc::superdsc_error`], so the
+// typed core (`superdsc_opspec::WorkPlan::time_tile_for_lx`) and this wire module raise the
+// SAME build-time error without a module cycle; re-exported as `superdsc::SuperDscError`.
 pub use ktir_superdsc::superdsc_error::SuperDscError;
 
 // ⛔ `ds_name` IS GONE, AND ITS ABSENCE IS THE ONE-PATH INVARIANT MADE VISIBLE. It was the stable
@@ -9446,9 +9418,8 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
     for e in ops {
         // ⛔ ONE PATH, AND IT IS CHECKED HERE. An op arriving with a descriptor ALREADY BUILT means
         // some producer arm lowered a `SubtileNode` straight to SuperDSC, which is the `*_sdsc`
-        // side-path class. There used to be a pass-through here for exactly one such arm
-        // (`lower_sumreduce_node`); that arm is deleted, so the pass-through is a refusal now — the
-        // only way to SuperDSC is through a KTIR program.
+        // side-path class, and this refuses it: the only way to SuperDSC is through a KTIR
+        // program.
         if e.op.is_some() {
             return Err(SuperDscError(format!(
                 "{}: arrived carrying a SuperDSC descriptor built by the PRODUCER. The only path to \
@@ -9475,7 +9446,7 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
         // A walk's trips, as many as one launch group holds, in each launch (as dxp unrolls
         // torch-spyre's walk into its one).
         let lowered =
-            ktir_superdsc::emit::loop_fold::unroll_walk(lowered, GroupSize::PRODUCTION.trips());
+            ktir_superdsc::emit::loop_fold::unroll_walk(lowered, ProductionGroupSize::TRIPS);
         drop(_pc_cls);
         crate::pc::count(crate::pc::mint_class(&e.op_name), lowered.len() as u64);
         // ⭐ PER-PROGRAM ATTRIBUTION, because a TRIP IS NOT A DESCRIPTOR. `render_dxp_input`
@@ -9534,16 +9505,12 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
         }
     }
 
-    // ⛔⛔⛔ main's POST-LOWERING ALIASING GUARD, AT THE GRAIN WHERE THE DESCRIPTORS NOW EXIST.
+    // ⛔⛔⛔ THE POST-LOWERING ALIASING GUARD, AT THE GRAIN WHERE THE DESCRIPTORS EXIST.
     //
-    // It is `lower_graph_to_superdsc`/`emit_bundle_inner`'s own text, and it (with three dxp-shape
-    // guards since made unwritable by the wire types) went SILENT
-    // when the lowering moved here: they read `EmittedOp::op` and `EmittedOp::time`, which main's walk
-    // had already filled by the time they ran. On this path the ops reaching `emit_bundle_inner` carry
-    // a KTIR program and NOTHING ELSE — `EmittedOp::bare` sets `op: None` and `time: 1` — so the
-    // aliasing check's `e.time > 1` was false for every op in every bundle, and the three dxp guards
-    // had no `dscs_` to walk at all. A guard that cannot fire is not a guard; `sdsc_ops` below is the
-    // list main's guards were written against.
+    // `lower_graph_to_superdsc`/`emit_bundle_inner`'s guards read `EmittedOp::op` and
+    // `EmittedOp::time`. The ops reaching `emit_bundle_inner` on this path carry a KTIR program and
+    // nothing else (`EmittedOp::bare`: `op: None`, `time: 1`), where those guards cannot fire, so
+    // they run here over `sdsc_ops`, the lowered descriptors.
     {
         let _pc = crate::pc::Pc::start("guards");
         if let Some(e) = sdsc_ops.iter().find(|e| e.time > 1 && tiled_trips_alias(e)) {
@@ -9910,9 +9877,9 @@ mod tests {
         );
     }
 
-    /// ⭐⭐⭐ AN INDEX PAST ITS REGION IS A REFUSAL, NOT AN ALIAS. Every reserved tid used to be
-    /// raw `u32` subtraction from a base — `SCALARMUL_SCALE_BASE - idx`, unchecked — so the 100th
-    /// scale silently took `ksplit_block_tid(0)`'s slot. Two tensors, one tid, one placement: the
+    /// ⭐⭐⭐ AN INDEX PAST ITS REGION IS A REFUSAL, NOT AN ALIAS. A reserved tid as raw `u32`
+    /// subtraction from a base — `SCALARMUL_SCALE_BASE - idx`, unchecked — would give the 100th
+    /// scale `ksplit_block_tid(0)`'s slot. Two tensors, one tid, one placement: the
     /// second producer overwrites the first's bytes and the first's consumer reads them. On a
     /// device with no stack to attach to that is wrong output or a hang, reported by nothing.
     #[test]
@@ -9950,8 +9917,8 @@ mod tests {
             KV_BLOCK_INDEX_TID,
             "the resident Kᵗ kernel of layer 0 and the gather's index tensor are ONE tid"
         );
-        // Each region sits strictly below the one before it. They need NOT abut: the K-split
-        // regions were removed and their span is deliberately left as a hole, because a reserved
+        // Each region sits strictly below the one before it. They need NOT abut: the span between
+        // them is deliberately left as a hole, because a reserved
         // id is a number that has been baked into artifacts and sliding one up to close a gap
         // would silently repoint it.
         for w in RESERVED_REGIONS.windows(2) {
@@ -11132,12 +11099,11 @@ mod tests {
             "each fp8 matmul still emits its OWN matmulfp8 (weight differs), got {matmuls}"
         );
         // The FIRST chain op is shared likewise: the fused per-token scale (`fq_qspt_op` —
-        // `quantscalepertokenfp8`), which subsumed the `abs` (`fq_absx_op`) that subsumed the
-        // `square` (`fq_sq_op`) this test originally named.
+        // `quantscalepertokenfp8`), which subsumes the `abs` and the `square`.
         //
-        // ⛔ AN OUT-OF-DATE NAME MAKES THIS ASSERT VACUOUS IN THE PASSING DIRECTION — it would be
-        // counting zero of something that no longer exists, which is exactly how the `fq_sq_op`
-        // spelling survived. So it is pinned to the op the chain ACTUALLY starts with.
+        // ⛔ A NAME THE CHAIN DOES NOT EMIT MAKES THIS ASSERT VACUOUS IN THE PASSING DIRECTION — it
+        // would count zero of an op that is never emitted. So it is pinned to the op the chain
+        // ACTUALLY starts with.
         let first_chain_op = ops
             .iter()
             .filter(|o| o.op_name.ends_with("fq_qspt_op"))
@@ -11189,7 +11155,7 @@ mod tests {
     /// at an UP-multiplier: the one class the f16 floor gate permits, because `|s| >= 1` can
     /// only move a staged value away from the subnormal floor (the companion test below pins
     /// the refusal side). One lowering answers four questions at once:
-    ///   * the ScalarMul is GONE from the tape (no `scalarmul` program, no registry slot);
+    ///   * the tape has NO ScalarMul (no `scalarmul` program, no registry slot);
     ///   * the fold names the PRODUCER MATMUL'S WEIGHT (t1), the recognition's own target;
     ///   * the folded node's output placement ALIASES the producer's bytes — the reader of the
     ///     scaled product reads the matmul's output buffer, which is the whole mechanism by
@@ -12116,16 +12082,13 @@ mod tests {
     /// ⭐⭐ THE CARD P0 OF 2026-10-20, AS A TEST — two whole-function nodes in ONE bundle, and
     /// every intermediate mint must stay above every placement in it.
     ///
-    /// The mint used to be seeded per NODE off that node's own bindings. Node A below
-    /// (bindings `t0, t1, t4`) therefore minted from `t5` — node B's output, a real placement —
-    /// and on the card, granite-2b fp16 refused at `load_model` with "1310 placements collapse
-    /// to 1214 distinct ids — t454 … t549 appear more than once" (96 silent aliases per rope
-    /// program, each landing on another node's placement exactly as node A's first mint lands
-    /// on `t5` here). The bundle-unique cursor (`BundleLayout::take_inter_tid`) mints strictly
-    /// above every placement instead, and this is the two-node shape that made the per-node
-    /// seed collide.
+    /// A mint seeded per NODE off that node's own bindings would start node A below (bindings
+    /// `t0, t1, t4`) at `t5` — node B's output, a real placement; on the card that is granite-2b
+    /// fp16 refusing at `load_model` with "1310 placements collapse to 1214 distinct ids". The
+    /// bundle-unique cursor (`BundleLayout::take_inter_tid`) mints strictly above every placement,
+    /// and this is the two-node shape a per-node seed collides on.
     ///
-    /// ⛔ FAILS WITHOUT THE FIX BY CONSTRUCTION: node A's first mint lands on `t5` — a real
+    /// ⛔ FAILS UNDER A PER-NODE SEED BY CONSTRUCTION: node A's first mint lands on `t5` — a real
     /// placement — so `bake_layout`'s duplicate-id refusal fires (and the distinctness assert
     /// below would fire even without it).
     #[test]

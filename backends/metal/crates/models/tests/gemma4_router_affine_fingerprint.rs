@@ -127,7 +127,7 @@ fn router_packed_rows_follow_the_config_not_a_default() {
     }
 
     // The default (no-preset) variant: a verbatim bf16 model has no packed
-    // roles at all — the router's formerly-fabricated row is gone here too.
+    // roles at all, so the router lists no packed row either.
     if let Some(dense) = variant_module(&src, "gemma_4_26b_a4b_it") {
         assert!(
             !dense.contains("__PACKED_ROWS"),

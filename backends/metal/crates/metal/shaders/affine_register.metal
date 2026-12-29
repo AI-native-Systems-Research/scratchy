@@ -26,6 +26,7 @@
 #pragma clang fp reassociate(off)
 #include <metal_stdlib>
 #include "baked.h"
+#include "gguf_tile.h"
 
 using namespace metal;
 
@@ -34,8 +35,7 @@ SCRATCHY_CONSTANT_OPTIONAL(int, QMM_N, 1);
 SCRATCHY_CONSTANT_OPTIONAL(int, QMM_M, 2);
 SCRATCHY_CONSTANT_OPTIONAL(bool, REGISTER_RESIDUAL, 3);
 
-// metal/abi/Gguf.h and QuantFormat.h.
-constant constexpr uint kTileColumns = 64;      // GGUF_TILE_COLUMNS
+// metal/abi/Gguf.h and QuantFormat.h (GGUF_TILE_COLUMNS: `gguf_tile.h`).
 constant constexpr uint kRegisterColumns = 16;  // GGUF_REGISTER_COLUMNS
 constant constexpr uint kRegisterThreads = 128; // GGUF_REGISTER_THREADS
 constant constexpr uint kQuantTileRows = 64;    // QUANT_TILE_ROWS
