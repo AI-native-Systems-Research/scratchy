@@ -36,7 +36,7 @@
 //!   * **indirect** (`indirect_load` / `indirect_store`) — gather/scatter via
 //!     index views, mirroring `MemoryOps.indirect_*`.
 
-use crate::affine::{AffineExpr, AffineMap, AffineSet, BoxSet, SymBoxSet, eval_bound};
+use crate::affine::{AffineExpr, AffineMap, AffineSet, BoxSet, Interval, SymBoxSet, eval_bound};
 use crate::context::CoreContext;
 use crate::dialects::{Dispatch, LatencyCategory};
 use crate::dtypes::DType;
@@ -245,16 +245,16 @@ pub fn distributed_tile_access(
     // [x, x + access_shape - 1] per axis.
     let xa_box: Option<BoxSet> = match access_tile_set {
         None => Some(BoxSet::new(
-            x.clone(),
             (0..ndim)
-                .map(|d| x[d] + access_shape[d] as i64 - 1)
+                .map(|d| Interval::new(x[d], x[d] + access_shape[d] as i64 - 1))
                 .collect(),
         )),
         // Lower A to an inclusive box (if axis-aligned) then translate by x.
         Some(aset) => lower_to_box(aset).map(|b| {
             BoxSet::new(
-                (0..ndim).map(|d| b.lo[d] + x[d]).collect(),
-                (0..ndim).map(|d| b.hi[d] + x[d]).collect(),
+                (0..ndim)
+                    .map(|d| Interval::new(b.axes()[d].lo + x[d], b.axes()[d].hi + x[d]))
+                    .collect(),
             )
         }),
     };
@@ -287,7 +287,7 @@ pub fn distributed_tile_access(
             match (b_box.as_ref(), xa_box.as_ref()) {
                 (Some(bbox), Some(xa)) => match bbox.intersect(xa) {
                     None => continue, // empty intersection
-                    Some(ci) => (CoordinateSet::Box(ci), bbox.origin().to_vec()),
+                    Some(ci) => (CoordinateSet::Box(ci), bbox.origin()),
                 },
                 _ => {
                     // Slow path: enumerate B_i and filter by membership in x+A.
@@ -345,9 +345,12 @@ fn lower_to_box(aset: &AffineSet) -> Option<BoxSet> {
     if !sym.is_concrete() {
         return None;
     }
-    let lo: Vec<i64> = sym.lo.iter().map(|b| eval_bound(b, &[])).collect();
-    let hi: Vec<i64> = sym.hi.iter().map(|b| eval_bound(b, &[]) - 1).collect();
-    Some(BoxSet::new(lo, hi))
+    Some(BoxSet::new(
+        sym.axes()
+            .iter()
+            .map(|a| Interval::new(eval_bound(&a.lo, &[]), eval_bound(&a.hi, &[]) - 1))
+            .collect(),
+    ))
 }
 
 /// Port of `MemoryOps._subtile_ref`. Build a `TileRef` covering exactly the
@@ -358,10 +361,10 @@ fn subtile_ref(survivor: &TileRef, b: &BoxSet) -> TileRef {
     let ndim = survivor.shape.len();
     let zero = vec![0i64; ndim];
     let p_i = survivor.partition_origin.as_deref().unwrap_or(&zero);
-    let local_lo: Vec<i64> = (0..ndim).map(|d| b.lo[d] - p_i[d]).collect();
+    let local_lo: Vec<i64> = (0..ndim).map(|d| b.axes()[d].lo - p_i[d]).collect();
     // Inclusive box -> extent is hi - lo + 1.
     let sub_shape: Vec<usize> = (0..ndim)
-        .map(|d| (b.hi[d] - b.lo[d] + 1) as usize)
+        .map(|d| (b.axes()[d].hi - b.axes()[d].lo + 1) as usize)
         .collect();
     let bpe = survivor.dtype.bytes_per_elem() as i64;
     let byte_offset: i64 = (0..ndim)
@@ -414,7 +417,7 @@ pub fn distributed_load(
                 let sub = subtile_ref(survivor, b);
                 let tile = load_data(ctx, &sub, None, None)?;
                 // access-local rectangle = C_i - x; copy row-major from tile.
-                let access_lo: Vec<i64> = (0..ndim).map(|d| b.lo[d] - x[d]).collect();
+                let access_lo: Vec<i64> = (0..ndim).map(|d| b.axes()[d].lo - x[d]).collect();
                 let sub_shape = &sub.shape;
                 copy_rect_into(
                     &mut out,
@@ -518,7 +521,7 @@ pub fn distributed_store(
             CoordinateSet::Box(b) => {
                 let sub = subtile_ref(survivor, b);
                 // Slice the source tile rectangularly at C_i - x (row-major copy).
-                let access_lo: Vec<i64> = (0..ndim).map(|d| b.lo[d] - x[d]).collect();
+                let access_lo: Vec<i64> = (0..ndim).map(|d| b.axes()[d].lo - x[d]).collect();
                 let src = gather_rect(&tile_data, &src_strides, &access_lo, &sub.shape);
                 let sub_tile = Tile::compute(src, survivor.dtype, sub.shape.clone());
                 total_unique_sticks += store_data(ctx, &sub_tile, &sub, None)?;
@@ -2211,8 +2214,8 @@ mod tests {
         let ops = Ops::new();
         // affine [2,5] on one axis -> inclusive BoxSet lo=2 hi=5.
         let b = lower_to_box(&ops.box_set(&[2], &[5])).expect("lowerable");
-        assert_eq!(b.lo, vec![2]);
-        assert_eq!(b.hi, vec![5]);
+        assert_eq!(b.lo(), vec![2]);
+        assert_eq!(b.hi(), vec![5]);
         // non-axis-aligned -> None.
         let diag_expr = ops.add_expr(AffineExpr::Dim(0), AffineExpr::Dim(1));
         let diag = AffineSet {
@@ -2273,8 +2276,8 @@ mod tests {
         // Each survivor carries a Box coordinate_set and partition origin.
         match &dtr.partitions[0].coordinate_set {
             Some(CoordinateSet::Box(b)) => {
-                assert_eq!(b.lo, vec![0]);
-                assert_eq!(b.hi, vec![3]);
+                assert_eq!(b.lo(), vec![0]);
+                assert_eq!(b.hi(), vec![3]);
             }
             other => panic!("expected Box C_0, got {other:?}"),
         }
@@ -2292,8 +2295,8 @@ mod tests {
         assert_eq!(dtr.partitions.len(), 1);
         match &dtr.partitions[0].coordinate_set {
             Some(CoordinateSet::Box(b)) => {
-                assert_eq!(b.lo, vec![0]);
-                assert_eq!(b.hi, vec![2]); // C_0 = [0,3] ∩ [0,2] = [0,2]
+                assert_eq!(b.lo(), vec![0]);
+                assert_eq!(b.hi(), vec![2]); // C_0 = [0,3] ∩ [0,2] = [0,2]
             }
             other => panic!("expected Box, got {other:?}"),
         }

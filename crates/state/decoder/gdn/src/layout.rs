@@ -22,6 +22,9 @@
 //! The slot index is *not* part of the layout — it selects which slot of the
 //! leading axis; the layout describes the within-slot addressing only.
 
+use crate::geometry::ConvKernel;
+use std::num::NonZeroU32;
+
 /// Per-(linear-attention-)layer GDN state layout.
 ///
 /// All dims come from the model config: `conv_dim = 2·(num_k_heads·head_k_dim)
@@ -89,17 +92,17 @@ impl GdnRuntimeConfig {
 impl GdnStateLayout {
     /// Build a layout from the linear-attention config dims. `key_dim` and
     /// `value_dim` are derived (`num_k_heads·head_k_dim`,
-    /// `num_v_heads·head_v_dim`); `conv_dim = 2·key_dim + value_dim`.
+    /// `num_v_heads·head_v_dim`); `conv_dim = 2·key_dim + value_dim`. A layout
+    /// holds at least one slot and a conv at least one tap wide: its two types.
     pub fn new(
-        num_slots: u32,
+        num_slots: NonZeroU32,
         num_k_heads: u32,
         num_v_heads: u32,
         head_k_dim: u32,
         head_v_dim: u32,
-        conv_kernel: u32,
+        conv_kernel: ConvKernel,
     ) -> Self {
-        assert!(num_slots > 0, "GdnStateLayout: num_slots must be > 0");
-        assert!(conv_kernel >= 1, "GdnStateLayout: conv_kernel must be >= 1");
+        let (num_slots, conv_kernel) = (num_slots.get(), conv_kernel.get());
         let key_dim = num_k_heads * head_k_dim;
         let value_dim = num_v_heads * head_v_dim;
         let conv_dim = 2 * key_dim + value_dim;
@@ -154,12 +157,31 @@ impl GdnStateLayout {
 mod tests {
     use super::*;
 
+    /// A layout of `slots` slots and a `taps`-wide conv.
+    fn layout(
+        slots: u32,
+        k_heads: u32,
+        v_heads: u32,
+        k_dim: u32,
+        v_dim: u32,
+        taps: u32,
+    ) -> GdnStateLayout {
+        GdnStateLayout::new(
+            NonZeroU32::new(slots).expect("a test layout holds a slot"),
+            k_heads,
+            v_heads,
+            k_dim,
+            v_dim,
+            ConvKernel::new(taps),
+        )
+    }
+
     /// Qwen3.5-0.8B GDN dims: num_k_heads=16, num_v_heads=16, head_k=head_v=128,
     /// conv_kernel=4 ⇒ key_dim=value_dim=2048, conv_dim=6144, conv_state_len=3,
     /// ssm per slot = 16·128·128 = 262144.
     #[test]
     fn test_layout_qwen35_0p8b() {
-        let l = GdnStateLayout::new(4, 16, 16, 128, 128, 4);
+        let l = layout(4, 16, 16, 128, 128, 4);
         assert_eq!(l.conv_dim, 6144);
         assert_eq!(l.conv_state_len(), 3);
         assert_eq!(l.conv_elems_per_slot(), 6144 * 3);
@@ -172,7 +194,7 @@ mod tests {
     /// key_dim=2048, value_dim=4096, conv_dim = 2·2048+4096 = 8192.
     #[test]
     fn test_layout_gva() {
-        let l = GdnStateLayout::new(8, 16, 32, 128, 128, 4);
+        let l = layout(8, 16, 32, 128, 128, 4);
         assert_eq!(l.conv_dim, 8192);
         assert_eq!(l.ssm_elems_per_slot(), 32 * 128 * 128);
     }
@@ -180,7 +202,7 @@ mod tests {
     /// Slot offsets are contiguous, non-overlapping spans of one slot's size.
     #[test]
     fn test_slot_offsets() {
-        let l = GdnStateLayout::new(3, 2, 4, 4, 4, 4);
+        let l = layout(3, 2, 4, 4, 4, 4);
         assert_eq!(l.conv_slot_offset(0), 0);
         assert_eq!(l.conv_slot_offset(1), l.conv_elems_per_slot());
         assert_eq!(l.conv_slot_offset(2), 2 * l.conv_elems_per_slot());
