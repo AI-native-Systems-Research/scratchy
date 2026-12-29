@@ -2085,7 +2085,6 @@
 1	crates/serving/api/src/llm.rs	LLMBuilder::pipeline_parallel_size
 1	crates/serving/api/src/llm.rs	LLMBuilder::tensor_parallel_size
 7	crates/serving/api/src/multimodal.rs	ResolvedMmProcessor
-2	crates/serving/api/src/multimodal.rs	ResolvedMmProcessor::target_dims
 3	crates/serving/api/src/multimodal.rs	ResolvedMmProcessor::tokens_for_image
 1	crates/serving/api/src/protocol.rs	BatchResponseData
 1	crates/serving/api/src/protocol.rs	CallLimit::most

@@ -3508,13 +3508,11 @@ impl AsyncEngine {
                             ));
                         };
 
-                        let dyn_image = scratchy_vision::preprocess::decode_image(&img_bytes)
-                            .map_err(|e| {
+                        let image =
+                            scratchy_vision::DecodedImage::decode(&img_bytes).map_err(|e| {
                                 ServeError::Validation(format!("failed to decode image: {e}"))
                             })?;
-
-                        let image_data = processor.preprocess(&dyn_image);
-                        images.push(image_data);
+                        images.push(processor.preprocess(&image));
                     }
                 }
             }

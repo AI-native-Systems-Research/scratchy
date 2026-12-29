@@ -19,9 +19,11 @@
 //! arch-specific extras (`intermediate_size`, `window_size`, …) in a
 //! sibling struct.
 
+pub mod image;
 pub mod mm_meta;
 pub mod preprocess;
 
+pub use image::DecodedImage;
 pub use mm_meta::{MmMetadata, PlaceholderPolicy, PreprocessFn, SizePolicy, TokensPerImage};
 
 /// RoPE base used by every Qwen2/2.5-VL tower AND MoonViT (LocateAnything).
