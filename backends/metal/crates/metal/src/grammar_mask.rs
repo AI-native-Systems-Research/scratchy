@@ -30,7 +30,8 @@ use crate::tape::lowered::BakedKernel;
 pub type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
 /// Threads per threadgroup; one threadgroup masks one constrained row,
-/// striding the threads over the vocab axis (no reduction).
+/// striding the threads over the vocab axis (no reduction). The kernel takes
+/// them compiled in ([`GrammarMaskConstants`](crate::tape::kernel_constants::GrammarMaskConstants)).
 pub const GRAMMAR_MASK_TG_SIZE: usize = 256;
 
 pub struct GrammarMaskKernels {

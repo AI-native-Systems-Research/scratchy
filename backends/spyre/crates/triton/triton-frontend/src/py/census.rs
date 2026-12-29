@@ -31,11 +31,7 @@
 //! Those five rows sum to 39, which is the point of writing them out: the headline number is
 //! 39 rather than 22 because `x_desc.load` and `a_desc.load` are ONE implementation reached
 //! through different receivers. The distinct method implementations are FOUR --
-//! [`VALUE_METHODS`] -- and `gather` is the newest of them, arriving with `embedding.py`.
-//!
-//! (This table previously said "value methods 3" and "receiver-qualified duplicates 13" while
-//! listing 15 names under the latter, which summed to 32 rather than the 33 the census
-//! reported. The rows above are the re-run, with the arithmetic checked.)
+//! [`VALUE_METHODS`] -- and `embedding.py` is the kernel that reaches `gather`.
 //!
 //! ## Fail closed.
 //!

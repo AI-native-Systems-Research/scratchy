@@ -2673,12 +2673,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
 
     /// ⛔⛔⛔ WHO FILLED THIS SOURCE — ONE ANSWER, FROM ONE PLACE.
     ///
-    /// This used to be an open-coded chain of negations inside `require_sources_filled`:
-    /// `places.contains && !weight_ids.contains && !bound.contains && !resident_sources.contains`.
-    /// The bug that shape produced: adding a FIFTH way to fill a source needs a fifth `&& !`, and
-    /// forgetting it does not fail to compile — it silently reads as "nobody filled this", so the
-    /// executor refuses a launch that was perfectly well fed. That is exactly what happened to the
-    /// prefill ladder, which fills its weights by ALIAS and was refused for 642 of them.
+    /// Not an open-coded chain of negations (`places.contains && !weight_ids.contains && !bound.contains
+    /// && !resident_sources.contains`): there, adding a FIFTH way to fill a source needs a fifth `&& !`,
+    /// and forgetting it does not fail to compile — it silently reads as "nobody filled this", so the
+    /// executor refuses a launch that was perfectly well fed (the prefill ladder, which fills its
+    /// weights by ALIAS, is exactly such a launch).
     ///
     /// A total function into [`SourceFiller`] fixes the shape, not just the instance: the mechanisms
     /// are enumerated once, `Nobody` is one named case among them rather than the absence of all the

@@ -1062,23 +1062,25 @@ fn generic_as_broadcast<'a>(op: &Op, a: &'a Arena) -> Result<Vec<Operation<'a>>>
 fn indirect_access_tile<'a>(op: &Op, a: &'a Arena) -> Result<Operation<'a>> {
     // `(base, captures.., index_view)`: the printed operand order, which `convert_indirect`
     // documents and `triton-superdsc-lower` reads `operands.last()` on.
-    if op.operands.len() < 3 {
-        return Err(refuse(format!(
-            "ktdp.construct_indirect_access_tile has {} operand(s); the form this crate emits is \
-             `(base, captures.., index_view)` with at least one capture, so fewer than three \
-             cannot be re-based onto their `(primary, index_views..)` layout",
-            op.operands.len()
-        )));
-    }
-    let base = op.operands[0];
-    let index_view = *op.operands.last().expect("checked");
-    let captures: Vec<Ssa> = op.operands[1..op.operands.len() - 1].to_vec();
+    let (base, captures, index_view): (Ssa, Vec<Ssa>, Ssa) = match op.operands.as_slice() {
+        [base, captures @ .., index_view] if !captures.is_empty() => {
+            (*base, captures.to_vec(), *index_view)
+        }
+        _ => {
+            return Err(refuse(format!(
+                "ktdp.construct_indirect_access_tile has {} operand(s); the form this crate emits is \
+                 `(base, captures.., index_view)` with at least one capture, so fewer than three \
+                 cannot be re-based onto their `(primary, index_views..)` layout",
+                op.operands.len()
+            )));
+        }
+    };
     let n_cap = captures.len();
 
-    let rank = op
+    let result_type = op
         .result_type()
-        .map(|t| t.rank())
         .ok_or_else(|| refuse("ktdp.construct_indirect_access_tile has no result type"))?;
+    let rank = result_type.rank();
 
     let kinds_attr = op
         .attr(&AttrKey::Other("per_dim_subscript_kinds".into()))
@@ -1141,7 +1143,7 @@ fn indirect_access_tile<'a>(op: &Op, a: &'a Arena) -> Result<Operation<'a>> {
         KOpKind::KtdpConstructIndirectAccessTile,
         &[ssa(base), ssa(index_view)],
     );
-    built.result_type = Some(irtype(op.result_type().expect("checked above"), a)?);
+    built.result_type = Some(irtype(result_type, a)?);
     let kind_refs: Vec<&str> = k_kinds.iter().map(|k| a.str(k.to_string())).collect();
     built = built
         .with_attr(a, KAttrKey::DimKinds, KAttr::StrList(a.names(kind_refs)))

@@ -2142,7 +2142,7 @@ fn quantizing_norm(norm: &GatedCommand, quant: &GatedCommand) -> Option<GatedCom
     let (hidden, threads) = (constant(n, 1)?, n.dispatch.threads_per_threadgroup.0);
     let scaling = |c: &LoweredCommand| c.dispatch.m_scaling.map(|s| (s.bucket_m, s.set_axis));
     // The row (2-byte activations) and the row sum's partials in threadgroup memory.
-    let fits = 2 * hidden + 4 * threads <= 32768;
+    let fits = 2 * hidden + 4 * threads <= crate::tape::targets::THREADGROUP_MEMORY_BYTES;
     // The 8-row bucket's small-M pre-pass runs on its small-M steps alone (`OnlyIfSmallMTokens`)
     // and its norm on every step: the quantizing norm runs on every step too, the scratch it
     // writes read only on the small-M steps (its other steps' matvecs read the normed rows).
@@ -2203,6 +2203,18 @@ fn quantizing_symbol(plain: &str) -> Option<&'static str> {
     })
 }
 
+/// One command of the lowered stream, with what the tape carries beside it.
+struct PlacedCommand {
+    gated: GatedCommand,
+    /// The fence before it.
+    fence: Fence,
+    /// The plays short of the whole forward that run it: its row's (a row past the walk's runs
+    /// in every play), and a pre-pass runs in every play a row reusing it runs in.
+    live: PlayLive,
+    /// The rows it was lowered from: its own, and each whose command folded into it.
+    rows: Vec<u32>,
+}
+
 /// A loop span the walk has entered but not yet left.
 struct OpenSpan {
     /// First command of the body, in the emitted command stream.
@@ -2223,12 +2235,11 @@ fn close_spans(
     open: &mut Vec<OpenSpan>,
     at: usize,
     loops: &mut Vec<super::lowered::TapeLoop>,
-    commands: &[GatedCommand],
+    commands: &[PlacedCommand],
     rows: &[StepRow],
     m_divisor: &mut u32,
 ) {
-    while open.last().is_some_and(|s| s.body.end == at) {
-        let s = open.pop().expect("checked by the guard");
+    while let Some(s) = open.pop_if(|s| s.body.end == at) {
         loops.push(super::lowered::TapeLoop {
             start: s.cmd_start as u32,
             period: (commands.len() - s.cmd_start) as u32,
@@ -2291,13 +2302,7 @@ fn lower(
         class,
         ..
     } = *at;
-    let mut commands: Vec<GatedCommand> = Vec::with_capacity(rows.len());
-    let mut barrier_before: Vec<Fence> = Vec::with_capacity(rows.len());
-    // Per command, the plays short of the whole forward that run it: its row's (a row past the
-    // walk's runs in every play), and a pre-pass runs in every play a row reusing it runs in.
-    let mut live_cmds: Vec<PlayLive> = Vec::with_capacity(rows.len());
-    // Per command, the rows it was lowered from: its own, and each whose command folded into it.
-    let mut rows_cmds: Vec<Vec<u32>> = Vec::with_capacity(rows.len());
+    let mut commands: Vec<PlacedCommand> = Vec::with_capacity(rows.len());
     let mut quantized_at: Option<usize> = None;
     // The layer loop, if this tape has one. Set by the `StepRow::Loop` arm below,
     // which records the body instead of unrolling it.
@@ -2358,8 +2363,8 @@ fn lower(
         // iteration's first command too.
         if carried != Fence::None {
             for l in &loops[closed..] {
-                if let Some(b) = barrier_before.get_mut(l.start as usize) {
-                    *b = carried.max(*b);
+                if let Some(c) = commands.get_mut(l.start as usize) {
+                    c.fence = carried.max(c.fence);
                 }
             }
         }
@@ -2465,8 +2470,8 @@ fn lower(
                 if reuses {
                     cmds.remove(0);
                     if let Some(at) = quantized_at {
-                        live_cmds[at] = live_cmds[at].or(live);
-                        rows_cmds[at].push(i as u32);
+                        commands[at].live = commands[at].live.or(live);
+                        commands[at].rows.push(i as u32);
                     }
                 } else if !cmds.is_empty() {
                     // The 8-row bucket's own wide matvec, and the 16-row bucket's simdgroup GEMM
@@ -2493,22 +2498,21 @@ fn lower(
                     // The pre-pass over the rows the norm just before it wrote: the norm writes
                     // the scratch itself, and the pre-pass goes.
                     let folded = quantized.zip(norm_at).and_then(|(quant, at)| {
-                        quantizing_norm(&commands[at], &quant).map(|norm| (at, norm))
+                        quantizing_norm(&commands[at].gated, &quant).map(|norm| (at, norm))
                     });
                     if let Some((at, norm)) = folded {
-                        commands[at] = norm;
-                        live_cmds[at] = live_cmds[at].or(live);
-                        rows_cmds[at].push(i as u32);
-                        // The norm now writes the scratch: it waits for the previous reader.
-                        barrier_before[at] = barrier_before[at].max(Fence::Ordered);
+                        let c = &mut commands[at];
+                        c.gated = norm;
+                        c.live = c.live.or(live);
+                        c.rows.push(i as u32);
+                        // The norm writes the scratch: it waits for the previous reader.
+                        c.fence = c.fence.max(Fence::Ordered);
                         quantized_at = Some(at);
                         cmds.remove(0);
                         fused_norm = true;
                     }
                 }
                 let n_cmds = cmds.len();
-                live_cmds.extend(std::iter::repeat_n(live, n_cmds));
-                rows_cmds.extend(std::iter::repeat_n(vec![i as u32], n_cmds));
                 // The hazard fences track arena slots, not the shared scratch: a command that
                 // writes it (a W4A8 pre-pass, a split-K partial) must wait for the previous reader.
                 let writes_scratch = if !reuses
@@ -2519,7 +2523,6 @@ fn lower(
                 } else {
                     Fence::None
                 };
-                commands.extend(cmds);
                 if n_cmds >= 1 {
                     let flag = flag_for(i).max(writes_scratch).max(carried);
                     // A GEMM whose pre-pass folded into the norm reads the scratch the norm wrote.
@@ -2532,13 +2535,17 @@ fn lower(
                     // an earlier one wrote: RAW, Coherent. One no step runs with any before it (a
                     // small-M twin and the GEMM it replaces) is the step's first wherever it runs,
                     // and fences as the step does: its siblings run between the same barriers.
-                    let step = &commands[commands.len() - n_cmds..];
-                    barrier_before.extend(step.iter().enumerate().map(|(j, c)| {
-                        let alone = step[..j].iter().all(|e| match (e.gate, c.gate) {
+                    commands.extend(cmds.iter().enumerate().map(|(j, &gated)| {
+                        let alone = cmds[..j].iter().all(|e| match (e.gate, gated.gate) {
                             (Some(e), Some(c)) => e.excludes(c),
                             _ => false,
                         });
-                        if alone { flag } else { Fence::Coherent }
+                        PlacedCommand {
+                            gated,
+                            fence: if alone { flag } else { Fence::Coherent },
+                            live,
+                            rows: vec![i as u32],
+                        }
                     }));
                     carried = Fence::None;
                     let norm = |c: &GatedCommand| {
@@ -2547,7 +2554,7 @@ fn lower(
                             Some(KernelId::RmsNorm | KernelId::FusedAddRmsNorm)
                         )
                     };
-                    norm_at = (n_cmds == 1 && norm(&commands[commands.len() - 1]))
+                    norm_at = (n_cmds == 1 && norm(&commands[commands.len() - 1].gated))
                         .then(|| commands.len() - 1);
                 } else {
                     carried = carried.max(flag_for(i));
@@ -2565,26 +2572,32 @@ fn lower(
         rows,
         &mut m_divisor,
     );
-    pair_w4a8_gemms(
-        &mut commands,
-        &mut barrier_before,
-        &mut live_cmds,
-        &mut rows_cmds,
-        &mut loops,
-        class,
-    );
+    pair_w4a8_gemms(&mut commands, &mut loops, class);
     // ⛔ OUTERMOST FIRST. Spans close innermost-first, but the expander resolves a nest by
     // taking the first loop that starts at a position and recursing into the REST of the list —
     // so an inner loop ahead of its parent would be read as the parent.
     loops.sort_by_key(|l| (l.start, std::cmp::Reverse(l.period)));
-    debug_assert_eq!(commands.len(), barrier_before.len());
-    debug_assert_eq!(commands.len(), live_cmds.len());
-    debug_assert_eq!(commands.len(), rows_cmds.len());
+    let mut gated = Vec::with_capacity(commands.len());
+    let mut barrier_before = Vec::with_capacity(commands.len());
+    let mut live_cmds = Vec::with_capacity(commands.len());
+    let mut rows_cmds = Vec::with_capacity(commands.len());
+    for PlacedCommand {
+        gated: command,
+        fence,
+        live,
+        rows,
+    } in commands
+    {
+        gated.push(command);
+        barrier_before.push(fence);
+        live_cmds.push(live);
+        rows_cmds.push(rows);
+    }
     let tape = LoweredMetalTape {
         bucket_m,
         num_arena_slots,
         live: baked(live_cmds),
-        commands: baked_commands(commands).map_err(LoweringError::TooManyCommands)?,
+        commands: baked_commands(gated).map_err(LoweringError::TooManyCommands)?,
         barrier_before: baked(barrier_before),
         loops: baked(loops),
         splitk_scratch_bytes,
@@ -2603,10 +2616,7 @@ fn lower(
 /// output is the bits of its own GEMM. Run on the finished command list, the loops' spans and
 /// periods shrink with it.
 fn pair_w4a8_gemms(
-    commands: &mut Vec<GatedCommand>,
-    barrier_before: &mut Vec<Fence>,
-    live_cmds: &mut Vec<PlayLive>,
-    rows_cmds: &mut Vec<Vec<u32>>,
+    commands: &mut Vec<PlacedCommand>,
     loops: &mut [super::lowered::TapeLoop],
     class: crate::tape::lowered::GenClass,
 ) {
@@ -2697,24 +2707,26 @@ fn pair_w4a8_gemms(
     let mut keep = vec![true; commands.len()];
     let mut run_start = 0;
     // A run ends before every command a barrier or a loop edge precedes, and at the tape's end.
-    let ends = (barrier_before.iter().enumerate().skip(1))
-        .filter(|&(at, fence)| *fence != Fence::None || edges.contains(&at))
+    let ends = (commands.iter().enumerate().skip(1))
+        .filter(|&(at, c)| c.fence != Fence::None || edges.contains(&at))
         .map(|(at, _)| at)
         .chain([commands.len()]);
     for end in ends.collect::<Vec<_>>() {
         for i in run_start..end {
-            if !keep[i] || commands[i].command.kernel() != Some(KernelId::PackedQmmW4a8) {
+            if !keep[i] || commands[i].gated.command.kernel() != Some(KernelId::PackedQmmW4a8) {
                 continue;
             }
             for j in i + 1..end {
                 if !keep[j] {
                     continue;
                 }
-                if let Some(fused) = pairs(&commands[i], &commands[j]) {
-                    commands[i] = fused;
-                    live_cmds[i] = live_cmds[i].or(live_cmds[j]);
-                    let paired = std::mem::take(&mut rows_cmds[j]);
-                    rows_cmds[i].extend(paired);
+                if let Some(fused) = pairs(&commands[i].gated, &commands[j].gated) {
+                    let live = commands[j].live;
+                    let paired = std::mem::take(&mut commands[j].rows);
+                    let c = &mut commands[i];
+                    c.gated = fused;
+                    c.live = c.live.or(live);
+                    c.rows.extend(paired);
                     keep[j] = false;
                     break;
                 }
@@ -2738,14 +2750,8 @@ fn pair_w4a8_gemms(
         l.start = new_at[s];
         l.period = new_at[e] - new_at[s];
     }
-    let mut k = keep.iter();
-    commands.retain(|_| *k.next().expect("one keep a command"));
-    let mut k = keep.iter();
-    barrier_before.retain(|_| *k.next().expect("one keep a fence"));
-    let mut k = keep.iter();
-    live_cmds.retain(|_| *k.next().expect("one keep a live set"));
-    *rows_cmds = (std::mem::take(rows_cmds).into_iter().zip(&keep))
-        .filter_map(|(rows, &kept)| kept.then_some(rows))
+    *commands = (std::mem::take(commands).into_iter().zip(&keep))
+        .filter_map(|(c, &kept)| kept.then_some(c))
         .collect();
 }
 
@@ -2835,7 +2841,9 @@ fn sdpa_paged_command(
         crate::tape::lowered::MetalDtype::Bf16 => {
             LoweredCommand::for_kernel::<AttentionSdpaPagedBf16>(constants, bindings, dispatch)
         }
-        _ => LoweredCommand::for_kernel::<AttentionSdpaPagedF16>(constants, bindings, dispatch),
+        crate::tape::lowered::MetalDtype::F16 => {
+            LoweredCommand::for_kernel::<AttentionSdpaPagedF16>(constants, bindings, dispatch)
+        }
     }
 }
 
@@ -5345,7 +5353,7 @@ fn lower_one(
             };
             let steel_dtype_tag: &str = match p.act_dtype() {
                 crate::tape::lowered::MetalDtype::Bf16 => "bf16",
-                _ => "f16",
+                crate::tape::lowered::MetalDtype::F16 => "f16",
             };
             let is_nax = profile.is_some_and(|p| crate::targets::is_nax_capable(p.generation));
             let nax_kernel = is_nax
@@ -5671,7 +5679,7 @@ fn lower_one(
                     };
                     let elem_bytes = match p.act_dtype() {
                         crate::tape::lowered::MetalDtype::Bf16 => 2u32,
-                        _ => 2u32,
+                        crate::tape::lowered::MetalDtype::F16 => 2u32,
                     };
                     // Size the rope-once scratch to the PER-SEQUENCE block capacity
                     // (the rung's cap), not one prefill bucket: a chunked-prefill
@@ -6464,7 +6472,7 @@ fn lower_one(
                 && seq_rows + kernel_drafts(p) < 32
                 && seq_rows * (2 * hk + 2 * hv) * 4
                     + (2 * seq_rows + kernel_drafts(p) + 1 + 3 * seq_rows) * 4
-                    <= 32768)
+                    <= crate::tape::targets::THREADGROUP_MEMORY_BYTES)
                 .then(|| {
                     let rows = [
                         ConstantValue::uint(7, seq_rows),
@@ -7437,23 +7445,20 @@ const MLA_MERGE_THREADS: u32 = 256;
 const MLA_HEADS_PER_TG: u32 = 1;
 
 /// The threadgroup memory an MLA attention's merge holds its simdgroups' latent partials in: half
-/// a threadgroup's 32 KiB, a hand-picked budget.
-const MLA_MERGE_BYTES: u32 = 16 * 1024;
+/// a threadgroup's memory, a hand-picked budget.
+const MLA_MERGE_BYTES: u32 = crate::tape::targets::THREADGROUP_MEMORY_BYTES / 2;
 
-/// The most simdgroups a threadgroup runs: a pipeline's default `maxTotalThreadsPerThreadgroup`
-/// (1024 threads) over a simdgroup's 32 lanes.
-pub(crate) const MAX_SIMDGROUPS_PER_THREADGROUP: u32 = 1024 / 32;
-
-/// The threadgroup memory every Metal target holds (`threadgroup_memory_bytes` in
-/// [`crate::tape::targets`]).
-pub(crate) const METAL_THREADGROUP_BYTES: u32 = 32768;
+/// The most simdgroups a threadgroup runs: a threadgroup's most threads
+/// ([`crate::tape::targets::MAX_THREADS_PER_THREADGROUP`]) over a simdgroup's 32 lanes.
+pub(crate) const MAX_SIMDGROUPS_PER_THREADGROUP: u32 =
+    crate::tape::targets::MAX_THREADS_PER_THREADGROUP / 32;
 
 // The attention's threadgroup memory: its simdgroups' latent partials (`tg_o`, within
 // MLA_MERGE_BYTES by the tiling) and each served head's softmax max and sum per simdgroup (`tg_m`,
 // `tg_l`, f32). At the most heads and simdgroups the tiling picks, they fit a threadgroup.
 const _: () = assert!(
     MLA_MERGE_BYTES + 2 * 4 * MLA_HEADS_PER_TG * MAX_SIMDGROUPS_PER_THREADGROUP
-        <= METAL_THREADGROUP_BYTES,
+        <= crate::tape::targets::THREADGROUP_MEMORY_BYTES,
     "MLA attention: the merge budget and the softmax partials overflow a threadgroup"
 );
 
@@ -7503,9 +7508,9 @@ fn qmm_t_symbol(
 }
 
 /// A per-head matmul's command: the affine kernel over packed blocks, or the dense one. From an
-/// affine weight's matvec/matmul boundary on (the device's `get_qmv_batch_limit` at a head's
-/// shape), the matmul: `qmm_t`'s tile a head (grid z) — the matrix unit's where the chip has one —,
-/// its weight block read once a row tile rather than once a row.
+/// affine weight's matvec/matmul boundary on (the device's `get_qmv_batch_limit` at a
+/// head's shape), the matmul: `qmm_t`'s tile a head (grid z) — the matrix unit's where the chip
+/// has one —, its weight block read once a row tile rather than once a row.
 fn lower_head_matmul(
     p: &ModelFacts,
     profile: Option<&crate::targets::MetalTargetProfile>,
@@ -9681,19 +9686,18 @@ fn lower_moe_step(
             let mpad = s.l.mpad_max as i32;
             let pad = s.grouping.pad().expect("a sorted bake pads");
             let sentinel = s.grouping.sentinel(e) as i32;
+            // Each command's threads reach its kernel compiled in (`MG_THREADS`, slot 5).
+            let offsets_threads = super::kernel_constants::MOE_GROUP_OFFSETS_THREADS;
             // One command groups the routes and fills the padding (Splash's `group_routes`).
             let offsets = vec![
                 C::int(0, pairs as i32),
                 C::int(1, e as i32),
                 C::int(2, mpad),
                 C::int(3, k as i32),
+                C::uint(5, offsets_threads),
                 C::int(6, pad as i32),
                 C::int(7, sentinel),
             ];
-            let scatter = [0, 1, 2, 3, 4]
-                .into_iter()
-                .zip([pairs, e, s.l.mpad_max, k, hidden]);
-            let scatter = scatter.map(|(i, v)| C::int(i, v as i32)).collect();
             let (l, lib) = (&s.l, "moe_group");
             // W4A8: the bucket's token rows are quantized once, into the `down_out` region
             // (unused until the unsort), and scattered as int8 rows + scales into `x_pad` — not
@@ -9728,6 +9732,12 @@ fn lower_moe_step(
                     hidden.min(256),
                 )
             };
+            let scatter = [0, 1, 2, 3, 4]
+                .into_iter()
+                .zip([pairs, e, s.l.mpad_max, k, hidden]);
+            let scatter = (scatter.map(|(i, v)| C::int(i, v as i32)))
+                .chain([C::uint(5, scatter_threads)])
+                .collect();
             let at = |i, off| scratch_at(i, off);
             quant
                 .into_iter()
@@ -9737,7 +9747,11 @@ fn lower_moe_step(
                         lib,
                         "moe_group_offsets",
                         offsets,
-                        grid((l.mpad_max.max(e).div_ceil(256), 1, 1), (256, 1, 1), None),
+                        grid(
+                            (l.mpad_max.max(e).div_ceil(offsets_threads), 1, 1),
+                            (offsets_threads, 1, 1),
+                            None,
+                        ),
                         vec![
                             s.at(0, R::TopKIndices),
                             at(1, l.grp_count),
@@ -10105,6 +10119,7 @@ fn moe_per_expert_scale_symbol(p: &ModelFacts) -> &'static str {
 mod tests {
     use super::*;
     use crate::tape::ids::DecodeRows;
+    use crate::tape::targets::{AppleSilicon, MetalTarget};
     use scratchy_ir::CanonicalParams;
     use scratchy_ir::KvCodec;
 
@@ -10405,7 +10420,7 @@ mod tests {
     /// where they drop it: the writer encoding its rows (its encodes folded in), then the
     /// attention's decode or prefill form around it.
     fn coded_with(
-        guards: &scratchy_subtile::kv_codec::GuardGates<GuardRun>,
+        guards: &scratchy_subtile::kv_codec::GuardGates<GuardRun, crate::op_abi::Ungated>,
         writer: MetalStep,
         attention: MetalStep,
     ) -> Vec<StepRow> {
@@ -10640,8 +10655,7 @@ mod tests {
             assert!(bound(i), "binding {i}");
         }
         assert!(!bound(20) && !bound(22));
-        let splits =
-            (128 * a(&p).global().page().get()).div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS);
+        let splits = (128 * a(&p).global().page().get()).div_ceil(AppleSilicon::DECODE_SPLIT_KEYS);
         assert_eq!(split.dispatch.threadgroups.2, splits + 1);
         assert!(matches!(
             lower_subtile_tape_to_metal(&tape, &p, bake_point(2, None)),
@@ -11240,8 +11254,7 @@ mod tests {
         // A threadgroup a (query-head group, split) of head_dim threads — the fixture's group of
         // 8 a KV head's — its combine one a query head of two simdgroups — head_dim 64's share
         // of every lane's elements.
-        let splits =
-            (128 * a(&p).global().page().get()).div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS);
+        let splits = (128 * a(&p).global().page().get()).div_ceil(AppleSilicon::DECODE_SPLIT_KEYS);
         assert_eq!(
             (
                 split.dispatch.threadgroups,
@@ -11554,8 +11567,7 @@ mod tests {
         );
         let dense = &tape.commands.get(1).lowered();
         // 128 blocks of 16 keys: eight threadgroups of `ATTN_SPLIT_KEYS`.
-        let splits =
-            (128 * a(&p).global().page().get()).div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS);
+        let splits = (128 * a(&p).global().page().get()).div_ceil(AppleSilicon::DECODE_SPLIT_KEYS);
         assert_eq!(splits, 8);
         assert_eq!(
             (
@@ -11757,8 +11769,7 @@ mod tests {
             &tape.commands.get(2).lowered(),
             &tape.commands.get(3).lowered(),
         );
-        let splits =
-            (128 * a(&p).global().page().get()).div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS);
+        let splits = (128 * a(&p).global().page().get()).div_ceil(AppleSilicon::DECODE_SPLIT_KEYS);
         assert_eq!(splits, 8);
         assert_eq!(gqa.dispatch.threadgroups, (1, 4, splits));
         assert_eq!(gqa.dispatch.threads_per_threadgroup, (128, 1, 1));
@@ -11864,8 +11875,9 @@ mod tests {
     }
 
     /// The NAX paged attention's tile law: four warps along a 64-row Q block, two 16-key
-    /// fragments a step, the head dims in slices of `NAX_WARP_HEAD_DIMS` a warp — one slice the
-    /// narrow kernel, which takes one fragment a page (16-token pages), several the wide one.
+    /// fragments a step, the head dims in slices of `MetalTarget::NAX_WARP_HEAD_DIMS` a warp — one
+    /// slice the narrow kernel, which takes one fragment a page (16-token pages), several the wide
+    /// one.
     #[test]
     fn the_nax_tile_follows_the_head_dim_and_page() {
         use crate::steel_paged::NaxTile;
@@ -12078,8 +12090,8 @@ mod tests {
         assert_eq!(constant(2), Some(ConstantValue::uint(2, 4)));
         assert_eq!(constant(7), Some(ConstantValue::int(7, 1024)));
         let window_splits = 1024u32
-            .div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS)
-            .clamp(1, crate::kv_int8::DECODE_MAX_SPLITS);
+            .div_ceil(AppleSilicon::DECODE_SPLIT_KEYS)
+            .clamp(1, AppleSilicon::DECODE_MAX_SPLITS);
         assert_eq!(sliding_split.dispatch.threadgroups.2, window_splits);
 
         let global_attention = attention(MetalStep::AttentionPrefillPaged, 0);
