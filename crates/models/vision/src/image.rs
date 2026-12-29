@@ -7,9 +7,11 @@
 
 use std::io::Cursor;
 
+use zune_core::bit_depth::BitDepth;
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
+use zune_inflate::{DecodeStatus, StreamingDecoder};
 
 /// The most memory a decoded image may take. A few kilobytes of file can claim a canvas of
 /// gigabytes, and the bytes come from a client.
@@ -19,6 +21,7 @@ const RGB: usize = 3;
 
 const UNKNOWN: &str = "not a JPEG, PNG or WebP image";
 const TOO_LARGE: &str = "it would take more than 512 MiB decoded";
+const DAMAGED: &str = "the PNG is damaged or cut short";
 
 /// Why a client's bytes are not a [`DecodedImage`], in words for that client.
 #[derive(Debug, PartialEq, Eq)]
@@ -111,35 +114,35 @@ impl DecodedImage {
     }
 
     fn png(bytes: &[u8]) -> Result<Self, BadImage> {
-        let limits = png::Limits {
-            bytes: MAX_DECODED_BYTES,
-        };
-        let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), limits);
-        // Palettes to RGB, fewer than 8 bits to 8, and `tRNS` to alpha.
-        decoder.set_transformations(png::Transformations::EXPAND);
-        decoder.set_ignore_text_chunk(true);
-        decoder.set_ignore_iccp_chunk(true);
-        let mut reader = decoder.read_info()?;
-        let mut samples = vec![0; within_limit(reader.output_buffer_size())?];
-        let frame = reader.next_frame(&mut samples)?;
-        let samples = match frame.bit_depth {
-            png::BitDepth::Sixteen => Samples::Sixteen(samples),
-            _ => Samples::Eight(samples),
-        };
+        let (header, data) = png_data(bytes).ok_or_else(|| bad(DAMAGED))?;
+        // Compressed text and colour profiles are skipped, not inflated: nothing reads them.
+        let options = any_dimensions().inflate_set_limit(0);
+        let mut decoder = zune_png::PngDecoder::new_with_options(ZCursor::new(bytes), options);
+        decoder.decode_headers()?;
+        within_limit(decoder.output_buffer_size())?;
+        let (width, height) = decoder.dimensions().ok_or_else(|| bad(UNKNOWN))?;
+        // An animation's first frame may cover part of the canvas only.
+        let whole = decoder
+            .frame_info()
+            .is_some_and(|frame| (frame.width, frame.height) == (width, height));
+        if !whole || !inflates_to(&data, png_data_size(header)) {
+            return Err(bad(DAMAGED));
+        }
+        let channels = decoder.colorspace().ok_or_else(|| bad(UNKNOWN))?;
+        let samples = decoder.decode_raw()?;
         Ok(Self {
-            width: frame.width as usize,
-            height: frame.height as usize,
-            channels: frame.color_type.samples(),
-            samples,
+            width,
+            height,
+            channels: channels.num_components(),
+            samples: match decoder.depth() {
+                Some(BitDepth::Sixteen) => Samples::Sixteen(samples),
+                _ => Samples::Eight(samples),
+            },
         })
     }
 
     fn jpeg(bytes: &[u8]) -> Result<Self, BadImage> {
-        // The decoder's own cap on each side is lifted: `within_limit` bounds the area.
-        let options = DecoderOptions::default()
-            .set_strict_mode(false)
-            .set_max_width(usize::MAX)
-            .set_max_height(usize::MAX);
+        let options = any_dimensions().set_strict_mode(false);
         let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
         decoder.decode_headers()?;
         let channels = match decoder.input_colorspace() {
@@ -188,6 +191,128 @@ impl DecodedImage {
             2 => resize::<S, F, 2>(samples, from, to),
             RGB => resize::<S, F, RGB>(samples, from, to),
             _ => resize::<S, F, 4>(samples, from, to),
+        }
+    }
+}
+
+/// The decoders' own cap on each side is lifted: `within_limit` bounds the area.
+fn any_dimensions() -> DecoderOptions {
+    DecoderOptions::default()
+        .set_max_width(usize::MAX)
+        .set_max_height(usize::MAX)
+}
+
+/// What an IHDR chunk holds.
+type PngHeader = [u8; 13];
+
+/// A PNG's header and compressed pixels: its first run of IDAT chunks. `None` if a critical chunk up to
+/// there is cut short or fails its checksum, which zune-png does not check.
+fn png_data(bytes: &[u8]) -> Option<(&PngHeader, Vec<u8>)> {
+    let header = bytes.get(12..)?.strip_prefix(b"IHDR")?.first_chunk()?;
+    let (_signature, mut rest) = bytes.split_first_chunk::<8>()?;
+    let mut data = Vec::new();
+    loop {
+        let (length, after) = rest.split_first_chunk::<4>()?;
+        let (kind, _) = after.split_first_chunk::<4>()?;
+        if kind != b"IDAT" && !data.is_empty() {
+            return Some((header, data));
+        }
+        let (chunk, after) =
+            after.split_at_checked(kind.len() + u32::from_be_bytes(*length) as usize)?;
+        let (checksum, after) = after.split_first_chunk::<4>()?;
+        let critical = kind[0].is_ascii_uppercase();
+        if critical && crc32fast::hash(chunk) != u32::from_be_bytes(*checksum) {
+            return None;
+        }
+        if kind == b"IDAT" {
+            data.extend_from_slice(&chunk[kind.len()..]);
+        }
+        rest = after;
+    }
+}
+
+/// The inflated size of a PNG's pixels: a filter byte and the packed samples for each row, of
+/// the image or of its seven Adam7 passes.
+fn png_data_size(header: &PngHeader) -> usize {
+    let [
+        w0,
+        w1,
+        w2,
+        w3,
+        h0,
+        h1,
+        h2,
+        h3,
+        depth,
+        color,
+        _,
+        _,
+        interlaced,
+    ] = *header;
+    let width = u32::from_be_bytes([w0, w1, w2, w3]) as usize;
+    let height = u32::from_be_bytes([h0, h1, h2, h3]) as usize;
+    let channels = match color {
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        // Grey, or an index into the palette.
+        _ => 1,
+    };
+    let size = |width: usize, height: usize| match width {
+        0 => 0,
+        _ => height * (1 + (width * channels * usize::from(depth)).div_ceil(8)),
+    };
+    // Each pass's first column and row, and its steps between them.
+    const ADAM7: [[usize; 4]; 7] = [
+        [0, 0, 8, 8],
+        [4, 0, 8, 8],
+        [0, 4, 4, 8],
+        [2, 0, 4, 4],
+        [0, 2, 2, 4],
+        [1, 0, 2, 2],
+        [0, 1, 1, 2],
+    ];
+    match interlaced {
+        0 => size(width, height),
+        _ => ADAM7
+            .iter()
+            .map(|[x, y, dx, dy]| {
+                size(
+                    width.saturating_sub(*x).div_ceil(*dx),
+                    height.saturating_sub(*y).div_ceil(*dy),
+                )
+            })
+            .sum(),
+    }
+}
+
+/// Whether a zlib stream holds at least `size` bytes. zune-png does not say: it leaves the
+/// rows a short stream is missing black.
+fn inflates_to(zlib: &[u8], size: usize) -> bool {
+    /// How far back a match may copy from.
+    const WINDOW: usize = 32 << 10;
+    let [method, flags, deflate @ ..] = zlib else {
+        return false;
+    };
+    let header = u16::from_be_bytes([*method, *flags]);
+    let (is_deflate, has_dictionary) = (method & 0x0f == 8, flags & 0x20 != 0);
+    if !is_deflate || has_dictionary || !header.is_multiple_of(31) {
+        return false;
+    }
+    let mut decoder = StreamingDecoder::new();
+    let mut out = vec![0; 4 * WINDOW];
+    loop {
+        let status = decoder.decode_chunk(deflate, true, &mut out);
+        if decoder.decoded_bytes() >= size {
+            return true;
+        }
+        let end = decoder.current_dest_offset();
+        match status {
+            DecodeStatus::NeedsMoreOutput { .. } if end > WINDOW => {
+                out.copy_within(end - WINDOW..end, 0);
+                decoder.slide_window(end - WINDOW);
+            }
+            _ => return false,
         }
     }
 }
