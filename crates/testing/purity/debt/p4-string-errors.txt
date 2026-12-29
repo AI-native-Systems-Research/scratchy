@@ -721,7 +721,6 @@
 1	crates/core/model/src/baked_tokenizer/pieces.rs	Pieces::parse
 1	crates/models/vision/src/preprocess.rs	base64_decode
 1	crates/models/vision/src/preprocess.rs	decode_data_uri
-1	crates/models/vision/src/preprocess.rs	decode_image
 1	crates/serving/api/src/protocol.rs	ToolChoice::from_anthropic
 1	crates/serving/api/src/protocol.rs	ToolChoice::from_chat
 1	crates/serving/api/src/protocol.rs	ToolChoice::from_responses

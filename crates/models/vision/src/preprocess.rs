@@ -22,19 +22,14 @@
 //! arches pass `(image_size, image_size)`; smart-resize arches pass
 //! whatever [`smart_resize`] returned for the live image dimensions.
 //!
-//! Image decoding helpers ([`decode_image`], [`decode_data_uri`],
-//! [`base64_decode`]) are arch-agnostic and live here for the same
-//! reason — scratchy-serving-api consumes them through scratchy-vision so it
-//! never re-implements MM host-side mechanics.
+//! The data-URI helpers ([`decode_data_uri`], [`base64_decode`]) are
+//! arch-agnostic and live here for the same reason — scratchy-serving-api
+//! consumes them through scratchy-vision so it never re-implements MM
+//! host-side mechanics. The image files themselves are [`crate::image`]'s.
 
-use image::DynamicImage;
-use image::imageops::FilterType;
 use scratchy_core_common::multimodal::ImageData;
 
-/// Decode image bytes (JPEG, PNG, WebP) into a `DynamicImage`.
-pub fn decode_image(bytes: &[u8]) -> Result<DynamicImage, String> {
-    image::load_from_memory(bytes).map_err(|e| format!("failed to decode image: {e}"))
-}
+use crate::image::{CatmullRom, DecodedImage, Filter, Triangle};
 
 /// Extract raw bytes from a `data:image/...;base64,...` URI.
 pub fn decode_data_uri(uri: &str) -> Result<Vec<u8>, String> {
@@ -76,41 +71,22 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
+/// CLIP mean/std normalization constants. Frozen across every CLIP-class
+/// vision tower (Qwen2-VL, Qwen2.5-VL, LLaVA, …).
+pub const CLIP_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
+pub const CLIP_STD: [f32; 3] = [0.26862954, 0.261_302_6, 0.275_777_1];
+
 /// Resize to `target_h x target_w` (bilinear) and normalize to symmetric
 /// ±1 via `(pixel/255 − 0.5) / 0.5`. SigLIP / Gemma3-MM convention.
 ///
 /// Returns `ImageData` with pixels in `[3, H, W]` CHW layout.
 pub fn preprocess_symmetric_unit(
-    img: &DynamicImage,
+    img: &DecodedImage,
     target_h: usize,
     target_w: usize,
 ) -> ImageData {
-    let resized = img.resize_exact(target_w as u32, target_h as u32, FilterType::Triangle);
-    let rgb = resized.to_rgb8();
-
-    let mut pixels = vec![0.0f32; 3 * target_h * target_w];
-    for y in 0..target_h {
-        for x in 0..target_w {
-            let pixel = rgb.get_pixel(x as u32, y as u32);
-            for c in 0..3 {
-                let val = pixel[c] as f32 / 255.0;
-                let normalized = (val - 0.5) / 0.5;
-                pixels[c * target_h * target_w + y * target_w + x] = normalized;
-            }
-        }
-    }
-
-    ImageData {
-        pixels,
-        height: target_h,
-        width: target_w,
-    }
+    normalized::<Triangle>(img, target_h, target_w, [0.5; 3], [0.5; 3])
 }
-
-/// CLIP mean/std normalization constants. Frozen across every CLIP-class
-/// vision tower (Qwen2-VL, Qwen2.5-VL, LLaVA, …).
-pub const CLIP_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
-pub const CLIP_STD: [f32; 3] = [0.26862954, 0.261_302_6, 0.275_777_1];
 
 /// Resize to `target_h x target_w` (bicubic — matches HF's
 /// `Qwen2VLImageProcessor.resample = 3`) and normalize with
@@ -118,29 +94,31 @@ pub const CLIP_STD: [f32; 3] = [0.26862954, 0.261_302_6, 0.275_777_1];
 ///
 /// Returns `ImageData` with pixels in `[3, H, W]` CHW layout.
 pub fn preprocess_clip_normalized(
-    img: &DynamicImage,
+    img: &DecodedImage,
     target_h: usize,
     target_w: usize,
 ) -> ImageData {
-    let resized = img.resize_exact(target_w as u32, target_h as u32, FilterType::CatmullRom);
-    let rgb = resized.to_rgb8();
+    normalized::<CatmullRom>(img, target_h, target_w, CLIP_MEAN, CLIP_STD)
+}
 
-    let mut pixels = vec![0.0f32; 3 * target_h * target_w];
-    for y in 0..target_h {
-        for x in 0..target_w {
-            let pixel = rgb.get_pixel(x as u32, y as u32);
-            for c in 0..3 {
-                let val = pixel[c] as f32 / 255.0;
-                let normalized = (val - CLIP_MEAN[c]) / CLIP_STD[c];
-                pixels[c * target_h * target_w + y * target_w + x] = normalized;
-            }
-        }
+/// Resize with `F`, then `(pixel/255 − mean) / std` per channel, as CHW.
+fn normalized<F: Filter>(
+    img: &DecodedImage,
+    height: usize,
+    width: usize,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> ImageData {
+    let rgb = img.resize::<F>(width, height);
+    let (rgb, _) = rgb.as_chunks::<3>();
+    let mut pixels = Vec::with_capacity(3 * rgb.len());
+    for c in 0..3 {
+        pixels.extend(rgb.iter().map(|p| (p[c] as f32 / 255.0 - mean[c]) / std[c]));
     }
-
     ImageData {
         pixels,
-        height: target_h,
-        width: target_w,
+        height,
+        width,
     }
 }
 
@@ -364,12 +342,8 @@ mod tests {
 
     #[test]
     fn symmetric_unit_white_is_one() {
-        let mut img = image::RgbImage::new(4, 4);
-        for pixel in img.pixels_mut() {
-            *pixel = image::Rgb([255, 255, 255]);
-        }
-        let dyn_img = DynamicImage::ImageRgb8(img);
-        let result = preprocess_symmetric_unit(&dyn_img, 4, 4);
+        let img = DecodedImage::flat(4, 4, 255);
+        let result = preprocess_symmetric_unit(&img, 4, 4);
         for &val in &result.pixels {
             assert!((val - 1.0).abs() < 1e-5);
         }
@@ -377,9 +351,8 @@ mod tests {
 
     #[test]
     fn symmetric_unit_black_is_minus_one() {
-        let img = image::RgbImage::new(4, 4);
-        let dyn_img = DynamicImage::ImageRgb8(img);
-        let result = preprocess_symmetric_unit(&dyn_img, 4, 4);
+        let img = DecodedImage::flat(4, 4, 0);
+        let result = preprocess_symmetric_unit(&img, 4, 4);
         for &val in &result.pixels {
             assert!((val + 1.0).abs() < 1e-5);
         }
@@ -387,12 +360,8 @@ mod tests {
 
     #[test]
     fn clip_normalized_white_matches_hf_constants() {
-        let mut img = image::RgbImage::new(4, 4);
-        for pixel in img.pixels_mut() {
-            *pixel = image::Rgb([255, 255, 255]);
-        }
-        let dyn_img = DynamicImage::ImageRgb8(img);
-        let result = preprocess_clip_normalized(&dyn_img, 4, 4);
+        let img = DecodedImage::flat(4, 4, 255);
+        let result = preprocess_clip_normalized(&img, 4, 4);
         let expected_r = (1.0 - CLIP_MEAN[0]) / CLIP_STD[0];
         assert!((result.pixels[0] - expected_r).abs() < 1e-3);
     }

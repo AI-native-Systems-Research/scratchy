@@ -20,8 +20,9 @@
 //! scratchy-forward-compiler, scratchy-forward-compiler-macro, or scratchy-serving-api — only in
 //! the per-arch crate that owns the const.
 
-use image::DynamicImage;
 use scratchy_core_common::multimodal::ImageData;
+
+use crate::image::DecodedImage;
 
 /// CPU-side host preprocessing metadata for a multimodal arch.
 ///
@@ -50,7 +51,7 @@ pub struct MmMetadata {
     /// input id stream.
     pub tokens_per_image: TokensPerImage,
 
-    /// Bytes-decoded `DynamicImage` + resolved `(target_h, target_w)`
+    /// [`DecodedImage`] + resolved `(target_h, target_w)`
     /// → CHW-flat `ImageData`. Picked from the primitives in
     /// [`crate::preprocess`].
     pub preprocess: PreprocessFn,
@@ -145,7 +146,7 @@ pub enum PlaceholderPolicy {
 ///
 /// Signature: `(img, target_h, target_w) -> ImageData`. The target
 /// dims are resolved by the caller from [`SizePolicy`] before invoking.
-pub type PreprocessFn = fn(&DynamicImage, usize, usize) -> ImageData;
+pub type PreprocessFn = fn(&DecodedImage, usize, usize) -> ImageData;
 
 /// How to derive `(target_h, target_w)` for a given input image.
 #[derive(Copy, Clone, Debug)]

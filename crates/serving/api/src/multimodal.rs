@@ -27,7 +27,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use scratchy_core_common::multimodal::ImageData;
-use scratchy_vision::{MmMetadata, SizePolicy, TokensPerImage};
+use scratchy_vision::{DecodedImage, MmMetadata, SizePolicy, TokensPerImage};
 
 /// Lightweight `serde_json::Value` lookup used by [`ResolvedMmProcessor::resolve`]
 /// — abstracts over the HF-config map shape (HashMap from `scratchy-core-config`,
@@ -210,10 +210,10 @@ impl ResolvedMmProcessor {
         }
     }
 
-    /// Resolve `(target_h, target_w)` for a live image given its
-    /// decoded dimensions. Picks fixed-square or smart-resize based
-    /// on the metadata's policy.
-    pub fn target_dims(&self, src_h: usize, src_w: usize) -> (usize, usize) {
+    /// Resolve `(target_h, target_w)` for a live image. Picks
+    /// fixed-square or smart-resize based on the metadata's policy.
+    fn target_dims(&self, img: &DecodedImage) -> (usize, usize) {
+        let (src_h, src_w) = (img.height().into(), img.width().into());
         match self.metadata.size_policy {
             SizePolicy::FixedSquare => (self.image_size, self.image_size),
             SizePolicy::SmartResize { factor, .. } => scratchy_vision::preprocess::smart_resize(
@@ -264,10 +264,10 @@ impl ResolvedMmProcessor {
         }
     }
 
-    /// Run the per-arch CPU preprocess fn for one image, given the
-    /// decoded `DynamicImage`. Resolves target dims internally.
-    pub fn preprocess(&self, img: &image::DynamicImage) -> ImageData {
-        let (h, w) = self.target_dims(img.height() as usize, img.width() as usize);
+    /// Run the per-arch CPU preprocess fn for one decoded image.
+    /// Resolves target dims internally.
+    pub fn preprocess(&self, img: &DecodedImage) -> ImageData {
+        let (h, w) = self.target_dims(img);
         (self.metadata.preprocess)(img, h, w)
     }
 }

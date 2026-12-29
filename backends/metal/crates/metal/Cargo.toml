@@ -11,7 +11,7 @@ edition = "2024"
 forward-telemetry = ["scratchy-core-common/forward-telemetry"]
 sampler-telemetry = ["scratchy-core-common/sampler-telemetry"]
 # Multimodal capability: the `MultimodalForward`/`PixelInput` device-runtime
-# surface + the generic `VisionWrapper` glue, and the `scratchy-vision`/`image`
+# surface + the generic `VisionWrapper` glue, and the `scratchy-vision`
 # decode stack they require. Off by default — a text-only build never
 # compiles the image-decode crates. Forwarded from `scr`'s `multimodal`
 # feature via scratchy-serving-api -> scratchy-serving-worker.

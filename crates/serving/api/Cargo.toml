@@ -23,7 +23,7 @@ live-stats = []
 serve = ["dep:axum", "dep:tower-http", "dep:http", "dep:http-body", "dep:bytes", "tokio/net"]
 otel = ["scratchy-core-common/otel"]
 guided-decoding = ["scratchy-serving-worker/guided-decoding"]
-multimodal = ["scratchy-core-model/multimodal", "dep:image", "dep:scratchy-vision", "scratchy-forward-compiler/vision"]
+multimodal = ["scratchy-core-model/multimodal", "dep:scratchy-vision", "scratchy-forward-compiler/vision"]
 # axum-server is the TLS listener ONLY — the plain-HTTP path binds a
 # tokio TcpListener and runs `axum::serve`. Keeping it here (not in `serve`)
 # means a non-TLS server build never pulls tokio-rustls/arc-swap/fs-err,
@@ -61,7 +61,6 @@ scratchy-core-model = { workspace = true }
 scratchy-quantizations = { workspace = true }
 scratchy-vision = { workspace = true, optional = true }
 scratchy-forward-compiler = { workspace = true }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"], optional = true }
 anyhow = { workspace = true }
 inventory = { workspace = true }
 axum = { workspace = true, optional = true }

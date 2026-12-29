@@ -50,9 +50,9 @@ bench-datasets = ["bench", "scratchy-bench/datasets"]
 # build grammar support into a non-`serve` binary.
 guided-decoding = ["scratchy-serving-api?/guided-decoding"]
 # Gates the real image-decode stack: scratchy-serving-api/multimodal makes
-# its `scratchy-vision`/`image` deps optional-and-on and forwards
+# its `scratchy-vision` dep optional-and-on and forwards
 # `scratchy-forward-compiler/vision`, so a plain `chat` build (no
-# `multimodal`) never compiles image/png/zune-jpeg/etc.
+# `multimodal`) never compiles zune-jpeg/zune-png/image-webp.
 multimodal = ["scratchy-serving-api?/multimodal"]
 tls = ["scratchy-serving-api?/tls"]
 metrics = ["scratchy-serving-api?/metrics"]
