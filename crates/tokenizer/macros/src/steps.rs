@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use scratchy_tokenizer_core::data::EMPTY;
 use scratchy_tokenizer_core::search::Tokens;
 
 use crate::HOME;
@@ -53,7 +52,7 @@ pub(crate) fn tokens(
     // every token's; with what each goes on to, and the longest token each token starts with.
     let mut starts: HashMap<&[u8], u32> = HashMap::new();
     let mut steps: HashMap<u32, Vec<(u8, u32)>> = HashMap::new();
-    let mut shorter = vec![EMPTY; made];
+    let mut shorter: Vec<u32> = (0..made as u32).collect();
     // The starts in the order of the merges that need them: the first are those of the tokens
     // a text is full of, and are laid out together.
     let mut order = Vec::new();
@@ -78,7 +77,9 @@ pub(crate) fn tokens(
             before = node;
         }
         let tokens = (1..piece.len()).rev().map(|end| known.get(&piece[..end]));
-        *shorter = tokens.flatten().next().copied().unwrap_or(EMPTY);
+        if let Some(token) = tokens.flatten().next() {
+            *shorter = *token;
+        }
     }
     let (bases, len) = bases(&order, &mut steps)?;
 
@@ -102,7 +103,7 @@ pub(crate) fn tokens(
         }
     }
     let sizes: Vec<u32> = (0..made)
-        .map(|number| piece(number).len() as u32 | if odd[number] { Tokens::ODD } else { 0 })
+        .map(|number| (piece(number).len() as u32) << 1 | if odd[number] { Tokens::ODD } else { 0 })
         .collect();
     let halves: Vec<u32> = halves
         .iter()

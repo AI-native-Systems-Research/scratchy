@@ -66,18 +66,6 @@ impl Dfa {
                 found = Some((text.len(), state));
             }
         }
-        found.map(|(end, state)| (end, self.pattern(state)))
-    }
-
-    /// The row of the state at `state`.
-    #[inline(always)]
-    pub(crate) fn row(&self, state: u32) -> usize {
-        (state / self.stride) as usize
-    }
-
-    /// Which of the patterns a match state matched.
-    #[inline(always)]
-    fn pattern(&self, state: u32) -> u32 {
-        self.patterns.get(self.row(state))
+        found.map(|(end, state)| (end, self.patterns.get((state / self.stride) as usize)))
     }
 }

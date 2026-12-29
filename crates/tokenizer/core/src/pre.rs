@@ -5,8 +5,7 @@ use std::marker::PhantomData;
 
 use bitcannon::Span;
 
-use crate::data::U32s;
-use crate::dfa::Dfa;
+use crate::data::{self, U32s};
 use crate::units::{At, Marked};
 
 /// The alphabet of a model whose tokens are text.
@@ -208,20 +207,21 @@ pub trait Pattern {
     const SCANS: bool;
     /// Where the match that starts at `at` of `text` ends, if one does.
     fn scan(text: &[u8], at: At) -> Option<At>;
-    /// The pattern's automaton, for finding one match at a time.
-    const DFA: &'static Dfa;
-    /// The table a text is walked by match after match without stopping: the walk never ends.
+    /// The pattern's automaton, as the table a text is walked by match after match without stopping: the walk never ends.
     /// Where a match ends or the automaton dies, the next state is a copy of the one the start goes
-    /// to on the byte read, and which copy says what happened. It has as many entries as a power of
-    /// two: one is read by a number that is cut to the table, and so is never outside it.
-    const ROWS: &'static [u8];
+    /// to on the byte read, and which copy says what happened. The last column is what the end of the text leads to: a match
+    /// state, if a match ends there.
+    const ROWS: U32s;
+    /// How many columns a row has.
+    const STRIDE: u32;
     /// Which column of a row each byte reads.
     const CLASSES: &'static [u8; 256];
-    /// The start, the last match state and the pattern of each match state by row of
-    /// [`Self::ROWS`], whose rows are not all where the automaton's are.
+    /// The state the start is, and the last match state.
     const START: u32;
     const LAST_MATCH: u32;
-    const PATTERNS: U32s;
+    /// By the row of a match state: its match gives back its last character. This is how
+    /// `\s+(?!\S)` is matched without a look-ahead: as `\s+\s`, less the character that looked.
+    const GIVES_BACK: data::Bits;
     /// The rows from this offset on: a match ended before the byte read.
     const STARTS_FROM: u32;
     /// From this one on: a match ended one byte before the byte read: it gave back its last
@@ -234,18 +234,13 @@ pub trait Pattern {
     /// From this one on: the automaton died. The match ended where a match state was last
     /// entered, or there is none.
     const CAREFUL_FROM: u32;
-    /// Per alternative of the pattern: its match gives back its last character. This is how
-    /// `\s+(?!\S)` is matched without a look-ahead: as `\s+\s`, less the character that looked.
-    const GIVES_BACK: &'static [bool];
 }
 
 /// The state of [`Pattern::ROWS`] after `state` reads `byte`.
 #[inline(always)]
 fn next<P: Pattern>(state: u32, byte: u8) -> u32 {
-    let (rows, last) = const { (P::ROWS, P::ROWS.len() / 4 - 1) };
     let class = const { P::CLASSES }[byte as usize];
-    let at = ((state as usize + class as usize) & last) * 4;
-    u32::from_le_bytes([rows[at], rows[at + 1], rows[at + 2], rows[at + 3]])
+    const { P::ROWS }.get(state as usize + class as usize)
 }
 
 /// How a pattern's matches are found in a long text: by its automaton ([`Walked`]), or by a
@@ -336,6 +331,56 @@ struct Seen {
     state: u32,
 }
 
+impl Seen {
+    /// Where the match ends that is `self`, less the character it gives back if it does.
+    fn end<P: Pattern>(self, text: &str) -> usize {
+        match const { P::GIVES_BACK }.get(self.state / P::STRIDE) {
+            true => before_in(text, self.end),
+            false => self.end,
+        }
+    }
+
+    /// Where the match ended, when the walk at `here` entered `entry`, one of the copied rows,
+    /// and this was the last match state it entered.
+    fn ended<P: Pattern>(self, text: &str, here: usize, entry: u32) -> usize {
+        match entry {
+            _ if entry < P::ONE_BACK_FROM => here,
+            _ if entry < P::BACK_FROM => here - 1,
+            _ if entry < P::ENDED_FROM => before_in(text, here),
+            _ if entry < P::CAREFUL_FROM => here,
+            _ => self.end::<P>(text),
+        }
+    }
+}
+
+/// Where the match that starts at `at` of `text` ends, or `at` if none does.
+fn match_at<P: Pattern>(text: &str, at: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut state = P::START;
+    let mut seen = Seen { end: at, state: 0 };
+    for (here, byte) in bytes.iter().enumerate().skip(at) {
+        let entry = next::<P>(state, *byte);
+        if entry >= P::STARTS_FROM {
+            return seen.ended::<P>(text, here, entry);
+        }
+        if entry <= P::LAST_MATCH {
+            seen = Seen {
+                end: here,
+                state: entry,
+            };
+        }
+        state = entry;
+    }
+    let last = const { P::ROWS }.get((state + P::STRIDE - 1) as usize);
+    if (1..=P::LAST_MATCH).contains(&last) {
+        seen = Seen {
+            end: bytes.len(),
+            state: last,
+        };
+    }
+    seen.end::<P>(text)
+}
+
 impl<P: Pattern> SplitRegex<P, Isolated> {
     /// The match at or after `from`, a match at a time: what lies before it and then the match
     /// are words, and so is the rest of the text if there is none. Where the next match can
@@ -344,17 +389,13 @@ impl<P: Pattern> SplitRegex<P, Isolated> {
         let bytes = text.as_bytes();
         let mut at = from;
         while at < bytes.len() {
-            if let Some((mut end, alternative)) = P::DFA.match_at(bytes, at) {
-                if P::GIVES_BACK[alternative as usize] {
-                    end = before_in(text, end);
+            let end = match_at::<P>(text, at);
+            if end > at {
+                if from < at {
+                    each.word(&text[from..at]);
                 }
-                if end > at {
-                    if from < at {
-                        each.word(&text[from..at]);
-                    }
-                    each.word(&text[at..end]);
-                    return end;
-                }
+                each.word(&text[at..end]);
+                return end;
             }
             at += 1;
             while !text.is_char_boundary(at) {
@@ -380,17 +421,15 @@ impl<P: Pattern> SplitRegex<P, Isolated> {
         seen: Seen,
         each: &mut F,
     ) -> usize {
-        let end = if entry < P::ENDED_FROM {
-            before_in(text, here)
-        } else if entry < P::CAREFUL_FROM {
-            here
-        } else if seen.end <= word {
-            word
-        } else if P::GIVES_BACK[P::PATTERNS.get(P::DFA.row(seen.state)) as usize] {
-            before_in(text, seen.end)
-        } else {
-            seen.end
+        // A match seen to end before this word starts is an earlier one.
+        let seen = match seen.end > word {
+            true => seen,
+            false => Seen {
+                end: word,
+                state: 0,
+            },
         };
+        let end = seen.ended::<P>(text, here, entry);
         if end > word {
             each.part(text, word.into(), end.into());
             end

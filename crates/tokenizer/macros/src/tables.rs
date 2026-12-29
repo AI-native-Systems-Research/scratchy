@@ -127,12 +127,11 @@ fn words(grammar: &Grammar, derived: &Derived, blobs: &mut Blobs) -> Result<Stri
         .collect();
     let words = layout::Words::of(&all).ok_or("two tokens of one text")?;
     Ok(format!(
-        "{HOME}::tables::Words::of::<{}, {}>({}, {}, {}, {})",
+        "{HOME}::tables::Words::of::<{}, {}>({}, {}, {})",
         u64::from(words.by),
         usize::from(words.longest),
         once(&words.short, blobs),
         once(&words.long, blobs),
-        blobs.u32s(&words.starts),
         blobs.bytes(words.pool),
     ))
 }

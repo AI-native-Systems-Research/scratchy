@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::HOME;
 use crate::dfa;
-use crate::emit::{Blobs, le, quote, set};
+use crate::emit::{Blobs, quote, set};
 use crate::grammar::{Alphabet, Grammar, Words};
 use crate::passes::{derive, number};
 use crate::tables;
@@ -61,19 +61,22 @@ pub(crate) struct Stages {
 /// What a `ByteLevel` pre-tokenizer splits on when it splits (`use_regex`).
 use bitcannon::regexes::GPT2;
 
+/// The program of a pattern that has none of its own: its automaton.
+const WALKED: &str = "Walked";
+
 /// The program that finds `pattern`'s matches, if it is one a program is written for.
 fn program(pattern: &str) -> &'static str {
     use bitcannon::regexes::{CL100K, KIMI_K2, O200K, QWEN35, TEKKEN};
     let qwen = CL100K.replace(r"\p{N}{1,3}", r"\p{N}");
     match pattern {
-        GPT2 => "Walked",
+        GPT2 => WALKED,
         CL100K => "Cl100k",
         QWEN35 => "Qwen35",
         O200K => "O200k",
         TEKKEN => "Tekken",
         KIMI_K2 => "Kimi",
         _ if pattern == qwen => "Qwen",
-        _ => "Walked",
+        _ => WALKED,
     }
 }
 
@@ -91,13 +94,17 @@ fn pre_tokenizer(stanza: &Value, blobs: &mut Blobs) -> Result<(String, String, b
     let mut split_regex = |pattern: &str, behavior: &str| -> Result<(String, String), Fail> {
         let (patterns, gives_back) = dfa::split_patterns(pattern);
         let table = dfa::compile(&patterns)?;
-        let mut words = dfa::words(&table, &gives_back);
-        words.table.resize(words.table.len().next_power_of_two(), 0);
-        let rows = blobs.bytes(le(&words.table));
+        let words = dfa::words(&table, &gives_back);
+        // A text no program splits is walked by these rows, one for every byte of it.
+        let program = program(pattern);
+        let rows = match program {
+            WALKED => blobs.wide(&words.table),
+            _ => blobs.u32s(&words.table),
+        };
         let name = format!("Split{}", blobs.0.len());
         let scan = crate::scanner::scan(&patterns, &gives_back, &home);
         let starts = crate::scanner::stream(&patterns, &gives_back);
-        let (dfa, patterns) = (blobs.dfa(&table), blobs.u32s(&words.patterns));
+        let back = blobs.bits(&words.gives_back);
         let item = format!(
             "pub struct {name};
             impl {home}::Pattern for {name} {{
@@ -126,21 +133,19 @@ fn pre_tokenizer(stanza: &Value, blobs: &mut Blobs) -> Result<(String, String, b
                     }}
                     Some(scan(text, at.into())?.into())
                 }}
-                const DFA: &'static {HOME}::tables::Dfa = &{dfa};
-                const ROWS: &'static [u8] = {rows};
+                const ROWS: {HOME}::tables::U32s = {rows};
+                const STRIDE: u32 = {stride};
                 const CLASSES: &'static [u8; 256] = &{classes:?};
                 const START: u32 = {start};
                 const LAST_MATCH: u32 = {last_match};
-                const PATTERNS: {HOME}::tables::U32s = {patterns};
+                const GIVES_BACK: {HOME}::tables::Bits = {back};
                 const STARTS_FROM: u32 = {starts};
                 const ONE_BACK_FROM: u32 = {one_back};
-                const BACK_FROM: u32 = {back};
+                const BACK_FROM: u32 = {back_from};
                 const ENDED_FROM: u32 = {ended};
                 const CAREFUL_FROM: u32 = {careful};
-                const GIVES_BACK: &'static [bool] = &{gives_back:?};
             }}
             ",
-            program = program(pattern),
             starts_known = starts.is_some(),
             all_starts = starts.as_deref().unwrap_or("let _ = (text, each, bits, Any, Ascii); from"),
             scans = scan.is_some(),
@@ -149,7 +154,8 @@ fn pre_tokenizer(stanza: &Value, blobs: &mut Blobs) -> Result<(String, String, b
             last_match = words.last_match,
             starts = words.starts_from,
             one_back = words.one_back_from,
-            back = words.back_from,
+            back_from = words.back_from,
+            stride = table.stride,
             ended = words.ended_from,
             careful = words.careful_from,
             classes = table.classes,

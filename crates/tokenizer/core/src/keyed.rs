@@ -35,13 +35,19 @@ pub(crate) const fn mix_more(mixed: u64, eight: u64, at: usize) -> u64 {
     mixed ^ eight.wrapping_mul(MIX.wrapping_add((at as u64) << 1))
 }
 
-/// The eight bytes at `at` of a table of a power of two of them.
+/// The eight bytes from the one at `at` of a slot, and the four.
 #[inline(always)]
-fn eight_at(table: &[u8], at: usize) -> u64 {
-    match table.get(at * 8..).and_then(|rest| rest.first_chunk()) {
-        Some(eight) => u64::from_le_bytes(*eight),
-        None => u64::MAX,
-    }
+fn eight_of<const SLOT: usize>(slot: &[u8; SLOT], at: usize) -> u64 {
+    slot[at..]
+        .first_chunk()
+        .map_or(0, |eight| u64::from_le_bytes(*eight))
+}
+
+#[inline(always)]
+fn four_of<const SLOT: usize>(slot: &[u8; SLOT], at: usize) -> u32 {
+    slot[at..]
+        .first_chunk()
+        .map_or(0, |four| u32::from_le_bytes(*four))
 }
 
 /// A table of keys, each kept at the one place that is its alone.
@@ -53,7 +59,7 @@ fn eight_at(table: &[u8], at: usize) -> u64 {
 /// one for every eighth of what its keys mix to: a key that is not marked is not there, which
 /// is known before the slots are read.
 ///
-/// A slot is `SLOT` `u64`s.
+/// A slot is `SLOT` bytes.
 #[derive(Clone, Copy)]
 pub struct Once<const SLOT: usize> {
     /// The turn of each bucket in the low byte of a `u16`, and its marks in the high one.
@@ -72,7 +78,7 @@ impl<const SLOT: usize> Once<SLOT> {
             turns,
             slots,
             buckets: (turns.len() / 2).trailing_zeros(),
-            bits: (slots.len() / (8 * SLOT)).trailing_zeros(),
+            bits: (slots.len() / SLOT).trailing_zeros(),
         }
     }
 
@@ -120,33 +126,37 @@ impl<const SLOT: usize> Once<SLOT> {
         let (turn, marks) = self.turn(mixed);
         (marks & 1 == 1).then(|| Self::slot(mixed, turn, self.bits))
     }
+
+    /// What the slot numbered `slot` holds.
+    #[inline(always)]
+    fn held(&self, slot: usize) -> Option<&'static [u8; SLOT]> {
+        self.slots.get(slot * SLOT..)?.first_chunk()
+    }
 }
 
 /// Which token a word is, by its bytes.
 ///
-/// A token of sixteen bytes at most is a slot of four `u64`s: its bytes, with zeros after
-/// them, and then how long it is and its id, half each. A longer one is a slot of two, what
-/// all its bytes mix to and then the same, and is the word if the bytes kept for it are the
-/// word's.
+/// A token of sixteen bytes at most is a slot of its bytes, with zeros after them, and then
+/// its id with how long it is above it ([`Self::LENGTH`]). A longer one is a slot of what all
+/// its bytes mix to, how long it is, its id, and where its bytes are kept, and is the word if
+/// those are the word's.
 #[derive(Clone, Copy)]
 pub struct Words {
     /// How far the second eight bytes are turned, for which no two tokens mix alike.
     pub(crate) by: u64,
-    short: Once<4>,
-    long: Once<2>,
+    short: Once<{ Self::SHORT }>,
+    long: Once<{ Self::LONG }>,
     /// How long the longest token is.
     pub(crate) longest: usize,
-    /// Where the bytes of each long token are kept, by its id.
-    starts: U32s,
+    /// The bytes of the long tokens.
     pool: &'static [u8],
 }
 
 impl Words {
     /// The words of two tables whose keys are turned by `BY`, the longest of them `LONGEST` bytes.
     pub const fn of<const BY: u64, const LONGEST: usize>(
-        short: Once<4>,
-        long: Once<2>,
-        starts: U32s,
+        short: Once<{ Self::SHORT }>,
+        long: Once<{ Self::LONG }>,
         pool: &'static [u8],
     ) -> Self {
         Self {
@@ -154,7 +164,6 @@ impl Words {
             short,
             long,
             longest: LONGEST,
-            starts,
             pool,
         }
     }
@@ -163,18 +172,29 @@ impl Words {
     /// does not merge into it, and a part of a word that is its text is not it.
     pub const WHOLE: u32 = 1 << 31;
 
+    /// Where above the id of a short token how long it is is, and its bits there.
+    pub(crate) const LENGTH: u32 = NUMBER;
+    const LENGTHS: u32 = 0x1F;
+
+    /// How many bytes the slot of a short token is, and that of a long one.
+    pub(crate) const SHORT: usize = 20;
+    pub(crate) const LONG: usize = 20;
+
     /// What is kept of the token that is the `len` bytes `first` and `second`, sixteen at
     /// most, which mix to `mixed`; or [`EMPTY`].
     #[inline(always)]
     pub(crate) fn short(&self, mixed: u64, (first, second): (u64, u64), len: usize) -> u32 {
-        let Some(at) = self.short.find_marked(mixed) else {
+        let found = self.short.find_marked(mixed);
+        let Some(slot) = found.and_then(|at| self.short.held(at)) else {
             return EMPTY;
         };
-        let slot = |nth: usize| eight_at(self.short.slots, at * 4 + nth);
-        let kept = slot(2);
-        let other = (slot(0) ^ first) | (slot(1) ^ second) | (kept as u32 as u64 ^ len as u64);
+        let kept = four_of(slot, 16);
+        let length = kept >> Self::LENGTH & Self::LENGTHS;
+        let other = (eight_of(slot, 0) ^ first)
+            | (eight_of(slot, 8) ^ second)
+            | (length as u64 ^ len as u64);
         if other == 0 {
-            (kept >> 32) as u32
+            kept & !(Self::LENGTHS << Self::LENGTH)
         } else {
             EMPTY
         }
@@ -183,15 +203,14 @@ impl Words {
     /// The same of a longer word.
     #[inline(always)]
     pub(crate) fn long(&self, mixed: u64, word: &[u8]) -> u32 {
-        let Some(at) = self.long.find_marked(mixed) else {
+        let found = self.long.find_marked(mixed);
+        let Some(slot) = found.and_then(|at| self.long.held(at)) else {
             return EMPTY;
         };
-        let kept = eight_at(self.long.slots, at * 2 + 1);
-        if eight_at(self.long.slots, at * 2) != mixed || kept as u32 as usize != word.len() {
+        if eight_of(slot, 0) != mixed || four_of(slot, 8) as usize != word.len() {
             return EMPTY;
         }
-        let id = (kept >> 32) as u32;
-        let start = self.starts.get((id & !Self::WHOLE) as usize) as usize;
+        let (id, start) = (four_of(slot, 12), four_of(slot, 16) as usize);
         match self.pool.get(start..start + word.len()) {
             Some(token) if token == word => id,
             _ => EMPTY,
@@ -202,11 +221,11 @@ impl Words {
 /// What two tokens make, by their numbers.
 ///
 /// A pair of two numbers below [`Self::SIDE`] is an entry of a grid. Every other pair is a
-/// slot of one `u64`: the left number, the right one, and what they make.
+/// slot of eight bytes: the left number, the right one, and what they make.
 #[derive(Clone, Copy)]
 pub struct Pairs {
     pub grid: U32s,
-    pub slots: Once<1>,
+    pub slots: Once<8>,
 }
 
 impl Pairs {
@@ -230,7 +249,8 @@ impl Pairs {
         if (left | right) < Self::SIDE {
             self.grid.get((left * Self::SIDE + right) as usize)
         } else {
-            let slot = eight_at(self.slots.slots, self.slots.find(Self::mixed(left, right)));
+            let slot = self.slots.held(self.slots.find(Self::mixed(left, right)));
+            let slot = slot.map_or(u64::MAX, |slot| u64::from_le_bytes(*slot));
             if slot & ((1 << (2 * NUMBER)) - 1) == Self::pair(left, right) {
                 (slot >> (2 * NUMBER)) as u32
             } else {

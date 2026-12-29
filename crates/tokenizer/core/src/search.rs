@@ -25,9 +25,9 @@ pub struct Tokens {
     /// `u64`, at that byte from where the start's steps are counted from: the byte, [`Self::STEP`],
     /// where the longer start's are counted from, and the longest token that one starts with.
     pub steps: &'static [u8],
-    /// How many bytes each token is, with [`Self::ODD`].
+    /// How many bytes each token is, above [`Self::ODD`].
     pub sizes: U32s,
-    /// The longest token each starts with that is not it, or [`EMPTY`].
+    /// The longest token each starts with that is not it, or itself where there is none.
     pub shorter: U32s,
     /// The two tokens each is made of, which for one of one byte are itself.
     pub halves: U32s,
@@ -40,7 +40,7 @@ impl Tokens {
     pub const NEXT: u32 = 9;
     pub const NEXT_BITS: u32 = 23;
     /// The bit of a size that says that how the token is made does not say what it merges with.
-    pub const ODD: u32 = 1 << 31;
+    pub const ODD: u32 = 1;
 
     #[inline(always)]
     fn step(&self, at: usize) -> u64 {
@@ -63,6 +63,15 @@ impl Tokens {
             longest = (step >> 32) as u32;
         }
         longest
+    }
+
+    /// The longest token `token` starts with that is not it, or [`EMPTY`].
+    #[inline(always)]
+    fn shorter(&self, token: u32) -> u32 {
+        match self.shorter.get(token as usize) {
+            none if none == token => EMPTY,
+            shorter => shorter,
+        }
     }
 
     #[inline(always)]
@@ -125,7 +134,7 @@ impl Tokens {
             if size & Self::ODD != 0 {
                 return None;
             }
-            let end = at + size as usize;
+            let end = at + (size >> 1) as usize;
             let fits = ends >> (end & 127) & 1 == 0
                 && (count == 0 || self.apart(pairs, found[count - 1], token));
             if fits {
@@ -137,21 +146,21 @@ impl Tokens {
                 token = self.longest(&word[at..]);
                 continue;
             }
-            token = self.shorter.get(token as usize);
+            token = self.shorter(token);
             if token == EMPTY {
                 // Nothing goes on from here: the token before is taken back, for a shorter.
                 ends |= 1 << at;
                 count = count.checked_sub(1)?;
-                let last = found[count] as usize;
-                at -= self.sizes.get(last) as usize;
-                token = self.shorter.get(last);
+                let last = found[count];
+                at -= (self.sizes.get(last as usize) >> 1) as usize;
+                token = self.shorter(last);
                 // One with none shorter is taken back as well, by the next turn.
                 while token == EMPTY {
                     ends |= 1 << at;
                     count = count.checked_sub(1)?;
-                    let last = found[count] as usize;
-                    at -= self.sizes.get(last) as usize;
-                    token = self.shorter.get(last);
+                    let last = found[count];
+                    at -= (self.sizes.get(last as usize) >> 1) as usize;
+                    token = self.shorter(last);
                 }
             }
         }

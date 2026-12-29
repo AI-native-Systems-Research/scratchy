@@ -39,7 +39,7 @@ pub trait AddedTokens {
 pub struct NoTokens;
 
 impl AddedTokens for NoTokens {
-    const DFA: &'static Dfa = &Dfa::of::<1, 0, 0>([0; 256], U32s::of(&[]), U32s::of(&[]));
+    const DFA: &'static Dfa = &Dfa::of::<1, 0, 0>([0; 256], U32s::of::<4>(&[]), U32s::of::<4>(&[]));
     fn maybe(_: &[u8; 64]) -> Marked {
         Marked::default()
     }

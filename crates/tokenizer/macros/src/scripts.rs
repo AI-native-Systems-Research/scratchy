@@ -135,7 +135,7 @@ fn alone(
         .filter(|id| grammar.insertable[*id])
         .map(|id| (&grammar.pieces[id][..], id as u32))
         .collect();
-    let mut table = Vec::new();
+    let mut table: Vec<u32> = Vec::new();
     for before in [&b""[..], b" "] {
         for character in &all {
             let word = [before, character].concat();
@@ -156,7 +156,7 @@ fn alone(
     Some(format!(
         "{HOME}::model::Alone::of::<{}, {wide}>({})",
         from as u32,
-        blobs.u32s(&table)
+        blobs.bytes(table.iter().flat_map(|token| token.to_le_bytes()).collect())
     ))
 }
 

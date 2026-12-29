@@ -21,7 +21,7 @@ impl Once {
     /// The buckets of most keys are given their turns first, while most slots are free. There are
     /// as few slots as hold the keys, and more buckets, and then more slots, only where some
     /// bucket has no turn that gives its keys slots of their own.
-    fn of<const SLOT: usize>(keys: &[(u64, [u64; SLOT])]) -> Option<Self> {
+    fn of<const SLOT: usize>(keys: &[(u64, [u8; SLOT])]) -> Option<Self> {
         /// How many keys a bucket has, where they are spread evenly.
         const BUCKET: usize = 4;
         let least = |count: usize| count.next_power_of_two().trailing_zeros().max(1);
@@ -30,12 +30,10 @@ impl Once {
             .flat_map(|more| (0..3).map(move |fewer| (buckets + fewer, bits + more)))
             .find_map(|(buckets, bits)| seated(keys, buckets, bits))?;
         // A free slot is every bit set, which is no key's.
-        let slot = |seat: &Option<usize>| seat.map_or([u64::MAX; SLOT], |key| keys[key].1);
+        let slot = |seat: &Option<usize>| seat.map_or([u8::MAX; SLOT], |key| keys[key].1);
         Some(Self {
             turns: turns.iter().flat_map(|turn| turn.to_le_bytes()).collect(),
-            slots: (seats.iter().flat_map(slot))
-                .flat_map(u64::to_le_bytes)
-                .collect(),
+            slots: seats.iter().flat_map(slot).collect(),
         })
     }
 }
@@ -43,7 +41,7 @@ impl Once {
 /// The turn and the marks of each of so many buckets, and the key in each of so many slots, both
 /// powers of two; or nothing, where some bucket has no turn that gives its keys slots of their own.
 fn seated<const SLOT: usize>(
-    keys: &[(u64, [u64; SLOT])],
+    keys: &[(u64, [u8; SLOT])],
     buckets: u32,
     bits: u32,
 ) -> Option<(Vec<u16>, Vec<Option<usize>>)> {
@@ -109,7 +107,6 @@ pub struct Words {
     pub longest: Length,
     pub short: Once,
     pub long: Once,
-    pub starts: Vec<u32>,
     pub pool: Vec<u8>,
 }
 
@@ -125,23 +122,24 @@ impl Words {
         let multipliers = (3..64).step_by(2).map(|odd| MIX.wrapping_mul(odd));
         let by = turns.chain(multipliers).find(apart)?;
         let (mut short, mut long) = (Vec::new(), Vec::new());
-        let ids = words.iter().map(|word| u32::from(word.id) as usize + 1);
-        let mut starts = vec![0u32; ids.max().unwrap_or(0)];
         let (mut pool, mut longest) = (Vec::new(), 0);
         for Word { id, piece, whole } in words {
-            let id = u32::from(*id);
-            let marked = id | if *whole { keyed::Words::WHOLE } else { 0 };
-            let kept = piece.len() as u64 | (marked as u64) << 32;
-            let mixed = mixed(piece, by);
+            let id = u32::from(*id) | if *whole { keyed::Words::WHOLE } else { 0 };
+            let (mixed, length) = (mixed(piece, by), piece.len() as u32);
             if piece.len() <= 16 {
-                let mut eights = eights(piece);
-                let mut eight = || eights.next().unwrap_or(0);
-                short.push((mixed, [eight(), eight(), kept, 0]));
+                let mut slot = [0u8; keyed::Words::SHORT];
+                slot[..piece.len()].copy_from_slice(piece);
+                let kept = id | length << keyed::Words::LENGTH;
+                slot[16..].copy_from_slice(&kept.to_le_bytes());
+                short.push((mixed, slot));
             } else {
-                starts[id as usize] = pool.len() as u32;
+                let mut slot = [0u8; keyed::Words::LONG];
+                slot[..8].copy_from_slice(&mixed.to_le_bytes());
+                let kept = [length, id, pool.len() as u32].map(u32::to_le_bytes);
+                slot[8..].copy_from_slice(kept.as_flattened());
                 pool.extend_from_slice(piece);
                 longest = longest.max(piece.len());
-                long.push((mixed, [mixed, kept]));
+                long.push((mixed, slot));
             }
         }
         Some(Self {
@@ -149,7 +147,6 @@ impl Words {
             longest: longest.into(),
             short: Once::of(&short)?,
             long: Once::of(&long)?,
-            starts,
             pool,
         })
     }
@@ -173,7 +170,7 @@ impl Pairs {
                 grid[(left * SIDE + right) as usize] = made;
             } else {
                 let slot = keyed::Pairs::pair(left, right) | (made as u64) << (2 * NUMBER);
-                apart.push((keyed::Pairs::mixed(left, right), [slot]));
+                apart.push((keyed::Pairs::mixed(left, right), slot.to_le_bytes()));
             }
         }
         Some(Self {

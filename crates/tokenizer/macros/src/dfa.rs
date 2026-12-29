@@ -8,6 +8,7 @@ use regex_automata::util::primitives::StateID;
 use regex_automata::util::{start, syntax};
 use regex_automata::{Anchored, MatchKind};
 
+use crate::emit::set;
 use crate::stages::Fail;
 
 pub(crate) struct Table {
@@ -119,11 +120,12 @@ pub(crate) fn compile(patterns: &[String]) -> Result<Table, Fail> {
 /// `scratchy_tokenizer_core::pre::SplitRegex::words`.
 pub(crate) struct Words {
     pub(crate) table: Vec<u32>,
-    /// The table's own start, last match state and pattern of each match state: its rows are
-    /// not all where the automaton's are.
+    /// The table's own start and last match state: its rows are not all where the automaton's
+    /// are.
     pub(crate) start: u32,
     pub(crate) last_match: u32,
-    pub(crate) patterns: Vec<u32>,
+    /// By the row of each match state, a bit each: its match gives back its last character.
+    pub(crate) gives_back: Vec<u8>,
     /// The offsets of the copied rows, by what entering one says of the match before
     /// ([`words`]).
     pub(crate) starts_from: u32,
@@ -203,7 +205,7 @@ pub(crate) fn words(table: &Table, gives_back: &[bool]) -> Words {
         .map(|(at, next)| {
             let class = at % stride;
             if class == stride - 1 {
-                return Entry::State(0);
+                return Entry::State(next);
             }
             let copy = start_of[class].unwrap_or(0);
             let ends_for_certain = is_match(next) && row(next).iter().all(|after| *after == 0);
@@ -289,10 +291,13 @@ pub(crate) fn words(table: &Table, gives_back: &[bool]) -> Words {
     };
     let mut order: Vec<usize> = (0..=last).chain(split(true)).collect();
     let last_match = ((order.len() - 1) * stride) as u32;
-    let patterns = order
-        .iter()
-        .map(|row| table.patterns[part_of(*row).map_or(*row, |state| state as usize / stride)])
-        .collect();
+    let mut back = vec![0u8; order.len().div_ceil(8)];
+    for (place, row) in order.iter().enumerate().skip(1) {
+        let state = part_of(*row).map_or(*row, |state| state as usize / stride);
+        if gives_back[table.patterns[state] as usize] {
+            set(&mut back, place as u32);
+        }
+    }
     order.extend((last + 1..own / stride).chain(split(false)));
     let mut place = vec![0u32; order.len()];
     for (new, old) in order.iter().enumerate() {
@@ -332,7 +337,7 @@ pub(crate) fn words(table: &Table, gives_back: &[bool]) -> Words {
         table: words,
         start: moved(table.start),
         last_match,
-        patterns,
+        gives_back: back,
         starts_from,
         one_back_from,
         back_from,

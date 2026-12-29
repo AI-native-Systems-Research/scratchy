@@ -8,7 +8,6 @@
 use std::marker::PhantomData;
 
 use crate::bpe::{Lanes, Merge, give};
-use crate::data::U32s;
 
 /// A kind of word.
 pub trait Kind: 'static {
@@ -37,13 +36,13 @@ pub struct Alone {
     first: u32,
     wide: usize,
     /// [`Self::MOST`] for each character, and then as many for each after a space. The first
-    /// of them has how many there are above it.
-    tokens: U32s,
+    /// of them has how many there are above it. Each is a `u32`.
+    tokens: &'static [u8],
 }
 
 impl Alone {
     /// The tokens of the characters from the one numbered `FIRST` on, `WIDE` bytes each.
-    pub const fn of<const FIRST: u32, const WIDE: usize>(tokens: U32s) -> Self {
+    pub const fn of<const FIRST: u32, const WIDE: usize>(tokens: &'static [u8]) -> Self {
         Self {
             first: FIRST,
             wide: WIDE,
@@ -53,6 +52,8 @@ impl Alone {
 
     /// A space and a character are four bytes at most, and so four tokens.
     pub const MOST: usize = 4;
+    /// How many bytes they are kept in.
+    const EACH: usize = Self::MOST * size_of::<u32>();
     /// Where in the first token how many there are is, and the bits of its id.
     pub const COUNT: u32 = 24;
     pub const ID: u32 = (1 << Self::COUNT) - 1;
@@ -79,7 +80,7 @@ impl Alone {
         if characters.is_empty() || !rest.is_empty() {
             return None;
         }
-        let each = self.tokens.len() / (2 * Self::MOST);
+        let each = self.tokens.len() / (2 * Self::EACH);
         let mut after = if spaced { each } else { 0 };
         for character in characters {
             // The lead of a character says how many bytes it is, and a word is whole
@@ -95,7 +96,7 @@ impl Alone {
             if !is || number >= each {
                 return None;
             }
-            let four = self.tokens.from((after + number) * Self::MOST)?;
+            let four = self.tokens.get((after + number) * Self::EACH..)?;
             let four = u128::from_le_bytes(*four.first_chunk()?);
             let count = (four as u32 >> Self::COUNT) as usize;
             let four = [

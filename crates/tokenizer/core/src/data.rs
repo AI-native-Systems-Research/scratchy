@@ -25,30 +25,59 @@ impl<const N: usize> Lined<N> {
     }
 }
 
-/// An array of `u32`s.
+/// An array of numbers, each of as few bytes as the largest of them has.
+///
+/// The table is a constant of the code that reads it, and so is how wide a number is: a read
+/// of one is compiled for that width.
 #[derive(Clone, Copy)]
-pub struct U32s(&'static [u8]);
+pub struct U32s {
+    table: &'static [u8],
+    wide: usize,
+}
 
 impl U32s {
-    pub const fn of(table: &'static [u8]) -> Self {
-        Self(table)
+    /// How many bytes follow the last number of three bytes: one is read as the first three of
+    /// four, and two as the first six of eight.
+    pub const AFTER: usize = 2;
+
+    /// The numbers of `table`, `WIDE` bytes each.
+    pub const fn of<const WIDE: usize>(table: &'static [u8]) -> Self {
+        Self { table, wide: WIDE }
     }
 
     #[inline(always)]
     pub(crate) fn get(&self, index: usize) -> u32 {
-        let at = index * 4;
-        let bytes = &self.0[at..at + 4];
-        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        let at = index * self.wide;
+        match self.wide {
+            1 => self.table[at].into(),
+            2 => {
+                let bytes = &self.table[at..at + 2];
+                u16::from_le_bytes([bytes[0], bytes[1]]).into()
+            }
+            wide => {
+                let bytes = &self.table[at..at + 4];
+                let read = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                read & (u32::MAX >> (32 - 8 * wide))
+            }
+        }
+    }
+
+    /// The number at `index` and the one after it, in one read; or nothing, where there are
+    /// not both.
+    #[inline(always)]
+    pub(crate) fn two(&self, index: usize) -> Option<(u32, u32)> {
+        let from = self.table.get(index * self.wide..)?;
+        let both = match self.wide {
+            1 => u16::from_le_bytes(*from.first_chunk()?).into(),
+            2 => u32::from_le_bytes(*from.first_chunk()?).into(),
+            _ => u64::from_le_bytes(*from.first_chunk()?),
+        };
+        let (bits, mask) = (8 * self.wide, u32::MAX >> (32 - 8 * self.wide));
+        Some((both as u32 & mask, (both >> bits) as u32 & mask))
     }
 
     pub(crate) const fn len(&self) -> usize {
-        self.0.len() / 4
-    }
-
-    /// The bytes from those of the one at `index` on.
-    #[inline(always)]
-    pub(crate) fn from(&self, index: usize) -> Option<&'static [u8]> {
-        self.0.get(index * 4..)
+        self.table.len() / self.wide
     }
 }
 
@@ -97,12 +126,8 @@ impl Pieces {
     /// Where in the pool the bytes of token `id` are.
     #[inline(always)]
     pub(crate) fn span(&self, id: u32) -> Option<(usize, usize)> {
-        // One read of eight bytes: where this token ends and where the one before it did.
-        let both = self.ends.from(id as usize)?.first_chunk::<8>()?;
-        let (start, end) = (
-            u64::from_le_bytes(*both) as u32,
-            (u64::from_le_bytes(*both) >> 32) as u32,
-        );
+        // Where the token before it ends, and where this one does.
+        let (start, end) = self.ends.two(id as usize)?;
         (start <= end && end as usize <= self.pool.len()).then_some((start as usize, end as usize))
     }
 }
