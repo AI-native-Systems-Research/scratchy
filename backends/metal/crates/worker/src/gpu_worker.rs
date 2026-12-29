@@ -314,11 +314,8 @@ pub struct MetalWorker {
     spec_tail: Option<SpecTail>,
     /// Steps committed without waiting for them, oldest first.
     in_flight: std::collections::VecDeque<InFlightStep>,
-    /// The weights being made resident (`make_resident`, then `make_regions_resident`), joined at
-    /// shutdown.
-    weights_resident: Vec<std::thread::JoinHandle<()>>,
-    /// Whether the first forward is still to start its weights regions' residency.
-    regions_resident_pending: bool,
+    /// The weights being made resident (`make_resident`), joined at shutdown.
+    weights_resident: Option<std::thread::JoinHandle<()>>,
     /// Per-request grammar FSM state for constrained / guided decoding
     /// (`guided_grammar` / `response_format`). Keyed by req_id; created
     /// the first time a request with a grammar is scheduled and dropped
@@ -978,8 +975,7 @@ impl MetalWorker {
             spec_tail: None,
             committed: None,
             in_flight: std::collections::VecDeque::new(),
-            weights_resident: Vec::new(),
-            regions_resident_pending: false,
+            weights_resident: None,
             #[cfg(feature = "guided-decoding")]
             grammar_states: HashMap::new(),
             #[cfg(feature = "guided-decoding")]
@@ -6439,23 +6435,17 @@ impl Worker for MetalWorker {
             .transpose()?;
 
         // Make the weights resident while the rest of the load runs: the first forward's command
-        // buffer otherwise does it before its first dispatch can start. One command buffer here,
-        // which leaves the engine init's own command buffers room; the first forward then
-        // finishes the job a region at a time in parallel (`execute_model`).
+        // buffer otherwise does it before its first dispatch can start. It declares the set every
+        // forward declares, never one of its own: with the weights in a second set that ended
+        // under the first forward, Qwen3.6-35B-A3B answered wrong for as long as it was served.
         let weights_set = weights.metal_allocator().weights_residency().clone();
         let resident_device = (*device_arc).clone();
-        self.weights_resident.extend(
-            std::thread::Builder::new()
-                .name("weights-resident".into())
-                .spawn(move || {
-                    scratchy_target_metal::mtl4_dispatch::make_resident(
-                        &resident_device,
-                        &weights_set,
-                    )
-                })
-                .ok(),
-        );
-        self.regions_resident_pending = true;
+        self.weights_resident = std::thread::Builder::new()
+            .name("weights-resident".into())
+            .spawn(move || {
+                scratchy_target_metal::mtl4_dispatch::make_resident(&resident_device, &weights_set)
+            })
+            .ok();
 
         // Build HF fingerprint.
         // `max_position_embeddings` is intentionally omitted (see
@@ -7527,18 +7517,6 @@ impl Worker for MetalWorker {
         &mut self,
         scheduler_output: &SchedulerOutput,
     ) -> ExecutorResult<ModelRunnerOutput> {
-        // The engine is ready and the GPU has nothing to run but this forward, which needs the
-        // weights resident: finish making them so, a region at a time, in parallel.
-        if std::mem::take(&mut self.regions_resident_pending)
-            && let Some(allocator) = self.gpu_device.as_ref().map(|d| d.allocator.clone())
-        {
-            self.weights_resident.extend(
-                std::thread::Builder::new()
-                    .name("weights-regions-resident".into())
-                    .spawn(move || allocator.make_regions_resident())
-                    .ok(),
-            );
-        }
         // Release wired GPU residency if the forward panics: a worker-thread
         // panic raises no signal under `panic = "unwind"`, so it bypasses the
         // graceful teardown and would otherwise leave the process pinning the
@@ -9461,7 +9439,7 @@ impl Worker for MetalWorker {
             }
         }
         // Nor a command buffer making the weights resident: a launch can end before it is done.
-        for resident in self.weights_resident.drain(..) {
+        if let Some(resident) = self.weights_resident.take() {
             let _ = resident.join();
         }
         // Deterministically release the GPU residency set (system-wired
