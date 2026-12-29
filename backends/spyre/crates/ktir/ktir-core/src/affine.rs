@@ -13,7 +13,6 @@
 //!
 //! * [`BoxSet`] is the original concrete, **inclusive** `[lo, hi]` box used by
 //!   the arith/ktdp slice (the partition origin is `min(coordinate_set)`).
-//!   It is kept verbatim so its existing call sites and tests stay green.
 //! * [`SymBoxSet`] is the faithful port of the Python `BoxSet`: a half-open
 //!   `[lo, hi)` box whose per-axis bounds may be a concrete `i64` (fast path)
 //!   or a symbolic [`Bound`] over symbol variables. It carries the parity
@@ -158,6 +157,21 @@ impl<'a> AffineMap<'a> {
     }
 }
 
+/// One axis of a box: its two bounds, side by side, so a box's rank is one
+/// count — a `lo` can never lack its `hi`. Whether `hi` is inclusive is the
+/// box's own convention ([`BoxSet`] inclusive, [`SymBoxSet`] exclusive).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Interval<B> {
+    pub lo: B,
+    pub hi: B,
+}
+
+impl<B> Interval<B> {
+    pub const fn new(lo: B, hi: B) -> Self {
+        Interval { lo, hi }
+    }
+}
+
 /// Axis-aligned integer box `[lo, hi]` **inclusive** — the original concrete
 /// fast path of `CoordinateSet`. O(ndim) containment and intersection.
 ///
@@ -165,47 +179,57 @@ impl<'a> AffineMap<'a> {
 /// [`SymBoxSet`] for the half-open symbolic-bound port of the Python `BoxSet`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BoxSet {
-    pub lo: Vec<i64>,
-    pub hi: Vec<i64>,
+    axes: Vec<Interval<i64>>,
 }
 
 impl BoxSet {
-    pub fn new(lo: Vec<i64>, hi: Vec<i64>) -> Self {
-        assert_eq!(lo.len(), hi.len(), "BoxSet lo/hi rank mismatch");
-        BoxSet { lo, hi }
+    pub fn new(axes: Vec<Interval<i64>>) -> Self {
+        BoxSet { axes }
+    }
+
+    /// The box's axes, outermost first.
+    pub fn axes(&self) -> &[Interval<i64>] {
+        &self.axes
+    }
+
+    /// The per-axis lower bounds.
+    pub fn lo(&self) -> Vec<i64> {
+        self.axes.iter().map(|a| a.lo).collect()
+    }
+
+    /// The per-axis (inclusive) upper bounds.
+    pub fn hi(&self) -> Vec<i64> {
+        self.axes.iter().map(|a| a.hi).collect()
     }
 
     /// `min(coordinate_set)` = lower corner; used as the partition origin
     /// (`p_i`) in `distributed_tile_access`.
-    pub fn origin(&self) -> &[i64] {
-        &self.lo
+    pub fn origin(&self) -> Vec<i64> {
+        self.lo()
     }
 
     pub fn contains(&self, point: &[i64]) -> bool {
-        point.len() == self.lo.len()
+        point.len() == self.axes.len()
             && point
                 .iter()
-                .zip(&self.lo)
-                .zip(&self.hi)
-                .all(|((&p, &lo), &hi)| lo <= p && p <= hi)
+                .zip(&self.axes)
+                .all(|(&p, a)| a.lo <= p && p <= a.hi)
     }
 
     /// Per-axis intersection; `None` if the boxes are disjoint on any axis.
     /// Mirrors `BoxSet.intersect` (which returns an empty box on no overlap).
     pub fn intersect(&self, other: &BoxSet) -> Option<BoxSet> {
-        assert_eq!(self.lo.len(), other.lo.len(), "BoxSet rank mismatch");
-        let mut lo = Vec::with_capacity(self.lo.len());
-        let mut hi = Vec::with_capacity(self.hi.len());
-        for i in 0..self.lo.len() {
-            let l = self.lo[i].max(other.lo[i]);
-            let h = self.hi[i].min(other.hi[i]);
+        assert_eq!(self.axes.len(), other.axes.len(), "BoxSet rank mismatch");
+        let mut axes = Vec::with_capacity(self.axes.len());
+        for (a, b) in self.axes.iter().zip(&other.axes) {
+            let l = a.lo.max(b.lo);
+            let h = a.hi.min(b.hi);
             if l > h {
                 return None;
             }
-            lo.push(l);
-            hi.push(h);
+            axes.push(Interval::new(l, h));
         }
-        Some(BoxSet { lo, hi })
+        Some(BoxSet { axes })
     }
 }
 
@@ -448,38 +472,46 @@ impl<'a> AffineSet<'a> {
 /// so the hot path (`contains` / `is_empty`) skips per-element AST checks.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SymBoxSet<'a> {
-    pub lo: Vec<Bound<'a>>, // inclusive
-    pub hi: Vec<Bound<'a>>, // exclusive
+    /// Each axis's `[lo, hi)`: `lo` inclusive, `hi` exclusive.
+    axes: Vec<Interval<Bound<'a>>>,
     all_concrete: bool,
 }
 
 impl<'a> SymBoxSet<'a> {
-    /// Construct from per-axis bounds, caching the all-concrete flag. Panics on
-    /// a `lo`/`hi` length mismatch (the Python `ValueError`).
-    pub fn new(lo: Vec<Bound<'a>>, hi: Vec<Bound<'a>>) -> SymBoxSet<'a> {
-        assert_eq!(
-            lo.len(),
-            hi.len(),
-            "SymBoxSet: lo/hi length mismatch: lo={lo:?} hi={hi:?}"
-        );
-        let all_concrete = lo.iter().all(Bound::is_concrete) && hi.iter().all(Bound::is_concrete);
-        SymBoxSet {
-            lo,
-            hi,
-            all_concrete,
-        }
+    /// Construct from per-axis bounds, caching the all-concrete flag.
+    pub fn new(axes: Vec<Interval<Bound<'a>>>) -> SymBoxSet<'a> {
+        let all_concrete = axes
+            .iter()
+            .all(|a| a.lo.is_concrete() && a.hi.is_concrete());
+        SymBoxSet { axes, all_concrete }
     }
 
     /// Convenience constructor from concrete `i64` bounds.
-    pub fn from_concrete(lo: Vec<i64>, hi: Vec<i64>) -> Self {
+    pub fn from_concrete(axes: impl IntoIterator<Item = Interval<i64>>) -> Self {
         SymBoxSet::new(
-            lo.into_iter().map(Bound::Concrete).collect(),
-            hi.into_iter().map(Bound::Concrete).collect(),
+            axes.into_iter()
+                .map(|a| Interval::new(Bound::Concrete(a.lo), Bound::Concrete(a.hi)))
+                .collect(),
         )
     }
 
+    /// The box's axes, outermost first.
+    pub fn axes(&self) -> &[Interval<Bound<'a>>] {
+        &self.axes
+    }
+
+    /// The per-axis (inclusive) lower bounds.
+    pub fn lo(&self) -> Vec<Bound<'a>> {
+        self.axes.iter().map(|a| a.lo).collect()
+    }
+
+    /// The per-axis (exclusive) upper bounds.
+    pub fn hi(&self) -> Vec<Bound<'a>> {
+        self.axes.iter().map(|a| a.hi).collect()
+    }
+
     pub fn n_dims(&self) -> usize {
-        self.lo.len()
+        self.axes.len()
     }
 
     /// True iff every `lo`/`hi` entry is a concrete `i64` (cached flag).
@@ -493,10 +525,10 @@ impl<'a> SymBoxSet<'a> {
         if point.len() != self.n_dims() {
             return false;
         }
-        (0..self.n_dims()).all(|d| {
-            let lo = eval_bound(&self.lo[d], symbols);
-            let hi = eval_bound(&self.hi[d], symbols);
-            lo <= point[d] && point[d] < hi
+        self.axes.iter().zip(point).all(|(a, &p)| {
+            let lo = eval_bound(&a.lo, symbols);
+            let hi = eval_bound(&a.hi, symbols);
+            lo <= p && p < hi
         })
     }
 
@@ -513,8 +545,8 @@ impl<'a> SymBoxSet<'a> {
             self.specialize(symbols)
         };
         // Concrete after specialise: read the bounds out as ints.
-        let los: Vec<i64> = boxed.lo.iter().map(|b| eval_bound(b, &[])).collect();
-        let his: Vec<i64> = boxed.hi.iter().map(|b| eval_bound(b, &[])).collect();
+        let los: Vec<i64> = boxed.axes.iter().map(|a| eval_bound(&a.lo, &[])).collect();
+        let his: Vec<i64> = boxed.axes.iter().map(|a| eval_bound(&a.hi, &[])).collect();
         if let Some(shape) = shape {
             assert_eq!(
                 shape.len(),
@@ -543,8 +575,9 @@ impl<'a> SymBoxSet<'a> {
     /// True iff any axis has an empty extent (`hi[d] <= lo[d]`). Symbolic boxes
     /// are resolved against `symbols` first. Mirrors `BoxSet.is_empty`.
     pub fn is_empty(&self, symbols: &[i64]) -> bool {
-        (0..self.n_dims())
-            .any(|d| eval_bound(&self.hi[d], symbols) <= eval_bound(&self.lo[d], symbols))
+        self.axes
+            .iter()
+            .any(|a| eval_bound(&a.hi, symbols) <= eval_bound(&a.lo, symbols))
     }
 
     /// True iff this box equals `[0, shape)` exactly. A translated box
@@ -560,8 +593,8 @@ impl<'a> SymBoxSet<'a> {
         } else {
             self.specialize(symbols)
         };
-        (0..self.n_dims()).all(|d| {
-            eval_bound(&spec.lo[d], &[]) == 0 && eval_bound(&spec.hi[d], &[]) == shape[d] as i64
+        spec.axes.iter().zip(shape).all(|(a, &extent)| {
+            eval_bound(&a.lo, &[]) == 0 && eval_bound(&a.hi, &[]) == extent as i64
         })
     }
 
@@ -569,7 +602,10 @@ impl<'a> SymBoxSet<'a> {
     /// Used to get the partition origin in `distributed_tile_access`. Mirrors
     /// `BoxSet.lower_bounds`.
     pub fn lower_bounds(&self, symbols: &[i64]) -> Vec<i64> {
-        self.lo.iter().map(|b| eval_bound(b, symbols)).collect()
+        self.axes
+            .iter()
+            .map(|a| eval_bound(&a.lo, symbols))
+            .collect()
     }
 
     /// Return a concrete `SymBoxSet` with all symbolic bounds resolved.
@@ -580,13 +616,14 @@ impl<'a> SymBoxSet<'a> {
             return self.clone();
         }
         SymBoxSet::new(
-            self.lo
+            self.axes
                 .iter()
-                .map(|b| Bound::Concrete(eval_bound(b, symbols)))
-                .collect(),
-            self.hi
-                .iter()
-                .map(|b| Bound::Concrete(eval_bound(b, symbols)))
+                .map(|a| {
+                    Interval::new(
+                        Bound::Concrete(eval_bound(&a.lo, symbols)),
+                        Bound::Concrete(eval_bound(&a.hi, symbols)),
+                    )
+                })
                 .collect(),
         )
     }
@@ -603,11 +640,10 @@ impl<'a> SymBoxSet<'a> {
             self.n_dims()
         );
         SymBoxSet::new(
-            (0..self.n_dims())
-                .map(|d| sym_add(ar, &self.lo[d], &offset[d]))
-                .collect(),
-            (0..self.n_dims())
-                .map(|d| sym_add(ar, &self.hi[d], &offset[d]))
+            self.axes
+                .iter()
+                .zip(offset)
+                .map(|(a, o)| Interval::new(sym_add(ar, &a.lo, o), sym_add(ar, &a.hi, o)))
                 .collect(),
         )
     }
@@ -624,11 +660,10 @@ impl<'a> SymBoxSet<'a> {
             other.n_dims()
         );
         SymBoxSet::new(
-            (0..self.n_dims())
-                .map(|d| sym_max(ar, &self.lo[d], &other.lo[d]))
-                .collect(),
-            (0..self.n_dims())
-                .map(|d| sym_min(ar, &self.hi[d], &other.hi[d]))
+            self.axes
+                .iter()
+                .zip(&other.axes)
+                .map(|(a, b)| Interval::new(sym_max(ar, &a.lo, &b.lo), sym_min(ar, &a.hi, &b.hi)))
                 .collect(),
         )
     }
@@ -647,8 +682,7 @@ impl<'a> SymBoxSet<'a> {
     pub fn try_from_affine_set(ar: &'a Arena, aset: &AffineSet<'a>) -> Option<SymBoxSet<'a>> {
         let n = aset.num_dims;
         let n_syms = aset.num_syms;
-        let mut los: Vec<Option<Bound<'a>>> = vec![None; n];
-        let mut his: Vec<Option<Bound<'a>>> = vec![None; n];
+        let mut bounds: Vec<Interval<Option<Bound<'a>>>> = vec![Interval::new(None, None); n];
 
         for c in aset.constraints {
             let is_eq = c.kind == ConstraintKind::Equal;
@@ -679,48 +713,53 @@ impl<'a> SymBoxSet<'a> {
                     sym_term
                 };
                 let pin_hi = sym_add(ar, &pin, &Bound::Concrete(1));
-                los[i] = Some(match &los[i] {
+                let axis = &mut bounds[i];
+                axis.lo = Some(match &axis.lo {
                     None => pin,
                     Some(cur) => sym_max(ar, cur, &pin),
                 });
-                his[i] = Some(match &his[i] {
+                axis.hi = Some(match &axis.hi {
                     None => pin_hi,
                     Some(cur) => sym_min(ar, cur, &pin_hi),
                 });
             } else if k == 1 {
                 // d_i + k(syms) >= 0  ->  d_i >= -k(syms)
                 let candidate = sym_neg(ar, &sym_term);
-                los[i] = Some(match &los[i] {
+                let axis = &mut bounds[i];
+                axis.lo = Some(match &axis.lo {
                     None => candidate,
                     Some(cur) => sym_max(ar, cur, &candidate),
                 });
             } else {
                 // -d_i + k(syms) >= 0  ->  d_i <= k(syms)  ->  hi excl = k+1
                 let candidate = sym_add(ar, &sym_term, &Bound::Concrete(1));
-                his[i] = Some(match &his[i] {
+                let axis = &mut bounds[i];
+                axis.hi = Some(match &axis.hi {
                     None => candidate,
                     Some(cur) => sym_min(ar, cur, &candidate),
                 });
             }
         }
 
-        if los.iter().any(Option::is_none) || his.iter().any(Option::is_none) {
-            return None;
-        }
-        let los: Vec<Bound> = los.into_iter().map(Option::unwrap).collect();
-        let his: Vec<Bound> = his.into_iter().map(Option::unwrap).collect();
+        // Every axis pinned on both sides, or the set is not a box.
+        let axes: Vec<Interval<Bound<'a>>> = bounds
+            .into_iter()
+            .map(|a| Some(Interval::new(a.lo?, a.hi?)))
+            .collect::<Option<_>>()?;
+        let boxed = SymBoxSet::new(axes);
 
         // Concrete boxes: detect contradictions early (e.g. d0 >= 5, d0 <= 3).
         // Symbolic boxes may resolve to contradictions at specialize time;
         // callers detect that via is_empty(symbols=...) after specialising.
-        if los.iter().all(Bound::is_concrete) && his.iter().all(Bound::is_concrete) {
-            for i in 0..n {
-                if eval_bound(&los[i], &[]) >= eval_bound(&his[i], &[]) {
-                    return None;
-                }
-            }
+        if boxed.all_concrete
+            && boxed
+                .axes
+                .iter()
+                .any(|a| eval_bound(&a.lo, &[]) >= eval_bound(&a.hi, &[]))
+        {
+            return None;
         }
-        Some(SymBoxSet::new(los, his))
+        Some(boxed)
     }
 }
 
@@ -1010,14 +1049,17 @@ mod tests {
 
     #[test]
     fn box_contains_and_intersect() {
-        let a = BoxSet::new(vec![0, 0], vec![3, 3]);
-        let b = BoxSet::new(vec![2, 2], vec![5, 5]);
+        let a = BoxSet::new(vec![Interval::new(0, 3), Interval::new(0, 3)]);
+        let b = BoxSet::new(vec![Interval::new(2, 5), Interval::new(2, 5)]);
         assert!(a.contains(&[1, 2]));
         assert!(!a.contains(&[4, 0]));
         assert_eq!(a.origin(), &[0, 0]);
-        assert_eq!(a.intersect(&b), Some(BoxSet::new(vec![2, 2], vec![3, 3])));
+        assert_eq!(
+            a.intersect(&b),
+            Some(BoxSet::new(vec![Interval::new(2, 3), Interval::new(2, 3)]))
+        );
 
-        let disjoint = BoxSet::new(vec![10, 10], vec![11, 11]);
+        let disjoint = BoxSet::new(vec![Interval::new(10, 11), Interval::new(10, 11)]);
         assert_eq!(a.intersect(&disjoint), None);
     }
 
@@ -1174,7 +1216,7 @@ mod tests {
     #[test]
     fn symbox_concrete_basics() {
         // [0,3) x [0,3) — a 3x3 box.
-        let b = SymBoxSet::from_concrete(vec![0, 0], vec![3, 3]);
+        let b = SymBoxSet::from_concrete([Interval::new(0, 3), Interval::new(0, 3)]);
         assert!(b.is_concrete());
         assert_eq!(b.n_dims(), 2);
         assert!(b.contains(&[1, 2], &[]));
@@ -1183,14 +1225,14 @@ mod tests {
         assert!(b.is_full(&[3, 3], &[]));
         // Translated box is not "full".
         let t = b.translate(ar(), &[Bound::Concrete(1), Bound::Concrete(0)]);
-        assert_eq!(t.lo, vec![Bound::Concrete(1), Bound::Concrete(0)]);
+        assert_eq!(t.lo(), vec![Bound::Concrete(1), Bound::Concrete(0)]);
         assert!(!t.is_full(&[3, 3], &[]));
         assert_eq!(b.lower_bounds(&[]), vec![0, 0]);
     }
 
     #[test]
     fn symbox_enumerate_lexicographic() {
-        let b = SymBoxSet::from_concrete(vec![0, 0], vec![2, 3]);
+        let b = SymBoxSet::from_concrete([Interval::new(0, 2), Interval::new(0, 3)]);
         let pts = b.enumerate(None, &[]);
         assert_eq!(
             pts,
@@ -1209,16 +1251,16 @@ mod tests {
 
     #[test]
     fn symbox_empty_and_intersect() {
-        let a = SymBoxSet::from_concrete(vec![0, 0], vec![4, 4]);
-        let b = SymBoxSet::from_concrete(vec![2, 2], vec![6, 6]);
+        let a = SymBoxSet::from_concrete([Interval::new(0, 4), Interval::new(0, 4)]);
+        let b = SymBoxSet::from_concrete([Interval::new(2, 6), Interval::new(2, 6)]);
         let c = a.intersect(ar(), &b);
-        assert_eq!(c.lo, vec![Bound::Concrete(2), Bound::Concrete(2)]);
-        assert_eq!(c.hi, vec![Bound::Concrete(4), Bound::Concrete(4)]);
+        assert_eq!(c.lo(), vec![Bound::Concrete(2), Bound::Concrete(2)]);
+        assert_eq!(c.hi(), vec![Bound::Concrete(4), Bound::Concrete(4)]);
         assert!(!c.is_empty(&[]));
 
         // Disjoint -> empty extent.
-        let d = SymBoxSet::from_concrete(vec![10], vec![12]);
-        let e = SymBoxSet::from_concrete(vec![0], vec![3]);
+        let d = SymBoxSet::from_concrete([Interval::new(10, 12)]);
+        let e = SymBoxSet::from_concrete([Interval::new(0, 3)]);
         assert!(d.intersect(ar(), &e).is_empty(&[]));
     }
 
@@ -1227,7 +1269,7 @@ mod tests {
         // lo = [s0], hi = [s0 + 2]  — a width-2 window starting at s0.
         let lo = Bound::Symbolic(node(sym(0)));
         let hi = sym_add(ar(), &Bound::Symbolic(node(sym(0))), &Bound::Concrete(2));
-        let b = SymBoxSet::new(vec![lo], vec![hi]);
+        let b = SymBoxSet::new(vec![Interval::new(lo, hi)]);
         assert!(!b.is_concrete());
         // contains uses symbols to resolve bounds.
         assert!(b.contains(&[5], &[5])); // s0=5: [5,7)
@@ -1238,8 +1280,8 @@ mod tests {
         // specialize produces a concrete box.
         let spec = b.specialize(&[5]);
         assert!(spec.is_concrete());
-        assert_eq!(spec.lo, vec![Bound::Concrete(5)]);
-        assert_eq!(spec.hi, vec![Bound::Concrete(7)]);
+        assert_eq!(spec.lo(), vec![Bound::Concrete(5)]);
+        assert_eq!(spec.hi(), vec![Bound::Concrete(7)]);
         assert_eq!(spec.enumerate(None, &[]), vec![vec![5], vec![6]]);
     }
 
@@ -1299,8 +1341,8 @@ mod tests {
             ]),
         };
         let b = SymBoxSet::try_from_affine_set(ar(), &set).expect("should lower");
-        assert_eq!(b.lo, vec![Bound::Concrete(0), Bound::Concrete(1)]);
-        assert_eq!(b.hi, vec![Bound::Concrete(4), Bound::Concrete(5)]);
+        assert_eq!(b.lo(), vec![Bound::Concrete(0), Bound::Concrete(1)]);
+        assert_eq!(b.hi(), vec![Bound::Concrete(4), Bound::Concrete(5)]);
         assert!(b.is_concrete());
     }
 
@@ -1368,8 +1410,8 @@ mod tests {
             }]),
         };
         let b = SymBoxSet::try_from_affine_set(ar(), &set).expect("equality lowers");
-        assert_eq!(b.lo, vec![Bound::Concrete(2)]);
-        assert_eq!(b.hi, vec![Bound::Concrete(3)]);
+        assert_eq!(b.lo(), vec![Bound::Concrete(2)]);
+        assert_eq!(b.hi(), vec![Bound::Concrete(3)]);
     }
 
     #[test]
@@ -1391,11 +1433,11 @@ mod tests {
         };
         let b = SymBoxSet::try_from_affine_set(ar(), &set).expect("symbolic lowers");
         assert!(!b.is_concrete());
-        assert_eq!(b.lo, vec![Bound::Concrete(0)]);
+        assert_eq!(b.lo(), vec![Bound::Concrete(0)]);
         // hi = s0 + 1; resolves to 4 when s0 = 3.
         let spec = b.specialize(&[3]);
-        assert_eq!(spec.lo, vec![Bound::Concrete(0)]);
-        assert_eq!(spec.hi, vec![Bound::Concrete(4)]);
+        assert_eq!(spec.lo(), vec![Bound::Concrete(0)]);
+        assert_eq!(spec.hi(), vec![Bound::Concrete(4)]);
         assert_eq!(spec.enumerate(None, &[]).len(), 4); // 0,1,2,3
     }
 }

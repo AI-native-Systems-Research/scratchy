@@ -24,7 +24,7 @@ fn every_live_row_is_written_past_32k_padded_rows() {
         eprintln!("skipping: no Metal device");
         return;
     };
-    if !scratchy_target_metal::targets::is_nax_capable(di.profile.generation) {
+    if !scratchy_target_metal::tape::targets::is_nax_capable(di.profile.generation) {
         eprintln!("skipping: no NAX matrix unit");
         return;
     }

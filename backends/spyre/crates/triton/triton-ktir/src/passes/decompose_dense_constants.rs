@@ -29,31 +29,26 @@ use crate::passes::walk::{self, OpPath};
 
 pub fn run(module: &mut Module) -> Result<()> {
     // Collect first, rewrite after, so the op list is never mutated mid-walk.
-    let splats: Vec<OpPath> = walk::paths(module)
+    // Each splat's path, its one element and its shaped result type, bound once here.
+    let splats: Vec<(OpPath, FloatBits, IrType)> = walk::paths(module)
         .into_iter()
-        .filter(|p| {
-            let op = walk::at(module, p).expect("path");
-            op.kind == OpKind::ArithConstant
-                && matches!(op.attr(&AttrKey::Value), Some(Attr::SplatFloat(_)))
-                && op
-                    .result_type()
-                    .map(|t| t.dims().is_some())
-                    .unwrap_or(false)
+        .filter_map(|p| {
+            let op = walk::at(module, &p).expect("path");
+            if op.kind != OpKind::ArithConstant {
+                return None;
+            }
+            let Some(Attr::SplatFloat(value)) = op.attr(&AttrKey::Value) else {
+                return None;
+            };
+            let tensor_ty = op.result_type().filter(|t| t.dims().is_some())?.clone();
+            Some((p, *value, tensor_ty))
         })
         .collect();
 
     // Descending, so an insertion never shifts a path still to be visited.
-    for path in splats.into_iter().rev() {
-        let op = walk::at(module, &path).expect("path").clone();
-        let tensor_ty = op
-            .result_type()
-            .cloned()
-            .expect("filtered on a shaped result");
+    for (path, value, tensor_ty) in splats.into_iter().rev() {
+        let op = walk::at(module, &path).expect("path");
         let elem = tensor_ty.elem().expect("a shaped type has an element type");
-        let value = match op.attr(&AttrKey::Value) {
-            Some(Attr::SplatFloat(f)) => *f,
-            _ => unreachable!("filtered"),
-        };
         let result = op.results[0];
         let hint = module.hint(result);
 

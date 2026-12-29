@@ -564,6 +564,7 @@ fn prefill_steel_case<T: Store>(
     // divide by zero. BPC >= num_blocks keeps every block in chunk 0.
     consts[6] = ConstantValue::uint(6, 128);
     consts.push(ConstantValue::uint(99, 0)); // DEBUG_MODE (steel reads slot 99)
+    consts.push(scratchy_target_metal::tape::kernel_constants::AttentionPrefillPagedConstants::threadgroup_bytes());
     consts.push(ConstantValue::uint(21, 1)); // ATTN_SINKS
     consts.extend_from_slice(tile);
     let key = PipelineKey::new(library, symbol, consts);
@@ -758,7 +759,7 @@ fn nax_paged_sinks_f16() {
         eprintln!("nax paged sinks: no Metal device, skipped");
         return;
     };
-    if !scratchy_target_metal::targets::is_nax_capable(di.profile.generation) {
+    if !scratchy_target_metal::tape::targets::is_nax_capable(di.profile.generation) {
         eprintln!(
             "nax paged sinks: non-NAX GPU ({:?}), skipped",
             di.profile.generation

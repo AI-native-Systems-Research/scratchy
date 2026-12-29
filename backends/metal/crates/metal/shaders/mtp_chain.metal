@@ -34,7 +34,8 @@
 //                   count, the next pass's rotary cos/sin row (MTP_ROPE 0: none)
 //   16 next_rope    2-byte elements, [n, MTP_ROPE]
 //
-// Dispatch: n threadgroups of 256 threads; thread 0 picks, every thread copies the rows.
+// Dispatch: n threadgroups of MTP_THREADS threads (slot 3, `MTP_CHAIN_THREADS`); thread 0 picks,
+// every thread copies the rows.
 
 #include <metal_stdlib>
 #include "baked.h"
@@ -43,6 +44,7 @@ using namespace metal;
 SCRATCHY_CONSTANT(uint, MTP_HIDDEN, 0);
 SCRATCHY_CONSTANT(uint, MTP_DRAFTS, 1);
 SCRATCHY_CONSTANT(uint, MTP_ROPE, 2);
+SCRATCHY_CONSTANT(uint, MTP_THREADS, 3);
 
 kernel void mtp_chain(
     device const uint*   picked       [[buffer(0)]],
@@ -63,8 +65,7 @@ kernel void mtp_chain(
     device const ushort* rope         [[buffer(15)]],
     device       ushort* next_rope    [[buffer(16)]],
     uint s   [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]],
-    uint tg  [[threads_per_threadgroup]])
+    uint tid [[thread_position_in_threadgroup]])
 {
     threadgroup uint row_shared;
     threadgroup uint kept_shared;
@@ -94,11 +95,11 @@ kernel void mtp_chain(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device const ushort* from = hidden + ulong(row_shared) * MTP_HIDDEN;
     device ushort* to = next_hidden + ulong(s) * MTP_HIDDEN;
-    for (uint i = tid; i < MTP_HIDDEN; i += tg) {
+    for (uint i = tid; i < MTP_HIDDEN; i += MTP_THREADS) {
         to[i] = from[i];
     }
     device const ushort* rope_row = rope + ulong(s * (MTP_DRAFTS + 1) + kept_shared) * MTP_ROPE;
-    for (uint i = tid; i < MTP_ROPE; i += tg) {
+    for (uint i = tid; i < MTP_ROPE; i += MTP_THREADS) {
         next_rope[ulong(s) * MTP_ROPE + i] = rope_row[i];
     }
 }

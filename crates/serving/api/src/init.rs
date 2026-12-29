@@ -21,8 +21,8 @@ use scratchy_serving_engine::gpu_budget::{MaxNumSeqsFacts, resolve_default_max_n
 use scratchy_serving_engine::spec_decode::{
     DraftBudget, DraftModelProposerConfig, MtpProposerConfig, NgramProposerConfig, ProposerConfig,
 };
+use scratchy_serving_engine::worker::{SequenceState, Worker};
 use scratchy_serving_worker::uniproc::UniProcExecutor;
-use scratchy_serving_worker::worker::{SequenceState, Worker};
 use tracing::info;
 
 use crate::chat_template::ChatTemplate;
@@ -383,9 +383,9 @@ const TEMPLATE_TURN_TERMINATORS: &[&str] = &[
     "<|endoftext|>",
 ];
 
-// Worker creation result now lives in `scratchy-serving-worker` alongside
+// Worker creation result lives in `scratchy-serving-worker` alongside
 // the `WorkerFactory` trait and `Box<dyn Worker>`/`HfModelConfig` it names.
-use scratchy_serving_worker::worker_factory::{
+use scratchy_serving_engine::worker_factory::{
     Draft, VerifySeqs, WorkerCreationResult, linked_factory,
 };
 
@@ -403,7 +403,7 @@ fn create_worker(
     model_path: String,
     block_size: KvBlockTokens,
 ) -> Result<WorkerCreationResult> {
-    use scratchy_serving_worker::worker_factory::WorkerCreateConfig;
+    use scratchy_serving_engine::worker_factory::WorkerCreateConfig;
 
     let is_pooling = config.runner == "pooling";
 
@@ -683,7 +683,7 @@ fn draft_head(
     config: &VllmConfig,
     spec: &str,
 ) -> Result<Option<scratchy_forward_compiler::HeadRegistration>> {
-    let draft_dir = scratchy_serving_worker::worker_factory::resolve_model_path(spec, &config.hub)
+    let draft_dir = scratchy_serving_engine::worker_factory::resolve_model_path(spec, &config.hub)
         .with_context(|| format!("resolving draft model path {spec:?}"))?;
     let draft_cfg = HfModelConfig::from_dir(&draft_dir)
         .with_context(|| format!("reading draft config.json at {draft_dir:?}"))?;
@@ -759,7 +759,7 @@ fn target_head(
     config: &VllmConfig,
 ) -> Result<Option<(scratchy_forward_compiler::HeadRegistration, Draft)>> {
     let target_dir =
-        scratchy_serving_worker::worker_factory::resolve_model_path(&config.model, &config.hub)
+        scratchy_serving_engine::worker_factory::resolve_model_path(&config.model, &config.hub)
             .with_context(|| format!("resolving model path {:?}", config.model))?;
     let target = HfModelConfig::from_dir(&target_dir)
         .with_context(|| format!("reading config.json at {target_dir:?}"))?;
@@ -822,7 +822,7 @@ fn published_head(
     head: scratchy_forward_compiler::HeadRegistration,
     repo: String,
 ) -> Option<(scratchy_forward_compiler::HeadRegistration, Draft)> {
-    let published = scratchy_serving_worker::worker_factory::resolve_model_path(&repo, &config.hub);
+    let published = scratchy_serving_engine::worker_factory::resolve_model_path(&repo, &config.hub);
     match published {
         Ok(_) => Some((head, Draft::Checkpoint(repo))),
         Err(e) => {
@@ -854,10 +854,10 @@ fn published_head(
 /// halfway through model load.
 fn validate_target_draft_pair(config: &VllmConfig, draft_spec: &str) -> Result<()> {
     let target_dir =
-        scratchy_serving_worker::worker_factory::resolve_model_path(&config.model, &config.hub)
+        scratchy_serving_engine::worker_factory::resolve_model_path(&config.model, &config.hub)
             .with_context(|| format!("resolving target model path {:?}", config.model))?;
     let draft_dir =
-        scratchy_serving_worker::worker_factory::resolve_model_path(draft_spec, &config.hub)
+        scratchy_serving_engine::worker_factory::resolve_model_path(draft_spec, &config.hub)
             .with_context(|| format!("resolving draft model path {draft_spec:?}"))?;
 
     let target_cfg = HfModelConfig::from_dir(&target_dir)
@@ -1300,7 +1300,7 @@ fn initialize_core(
     // the same cached path (cheap). A model dir with no tokenizer.json
     // falls through to the worker's `take_preloaded_tokenizer`.
     let prefetched_model_dir =
-        scratchy_serving_worker::worker_factory::resolve_model_path(&model_path, &config.hub).ok();
+        scratchy_serving_engine::worker_factory::resolve_model_path(&model_path, &config.hub).ok();
     let parallel_tokenizer_handle = prefetched_model_dir.as_ref().and_then(|dir| {
         let tok_path = dir.join("tokenizer.json");
         if !tok_path.exists() {
@@ -1469,14 +1469,10 @@ fn initialize_core(
     // are correct but force one forward per `cap` tokens → slow prefill);
     // measured ~234 MiB at 18k / chunk 512, scaling ~linearly in the chunk, so
     // 4096 keeps 32k well under 1 GiB while cutting the forward count ~8×.
-    let swa_chunk_cap = std::env::var("SWA_CHUNK_CAP")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(SWA_PREFILL_CHUNK_CAP);
     // The pool's sliding groups, not the config: the cap holds wherever the scheduler runs the
     // hybrid layout (`swa_hybrid_kv`, laid out from the worker's compiled per-layer geometry).
     let max_num_batched_tokens = match swa_hybrid_kv {
-        Some(_) => max_num_batched_tokens.min(swa_chunk_cap),
+        Some(_) => max_num_batched_tokens.min(SWA_PREFILL_CHUNK_CAP),
         None => max_num_batched_tokens,
     };
     // The concurrency the scheduler will actually admit under. A backend whose decode-width ladder is
@@ -1620,38 +1616,16 @@ pub fn initialize_stack_sync(config: &VllmConfig) -> Result<InitializedSyncStack
     })
 }
 
-/// The model's canonical architecture used to select parsers: `model_type` if
-/// present (e.g. `qwen3_5_moe`, `gemma4`, `llama`), else the first
-/// `architectures` entry. Never the model name/path.
-///
-/// Granite 4.2 keeps `model_type: granite` but switched to ChatML, ` MudThink`
-/// reasoning and Qwen3-Coder XML tool calls — and it is the first granite with
-/// an untied lm_head (`tie_word_embeddings: false`; every granite ≤4.1 ties).
-/// Untying is an architecture fact from `config.json`, so it keys the format
-/// split the same way `model_type` does: untied granites report `granite_4_2`.
-fn model_arch(hf: &HfModelConfig) -> &str {
-    let base = hf
-        .model_type
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| hf.architectures.first().map(String::as_str))
-        .unwrap_or("");
-    if base == "granite" && hf.tie_word_embeddings == Some(false) {
-        return "granite_4_2";
-    }
-    base
-}
-
-/// Install a tool-call parser on `engine`, chosen from the model **architecture**,
-/// unless one is already set. Called at every engine-construction site so any
+/// Install a tool-call parser on `engine`, chosen by its chat template's markers
+/// ([`crate::wire_format`]), unless one is already set. Called at every engine-construction site so any
 /// consumer of the engine — `scr serve` without a flag, `batch`, or a library
 /// embedder — gets tool-call parsing for free. An explicit `--tool-call-parser`
 /// applied by the caller after `initialize_stack` returns still overrides this.
-fn auto_install_tool_parser(engine: &mut AsyncEngine, arch: &str) {
+fn auto_install_tool_parser(engine: &mut AsyncEngine, template: Option<&str>) {
     if engine.tool_parser().is_some() {
         return;
     }
-    match crate::tool_parser::detect_tool_parser(arch) {
+    match crate::tool_parser::detect_tool_parser(template) {
         Some(name) => match crate::tool_parser::get_tool_parser(name) {
             Ok(parser) => {
                 info!("Auto-selected tool-call parser '{name}' (override with --tool-call-parser)");
@@ -1660,17 +1634,18 @@ fn auto_install_tool_parser(engine: &mut AsyncEngine, arch: &str) {
             Err(e) => tracing::warn!("tool-call parser '{name}' unavailable: {e}"),
         },
         None => tracing::warn!(
-            "no tool-call parser auto-detected for architecture '{arch}'; tool calls will not \
-             be extracted (pass --tool-call-parser to force one)"
+            "no tool-call parser auto-detected: the chat template renders no tool-call format \
+             a parser reads; tool calls will not be extracted (pass --tool-call-parser to \
+             force one)"
         ),
     }
 }
 
-/// Auto-select a reasoning parser from the model **architecture** so reasoning
-/// models route their thinking to the `reasoning` field instead of leaking it
-/// into content.
-fn auto_install_reasoning_parser(engine: &mut AsyncEngine, arch: &str) {
-    let Some(name) = crate::reasoning_parser::detect_reasoning_parser(arch) else {
+/// Auto-select a reasoning parser by the chat template's markers
+/// ([`crate::wire_format`]) so reasoning models route their thinking to the
+/// `reasoning` field instead of leaking it into content.
+fn auto_install_reasoning_parser(engine: &mut AsyncEngine, template: Option<&str>) {
+    let Some(name) = crate::reasoning_parser::detect_reasoning_parser(template) else {
         return;
     };
     // `<think>` parsers resolve token ids from the vocab; the harmony parser
@@ -1748,8 +1723,9 @@ pub fn initialize_stack(config: &VllmConfig) -> Result<InitializedStack> {
         init_start.elapsed().as_secs_f64()
     );
 
-    auto_install_tool_parser(&mut engine, model_arch(&core.hf_config));
-    auto_install_reasoning_parser(&mut engine, model_arch(&core.hf_config));
+    let template = engine.chat_template().map(|t| t.template_str().to_owned());
+    auto_install_tool_parser(&mut engine, template.as_deref());
+    auto_install_reasoning_parser(&mut engine, template.as_deref());
     Ok(InitializedStack {
         engine: Arc::new(engine),
         model_name,
