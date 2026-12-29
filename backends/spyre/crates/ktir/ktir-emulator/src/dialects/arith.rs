@@ -1085,14 +1085,8 @@ fn compare(
     name: &str,
     cmp: impl Fn(f32, f32) -> bool,
 ) -> Result<Option<Value>, String> {
-    let is_tile = matches!(a, Value::Tile(_)) || matches!(b, Value::Tile(_));
-    if !is_tile {
-        let x = scalar_f32_any(a, name)?;
-        let y = scalar_f32_any(b, name)?;
-        return Ok(Some(Value::Scalar(Scalar::Bool(cmp(x, y)))));
-    }
-    // Tile path. Two tiles broadcast NumPy-style to their common shape; a
-    // tile/scalar pair broadcasts the scalar across the tile's shape.
+    // Two tiles broadcast NumPy-style to their common shape; a tile/scalar pair
+    // broadcasts the scalar across the tile's shape; two scalars answer a scalar.
     let (lhs, rhs, shape) = match (a, b) {
         (Value::Tile(x), Value::Tile(y)) => {
             broadcast_pair(&x.as_f32(), &x.shape, &y.as_f32(), &y.shape)
@@ -1114,7 +1108,11 @@ fn compare(
                 t.shape.clone(),
             )
         }
-        _ => unreachable!(),
+        _ => {
+            let x = scalar_f32_any(a, name)?;
+            let y = scalar_f32_any(b, name)?;
+            return Ok(Some(Value::Scalar(Scalar::Bool(cmp(x, y)))));
+        }
     };
     let data: Vec<f32> = lhs
         .iter()

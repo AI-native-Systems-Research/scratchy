@@ -31,9 +31,7 @@
 //!   file in the frontend.
 //!
 //! The typed core does NOT derive `Serialize`. The wire structs in [`crate::wire`] do;
-//! [`emit_sdsc`](crate::emit::emit_sdsc) is the sole bridge. (That module used to be in the target
-//! crate this leaf must not depend on, so this could not be a link; it has since moved in, so it is
-//! one again.)
+//! [`emit_sdsc`](crate::emit::emit_sdsc) is the sole bridge.
 
 #![allow(non_snake_case)]
 
@@ -89,13 +87,13 @@ pub const DXP_LX_FRAC_AVAIL: f64 = 0.2;
 
 /// LX bytes the frontend may PLAN a per-core tile into. A clearly-named TUNABLE
 /// const so a future double-buffer ping-pong (halve) or 1× start (full pad) is a
-/// one-line change, not a scattered float at the call site. Today =
+/// one-line change, not a scattered float at the call site:
 /// `floor(LX_CAPACITY_BYTES * (1 - DXP_LX_FRAC_AVAIL))` = `floor(2 MiB * 0.8)` =
 /// `1_677_721` B, mirroring torch-spyre `allocator.py:305` exactly. (Start the
 /// fit check at this 0.8× value; if on-card still hits 1535, halve it for the
 /// double-buffer overlap — a tunable, not a structural change. See design risk
 /// #3.)
-pub const USABLE_LX_BYTES: u64 = 1_677_721;
+pub const USABLE_LX_BYTES: u64 = (LX_CAPACITY_BYTES as f64 * (1.0 - DXP_LX_FRAC_AVAIL)) as u64;
 
 /// ⭐ THE KERNEL'S MUTABLE SPAN — the L3 address range one whole-dxp matmul's kernel load walks, in
 /// elements of its operand format: the core's `out` extent times the WHOLE `in`. The kernel is laid
@@ -4891,7 +4889,7 @@ impl GatherIndex {
     /// ⭐⭐⭐⭐⭐ THE TOKEN-PLANE FORM — one entry PER TOKEN ROW, each naming ONE WHOLE KERNEL PLANE:
     /// the prefill-m>1 per-expert batched matmul, where entry `t` is token `t`'s RAW EXPERT ID and the
     /// value operand is the chunk-major expert bank (`e·chunk + χ·E·chunk`, the chunk-major
-    /// bank law). Probe-proven end to end (2026-10-09, `/tmp/prefill-m1-probe-report.md`): this shape
+    /// bank law). Probe-proven end to end (2026-10-09): this shape
     /// schedules to `init_binary` with the gather ENGAGED at both the small (m8, in128) and the 26b
     /// gate (m96, in2816) geometries — `RC=0`, `srcIndirect=YES`, the vendor's own paged loop nest
     /// built by `processHbmPagedTensors`.

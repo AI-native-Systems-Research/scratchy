@@ -15,6 +15,8 @@ use crate::stream::MetalStreamError;
 pub type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 pub type Device = Retained<ProtocolObject<dyn MTLDevice>>;
 
+/// Threads per threadgroup; one threadgroup reduces one row. The kernel takes them compiled in
+/// ([`ArgmaxConstants`](crate::tape::kernel_constants::ArgmaxConstants)).
 pub const ARGMAX_DEFAULT_TG_SIZE: usize = 1024;
 
 pub struct ArgmaxKernels {

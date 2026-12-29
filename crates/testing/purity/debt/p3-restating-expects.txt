@@ -1,10 +1,7 @@
-1	backends/metal/crates/compiler/src/steps_from_tape.rs	Recording::kept
 1	backends/metal/crates/metal/src/interpreter/metal/pool.rs	<WorkerGuard as Deref>::deref
 1	backends/metal/crates/metal/src/interpreter/metal/pool.rs	<WorkerGuard as DerefMut>::deref_mut
-1	backends/metal/crates/metal/src/tape/lowering.rs	close_spans
 3	backends/metal/crates/worker/src/gpu_worker.rs	<MetalWorker as Worker>::execute_model
 1	backends/spyre-hw/crates/card/src/superdsc_exec.rs	Executor::d2h_seg_clamped
-1	backends/spyre-hw/crates/worker/src/spyre_exec.rs	<SpyreWorker as Worker>::execute_model
 2	backends/spyre/crates/ktir/ktir-superdsc/src/emit/lower_ktir_to_superdsc.rs	pointwise_tile_op_df
 1	backends/spyre/crates/models/tape/build.rs	main
 1	backends/spyre/crates/spyre/src/lower_subtile_tape_to_ktir.rs	chain_of_ir
@@ -16,7 +13,6 @@
 1	backends/spyre/crates/triton/triton-ktir-superdsc/src/lib.rs	<KernelShapes as ValueShapes>::shape
 1	backends/spyre/crates/triton/triton-ktir/src/passes/to_ktir.rs	hoist_buffer_views_out_of_work_loops
 1	backends/spyre/crates/triton/triton-ktir/src/passes/to_ktir_emit.rs	generic_as_reduce
-2	backends/spyre/crates/triton/triton-ktir/src/passes/to_ktir_emit.rs	indirect_access_tile
 1	backends/spyre/crates/triton/triton-ktir/src/text/print.rs	print_float
 1	crates/core/tls-provider/src/lib.rs	<Active as ActiveKeyExchange>::complete
 1	crates/core/tls-provider/src/lib.rs	<X25519MlKem768 as SupportedKxGroup>::start_and_complete

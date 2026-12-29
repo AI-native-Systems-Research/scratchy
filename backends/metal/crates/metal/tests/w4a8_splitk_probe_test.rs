@@ -3,8 +3,8 @@
 //! Qwen3.8-27B's dense projections (and a 2048-hidden model's), in the 32-row verify bucket and
 //! the 64-row one: the tiled GEMM at both tiles, each split, and which of them the wide class's
 //! lowering picks (`W4a8Gemm::for_shape`, marked `*`). This is the sweep
-//! `W4A8_SPLIT_K_MIN_SIMDGROUPS` was set on (40-core M5 Max); rerun it on a new chip before moving
-//! it. Each cell is µs a dispatch over one command buffer streaming `BYTES_PER_BATCH` of weights,
+//! `MetalTarget::W4A8_SPLIT_K_MIN_SIMDGROUPS` was set on (40-core M5 Max); rerun it on a new chip
+//! before moving it. Each cell is µs a dispatch over one command buffer streaming `BYTES_PER_BATCH` of weights,
 //! the dispatches a barrier apart and the weights rotated over copies past the system cache, the
 //! cells in alternating rounds, best of `ROUNDS`; GB/s is the codes + scales + biases a dispatch
 //! streams.

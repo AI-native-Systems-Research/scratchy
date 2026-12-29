@@ -86,11 +86,14 @@ SCRATCHY_CONSTANT(uint, SAMPLER_VOCAB, 0);
 // The telemetry spill (`sample_softmax_materialize` / `sample_finalize`): slot 1, compiled in.
 #define SAMPLER_TELEMETRY SCRATCHY_CONSTANT_1
 
-#define SAMPLING_BLOCK_SIZE 256
-#define MAX_CANDIDATES 1024
-#define WARP_SIZE 32
+// A threadgroup's threads (`sampling::SAMPLER_TG_SIZE`), the candidates a row's descent keeps at
+// most (`SAMPLER_MAX_CANDIDATES`), the simdgroup width the block reductions assume
+// (`SAMPLER_WARP_SIZE`) and a row's `row_state` words (`ROW_STATE_LEN`): slots 2-5, compiled in.
+SCRATCHY_CONSTANT(int, SAMPLING_BLOCK_SIZE, 2);
+SCRATCHY_CONSTANT(int, MAX_CANDIDATES, 3);
+SCRATCHY_CONSTANT(int, WARP_SIZE, 4);
 #define NUM_WARPS (SAMPLING_BLOCK_SIZE / WARP_SIZE)
-#define ROW_STATE_LEN 16
+SCRATCHY_CONSTANT(int, ROW_STATE_LEN, 5);
 
 // The block reductions split the threadgroup into whole 32-lane simdgroups
 // (warp_id = tid / WARP_SIZE, lane_id = tid % WARP_SIZE) and park one partial
