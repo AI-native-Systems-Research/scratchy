@@ -10,7 +10,6 @@ use std::io::Cursor;
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
-use zune_core::result::DecodingResult;
 
 /// The most memory a decoded image may take. A few kilobytes of file can claim a canvas of
 /// gigabytes, and the bytes come from a client.
@@ -20,7 +19,6 @@ const RGB: usize = 3;
 
 const UNKNOWN: &str = "not a JPEG, PNG or WebP image";
 const TOO_LARGE: &str = "it would take more than 512 MiB decoded";
-const DAMAGED: &str = "the PNG is cut short, or a chunk fails its checksum";
 
 /// Why a client's bytes are not a [`DecodedImage`], in words for that client.
 #[derive(Debug, PartialEq, Eq)]
@@ -53,16 +51,19 @@ impl From<Pixels> for usize {
     }
 }
 
-/// A decoded image: interleaved RGB rows, at the depth of its file.
+/// A decoded image: interleaved rows, with the channels and depth of its file.
 pub struct DecodedImage {
     width: usize,
     height: usize,
+    /// Grey, grey and alpha, RGB, or RGB and alpha: 1 to 4.
+    channels: usize,
     samples: Samples,
 }
 
 enum Samples {
     Eight(Vec<u8>),
-    Sixteen(Vec<u16>),
+    /// Big-endian pairs, as PNG stores them.
+    Sixteen(Vec<u8>),
 }
 
 impl DecodedImage {
@@ -104,34 +105,41 @@ impl DecodedImage {
         Self {
             width,
             height,
+            channels: RGB,
             samples: Samples::Eight(vec![value; width * height * RGB]),
         }
     }
 
     fn png(bytes: &[u8]) -> Result<Self, BadImage> {
-        if !png_is_whole(bytes).unwrap_or(false) {
-            return Err(bad(DAMAGED));
-        }
-        let mut decoder =
-            zune_png::PngDecoder::new_with_options(ZCursor::new(bytes), any_dimensions());
-        decoder.decode_headers()?;
-        within_limit(decoder.output_buffer_size())?;
-        let (width, height) = decoder.dimensions().ok_or_else(|| bad(UNKNOWN))?;
-        let channels = decoder.colorspace().ok_or_else(|| bad(UNKNOWN))?;
-        let samples = match decoder.decode()? {
-            DecodingResult::U8(samples) => Samples::Eight(to_rgb(samples, channels)),
-            DecodingResult::U16(samples) => Samples::Sixteen(to_rgb(samples, channels)),
-            _ => return Err(bad(UNKNOWN)),
+        let limits = png::Limits {
+            bytes: MAX_DECODED_BYTES,
+        };
+        let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), limits);
+        // Palettes to RGB, fewer than 8 bits to 8, and `tRNS` to alpha.
+        decoder.set_transformations(png::Transformations::EXPAND);
+        decoder.set_ignore_text_chunk(true);
+        decoder.set_ignore_iccp_chunk(true);
+        let mut reader = decoder.read_info()?;
+        let mut samples = vec![0; within_limit(reader.output_buffer_size())?];
+        let frame = reader.next_frame(&mut samples)?;
+        let samples = match frame.bit_depth {
+            png::BitDepth::Sixteen => Samples::Sixteen(samples),
+            _ => Samples::Eight(samples),
         };
         Ok(Self {
-            width,
-            height,
+            width: frame.width as usize,
+            height: frame.height as usize,
+            channels: frame.color_type.samples(),
             samples,
         })
     }
 
     fn jpeg(bytes: &[u8]) -> Result<Self, BadImage> {
-        let options = any_dimensions().set_strict_mode(false);
+        // The decoder's own cap on each side is lifted: `within_limit` bounds the area.
+        let options = DecoderOptions::default()
+            .set_strict_mode(false)
+            .set_max_width(usize::MAX)
+            .set_max_height(usize::MAX);
         let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
         decoder.decode_headers()?;
         let channels = match decoder.input_colorspace() {
@@ -144,7 +152,8 @@ impl DecodedImage {
         Ok(Self {
             width,
             height,
-            samples: Samples::Eight(to_rgb(decoder.decode()?, channels)),
+            channels: channels.num_components(),
+            samples: Samples::Eight(decoder.decode()?),
         })
     }
 
@@ -153,33 +162,34 @@ impl DecodedImage {
         let mut samples = vec![0; within_limit(decoder.output_buffer_size())?];
         decoder.read_image(&mut samples)?;
         let (width, height) = decoder.dimensions();
-        let channels = if decoder.has_alpha() {
-            ColorSpace::RGBA
-        } else {
-            ColorSpace::RGB
-        };
         Ok(Self {
             width: width as usize,
             height: height as usize,
-            samples: Samples::Eight(to_rgb(samples, channels)),
+            channels: if decoder.has_alpha() { 4 } else { RGB },
+            samples: Samples::Eight(samples),
         })
     }
 
     /// The image at `width` x `height`, as interleaved RGB8.
     pub(crate) fn resize<F: Filter>(&self, width: usize, height: usize) -> Vec<u8> {
-        let from = (self.width, self.height);
+        let to = (width, height);
         match &self.samples {
-            Samples::Eight(samples) => resize::<_, F>(samples, from, (width, height)),
-            Samples::Sixteen(samples) => resize::<_, F>(samples, from, (width, height)),
+            Samples::Eight(samples) => self.resize_samples::<_, F>(samples, to),
+            Samples::Sixteen(samples) => {
+                self.resize_samples::<_, F>(samples.as_chunks::<2>().0, to)
+            }
         }
     }
-}
 
-/// The decoders' own cap on each side is lifted: [`MAX_DECODED_BYTES`] bounds the area.
-fn any_dimensions() -> DecoderOptions {
-    DecoderOptions::default()
-        .set_max_width(usize::MAX)
-        .set_max_height(usize::MAX)
+    fn resize_samples<S: Sample, F: Filter>(&self, samples: &[S], to: (usize, usize)) -> Vec<u8> {
+        let from = (self.width, self.height);
+        match self.channels {
+            1 => resize::<S, F, 1>(samples, from, to),
+            2 => resize::<S, F, 2>(samples, from, to),
+            RGB => resize::<S, F, RGB>(samples, from, to),
+            _ => resize::<S, F, 4>(samples, from, to),
+        }
+    }
 }
 
 fn within_limit(decoded_bytes: Option<usize>) -> Result<usize, BadImage> {
@@ -188,65 +198,50 @@ fn within_limit(decoded_bytes: Option<usize>) -> Result<usize, BadImage> {
         .ok_or_else(|| bad(TOO_LARGE))
 }
 
-/// Whether a PNG's critical chunks, through IEND, are all there and match their checksums;
-/// `None` if it is cut short. zune-png checks neither: it decodes what it has to a partial or
-/// corrupted picture.
-fn png_is_whole(bytes: &[u8]) -> Option<bool> {
-    let (_signature, mut rest) = bytes.split_first_chunk::<8>()?;
-    loop {
-        let (length, after) = rest.split_first_chunk::<4>()?;
-        let (kind, _) = after.split_first_chunk::<4>()?;
-        let (chunk, after) =
-            after.split_at_checked(kind.len() + u32::from_be_bytes(*length) as usize)?;
-        let (checksum, after) = after.split_first_chunk::<4>()?;
-        let critical = kind[0].is_ascii_uppercase();
-        if critical && crc32fast::hash(chunk) != u32::from_be_bytes(*checksum) {
-            return Some(false);
-        }
-        if kind == b"IEND" {
-            return Some(true);
-        }
-        rest = after;
-    }
-}
-
-fn to_rgb<S: Copy>(samples: Vec<S>, channels: ColorSpace) -> Vec<S> {
-    match channels.num_components() {
-        RGB => samples,
-        // Grey, or grey and alpha.
-        n @ (1 | 2) => samples.chunks_exact(n).flat_map(|p| [p[0]; RGB]).collect(),
-        n => samples
-            .chunks_exact(n)
-            .flat_map(|p| [p[0], p[1], p[2]])
-            .collect(),
+/// A pixel's colour: grey is all three channels, and alpha is dropped.
+fn rgb<T: Copy, const N: usize>(pixel: [T; N]) -> [T; RGB] {
+    if N < RGB {
+        [pixel[0]; RGB]
+    } else {
+        [pixel[0], pixel[1], pixel[2]]
     }
 }
 
 /// One channel of one pixel, at the depth of its file.
-trait Sample: Copy + Into<f32> {
-    /// The nearest sample to a filtered value.
-    fn nearest(value: f32) -> Self;
+trait Sample: Copy {
+    fn value(self) -> f32;
     fn to_u8(self) -> u8;
+    /// A filtered value, rounded to this depth and then to 8 bits.
+    fn round_to_u8(value: f32) -> u8;
 }
 
 impl Sample for u8 {
-    fn nearest(value: f32) -> Self {
-        value.round() as u8
+    fn value(self) -> f32 {
+        self.into()
     }
 
     fn to_u8(self) -> u8 {
         self
     }
+
+    fn round_to_u8(value: f32) -> u8 {
+        value.round() as u8
+    }
 }
 
-impl Sample for u16 {
-    fn nearest(value: f32) -> Self {
-        value.round() as u16
+/// 16 bits, big-endian.
+impl Sample for [u8; 2] {
+    fn value(self) -> f32 {
+        u16::from_be_bytes(self).into()
     }
 
-    /// `self * 255 / 65535`, rounded to nearest.
+    /// `sample * 255 / 65535`, rounded to nearest.
     fn to_u8(self) -> u8 {
-        ((u32::from(self) + 128) / 257) as u8
+        ((u32::from(u16::from_be_bytes(self)) + 128) / 257) as u8
+    }
+
+    fn round_to_u8(value: f32) -> u8 {
+        (value.round() as u16).to_be_bytes().to_u8()
     }
 }
 
@@ -316,35 +311,40 @@ fn windows<F: Filter>(from: usize, to: usize) -> Vec<Window> {
         .collect()
 }
 
-/// Resample interleaved RGB from `(width, height)` to `(width, height)`: down each column,
-/// then along each row, rounding once at the end.
-fn resize<S: Sample, F: Filter>(
+/// Resample `N` interleaved channels from `(width, height)` to `(width, height)` as RGB8:
+/// down each column, then along each row, rounding once at the end.
+fn resize<S: Sample, F: Filter, const N: usize>(
     samples: &[S],
     from: (usize, usize),
     to: (usize, usize),
 ) -> Vec<u8> {
-    if from == to {
-        return samples.iter().map(|s| s.to_u8()).collect();
-    }
-    let stride = from.0 * RGB;
-    let columns = windows::<F>(from.0, to.0);
-    let mut row = vec![0.0f32; stride];
+    let (pixels, _) = samples.as_chunks::<N>();
     let mut out = Vec::with_capacity(to.0 * to.1 * RGB);
+    if from == to {
+        for &pixel in pixels {
+            out.extend(rgb(pixel).map(S::to_u8));
+        }
+        return out;
+    }
+    let columns = windows::<F>(from.0, to.0);
+    let mut row = vec![[0.0f32; N]; from.0];
     for Window { first, weights } in windows::<F>(from.1, to.1) {
-        row.fill(0.0);
-        for (source, weight) in samples[first * stride..].chunks_exact(stride).zip(weights) {
-            for (sum, &sample) in row.iter_mut().zip(source) {
-                *sum += sample.into() * weight;
+        row.fill([0.0; N]);
+        for (source, weight) in pixels[first * from.0..].chunks_exact(from.0).zip(weights) {
+            for (sums, pixel) in row.iter_mut().zip(source) {
+                for c in 0..N {
+                    sums[c] += pixel[c].value() * weight;
+                }
             }
         }
         for Window { first, weights } in &columns {
-            let mut pixel = [0.0f32; RGB];
-            for (source, weight) in row.as_chunks::<RGB>().0[*first..].iter().zip(weights) {
-                for c in 0..RGB {
-                    pixel[c] += source[c] * weight;
+            let mut sums = [0.0f32; N];
+            for (pixel, weight) in row[*first..].iter().zip(weights) {
+                for c in 0..N {
+                    sums[c] += pixel[c] * weight;
                 }
             }
-            out.extend(pixel.map(|value| S::nearest(value).to_u8()));
+            out.extend(rgb(sums).map(S::round_to_u8));
         }
     }
     out
@@ -430,24 +430,29 @@ mod tests {
 
     #[test]
     fn a_damaged_png_is_refused() {
-        for end in 8..RGBA8_PNG.len() {
+        // IEND is the last 12 bytes: the picture is whole without it.
+        let picture = RGBA8_PNG.len() - 12;
+        for end in 8..picture {
             let cut = DecodedImage::decode(&RGBA8_PNG[..end]);
-            assert_eq!(cut.err(), Some(bad(DAMAGED)), "cut at {end}");
+            assert!(cut.is_err(), "cut at {end}");
         }
-        for at in 8..RGBA8_PNG.len() {
+        for at in 8..picture {
             let mut flipped = RGBA8_PNG.to_vec();
             flipped[at] ^= 1;
             assert!(DecodedImage::decode(&flipped).is_err(), "flipped at {at}");
         }
     }
 
+    /// 64x64 grey, every checksum right, with the data of 20 rows.
+    #[test]
+    fn a_png_short_of_rows_is_refused() {
+        let short = include_bytes!("../tests/images/short.png");
+        assert!(DecodedImage::decode(short).is_err());
+    }
+
     #[test]
     fn a_canvas_past_the_limit_is_refused() {
-        let mut bomb = RGBA8_PNG.to_vec();
-        // IHDR: its type at 12, width and height after it, its checksum at 29.
-        bomb[16..24].copy_from_slice(&[0, 1, 0, 0, 0, 1, 0, 0]);
-        let checksum = crc32fast::hash(&bomb[12..29]).to_be_bytes();
-        bomb[29..33].copy_from_slice(&checksum);
-        assert_eq!(DecodedImage::decode(&bomb).err(), Some(bad(TOO_LARGE)));
+        let bomb = include_bytes!("../tests/images/65536x65536.png");
+        assert_eq!(DecodedImage::decode(bomb).err(), Some(bad(TOO_LARGE)));
     }
 }

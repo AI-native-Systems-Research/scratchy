@@ -134,7 +134,7 @@ cd backends/metal && cargo build --release -p scratchy-target-metal-cli --featur
   rediscovers them is deleted once its input type proves it has nothing to fold.
 - Multimodal (vision arches + the `scratchy-vision` decode stack) is
   opt-in via the `multimodal` feature — a plain `chat`-only build never
-  compiles zune-jpeg/zune-png/image-webp, and a scope naming a vision arch needs it.
+  compiles zune-jpeg/png/image-webp, and a scope naming a vision arch needs it.
 - Every runtime network client is opt-in via the `fetch` feature: Hub downloads
   (`scr model pull`, an uncached model id at startup) and `chat --url`/`complete`.
   A default build compiles no HTTP/TLS stack into the binary and runs local

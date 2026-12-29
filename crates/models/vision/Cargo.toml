@@ -15,8 +15,7 @@ default = []
 [dependencies]
 scratchy-core-common = { workspace = true }
 half = { workspace = true }
-crc32fast = "1"
 image-webp = "0.2"
+png = "0.18"
 zune-core = "0.5"
 zune-jpeg = "0.5"
-zune-png = "0.5"
