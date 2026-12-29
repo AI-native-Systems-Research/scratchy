@@ -14,7 +14,8 @@ use crate::tape::ids::BucketM;
 pub const ATTENTION_SPLITS: u32 = 4;
 /// The shards a proposal row's top-16 is found over (SPLASH_DRAFT_SAMPLING_SHARDS).
 pub const SAMPLING_SHARDS: u32 = 8;
-/// The candidates the selector keeps per proposal position (SPLASH_DRAFT_CANDIDATES).
+/// The candidates the selector keeps per proposal position (SPLASH_DRAFT_CANDIDATES): the kernels
+/// that read them take it compiled in (`SELECT_CANDIDATES`, `kDraftCandidates`).
 pub const CANDIDATES: u32 = 16;
 /// The uniforms one lane draws a step with (SPLASH_SAMPLING_UNIFORMS: the initial draw, a draw
 /// per proposal, an acceptance test per proposal, the correction), the stride of their counters
@@ -60,7 +61,8 @@ pub fn draft_uniform(seed: DraftSeed, position: u32, draw: u32) -> f32 {
 }
 /// A block's proposals (SPLASH_DRAFT_PROPOSAL_TOKENS) — its rows less the anchor.
 pub const PROPOSALS: u32 = 7;
-/// A verify-rows threadgroup: the walk and the verify rows run one thread.
+/// A verify-rows threadgroup: the walk and the verify rows run one thread. `draft_select_edges`
+/// takes them compiled in (`DraftSelectConstants`, slot 32).
 pub const EDGE_THREADS: u32 = 256;
 
 /// Splash's acceptance prior (runtime/model/VerifyBudget.hpp `kPrior`, the fit of its measured
@@ -182,10 +184,12 @@ impl VerifyLine {
 }
 
 /// The shards a sampled verify row's softmax denominator is summed over
-/// (SPLASH_TARGET_SAMPLING_SHARDS): `dflash2_target_sampling.metal`'s `kShards`.
+/// (SPLASH_TARGET_SAMPLING_SHARDS): `dflash2_target_sampling.metal` takes it compiled in, as
+/// `kShards` (`TargetSamplingConstants`, slot 2).
 pub const TARGET_SAMPLING_SHARDS: u32 = 16;
 /// The threads of a sampled row's search and of each of its draw's groups
-/// (SPLASH_TARGET_VOCABULARY_THREADS, SPLASH_TARGET_VOCABULARY_GROUPS).
+/// (SPLASH_TARGET_VOCABULARY_THREADS, SPLASH_TARGET_VOCABULARY_GROUPS):
+/// `dflash2_target_sampling.metal` takes them compiled in (`TargetSamplingConstants`, slots 3-4).
 pub const VOCABULARY_THREADS: u32 = 1024;
 pub const VOCABULARY_GROUPS: u32 = 8;
 /// The ranges of the vocabulary a row's draw sums (SPLASH_TARGET_VOCABULARY_RANGES).
@@ -637,8 +641,8 @@ impl DraftRingPool {
     }
 }
 
-/// The values a context window's 4-bit codes share a scale and minimum over
-/// (`dflash2.metal` `DRAFT_CONTEXT_GROUP`).
+/// The values a context window's 4-bit codes share a scale and minimum over: `dflash2.metal`
+/// takes it compiled in, as `DRAFT_CONTEXT_GROUP` (`DraftConstants`, slot 11).
 pub const CONTEXT_GROUP: usize = 64;
 
 /// A slot's context window as `dflash2.metal` lays it out (`DRAFT_WINDOW_BYTES`; Splash
