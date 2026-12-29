@@ -48,3 +48,4 @@ pub mod spans;
 mod sse;
 pub mod text_lender;
 pub mod tool_parser;
+pub mod wire_format;

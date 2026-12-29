@@ -38,7 +38,19 @@ pub struct Tile<S, D>(PhantomData<(S, D)>);
 /// A scalar index (a loop variable, an offset).
 pub struct Idx;
 /// A float literal.
-pub struct Float(pub f64);
+pub struct Float(f64);
+
+impl Float {
+    /// The literal `v`.
+    pub const fn new(v: f64) -> Self {
+        Self(v)
+    }
+
+    /// Its value.
+    pub const fn get(&self) -> f64 {
+        self.0
+    }
+}
 
 macro_rules! phantom_copy {
     ($($t:ident<$($p:ident),*>),*) => {$(

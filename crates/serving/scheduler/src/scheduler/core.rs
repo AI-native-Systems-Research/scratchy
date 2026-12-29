@@ -1029,7 +1029,7 @@ impl SimpleBlockTracker {
             let first_token = k.first_token() as usize;
             let is_span_first_block =
                 first_token >= block_start && first_token < block_start + block_tokens.len();
-            if self.spans_config.debug {
+            if self.spans_config.get() {
                 tracing::debug!(
                     "[SPANS] Relocatable block (span_first_block={is_span_first_block}): \
                      parent {}",
@@ -1054,7 +1054,7 @@ impl SimpleBlockTracker {
         block_tokens.hash(&mut hasher);
 
         if matches!(kind, Some(BlockKind::Prefixed { .. })) {
-            if self.spans_config.debug {
+            if self.spans_config.get() {
                 tracing::debug!(
                     "[SPANS] Prefixed: including {} previous tokens in block hash",
                     all_tokens_before_block.len()
@@ -2437,7 +2437,7 @@ impl KVCacheManagerOps for SimpleBlockTracker {
 
         // An aborted request's last chunk may still be in flight: sealed blocks are journaled too.
         let sealed = self.register_full_blocks(request, num_full_blocks);
-        if self.spans_config.debug {
+        if self.spans_config.get() {
             let block_ids = &self.get_blocks(request.request_id)[0];
             for i in sealed {
                 tracing::debug!(
@@ -7384,7 +7384,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn spans_config_enabled() -> SpansConfig {
-        SpansConfig { debug: false }
+        SpansConfig::new(false)
     }
 
     #[test]

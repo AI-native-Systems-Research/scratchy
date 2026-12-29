@@ -49,8 +49,8 @@ const STK: usize = POOL_STICK as usize;
 ///
 /// ⛔ `POOL_PAGE_SLOTS` AND `PLANE_SLOTS` ARE BOTH 256 AND MEAN DIFFERENT THINGS. Addressable: masks are blocked by it,
 /// the fold sweeps it, a `KvSlot` never exceeds it. Physical: what separates one kv head's block from the next,
-/// and therefore the quantity a padded chunk write overruns. They differ by `WRITE_SLACK`, which is 0 today —
-/// **and was 32 once, which BROKE head_dim 128** (` Rome. Q` became ` Romes,`), because the extra slots move the
+/// and therefore the quantity a padded chunk write overruns. `PLANE_SLOTS` is defined as the page: a plane 32
+/// slots wider **BREAKS head_dim 128** (` Rome. Q` becomes ` Romes,`), because the extra slots move the
 /// feature-stick GROUP stride that every reader re-derives and a head spans two sticks above hd=64.
 ///
 /// So this is a coincidence with a proven failure history: the two were equal, a commit made them differ, and the
@@ -72,7 +72,7 @@ impl PlaneExtent {
 /// in the same expressions: `nsub = mq_pad / stick` divides a padded ROW COUNT by a LANE COUNT, and substituting
 /// either for the other type-checks and yields 1. They diverge the moment a prefill chunk exceeds 64 rows, which
 /// no baked rung has done — so this is a coincidence waiting on a wider rung, exactly like `POOL_PAGE_SLOTS` vs
-/// `PLANE_SLOTS` was waiting on a non-zero `WRITE_SLACK` (which arrived, and broke head_dim 128).
+/// `PLANE_SLOTS` (see [`PlaneExtent`]: a plane wider than its page breaks head_dim 128).
 ///
 /// The three roles, named because they are genuinely different questions about the same block:
 /// * [`rows`](Self::rows) — how many query rows the block is padded to;
@@ -875,8 +875,8 @@ impl OperandPlacement {
     /// THE HEAD-MAJOR ROW LAW: head `h`, REQUEST `request` of a `[nqh*mq, width]` shared buffer framed
     /// by [`HeadRequestRow`], pitch that law's own head pitch: the chunk's `mq` rows.
     ///
-    /// ⭐ `request` IS THE LAW'S OWN MINOR COORDINATE, and it used to be a hardcoded `0` — right only
-    /// because every op swept a head's whole `mq` rows and the request rode inside the block. The
+    /// ⭐ `request` IS THE LAW'S OWN MINOR COORDINATE, not a hardcoded `0` — which is right only when
+    /// every op sweeps a head's whole `mq` rows and the request rides inside the block. The
     /// collapsed fold's per-request legs compute ONE row, so they name which, through the same law that
     /// the mask's own validity rows are staged by (`HeadRequestRow::of(h, r, mq) = h*mq + r`).
     pub fn of_head_major_rows(
@@ -914,7 +914,7 @@ impl OperandPlacement {
     /// The placed base offset — for the operand slots that take a bare [`crate::addr::DevOff`]
     /// (the forms with no pitch of their own to declare).
     /// Device offset of this nest — read by the SDSC lowering, which
-    /// now lives in the spyre target crate.
+    /// lives in the spyre target crate.
     pub(crate) const fn off(self) -> crate::addr::DevOff {
         self.off
     }
@@ -2379,17 +2379,17 @@ pub enum LayoutError {
 
 /// A typed device-tensor handle: an emitter name + the ONE [`StickLayout`], with KIND in the type.
 /// Threaded BY VALUE producer→consumer so two ops cannot hold divergent layouts for the same tensor;
-/// a leaf helper that requires kind `K'` accepts only `&Stk<K'>`, so handing a `RowScalar` reduce
-/// output to a matmul-A (which needs `RowBlocked`) does NOT type-check. `dev_off` is reachable only
+/// a leaf helper that requires kind `K'` accepts only `&Stk<K'>`, so handing a `Kernel` handle to a
+/// matmul-A (which needs `RowBlocked`) does NOT type-check. `dev_off` is reachable only
 /// through the handle's layout. The row count lives in `layout.m()` as a RUNTIME field — there is no
 /// M type parameter, so decode/prefill stay ONE code path (symbolic continuous-batching expressible).
 ///
-/// KIND guard — a `RowScalar` reduce-output handed to a matmul-A does not type-check:
-/// ```compile_fail
+/// KIND guard — a `Kernel` handle handed to a matmul-A does not type-check:
+/// ```compile_fail,E0308
 /// use ktir_superdsc::sdsc_abstract::*;
 /// fn matmul_a(_: &Stk<RowBlockedTag>) {}
-/// let recip = Stk::<RowScalarTag>::new("t1", StickLayout::row_scalar(8)).unwrap();
-/// matmul_a(&recip); // E0308: expected RowBlockedTag, found RowScalarTag
+/// let w = Stk::<KernelTag>::new("t1", StickLayout::kernel(2048, 16)).unwrap();
+/// matmul_a(&w); // E0308: expected RowBlockedTag, found KernelTag
 /// ```
 /// Correct usage compiles and the layout travels with the handle:
 /// ```
@@ -2449,9 +2449,9 @@ impl Stk<KernelTag> {
     }
 }
 
-/// (The Kᵀ/V producer-offset free fns that used to live here — `kcache_kt_write_offset` /
-/// `vcache_write_offset` — were the last raw-`hd: usize` doors in the pool's orbit. They were
-/// thin wrappers over [`StickLayout::kernel`]`..dev_off(..)`; the pool's own
+/// (No Kᵀ/V producer-offset free fns here: a `kcache_kt_write_offset` / `vcache_write_offset`
+/// would be a raw-`hd: usize` door in the pool's orbit, a thin wrapper over
+/// [`StickLayout::kernel`]`..dev_off(..)`; the pool's own
 /// [`PagedKvPool::kt_write_off`] / [`PagedKvPool::v_write_off`] are the typed doors, and the
 /// layout tests state the address law through `StickLayout` directly.)
 /// THE RoPE ROTATE-HALF PERMUTATION MATRIX ENTRY `P[inn][o]` for a head of width `hd` (even). RoPE
@@ -2976,9 +2976,9 @@ impl SlotCount {
 /// but because the fold sweep is BLOCKED at exactly one stick of score columns (the attention
 /// emitter's card-proven form, matching torch-spyre's own kv-block tiling of the online-softmax
 /// recurrence), and a resident slot is one score column. Same value as [`Lanes::FP16`], different
-/// law: the lane count is the machine's, this is the sweep's blocking. (The blocking used to be
-/// justified as a hardware reduce-MAX limit past one stick of columns — an attribution the
-/// template's own DDL refutes; see [`crate::emit::lower_ktir_to_superdsc::reduce`]'s law doc.)
+/// law: the lane count is the machine's, this is the sweep's blocking. (The blocking is NOT a
+/// hardware reduce-MAX limit past one stick of columns — the template's own DDL refutes that
+/// attribution; see [`crate::emit::lower_ktir_to_superdsc::reduce`]'s law doc.)
 ///
 /// The index is two coordinates at once, aligned by construction: the KV window's first slot
 /// ([`Self::first_slot`]) and the prefix-mask SLAB whose columns are those slots
@@ -2993,7 +2993,7 @@ impl SlotWindow {
     pub const SLOTS: WindowSlots = WindowSlots;
 
     /// How many windows `swept` slots hold — the `active_cap / 64` division, where the 64 is THIS
-    /// window's slot count, not the lane count it used to be spelled as. The answer is the typed
+    /// window's slot count, not the lane count it shares a value with. The answer is the typed
     /// [`WindowCount`], never a bare number.
     pub const fn count_in(swept: SlotCount) -> WindowCount {
         WindowCount(swept.get() / WindowSlots::SLOTS)
@@ -3476,20 +3476,20 @@ impl BlockTable {
                         return None;
                     }
                     next_host += 1;
-                    pages.push(PhysPage(p));
+                    pages.push(PhysPage::new(p));
                 }
-                // ⛔⛔⛔ THE HOST'S BLOCKS RAN OUT: REFUSE. THIS USED TO BE THE BATCHED HOLE.
+                // ⛔⛔⛔ THE HOST'S BLOCKS RAN OUT: REFUSE. THIS IS WHERE THE BATCHED HOLE WOULD BE.
                 //
-                // A page holding a key — including the write page — came from the worker's own reserve here,
-                // a run of pages keyed by a per-request `KvRow`. That was the LAST request concept below the
-                // host, and it is gone: the scheduler allocates `own pages + 1` so the write page is always
-                // one of the host's own blocks (`4ef84be5`, measured at 0 firings across 30 gate runs on
-                // hd=64 AND hd=128 before this arm was deleted).
+                // A page holding a key — including the write page — never comes from a worker-owned reserve
+                // here (a run of pages keyed by a per-request `KvRow`, a request concept below the host): the
+                // scheduler allocates `own pages + 1` so the write page is always one of the host's own blocks
+                // (`4ef84be5`, measured at 0 firings of a reserve arm across 30 gate runs on hd=64 AND
+                // hd=128).
                 //
-                // So arriving here now means the host granted fewer blocks than this row's logical pages need,
+                // So arriving here means the host granted fewer blocks than this row's logical pages need,
                 // which is a DISAGREEMENT between the scheduler's allocation and the launch's page count — and
-                // the only safe answer is a refusal. Serving it from a private page would be the old
-                // behaviour: correct output, and a per-request row kept alive to produce it.
+                // the only safe answer is a refusal. Serving it from a private page would give correct output,
+                // and keep a per-request row alive to produce it.
                 None => return None,
             }
         }
@@ -3687,11 +3687,11 @@ impl WalkBlocks {
 
 /// ⭐⭐⭐ THE PAGES THE RUN **DECLARED** IT NEEDS — `--max-model-len` × `--max-num-seqs`, in pages.
 ///
-/// 🛑 **THE POOL USED TO BE SIZED BY A CONSTANT, AND THAT MADE EVERY CAPACITY ARGUMENT CIRCULAR.**
-/// `DEFAULT_POOL_BUDGET_BYTES = 8 GiB` decided the page count, the page count decided how deep a request
-/// could go, and when a request died at `request needs 769 positions but its share is 3 page(s)` the answer
-/// was to re-cut the same 8 GiB differently. The user's objection was exact: *"we size the pools based on
-/// the command line max-seq-len and other such parameters."* A pool sized by a constant cannot be asked
+/// 🛑 **A POOL SIZED BY A CONSTANT MAKES EVERY CAPACITY ARGUMENT CIRCULAR.** With a fixed
+/// `DEFAULT_POOL_BUDGET_BYTES = 8 GiB`, the budget decides the page count, the page count decides how deep a
+/// request can go, and when a request dies at `request needs 769 positions but its share is 3 page(s)` the
+/// only answer is to re-cut the same 8 GiB differently. The pools are sized from the command line: the
+/// max sequence length and other such parameters. A pool sized by a constant cannot be asked
 /// whether it is big enough for what was requested — there is nothing to compare it to.
 ///
 /// So the demand comes from the DECLARATION, and the budget is checked AGAINST it:
@@ -3702,7 +3702,7 @@ impl WalkBlocks {
 /// ⭐ AND IT INCLUDES THE RESERVE, via [`PoolPartition::reserve`] rather than its own copy of that
 /// arithmetic. A pool sized to `context * rows` exactly is a pool that cannot be split — the reserve comes
 /// off the top, so `of_pool` returns `None` and the run refuses at load having asked for precisely what it
-/// then could not fund. That reserve is now ONE shared scratch page rather than `rows * 2 + 1`, since the
+/// then could not fund. That reserve is ONE shared scratch page rather than `rows * 2 + 1`, since the
 /// host owns every page a batched launch writes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PoolDemand {
@@ -3801,7 +3801,7 @@ impl PoolPartition {
     /// mask and never written, which is why one page can serve every row. The write page is WRITTEN, so it
     /// needs storage of its own — and that storage now comes from the host's own allocation, never from here.
     pub fn scratch(&self) -> PhysPage {
-        PhysPage(self.host)
+        PhysPage::new(self.host)
     }
 }
 
@@ -3853,19 +3853,12 @@ impl BatchSlot {
     }
 }
 
-// ⛔⛔⛔ `AffineRows` WAS HERE — a witness that the batch's KV rows were CONSECUTIVE, minted only by
-// `AffineRows::of` and required BY VALUE at the bind so a launch could not be built from a pool that did not
-// satisfy it. It guarded a real hazard: with the request baked into the block index, launch slot `i` wrote
-// pool row `base + i`, so a request finishing in the MIDDLE left a gap and slot 2 wrote nobody's row.
-//
-// The rows are gone. `kv_rows` left the device layer at `5e319159`, and the host-side `KvRow` that survived
-// existed only to name the pages reserved behind a batched write — which the host allocates now (`own pages +
-// 1`, `KvSlotSpan::blocks_this_step`). A launch slot binds its own block table, so there is no stride to
-// witness, no consecutiveness to preserve, and no fragmented-pool fallback to degrade into.
-//
-// ⭐ THE TYPE WAS RIGHT FOR ITS TIME, and it is worth saying why it is not a loss: it replaced an `if` in the
-// worker, which is the guard shape this project forbids. What replaced IT is better still — the precondition
-// it witnessed no longer exists to be violated.
+// ⛔⛔⛔ NO WITNESS THAT A BATCH'S KV ROWS ARE CONSECUTIVE. The device layer has no KV rows: the request
+// is not baked into the block index, so a request finishing in the MIDDLE of a batch leaves no gap for a
+// launch slot to write into. The host allocates the pages behind a batched write (`own pages + 1`,
+// `KvSlotSpan::blocks_this_step`) and a launch slot binds its own block table, so there is no stride to
+// witness, no consecutiveness to preserve, and no fragmented-pool fallback to degrade into — the
+// precondition such a witness would guard cannot be violated.
 
 /// ⛔ WHETHER THE FOLD ACTUALLY SWEEPS EVERY SLOT A REQUEST HOLDS.
 ///
@@ -4620,8 +4613,8 @@ pub struct MaskPassGrid {
 }
 
 impl MaskPassGrid {
-    // ⛔ NO CONSTRUCTOR HERE, ON PURPOSE. `new(pages, rows)` used to be `pub`, and it is what let the
-    // worker hand in `max(req.pages().len())` while the shim divided by its own ceiling. The single door
+    // ⛔ NO CONSTRUCTOR HERE, ON PURPOSE. A `pub` `new(pages, rows)` would let the worker hand in
+    // `max(req.pages().len())` while the shim divides by its own ceiling. The single door
     // is `FoldPages::grid`, and a private `new` would still be a door for anything later added to this
     // module — so the fields are built there and nowhere else.
     /// Pages ONE row holds — the per-row share of a striped pool.
@@ -4696,9 +4689,9 @@ impl DeclaredFold {
 /// ⭐ THE PREFIX MASK'S SHAPE — ONE value that both the emitter's READ and the worker's STAGING derive
 /// from, so they cannot disagree.
 ///
-/// ⛔ THEY USED TO BE COMPUTED TWICE, from different inputs, in different crates: the emitter built
-/// `Nest::new(["row","feat"], [rows, cap]).slab(b)` from the baked `cap`, and the worker built a buffer
-/// from `(nqh, page_slots, cap)` with its own idea of how many blocks there are. Nothing forced the two
+/// ⛔ COMPUTED TWICE, from different inputs, in different crates — the emitter building
+/// `Nest::new(["row","feat"], [rows, cap]).slab(b)` from the baked `cap`, and the worker building a buffer
+/// from `(nqh, page_slots, cap)` with its own idea of how many blocks there are — nothing forces the two
 /// to describe the same bytes, and an additive mask fails SILENTLY in the dangerous direction: bytes
 /// the worker never staged read as ZERO, and zero is VALID, so a row attends whatever the pool holds.
 /// `mask_laws.rs` could pin the staging and the emitter could still read somewhere else.
@@ -5268,7 +5261,19 @@ pub(crate) fn gqa_kv_head(qh: usize, gqa: usize) -> usize {
 
 /// A PHYSICAL page in the resident KV pool. A request's block table maps its logical pages to these.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct PhysPage(pub u32);
+pub struct PhysPage(u32);
+
+impl PhysPage {
+    /// The physical page `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its index.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// THE PAGED K/V POOL — the one authority for every resident K/V address.
 ///
@@ -5371,10 +5376,8 @@ const _: () = {
 // must not be able to exceed it. A pass past the last block reads bytes the host never staged; they are
 // ZERO, and zero is VALID in an additive mask, so the row attends whatever the pool holds.
 //
-// ⛔⛔ THE NUMBERS THAT USED TO BE HERE WERE STALE, AND THEY COST A CORRECT CONCLUSION ITS RETRACTION.
-// This block asserted, as MEASURED, that the width-4 mask segment is "~1.6 MB" and therefore that
-// `32 passes = 2,097,152 B` OVERFLOWS it — which is exactly the failing decode geometry, so it reads as a
-// diagnosis. It is not one. The `[mask-cap]` instrument resolves the placement by TID from THE RUNG'S OWN
+// ⛔⛔ THE WIDTH-4 MASK SEGMENT IS NOT "~1.6 MB", AND `32 passes = 2,097,152 B` DOES NOT OVERFLOW IT.
+// That claim matches the failing decode geometry exactly, so it reads as a diagnosis. It is not one. The `[mask-cap]` instrument resolves the placement by TID from THE RUNG'S OWN
 // bundle, keyed by `seqs` (the batch width — NOT `sk_bucket_rungs`, which is keyed by `active_cap`; see
 // `bundle_code::LadderRung` on the ladders sharing one name), and on granite-3.1-8b fp8 hd=128 it
 // reads:
@@ -5390,7 +5393,7 @@ const _: () = {
 // in this block; the placement moves with the derived page ceiling, the rung ladder and the mask shape,
 // and a number written here outlives all three.
 //
-// 🛑 AND THIS CANNOT BE SATISFIED BY A HAND-PICKED CONST, WHICH IS WHAT IT USED TO BE. Pages come
+// 🛑 AND THIS CANNOT BE SATISFIED BY A HAND-PICKED CONST. Pages come
 // from a FREE LIST (`f5e26a3e`), so ONE REQUEST MAY DRAW THE WHOLE POOL: `pages_per_row` is bounded
 // only by `pool_pages`, a runtime number, while the mask segment is baked. The product is therefore
 // UNBOUNDED against a FIXED reservation — the geometry can express a batch the bundle cannot serve,
@@ -5421,35 +5424,6 @@ const _: () = {
 // three wrong laws got written. The `[mask-cap]` line reports it; the REAL cause of the width-4 x 8-page
 // failure is still unknown and must be found before anything is asserted about it.
 
-// ⛔ A CHUNK MUST FIT A PAGE, OR BE A WHOLE NUMBER OF THEM, or `chunk_write_start` has no boundary to
-// fall back to: skipping to the next page would leave the same overrun there. So a prefill width that is
-// neither has to be a `cargo build` error rather than a silent re-run of the corruption it replaced.
-//
-// 🛑 **AT MODULE LEVEL, AND THE PLACEMENT IS THE ENTIRE GUARD.** This lived inside `impl PagedKvPool` as a
-// NAMED associated const (`const CHUNK_FITS_ONE_PAGE`), because `const _` is illegal in an impl — and a
-// named associated const that NOTHING FORCES is never const-evaluated. It was INERT, confirmed by
-// experiment: inverted to `PREFILL_CHUNK_SLOTS > POOL_PAGE_SLOTS` — plainly false — it still compiled clean,
-// `cargo check` reporting only "associated item `CHUNK_FITS_ONE_PAGE` is never used". A guard whose failure
-// mode is a dead-code WARNING is not a guard, and it read as one in the notes for days. At module level the
-// same inversion is `error[E0080]: evaluation panicked` — demonstrated, then reverted.
-//
-// ⭐ THE TWO WAYS, and a named associated const only works the second way. `const _: ()` at module level is
-// evaluated because nothing has to reach it. A named one must be FORCED at a use site — which is exactly
-// what `PrefixMaskShape::_COLS_IS_WHOLE_STICKS` and `BakeQueue::_BOUNDED` do (`let () = Self::_BOUNDED;` in
-// their constructors), and they have to: both are generic in the const they check, so neither can move out
-// here. This one is not generic, so it belongs at module level where the forcing cannot be forgotten.
-//
-// ⭐ A WINDOW WIDER THAN A PAGE IS A WHOLE NUMBER OF PAGES. Its cache write is cut into page parts, each
-// resolving its OWN page through the request's block table (`EmittedOp::kv_slot_offset`), so a window of
-// `PREFILL_WINDOW_PAGES` pages starting at a page boundary is as safe as one page was. A window that is not
-// a whole number of pages would leave a part straddling a page, which no part can address.
-const _: () = assert!(
-    PagedKvPool::PREFILL_CHUNK_SLOTS <= PagedKvPool::POOL_PAGE_SLOTS.as_usize()
-        || PagedKvPool::PREFILL_CHUNK_SLOTS.is_multiple_of(PagedKvPool::POOL_PAGE_SLOTS.as_usize()),
-    "a prefill chunk's padded write must fit inside ONE page, or span a whole number of pages — \
-     otherwise a write part straddles a page boundary and lands on the next kv head's plane"
-);
-
 /// ⛔ THE LARGEST SINGLE dxp GROUP A BUNDLE MAY STAGE (descriptors) — the ONE ceiling the emitter's
 /// gathered-fold chunk split and the bake-side oversized-group guard BOTH read.
 ///
@@ -5458,7 +5432,7 @@ const _: () = assert!(
 /// name its own paths already used, which is the whole enforcement of "one const": a second
 /// divergent value would have to be a NEW name in a file that already resolves this one.
 ///
-/// Distinct from the spyre crate's `GroupSize::CEILING`: that is the largest value the per-kind cap
+/// Distinct from the spyre crate's `GroupCeiling`: that is the largest value the per-kind cap
 /// may be SET to; this is the largest group the whole partition may produce once the uncapped kinds
 /// (gathered PageFold, `run_may_be_chunked == false`) and time-trip fan-out have had their say. A
 /// group past this ceiling is a build error (the oversized-group guard in
@@ -5472,7 +5446,7 @@ impl DxGroupCeiling {
     /// own maximum (bundle `4f460f8b68a6c85a` group_1, an mq=32 gathered fold: 4 windows ×
     /// (2·32·8·2 legs + 11 ladder) + 64 gather copies = 4204, verified against the plan-only dump
     /// three ways: file count, `bundle_id.json` (mq=32, attn=4722), and the fan-out formula).
-    /// ⛔ NOT 512/`GroupSize::CEILING`: the ORIGINAL guard doc claimed the baseline "never exceeds
+    /// ⛔ NOT 512/`GroupCeiling`: the ORIGINAL guard doc claimed the baseline "never exceeds
     /// ~512" and 512 would refuse granite-8b's own accepted bake — a doc comment is not evidence,
     /// and the dump is. Gemma-4-12b fp8's ladder is lawful under 4204 except ONE group: the
     /// 8,300-descriptor mq=32 class-0 fold, which the window-chunk split cuts into k self-contained
@@ -5646,30 +5620,33 @@ impl PagedKvPool {
     /// That is why this number, and not the chunk length, is what the page has to accommodate.
     ///
     /// Kept here rather than beside the prefill rung ladder because the POOL is what must make room for
-    /// it; `codegen`'s `PREFILL_RUNGS` ceiling is asserted equal to it, so the two cannot drift.
+    /// it; `codegen`'s `PREFILL_RUNGS` ceiling is written as it, so the two are one number.
     ///
-    /// ⭐ 512 — TWO WHOLE PAGES ([`PREFILL_WINDOW_PAGES`](Self::PREFILL_WINDOW_PAGES)). A window wider
-    /// than a page is cut, at emission, into one cache-write part per page, each resolving its own page
-    /// through the request's block table — so the window may span whole pages, never part of one. A
+    /// ⭐ 512 — [`PREFILL_WINDOW_PAGES`](Self::PREFILL_WINDOW_PAGES) WHOLE PAGES, by construction: a
+    /// chunk's padded write is a whole number of pages, so no write part straddles a page boundary onto
+    /// the next kv head's plane, and `chunk_write_start` always has a page boundary to fall back to. A
+    /// window wider than a page is cut, at emission, into one cache-write part per page, each resolving
+    /// its own page through the request's block table (`EmittedOp::kv_slot_offset`) — so the window may
+    /// span whole pages, never part of one. A
     /// prompt chunked from a page boundary starts every chunk at offset 0, so no padded write needs
     /// [`chunk_write_start`](Self::chunk_write_start) to step back. It is the ceiling of the ladder, not
     /// every model's: a model whose causal block stays sub-blocked bakes to 128 (see `codegen`'s
     /// `PREFILL_RUNGS`), and the runtime writes at the bundle's own baked width either way. (At 96 the
     /// third chunk of every page stepped back and re-processed the overlap; at 256, one page, a 10k
     /// prompt ran 40 chunks, each re-reading every weight once.)
-    pub const PREFILL_CHUNK_SLOTS: usize = 512;
+    pub const PREFILL_CHUNK_SLOTS: usize =
+        Self::PREFILL_WINDOW_PAGES * Self::POOL_PAGE_SLOTS.as_usize();
 
-    /// ⭐ PAGES ONE PROMPT WINDOW MAY SPAN — the widest prefill chunk in whole pages (1 when it fits in
-    /// one). A window starting at a page boundary may fill all of them; one starting mid-page stays
-    /// inside that page (see [`chunk_room`](Self::chunk_room)).
-    pub const PREFILL_WINDOW_PAGES: usize =
-        Self::PREFILL_CHUNK_SLOTS.div_ceil(Self::POOL_PAGE_SLOTS.as_usize());
+    /// ⭐ PAGES ONE PROMPT WINDOW MAY SPAN — the widest prefill chunk, in whole pages. A window starting
+    /// at a page boundary may fill all of them; one starting mid-page stays inside that page (see
+    /// [`chunk_room`](Self::chunk_room)).
+    pub const PREFILL_WINDOW_PAGES: usize = 2;
 
     /// ⛔⛔⛔ A CHUNK-FORM MODEL'S **BAKED** PREFILL LADDER MUST REACH THE POOL'S WINDOW — the bake's proof,
     /// panicked on by the macro.
     ///
-    /// `codegen`'s const assert ties [`PREFILL_CHUNK_SLOTS`](Self::PREFILL_CHUNK_SLOTS) to the ceiling of
-    /// the CONST ladder, and the bake then lowers what it can of it: a rung that does not lower is
+    /// The ceiling of `codegen`'s CONST ladder IS [`PREFILL_CHUNK_SLOTS`](Self::PREFILL_CHUNK_SLOTS),
+    /// and the bake then lowers what it can of it: a rung that does not lower is
     /// skipped, and the prefix-capable bundle is baked at the widest one that did. The host follows
     /// whatever was baked, so a short ladder is never wrong — only silently slower. MEASURED: the
     /// 512-row ladder baked to 256 behind a leftover resident-cache cap, loaded as `PREFILL ladder =
@@ -5874,9 +5851,9 @@ impl PagedKvPool {
     /// ⛔⛔⛔ EVERY PREFIX RUNG THE LADDER ASKED FOR MUST HAVE BAKED. This is the bake's proof, and the macro
     /// panics on it.
     ///
-    /// A prefix rung that does not lower used to be logged and skipped. The host then runs the chunk on the
-    /// next wider rung that did bake (`prefix_rung_for` over what was built), so the build stays green and
-    /// every tail that rung was for pays the wider width. Nothing says so: the log line is build-script
+    /// A prefix rung that does not lower must not be logged and skipped. The host would then run the chunk on
+    /// the next wider rung that did bake (`prefix_rung_for` over what was built), so the build stays green and
+    /// every tail that rung was for pays the wider width. Nothing would say so: the log line is build-script
     /// stderr, which cargo swallows on a successful build. MEASURED, the cost of the one rung this ladder
     /// adds: without the page rung, granite-3.1-2b's ~2k-token prompt ran its 52-row tail on the window,
     /// 460 ms against 384.
@@ -5913,48 +5890,28 @@ impl PagedKvPool {
         ))
     }
 
-    /// ⭐ SLOTS A PADDED CHUNK WRITE MAY OVERRUN ITS PAGE BY — the physical slack every plane carries
-    /// past its addressable [`POOL_PAGE_SLOTS`](Self::POOL_PAGE_SLOTS) so that overrun lands in DEAD SPACE instead
-    /// of the next kv head's keys.
+    /// ⭐ THE PLANE'S PHYSICAL SLOT EXTENT — what separates one kv head's block from the next. It is
+    /// EXACTLY the addressable page.
     ///
-    /// ⛔ THIS IS THE LONG-CONTEXT BUG, MADE UNREACHABLE. `PREFILL_CHUNK_SLOTS` was 96, which does not
-    /// divide `POOL_PAGE_SLOTS` (256), so a chunk eventually started with less than a full chunk of room left: with
-    /// chunks clipped to the room remaining, starts land on page offsets 0, 96, 192, and the one at 192
-    /// has 64 slots of room for a 96-slot write. The 32-slot tail used to land at
-    /// `block + POOL_PAGE_SLOTS*hd`, which IS the next kv head's block — so kv heads 1..nkvh lost the first
-    /// 32 slots of their context. On card that read as a correct FIRST token (the last chunk scores from
-    /// its own freshly computed K/V) and then fluent garbage from the second on, for every prompt long
-    /// enough to need a third chunk. Measured boundary: coherent at a 192-token prompt, garbage at 204.
+    /// DISTINCT IN MEANING FROM [`POOL_PAGE_SLOTS`](Self::POOL_PAGE_SLOTS), which is how many slots are
+    /// ADDRESSABLE: masks are blocked by it, the fold sweeps it, and a [`KvSlot`] never exceeds it. The
+    /// two are one number because a plane wider than its page moves the feature-stick GROUP stride.
+    /// **MEASURED: 32 slack slots per plane break hd=128.** On granite-3.1-8b they turn ` Rome. Q` /
+    /// ` Madrid. Q` into ` Romes,` / ` Madridge.` — the right answer plus corruption — and a plane of
+    /// exactly the page gives the byte-for-byte 2b outputs. Some consumer of the feature-stick GROUP
+    /// stride does not follow the plane at `hd > 64`, where a head spans two sticks; auditing the V
+    /// write/read, Knat, Kᵀ and Q did not find it. The page-granular gather ([`PagePlaneExtent`]) is
+    /// contiguous for the same reason.
     ///
-    /// `POOL_PAGE_SLOTS % PREFILL_CHUNK_SLOTS` is the room the last chunk of a page gets; the write needs a
-    /// whole `PREFILL_CHUNK_SLOTS`, so the shortfall is the difference. Zero when the chunk divides the
-    /// page, which is the only configuration that needs no slack at all.
-    /// ⛔ ZERO, AND IT MUST STAY ZERO — the plane is EXACTLY the addressable page.
-    ///
-    /// This was `PREFILL_CHUNK_SLOTS - POOL_PAGE_SLOTS % PREFILL_CHUNK_SLOTS` (= 32), widening every plane so a
-    /// prefill chunk's PADDED write had dead space to land in. **MEASURED: that broke hd=128.** On
-    /// granite-3.1-8b it turned ` Rome. Q` / ` Madrid. Q` into ` Romes,` / ` Madridge.` — the right answer
-    /// plus corruption — and forcing this to 0 restored them to the byte-for-byte 2b outputs. Some consumer
-    /// of the feature-stick GROUP stride does not follow this constant at `hd > 64`, where a head spans two
-    /// sticks; auditing the V write/read, Knat, Kᵀ and Q did not find it.
-    ///
-    /// The padded write is instead kept inside the page by the HOST choosing the write slot
-    /// ([`PagedKvPool::chunk_room`] clips a chunk to its page, and a chunk whose PADDED window would still
-    /// leave the page starts at the NEXT page instead, taking a [`KvHistory`] hole the mask already masks).
+    /// A padded chunk write is kept inside its page by the HOST choosing the write slot
+    /// ([`PagedKvPool::chunk_room`] clips a chunk to its page, and
+    /// [`chunk_write_start`](Self::chunk_write_start) steps a chunk whose PADDED window would leave the
+    /// page back to a start where it fits).
     ///
     /// ⭐ PREFER THE FIX THAT CHANGES THE FEWEST ADDRESSES. A stride EVERYTHING reads is the worst place to
-    /// solve a problem the host can solve by choosing one number differently — "just +32 slots" reached every
-    /// plane, every kv head and every feature stick at every head dim.
-    pub const WRITE_SLACK: usize = 0;
-
-    /// ⭐ THE PLANE'S PHYSICAL SLOT EXTENT — what separates one kv head's block from the next.
-    ///
-    /// DISTINCT FROM [`POOL_PAGE_SLOTS`](Self::POOL_PAGE_SLOTS), which is how many slots are ADDRESSABLE: masks are
-    /// blocked by it, the fold sweeps it, and a [`KvSlot`] never exceeds it. The extra
-    /// [`WRITE_SLACK`](Self::WRITE_SLACK) slots exist only so a padded chunk write has somewhere harmless
-    /// to land, and nothing ever reads them — keeping the two numbers separate is what lets the overrun
-    /// be absorbed without widening anything the attention actually sweeps.
-    pub const PLANE_SLOTS: usize = Self::POOL_PAGE_SLOTS.as_usize() + Self::WRITE_SLACK;
+    /// solve a problem the host can solve by choosing one number differently — "just +32 slots" reaches
+    /// every plane, every kv head and every feature stick at every head dim.
+    pub const PLANE_SLOTS: usize = Self::POOL_PAGE_SLOTS.as_usize();
 
     // REQUESTS ONE PAGE HOLDS — the extent of the pool's request dimension, and the widest batch any
     // launch can express.
@@ -5967,8 +5924,8 @@ impl PagedKvPool {
     // 32 = the widest rung of `BATCH_RUNGS`, and it costs NOTHING against the pool the flat layout
     // defaulted to. There the default was `8 pages * widest_rung` = 256 pages, each 31.5 MB at
     // granite-3.1-2b, because a run had to be cut per row; here it is 8 pages of `32 * 31.5 MB`. Same
-    // 8 GB, same 2048 positions per request, same 32 concurrent requests — the bytes moved from the
-    // page count to the page.
+    // 8 GB, same 2048 positions per request, same 32 concurrent requests — the bytes sit in the page,
+    // not the page count.
     //
     // ⛔ `ROWS` IS GONE. A page used to hold `ROWS = 32` REQUESTS side by side, which is what taught the
     // device what a request is: every address carried a request term, the head stride was `ROWS` request
@@ -6021,12 +5978,10 @@ impl PagedKvPool {
     /// pages, which is why [`PoolRows`] cannot name one.
     pub(crate) const NARROWEST_BATCH_RUNG: u32 = Self::BATCH_RUNGS[0];
 
-    // ⛔ NO `TARGET_POSITIONS_PER_ROW`, AND NO LADDER-FITS ASSERT. The target const was the depth
-    // of a deleted depth-vs-width trade (`widest_reaching` — see `PoolRows::for_admission`'s doc for
-    // how the free list dissolved it), and it tracked the mask ceiling by reading the const that
-    // no longer exists. The ladder-fits assert tied the widest decode rung to the requests a page
-    // holds; a page holds no requests now, so a batch rung is bounded by the pool's PAGES, which is
-    // a host allocation question and not a baked one — and the depth a row may reach is the
+    // ⛔ NO `TARGET_POSITIONS_PER_ROW`, AND NO LADDER-FITS ASSERT. There is no depth-vs-width trade
+    // to fix a target depth for (see `PoolRows::for_admission`'s doc for the free list that answers
+    // it). A page holds no requests, so a batch rung is bounded by the pool's PAGES, which is a host
+    // allocation question and not a baked one — and the depth a row may reach is the
     // artifact-derived pmask ceiling, enforced per launch.
 
     pub const fn new(nkvh: NonZeroU32, hd: HeadWidth) -> PagedKvPool {
@@ -6106,9 +6061,8 @@ impl PagedKvPool {
     /// division of labour the physical page already had.
     /// ELEMENTS IN ONE KV HEAD'S BLOCK of a plane — `hd * POOL_PAGE_SLOTS`, the whole of one head's page.
     ///
-    /// This replaced `block_index(kvh) = kvh * ROWS` and `request_stride`. The head stride used to be
-    /// `ROWS` request strides; it is now simply a head's own footprint, so there is no second quantity to
-    /// drift against.
+    /// Not `block_index(kvh) = kvh * ROWS` with a `request_stride`: the head stride is simply a head's own
+    /// footprint, never `ROWS` request strides, so there is no second quantity to drift against.
     /// ⭐ HOW MANY SLOTS A PREFILL CHUNK STARTING AT `start` MAY CLAIM — the room left in its window.
     ///
     /// A chunk's cache write is cut into one part per PAGE, each part resolving its own page through the
@@ -6146,7 +6100,8 @@ impl PagedKvPool {
     /// a launch already rely on.
     ///
     /// ⛔ TWO REJECTED ALTERNATIVES, BOTH MEASURED:
-    /// 1. **Widen the plane** ([`WRITE_SLACK`], now 0) so the tail lands in dead space — BROKE hd=128
+    /// 1. **Widen the plane** past [`POOL_PAGE_SLOTS`](Self::POOL_PAGE_SLOTS) so the tail lands in dead
+    ///    space — BROKE hd=128
     ///    (` Rome. Q`/` Madrid. Q` became ` Romes,`/` Madridge.`), because the extra slots move the
     ///    feature-stick GROUP stride every reader re-derives, and a head spans two sticks above hd=64.
     /// 2. **Skip FORWARD** to the next page, leaving a [`KvHistory`] hole — BROKE long context outright
@@ -6227,7 +6182,7 @@ impl PagedKvPool {
     /// ⭐ `nkvh` BLOCKS, with the block size stated ONCE in
     /// [`plane_block_elems`](Self::plane_block_elems). It used to spell `hd * POOL_PAGE_SLOTS` again here,
     /// which is the same number only while nothing separates the addressable page from the physical
-    /// plane — and once [`WRITE_SLACK`](Self::WRITE_SLACK) did, the two disagreed: the stride between
+    /// plane — and once a plane slack did, the two disagreed: the stride between
     /// kv heads grew while the PLACEMENT reserved from this function did not, so kv head 7 addressed
     /// 258048+8192 B inside a 262144 B footprint. The emitter's own placement guard caught it at build
     /// time ("the op addresses PAST its own tensor"), which is exactly the argument for deriving both
@@ -6436,11 +6391,11 @@ impl PassStride {
 /// ⭐⭐⭐⭐⭐ THE GATHER'S INDEX TABLE FOR ONE LAUNCH — one entry per (launch row, logical page), laid out
 /// **A FLAT ARRAY OVER THE GATHER-COPY OP'S OWN `mb` ROWS**, one block of them per fold pass.
 ///
-/// ⛔⛔⛔ THE "ONE 32-ENTRY STICK PER ROW" LAW THIS FUNCTION USED TO IMPLEMENT DOES NOT APPLY HERE, AND
+/// ⛔⛔⛔ THE "ONE 32-ENTRY STICK PER ROW" LAW DOES NOT APPLY HERE, AND
 /// REUSING IT MIS-STRIDES THE TABLE. That law was derived for the MATMUL kernel as the gathered
 /// operand, whose index dims were the value's two pinned axes `["out","mb"] = [256, 8]` — paged on
 /// `out`, so `mb` was a SECOND index axis and dxp rounded the inner (paged) extent up to a whole
-/// 32-entry stick per `mb` row. The gather now lives on the KERNEL-LESS copy op
+/// 32-entry stick per `mb` row. The gather is on the KERNEL-LESS copy op
 /// ([`crate::ir::bridge::tiled_op_sdsc_op::gather_copy_opspec`] — deeptools cannot schedule a gather on
 /// an op that has a KERNEL, measured twice on the card), whose gather dim is `mb` with NO second pinned
 /// axis. `IndirectAccess::pins` therefore yields ONE entry, the index is rank-1 `["mb"]`, and
@@ -6511,9 +6466,9 @@ pub fn gather_index_table(
             let phys = *table.get(p).unwrap_or(&last);
             for kvh in 0..scratch.nkvh().get() {
                 for b in 0..scratch.windows() {
-                    // ⭐ ONE COMPOSITION, INSIDE THE TYPE. The `phys * per_page + block` arithmetic that
-                    // used to be spelled here — and whose three terms all have plausible wrong siblings
-                    // — is now [`GatherEntry::of_page_block`]'s and nothing else's.
+                    // ⭐ ONE COMPOSITION, INSIDE THE TYPE. The `phys * per_page + block` arithmetic —
+                    // whose three terms all have plausible wrong siblings — is not spelled here: it is
+                    // [`GatherEntry::of_page_block`]'s and nothing else's.
                     out[p * stride + scratch.row_of(kvh, b, r)? as usize] =
                         GatherEntry::of_page_block(
                             entries_per_page,
@@ -6732,7 +6687,7 @@ pub fn page_gather_index_table(
 /// ## The contiguity, proven from [`PagedKvPool::addr`] and not assumed
 /// For `Knat`/`V`, `addr = kvh * plane_block_elems + (feat/stk)*(pls*stk) + slot*stk + feat%stk`, with
 /// `plane_block_elems == hd * POOL_PAGE_SLOTS` and `pls == plane_extent()`. Because
-/// [`PagedKvPool::WRITE_SLACK`] is `0`, `pls == POOL_PAGE_SLOTS`, so the feature-stick stride `pls*stk` is
+/// [`PagedKvPool::PLANE_SLOTS`] is the page, `pls == POOL_PAGE_SLOTS`, so the feature-stick stride `pls*stk` is
 /// exactly `POOL_PAGE_SLOTS*stk` and the per-head block is exactly `hd*POOL_PAGE_SLOTS` — the slabs tile the block
 /// with NO HOLE, and consecutive kv heads abut. So one page's whole plane over every kv head is the
 /// contiguous range `[0, nkvh*hd*POOL_PAGE_SLOTS)`:
@@ -6741,24 +6696,15 @@ pub fn page_gather_index_table(
 ///
 /// ⇒ ONE index entry reaches a request's whole page at ANY head dim that is a multiple of a stick.
 ///
-/// ⛔⛔⛔ AND THAT IS TRUE **ONLY WHILE `WRITE_SLACK == 0`**, which is why this is a type with a build
-/// guard and not a comment. A nonzero write slack makes `pls > POOL_PAGE_SLOTS`, which opens a
+/// ⛔⛔⛔ AND THAT IS TRUE **ONLY BECAUSE THE PLANE HAS NO SLACK**: `PLANE_SLOTS` is defined as
+/// `POOL_PAGE_SLOTS`. A plane wider than its page would make `pls > POOL_PAGE_SLOTS`, which opens a
 /// `(pls - POOL_PAGE_SLOTS) * stk`-element hole between feature slabs — every slab above the first would then
-/// be gathered from the wrong offset, at `hd > 64` only, with a clean bake and fluent wrong output. The
-/// guard below is evaluated (a module-level `const _` is a required-const context, unlike an associated
-/// const — see `GroupSize` in the target crate for the measurement).
+/// be gathered from the wrong offset, at `hd > 64` only, with a clean bake and fluent wrong output.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct PagePlaneExtent {
     nkvh: NonZeroU32,
     hd: HeadWidth,
 }
-
-const _: () = assert!(
-    PagedKvPool::WRITE_SLACK == 0,
-    "PagePlaneExtent: a page-granular gather is contiguous only while WRITE_SLACK == 0 — a nonzero \
-     slack opens a hole between feature slabs and silently mis-gathers every slab above the first at \
-     hd > 64. Re-derive the entry law before changing it."
-);
 
 // ⭐⭐⭐⭐⭐ THE EVEN-PIN CHECK, AS A BUILD-TIME PROPERTY — this is what `PagePlaneExtent::pin_is_even`
 // WAS, and it had no business being a runtime `if` in `PageScratch::of_pass`.
@@ -6990,9 +6936,9 @@ impl PageScratch {
     /// ⛔⛔⛔⛔⛔ **AND A REFUSAL HERE IS A BUILD FAILURE, NOT A FALLBACK.** The emitter door
     /// (`lower_ktir_to_superdsc`'s `kv_block_index`) `expect`s this for every bundle whose rows ARE
     /// requests, and `#[forward]` runs the emitter at macro expansion — so a geometry this cannot
-    /// express fails the compile with the quantity named. It used to be `.is_some()` feeding a
-    /// `zip`, which silently emitted the ungathered bundle: that is how an hd=128 build passed its
-    /// gate while gathering nothing.
+    /// express fails the compile with the quantity named. Not `.is_some()` feeding a `zip`, which
+    /// silently emits the ungathered bundle: that lets an hd=128 build pass its gate while gathering
+    /// nothing.
     ///
     /// ⭐⭐⭐⭐⭐ **THE ONE-SLAB PRECONDITION IS GONE, AND THE CAUSE IT WAS STANDING IN FOR WAS NOT IN
     /// THIS TYPE AT ALL.** What this door refused was `slabs() != 1`, on the card evidence that hd=128
@@ -9230,13 +9176,13 @@ impl PoolRows {
     /// THE ADMISSION WIDTH FOR A RUN THAT WILL ADMIT AT MOST `want` REQUESTS — the SMALLEST rung that
     /// holds them, not the widest the ladder bakes.
     ///
-    /// 🛑 THIS USED TO BE A DEPTH-VS-WIDTH TRADE (`widest_reaching`), and that trade existed ONLY because
-    /// the pool was striped: bytes were `rows * pages_per_row * page_stride`, so buying concurrency cost
-    /// every request context, and a fixed budget had to choose. `TARGET_POSITIONS_PER_ROW` was the depth it
-    /// bought first. With pages on a free list there is nothing to trade for CAPACITY — one request can
-    /// reach the whole pool whatever `rows` is — so this returned `WIDEST`, full stop.
+    /// 🛑 THIS IS NOT A DEPTH-VS-WIDTH TRADE (a `widest_reaching`): that trade exists ONLY for a striped
+    /// pool, whose bytes are `rows * pages_per_row * page_stride`, so buying concurrency costs every
+    /// request context and a fixed budget has to choose. With pages on a free list there is nothing to
+    /// trade for CAPACITY — one request can reach the whole pool whatever `rows` is — so returning
+    /// `WIDEST`, full stop, looks right.
     ///
-    /// ⛔⛔ THAT WAS TRUE OF CAPACITY AND FALSE OF THE RESERVE, WHICH IS WHAT MADE IT COSTLY.
+    /// ⛔⛔ THAT IS TRUE OF CAPACITY AND FALSE OF THE RESERVE, WHICH IS WHAT MAKES `WIDEST` COSTLY.
     /// `PoolPartition::of_pool` holds back `rows * HOLE_PAGES_PER_ROW + 1` pages, because each row of a
     /// LAUNCH writes its masked hole into a page the host was never told exists. At `WIDEST` = 32 that is
     /// 65 of a 136-page pool — the host is offered 71 — **whatever the run will actually admit.** A run
@@ -9407,9 +9353,9 @@ impl SlotMap {
         }
         // DENSE: live `i` runs in slot `i`.
         //
-        // ⛔ AND EVERY SLOT PAST THE LIVE COUNT IS `Padding`, NOT `0`. It used to be
-        // `if s < live { s } else { 0 }`, so "slot 3 is padding" and "slot 3 runs live request 0" were the
-        // SAME VALUE, and every consumer had to re-derive the difference from `s < map.live()`.
+        // ⛔ AND EVERY SLOT PAST THE LIVE COUNT IS `Padding`, NOT `0`. Under
+        // `if s < live { s } else { 0 }`, "slot 3 is padding" and "slot 3 runs live request 0" would be the
+        // SAME VALUE, and every consumer would have to re-derive the difference from `s < map.live()`.
         //
         // ⭐ WHAT THE TYPE BUYS: what a padding slot borrows is a DECISION each consumer makes out loud,
         // per input, instead of getting `0` for free. The worker's launch borrows live 0's PAGE MAP for

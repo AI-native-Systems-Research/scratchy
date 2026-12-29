@@ -56,7 +56,7 @@ fn lowered(
     // The bake's arrangement propagation over the same program (`graph_wiring`): a fixture lowers
     // only as the bake lowers it.
     ktir_superdsc::emit::whole_function::staggered_sources::<ktir_core::ddl_binds::Baked>(&node)
-        .unwrap_or_else(|e| panic!("{kernel}: arrangement: {}", e.message));
+        .unwrap_or_else(|e| panic!("{kernel}: arrangement: {}", e.get()));
     use ktir_superdsc::emit::lower_ktir_to_superdsc as lk;
     let flat = ktir_superdsc::emit::loop_fold::flatten(&node)
         .unwrap_or_else(|e| panic!("{kernel}: flatten: {e:?}"));

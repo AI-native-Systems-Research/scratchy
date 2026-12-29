@@ -145,13 +145,13 @@ fn case(
     let fused_name = format!("{lib}_w4a8q_{suffix}");
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
     let norm_consts: Vec<ConstantValue> = RmsNormConstants {
-        bucket_m: BucketM(bucket as u32),
-        q_size: QSize(k as u32),
-        rms_norm_eps: RmsNormEps(1e-6),
+        bucket_m: BucketM::new(bucket as u32),
+        q_size: QSize::new(k as u32),
+        rms_norm_eps: RmsNormEps::new(1e-6),
         weight_offset: 1.0,
     }
     .into();
-    let threads = scratchy_target_metal::tape::kernel_constants::norm_threads(QSize(k as u32));
+    let threads = scratchy_target_metal::tape::kernel_constants::norm_threads(QSize::new(k as u32));
     let mut fused_consts = norm_consts.clone();
     fused_consts.push(ConstantValue::uint(6, scratch_rows as u32));
     let pipeline = |name: &'static str, consts: Vec<ConstantValue>| {

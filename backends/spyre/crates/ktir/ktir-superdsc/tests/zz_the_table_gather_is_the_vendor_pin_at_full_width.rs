@@ -106,7 +106,7 @@ fn emit_legs_at(
         &mut sym,
         None,
     )
-    .map_err(|e| e.0)
+    .map_err(|e| e.get().to_owned())
 }
 
 fn emit_legs(
@@ -291,7 +291,7 @@ fn the_gathered_operand_must_be_the_last_input() {
         &mut sym,
         None,
     ) {
-        Err(e) => e.0,
+        Err(e) => e.get().to_owned(),
         Ok(_) => panic!(
             "a gather on input 0 of 2 EMITTED — the index would sit two operands from the table it \
              indexes, which is the dominance failure this refusal exists for"

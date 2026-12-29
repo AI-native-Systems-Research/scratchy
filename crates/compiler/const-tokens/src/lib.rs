@@ -92,7 +92,14 @@ pub fn const_tokens<T: Serialize + ?Sized>(
 }
 
 #[derive(Debug)]
-pub struct Error(pub String);
+pub struct Error(String);
+
+impl Error {
+    /// What it says.
+    pub fn get(&self) -> &str {
+        &self.0
+    }
+}
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -199,9 +206,10 @@ impl<'t> ser::Serializer for Emitter<'t> {
                 .map_err(|e| Error(format!("const_tokens: newtype path `{name}`: {e}")))?;
             return Ok(quote!(#try_new(#inner).expect(#name)));
         }
+        // Every other newtype's field is private too: its `const fn new` is the way in.
         let m = self.0.module_of(name)?;
         let ty = format_ident!("{name}");
-        Ok(quote!(#m::#ty(#inner)))
+        Ok(quote!(#m::#ty::new(#inner)))
     }
     fn serialize_newtype_variant<T: Serialize + ?Sized>(
         self,
@@ -433,10 +441,10 @@ mod tests {
         for needle in [
             "__a :: Record {",
             "kind : __a :: Kind :: Fields { at : 7u64",
-            "ids : & [__b :: Id (3u32) , __b :: Id (4u32)]",
+            "ids : & [__b :: Id :: new (3u32) , __b :: Id :: new (4u32)]",
             "pair : (1u8 , - 2i16)",
             "name : \"k\"",
-            "maybe : Some (__b :: Id (9u32))",
+            "maybe : Some (__b :: Id :: new (9u32))",
         ] {
             assert!(s.contains(needle), "missing `{needle}` in:\n{s}");
         }
@@ -449,7 +457,7 @@ mod tests {
         let wrapped = const_tokens(&TABLE, &Kind::Wrapped(Id(1)))
             .expect("emit")
             .to_string();
-        assert_eq!(wrapped, "__a :: Kind :: Wrapped (__b :: Id (1u32))");
+        assert_eq!(wrapped, "__a :: Kind :: Wrapped (__b :: Id :: new (1u32))");
     }
 
     #[test]

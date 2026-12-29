@@ -26,6 +26,8 @@ pub mod steel_paged {
         "/steel_paged_kernels_generated.rs"
     ));
 
+    use crate::tape::targets::{AppleSilicon, MetalTarget};
+
     /// A head dim the steel paged attention is instantiated at: a row of
     /// [`STEEL_PAGED_HEAD_DIMS`], so its symbol is total.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,26 +46,21 @@ pub mod steel_paged {
         }
     }
 
-    /// The head dims one warp of the NAX paged attention holds of O: eight 16-dim NAX fragments.
-    /// A hand-picked constant (measured on a base M5: head_dim 256 at two warps a Q-row block,
-    /// 512 at four).
-    pub const NAX_WARP_HEAD_DIMS: u32 = 128;
-
-    /// The head dims one warp of the NAX paged attention's dense mode holds of O, where the
-    /// threadgroup holds that many warps ([`NaxTile::dense`]). A hand-picked constant, from a
-    /// sweep of synthetic shapes with no model in them (a base M5; 8 heads, 4096 causal rows,
-    /// 16-token pages; ms a dispatch at 8 Q blocks a threadgroup): head dim 128 at 64 a warp 4.76
-    /// against 4.78 at 32; 256 at 64 a warp 9.31 against 11.07 at 128; 512 at 128 a warp (its
-    /// four warps, the most a threadgroup holds) 24.04 against 32.19 at 256. Four Q blocks a
-    /// threadgroup ran 4.49 / 10.93 / 25.14 at their best.
-    pub const NAX_DENSE_WARP_HEAD_DIMS: u32 = 64;
+    /// The member of a kernel's `[f16, bf16]` symbol pair that `dtype_tag` names: the bf16
+    /// instantiation at `"bf16"`, the f16 one otherwise.
+    fn by_dtype_tag(dtype_tag: &str, [f16, bf16]: [&'static str; 2]) -> &'static str {
+        match dtype_tag {
+            "bf16" => bf16,
+            _ => f16,
+        }
+    }
 
     /// The NAX (matrix-accelerator) paged attention's tile at a head dim and page
     /// (`attention_steel_nax_paged.metal`): four warps along a 64-row Q block, each a 16-row NAX
     /// fragment, two 16-key fragments of keys a step, and the head dims in slices of at most
-    /// [`NAX_WARP_HEAD_DIMS`] a warp. One slice runs `attention_nax_paged`, which takes one
-    /// fragment a page (16-token pages); several run `attention_nax_paged_wide` over whole-page
-    /// `matmul2d`s, a step whole K-tiles of whole pages.
+    /// [`MetalTarget::NAX_WARP_HEAD_DIMS`] a warp. One slice runs `attention_nax_paged`, which
+    /// takes one fragment a page (16-token pages); several run `attention_nax_paged_wide` over
+    /// whole-page `matmul2d`s, a step whole K-tiles of whole pages.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct NaxTile {
         bq: u32,
@@ -76,15 +73,12 @@ pub mod steel_paged {
         /// The NAX fragment edge: rows, columns, keys of one fragment.
         const FRAGMENT: u32 = 16;
 
-        /// The threads a Metal threadgroup holds, at most.
-        const MAX_THREADS: u32 = 1024;
-
         /// The tile at `head_dim` over `block_size`-token pages; `None` where neither kernel takes
         /// the shape (a head dim not of whole fragments a slice, or a page the kernel's steps do
         /// not tile).
         pub fn of(head_dim: u32, block_size: u32) -> Option<Self> {
             let f = Self::FRAGMENT;
-            let wn = head_dim.div_ceil(NAX_WARP_HEAD_DIMS).max(1);
+            let wn = head_dim.div_ceil(AppleSilicon::NAX_WARP_HEAD_DIMS).max(1);
             let tile = Self {
                 bq: 4 * f,
                 bk: 2 * f,
@@ -101,14 +95,15 @@ pub mod steel_paged {
 
         /// The tile of the dense mode (slot 22: an un-absorbed MLA's attention over its own rows)
         /// at `head_dim` over `block_size`-token pages: the wide kernel, eight 16-row Q blocks,
-        /// [`NAX_DENSE_WARP_HEAD_DIMS`] a warp or, past the warps a threadgroup holds beside its
-        /// Q blocks, the head in that many slices; a step one page group of every warp of a
-        /// block. `None` where it does not tile the shape (a head of one slice, a head dim not of
-        /// whole fragments a slice, pages not of whole fragments).
+        /// [`MetalTarget::NAX_DENSE_WARP_HEAD_DIMS`] a warp or, past the warps a threadgroup holds
+        /// beside its Q blocks, the head in that many slices; a step one page group of every warp
+        /// of a block. `None` where it does not tile the shape (a head of one slice, a head dim
+        /// not of whole fragments a slice, pages not of whole fragments).
         pub fn dense(head_dim: u32, block_size: u32) -> Option<Self> {
             let f = Self::FRAGMENT;
             let wm = 8;
-            let wn = (head_dim / NAX_DENSE_WARP_HEAD_DIMS).min(Self::MAX_THREADS / (32 * wm));
+            let wn = (head_dim / AppleSilicon::NAX_DENSE_WARP_HEAD_DIMS)
+                .min(crate::tape::targets::MAX_THREADS_PER_THREADGROUP / (32 * wm));
             let keys = block_size.min(2 * f);
             let tile = Self {
                 bq: wm * f,
@@ -149,10 +144,7 @@ pub mod steel_paged {
 
         /// The rope-once kernel's symbol at `dtype_tag` (its head dim and page the bake's).
         pub fn rope_once_symbol(dtype_tag: &str) -> &'static str {
-            match dtype_tag {
-                "bf16" => "rope_once_nax_bf16",
-                _ => "rope_once_nax_f16",
-            }
+            by_dtype_tag(dtype_tag, ["rope_once_nax_f16", "rope_once_nax_bf16"])
         }
 
         /// The threads its warps make.
@@ -177,21 +169,14 @@ pub mod steel_paged {
         }
     }
 
-    /// The head dims one warp of the simdgroup wide paged attention holds of O. A hand-picked
-    /// constant, measured on an M1 Max at head_dim 512 (m 4096, 8 query heads over 2): eight
-    /// slices of 64 ran 1.64 TFLOP/s against four's 1.30 and sixteen's 1.54 — every doubling of
-    /// the slices halves a warp's V/Q fragment loads a key (loads, not the MMA, bound the kernel)
-    /// and doubles the slice-duplicated softmax.
-    pub const STEEL_WIDE_WARP_HEAD_DIMS: u32 = 64;
-
     /// The most head dims one warp of the classic simdgroup paged attention holds of O whole
     /// (`attention_steel_paged`): its widest instantiation. A wider head takes the wide kernel.
     pub const STEEL_WARP_O_HEAD_DIMS: u32 = 256;
 
     /// The simdgroup (pre-NAX) wide paged attention's tile at a head dim and page
     /// (`attention_steel_wide_paged.metal`): two 16-row Q blocks a threadgroup, the head dims in
-    /// slices of [`STEEL_WIDE_WARP_HEAD_DIMS`] a warp, a step one page group (at most 32 keys) a
-    /// warp. It takes the head dims one warp's whole-head O cannot hold (past
+    /// slices of [`MetalTarget::STEEL_WIDE_WARP_HEAD_DIMS`] a warp, a step one page group (at
+    /// most 32 keys) a warp. It takes the head dims one warp's whole-head O cannot hold (past
     /// [`STEEL_WARP_O_HEAD_DIMS`]).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct SteelWideTile {
@@ -209,7 +194,7 @@ pub mod steel_paged {
         /// take the shape (a head the classic kernel holds whole, a head dim not of whole
         /// fragments a slice, or a page its page groups do not tile).
         pub fn of(head_dim: u32, block_size: u32) -> Option<Self> {
-            let wn = head_dim / STEEL_WIDE_WARP_HEAD_DIMS;
+            let wn = head_dim / AppleSilicon::STEEL_WIDE_WARP_HEAD_DIMS;
             let group = block_size.min(32);
             let tile = Self {
                 bq: 2 * 16,
@@ -225,18 +210,21 @@ pub mod steel_paged {
 
         /// The kernel's symbol at `dtype_tag`.
         pub fn symbol(dtype_tag: &str) -> &'static str {
-            match dtype_tag {
-                "bf16" => "attention_steel_wide_paged_bf16",
-                _ => "attention_steel_wide_paged_f16",
-            }
+            by_dtype_tag(
+                dtype_tag,
+                [
+                    "attention_steel_wide_paged_f16",
+                    "attention_steel_wide_paged_bf16",
+                ],
+            )
         }
 
         /// The rope-once kernel's symbol at `dtype_tag` (its head dim and page the bake's).
         pub fn rope_once_symbol(dtype_tag: &str) -> &'static str {
-            match dtype_tag {
-                "bf16" => "rope_once_steel_wide_bf16",
-                _ => "rope_once_steel_wide_f16",
-            }
+            by_dtype_tag(
+                dtype_tag,
+                ["rope_once_steel_wide_f16", "rope_once_steel_wide_bf16"],
+            )
         }
 
         /// The threads its warps make.
@@ -363,8 +351,6 @@ pub mod stream;
 /// The pure tape-construction layer (no objc) — shared with the
 /// `#[forward]` macro, which constructs these values at expansion.
 pub mod tape;
-/// Apple Silicon target profiles and cost models.
-pub mod targets;
 pub mod vocab_suffix;
 
 // The bake: AoT metallib compiles.
@@ -463,13 +449,14 @@ pub mod kv_cache;
 // crates — the metal copy lives here next to the cuda copy in targets/cuda.
 pub mod forward_ctx;
 #[cfg(feature = "vision")]
-pub mod mm_dispatch;
-#[cfg(feature = "vision")]
 pub mod vision_arch;
 pub use forward_ctx::{EmbedPatch, ForwardCtx, HiddenRowsOut};
 pub use interpreter::metal::ForwardReads;
+/// [`PixelInput`] / [`MultimodalForward`] are backend-neutral compiler types;
+/// re-exported at the root so the macro's emissions under the `__gpu` alias
+/// name them through this crate.
 #[cfg(feature = "vision")]
-pub use mm_dispatch::{MultimodalForward, PixelInput};
+pub use scratchy_forward_compiler::{MultimodalForward, PixelInput};
 #[cfg(feature = "vision")]
 pub use vision_arch::{VisionArchWeights, VisionWrapper};
 

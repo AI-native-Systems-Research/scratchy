@@ -181,7 +181,7 @@ fn dedup_constants(module: &mut Module) -> bool {
 fn group_by_block(module: &Module, out: &mut Vec<Vec<OpPath>>) {
     let mut by_parent: HashMap<Vec<(usize, usize)>, Vec<OpPath>> = HashMap::new();
     for p in walk::paths(module) {
-        let key = p.0[..p.0.len() - 1].to_vec();
+        let key = p.get()[..p.get().len() - 1].to_vec();
         by_parent.entry(key).or_default().push(p);
     }
     let mut keys: Vec<Vec<(usize, usize)>> = by_parent.keys().cloned().collect();

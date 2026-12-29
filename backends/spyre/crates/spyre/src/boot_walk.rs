@@ -200,7 +200,8 @@ impl ElementStep {
                     Some(f) => half::f16::from_f32(x.to_f32() * f.get()),
                     None => x,
                 };
-                dst[..2].copy_from_slice(&ieee_to_sen(IeeeF16(x.to_bits())).0.to_le_bytes());
+                dst[..2]
+                    .copy_from_slice(&ieee_to_sen(IeeeF16::new(x.to_bits())).get().to_le_bytes());
             }
         }
     }

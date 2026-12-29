@@ -18,7 +18,6 @@ fn arch_dir() -> PathBuf {
 /// fails if the reader gains a key without the suite acknowledging it, which
 /// is the moment to decide whether the new key belongs in JSON at all.
 const KNOWN_KEYS: &[&str] = &[
-    "_comment",
     "vision_safetensors_layout",
     "vision_d_model_fingerprint",
     "vision_patch_embed_flatten",
@@ -31,10 +30,12 @@ const KNOWN_KEYS: &[&str] = &[
     "hf_architectures",
     "drafter_repo_infix",
     "head_targets",
+    "published_as",
     "checkpoint_of",
     "checkpoint_prefix",
     "reads_target_kv",
     "borrows",
+    "target_capture_layers",
     "top_level_weights",
     "scale_dtype",
     "tie_default",

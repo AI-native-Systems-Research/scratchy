@@ -149,11 +149,11 @@ fn the_gather_matvec_dequantizes_as_mlx() {
         let picks: Vec<u32> = vec![3, 0, 1, 3];
         let constants = PackedGatherQmvConstants {
             qmv: PackedQmvConstants {
-                k: KDimI32(k as i32),
-                n: NDimI32(n as i32),
+                k: KDimI32::new(k as i32),
+                n: NDimI32::new(n as i32),
                 codes: CodesLayout::AsWritten,
             },
-            rows: GatherRows::Tokens(TopK(top_k as u32)),
+            rows: GatherRows::Tokens(TopK::new(top_k as u32)),
         };
         let stem = if fast {
             "gather_qmv_fast"
@@ -196,7 +196,7 @@ fn the_grouped_gemm_dequantizes_as_mlx() {
         return;
     };
     let device = di.device.clone();
-    let nax = scratchy_target_metal::targets::is_nax_capable(di.profile.generation);
+    let nax = scratchy_target_metal::tape::targets::is_nax_capable(di.profile.generation);
     let (experts, n, k) = (3usize, 128usize, 2880usize);
     let bank = Bank::new(experts, n, k);
     let w = shared_slice(&device, &bank.codes);

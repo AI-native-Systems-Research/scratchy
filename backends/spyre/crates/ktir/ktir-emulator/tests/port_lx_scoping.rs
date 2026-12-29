@@ -62,7 +62,7 @@ thread_local! {
 fn ssa(name: &'static str) -> Ssa {
     NAMES.with(|n| {
         let mut n = n.borrow_mut();
-        let next = Ssa(n.len() as u32);
+        let next = Ssa::new(n.len() as u32);
         *n.entry(name).or_insert(next)
     })
 }

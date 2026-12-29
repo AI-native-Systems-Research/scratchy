@@ -4,13 +4,11 @@
 //
 //! Shared `#[cfg(test)]` IR-construction helpers.
 //!
-//! The dialect unit tests predate the arena-owned, typed-SSA `Operation` (they
-//! built ops from string names — `Operation::new(Some("%r"), "linalg.fill",
-//! &["%s"])` — against a textual MLIR parser that no longer exists). This
-//! module gives tests back the %-name ergonomics WITHOUT resurrecting that
-//! parser: [`Ops::op`] mints a fresh [`Ssa`] the first time a `%name` is used
-//! and reuses it on every later use, so a test still reads as a small MLIR-ish
-//! program while actually building typed, arena-backed IR.
+//! The dialect unit tests read best with %-names, but `Operation` is arena-owned
+//! and typed-SSA, and KTIR has no textual MLIR parser. This module gives tests
+//! %-name ergonomics WITHOUT a parser: [`Ops::op`] mints a fresh [`Ssa`] the
+//! first time a `%name` is used and reuses it on every later use, so a test
+//! reads as a small MLIR-ish program while building typed, arena-backed IR.
 //!
 //! `'static` throughout: `execute_ops`/`execute_region` require
 //! `Operation<'static>`, so every builder here goes through
@@ -47,7 +45,7 @@ impl Ops {
     pub(crate) fn ssa(&mut self, name: &'static str) -> Ssa {
         let next = &mut self.next;
         *self.names.entry(name).or_insert_with(|| {
-            let s = Ssa(*next);
+            let s = Ssa::new(*next);
             *next += 1;
             s
         })

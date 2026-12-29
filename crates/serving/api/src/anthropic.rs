@@ -1053,7 +1053,7 @@ pub async fn messages(
     body: Result<ApiJson<MessagesRequest>, ServeError>,
 ) -> Response {
     let request = match body {
-        Ok(ApiJson(request)) => request,
+        Ok(body) => body.get(),
         Err(e) => return AnthropicError(e).into_response(),
     };
     info!(
@@ -2499,7 +2499,7 @@ mod tests {
     fn test_stream_reports_prompt_and_cached_tokens() {
         let mut enc = AnthropicSseEncoder::new("r".into(), "m".into());
         let usage = StreamUsage {
-            prompt: crate::engine::PromptIndex(0),
+            prompt: crate::engine::PromptIndex::new(0),
             prompt_tokens: 1000,
             cached_tokens: 960,
             completion_tokens: 2,
@@ -2529,7 +2529,7 @@ mod tests {
     fn test_stream_reports_prompt_tokens_without_cache_hit() {
         let mut enc = AnthropicSseEncoder::new("r".into(), "m".into());
         let usage = StreamUsage {
-            prompt: crate::engine::PromptIndex(0),
+            prompt: crate::engine::PromptIndex::new(0),
             prompt_tokens: 512,
             cached_tokens: 0,
             completion_tokens: 1,

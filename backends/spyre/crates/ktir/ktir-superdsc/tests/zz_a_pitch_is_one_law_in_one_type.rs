@@ -104,7 +104,10 @@ fn the_gap_is_the_declared_extent_past_the_whole_sweep() {
         None,
         "a declared extent AT the sweep is no pitch"
     );
-    let short = Pitch::past(mb, PitchAxis::Rows, 4, 3).unwrap_err().0;
+    let short = Pitch::past(mb, PitchAxis::Rows, 4, 3)
+        .unwrap_err()
+        .get()
+        .to_owned();
     assert!(short.contains("shorter than the extent"), "{short}");
 }
 
@@ -130,7 +133,8 @@ fn the_stick_axis_rounds_the_sweep_up_to_whole_sticks() {
     // An allocation is whole sticks.
     let frac = Pitch::past(out, PitchAxis::Stick(Df::Fp16), 64, 200)
         .unwrap_err()
-        .0;
+        .get()
+        .to_owned();
     assert!(frac.contains("whole 64-element sticks"), "{frac}");
     // ⭐ ON THE VIEW: the half-move's own form — `out` sweeps 128 of a 256-element allocation —
     // states the step-0 wire exactly, the gap in ELEMENTS at the HBM core key.
@@ -164,10 +168,10 @@ fn a_stick_pitch_freezes_the_df_it_was_stated_in() {
     let stuck = view(&p, Allocation::Hbm)
         .with_pitch::<OutAxis>(&p, 256)
         .unwrap();
-    let e = stuck.clone().with_df(Df::Fp8).unwrap_err().0;
+    let e = stuck.clone().with_df(Df::Fp8).unwrap_err().get().to_owned();
     assert!(e.contains("stick axis 'out' states a pitch"), "{e}");
     let mut erased = AnyTensorArg::R3(stuck);
-    let e = erased.set_df(Df::Fp32).unwrap_err().0;
+    let e = erased.set_df(Df::Fp32).unwrap_err().get().to_owned();
     assert!(e.contains("another format's sticks"), "{e}");
     erased.set_df(Df::Fp16).expect("the same df is no change");
     assert_eq!(erased.view().df, Df::Fp16);
@@ -234,13 +238,15 @@ fn a_pitch_is_one_mechanism_per_axis_and_its_near_misses_refuse_by_name() {
     let short = view(&p, Allocation::Hbm)
         .with_pitch::<MbAxis>(&p, 3)
         .unwrap_err()
-        .0;
+        .get()
+        .to_owned();
     assert!(short.contains("shorter than the extent"), "{short}");
     // An axis the view does not have.
     let absent = view(&p, Allocation::Hbm)
         .with_pitch::<InAxis>(&p, 8)
         .unwrap_err()
-        .0;
+        .get()
+        .to_owned();
     assert!(absent.contains("not in layout"), "{absent}");
     // One axis, one mechanism — in either order.
     let both = view(&p, Allocation::Hbm)
@@ -248,14 +254,16 @@ fn a_pitch_is_one_mechanism_per_axis_and_its_near_misses_refuse_by_name() {
         .unwrap()
         .with_pitch::<MbAxis>(&p, 10)
         .unwrap_err()
-        .0;
+        .get()
+        .to_owned();
     assert!(both.contains("one axis states one"), "{both}");
     let both = view(&p, Allocation::Hbm)
         .with_pitch::<MbAxis>(&p, 10)
         .unwrap()
         .with_device_extent("mb", 16)
         .unwrap_err()
-        .0;
+        .get()
+        .to_owned();
     assert!(both.contains("one axis states one"), "{both}");
     // Different axes may each state their own.
     assert_eq!(
@@ -275,9 +283,17 @@ fn a_pitch_is_one_mechanism_per_axis_and_its_near_misses_refuse_by_name() {
     // The rank-erased writers state the same law over the same slot.
     let mut erased = AnyTensorArg::R3(view(&p, Allocation::Hbm));
     erased.set_pitch::<MbAxis>(&p, 10).expect("a rows pitch");
-    let both = erased.set_device_extent("mb", 16).unwrap_err().0;
+    let both = erased
+        .set_device_extent("mb", 16)
+        .unwrap_err()
+        .get()
+        .to_owned();
     assert!(both.contains("one axis states one"), "{both}");
-    let absent = erased.set_device_extent("in", 16).unwrap_err().0;
+    let absent = erased
+        .set_device_extent("in", 16)
+        .unwrap_err()
+        .get()
+        .to_owned();
     assert!(absent.contains("not in layout"), "{absent}");
     // A pitch re-stated over its own slot is the same law again: at the sweep the axis is swept
     // whole (the row-sliced contraction's standalone block).
@@ -292,7 +308,11 @@ fn a_pitch_is_one_mechanism_per_axis_and_its_near_misses_refuse_by_name() {
 fn an_lx_view_carries_no_pitch_in_either_order() {
     let p = plan();
     for lx in [Allocation::Lx, Allocation::LxCoreLocal] {
-        let e = view(&p, lx).with_pitch::<MbAxis>(&p, 10).unwrap_err().0;
+        let e = view(&p, lx)
+            .with_pitch::<MbAxis>(&p, 10)
+            .unwrap_err()
+            .get()
+            .to_owned();
         assert!(e.contains("LX-resident"), "{lx:?}: {e}");
         assert_eq!(
             axes(view(&p, lx).with_pitch::<MbAxis>(&p, 4).unwrap()),
@@ -304,7 +324,7 @@ fn an_lx_view_carries_no_pitch_in_either_order() {
                 .with_pitch::<MbAxis>(&p, 10)
                 .unwrap(),
         );
-        let e = pitched.set_allocation(lx).unwrap_err().0;
+        let e = pitched.set_allocation(lx).unwrap_err().get().to_owned();
         assert!(e.contains("LX-resident"), "{lx:?}: {e}");
         assert_eq!(
             pitched.view().allocation,

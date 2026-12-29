@@ -92,7 +92,19 @@ pub struct RungFacts {
 
 /// A model, by the name of its module: whose facts a declared dim names.
 #[derive(Clone, Copy, Debug)]
-pub struct ModelName<'a>(pub &'a str);
+pub struct ModelName<'a>(&'a str);
+
+impl<'a> ModelName<'a> {
+    /// The model whose module is named `v`.
+    pub const fn new(v: &'a str) -> Self {
+        Self(v)
+    }
+
+    /// Its module's name.
+    pub const fn get(self) -> &'a str {
+        self.0
+    }
+}
 
 /// One dim the producer declared: the model it is of, the dim, the number the graph evaluated it
 /// to, and the declaring graph's number for each bound the dim names (the row of
@@ -596,7 +608,7 @@ impl Tape {
                         text.push_str(", ");
                     }
                     let (n, p) = (order.name[*n as usize], order.program[*p as usize]);
-                    write!(text, "(N{n}, ProgramIx({p}))").expect("a string takes a write");
+                    write!(text, "(N{n}, ProgramIx::new({p}))").expect("a string takes a write");
                 }
                 text.push_str("];\n");
                 text
@@ -645,7 +657,7 @@ impl Tape {
             }
             file.push_str("],\ndscs: &[");
             for d in &per_program[first..last] {
-                write!(file, "DscIx({d}), ").expect("a string takes a write");
+                write!(file, "DscIx::new({d}), ").expect("a string takes a write");
             }
             file.push_str("],\ngroups: &[");
             for g in first_group..last_group {

@@ -92,7 +92,7 @@ fn refused(
 ) -> String {
     match r {
         Ok(_) => panic!("the build was accepted — the refusal under test did not fire"),
-        Err(e) => e.0,
+        Err(e) => e.get().to_owned(),
     }
 }
 

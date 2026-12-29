@@ -126,11 +126,11 @@ fn pv_program(acc: Acc) -> KtirNode {
     };
 
     // %0 = P address, %1 = V address, %2 = output address, %3 = the index constant 0.
-    let (p_p, p_v, p_out, zero) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3));
-    let (v_p, t_p, val_p) = (Ssa(4), Ssa(5), Ssa(6));
-    let (v_v, t_v, val_v) = (Ssa(7), Ssa(8), Ssa(9));
-    let (v_o, t_o) = (Ssa(10), Ssa(11));
-    let (acc_v, prod) = (Ssa(12), Ssa(13));
+    let (p_p, p_v, p_out, zero) = (Ssa::new(0), Ssa::new(1), Ssa::new(2), Ssa::new(3));
+    let (v_p, t_p, val_p) = (Ssa::new(4), Ssa::new(5), Ssa::new(6));
+    let (v_v, t_v, val_v) = (Ssa::new(7), Ssa::new(8), Ssa::new(9));
+    let (v_o, t_o) = (Ssa::new(10), Ssa::new(11));
+    let (acc_v, prod) = (Ssa::new(12), Ssa::new(13));
 
     let mut ops = vec![
         Operation::new(a, Some(zero), OpKind::ArithConstant, &[]).with_attr(
@@ -258,7 +258,7 @@ fn descriptors_of(k: &KtirNode) -> Result<String, String> {
         None,
         &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
     )
-    .map_err(|e| e.message)?;
+    .map_err(|e| e.get().to_owned())?;
     Ok(ops
         .iter()
         .map(|o| {

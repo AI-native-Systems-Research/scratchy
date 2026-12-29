@@ -185,7 +185,7 @@ pub fn assemble_rmsnorm<T: crate::collective::Tp>(
     // row to normalise, so the row count is refused HERE, at the one mint — the reduce above
     // refuses it too, over the same count.
     let pin_shape = crate::placement::OpLocalShape::rows_of_one_stick(t_rows).ok_or_else(|| {
-        crate::superdsc_error::SuperDscError(format!(
+        crate::superdsc_error::SuperDscError::new(format!(
             "rmsnorm {prefix}: a norm needs at least one row"
         ))
     })?;
@@ -343,12 +343,12 @@ pub fn assemble_rmsnorm_unit<T: crate::collective::Tp>(
                 Df::Fp16,
                 layout.map_or(ReduceDivision::Rows, BundleLayout::reduce_rows),
             )
-            .map_err(crate::superdsc_error::SuperDscError)?,
+            .map_err(crate::superdsc_error::SuperDscError::new)?,
             ReduceDataLeg::whole(&sq16),
             ReduceAccumLeg::new(&mean, crate::addr::DevOff::ZERO),
             out_id,
         )
-        .map_err(crate::superdsc_error::SuperDscError)?,
+        .map_err(crate::superdsc_error::SuperDscError::new)?,
         sym_id_base,
         layout,
     )?;

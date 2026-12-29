@@ -120,7 +120,8 @@ impl ResidentRunner {
                 "resident path is all-F16; tensor arg %{} is {:?} (non-F16 index/data \
                  tensors are not drivable here — the stick/base binding and set_sources \
                  both assume the model dtype). Runs correctly on the default CPU path.",
-                t.arg.0, t.dtype
+                t.arg.get(),
+                t.dtype
             ));
         }
 

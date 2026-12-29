@@ -9,7 +9,7 @@ use crate::spyre_forward::*;
 use crate::spyre_types::SuperDscSession;
 use crate::spyre_types::*;
 use crate::spyre_worker::*;
-use scratchy_serving_worker::error::ExecutorResult;
+use scratchy_serving_engine::error::ExecutorResult;
 use scratchy_target_spyre::host_buf::relend;
 #[cfg(feature = "spyre-hw")]
 use scratchy_target_spyre::paged_step::{BatchSeq, StepRows};
@@ -880,7 +880,7 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
             w as &dyn scratchy_target_spyre::forward_tape::WordTable,
         )
     }));
-    if flags().phase_time {
+    if flags().get() {
         eprintln!(
             "[sdsc-host] card_stage={:.2} ms  ({} tables, {} int32 binds)",
             t_stage.elapsed().as_secs_f64() * 1e3,

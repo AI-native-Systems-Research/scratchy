@@ -137,10 +137,10 @@ fn rig(c: &Case) -> Option<Rig> {
         baked_build(&cache, &PipelineKey::new(library, name, constants)).expect(name)
     };
     let normed = NormedGemvConstants {
-        n: NDim(c.n as u32),
-        k: KDim(c.k as u32),
-        eps: Eps(EPS),
-        offset: GainOffset(c.offset),
+        n: NDim::new(c.n as u32),
+        k: KDim::new(c.k as u32),
+        eps: Eps::new(EPS),
+        offset: GainOffset::new(c.offset),
     };
     let normed = build(
         "gemm",
@@ -154,9 +154,9 @@ fn rig(c: &Case) -> Option<Rig> {
     ];
     let plain = build("gemm", leak(format!("gemv_{act}_specialized")), dims);
     let norm = RmsNormConstants {
-        bucket_m: BucketM(1),
-        q_size: QSize(c.k as u32),
-        rms_norm_eps: RmsNormEps(EPS),
+        bucket_m: BucketM::new(1),
+        q_size: QSize::new(c.k as u32),
+        rms_norm_eps: RmsNormEps::new(EPS),
         weight_offset: c.offset,
     };
     let norm = build(

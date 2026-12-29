@@ -16,13 +16,13 @@ use crate::irtype::IrType;
 use crate::opkind::OpKind;
 
 const DIMS: &[i64] = &[64, 64];
-const OPERANDS: &[Ssa] = &[Ssa(0)];
+const OPERANDS: &[Ssa] = &[Ssa::new(0)];
 const ATTRS: &[(AttrKey, Attr<'static>)] = &[
     (AttrKey::Shape, Attr::IntList(DIMS)),
     (AttrKey::Dtype, Attr::Dtype(DType::F16)),
 ];
 const OPS: &[Operation<'static>] = &[Operation {
-    result: Some(Ssa(1)),
+    result: Some(Ssa::new(1)),
     op_type: OpKind::KtdpConstructMemoryView,
     operands: OPERANDS,
     attributes: ATTRS,
@@ -32,7 +32,7 @@ const OPS: &[Operation<'static>] = &[Operation {
     }),
     regions: &[],
 }];
-const ARGS: &[(Ssa, IrType<'static>)] = &[(Ssa(0), IrType::Index)];
+const ARGS: &[(Ssa, IrType<'static>)] = &[(Ssa::new(0), IrType::Index)];
 
 /// A whole function, as a `static`.
 pub static PROGRAM: IRFunction<'static> = IRFunction {

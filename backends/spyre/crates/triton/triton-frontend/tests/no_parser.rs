@@ -205,7 +205,7 @@ fn control_planted_difference_is_caught_without_the_parser_feature() {
         .find(|o| o.name == "tt.descriptor_load")
         .and_then(|o| o.results.first().copied())
         .expect("no tt.descriptor_load");
-    mutated.values[target.0 as usize].ty = Type::tensor(&[32], Type::f16());
+    mutated.values[target.get() as usize].ty = Type::tensor(&[32], Type::f16());
     let r = diff::compare(&expected, &mutated);
     assert!(
         r.findings

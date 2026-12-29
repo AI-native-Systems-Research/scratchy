@@ -101,9 +101,9 @@ impl SourceSlots {
                         layers.extend_from_slice(run);
                         layers.len() - run.len()
                     });
-                placed.push((r, SourceSlot(len + at as u32)));
+                placed.push((r, SourceSlot::new(len + at as u32)));
             }
-            let first = SourceSlot(len);
+            let first = SourceSlot::new(len);
             len += layers.len() as u32;
             blocks.push(SlotBlock {
                 first,
@@ -173,7 +173,7 @@ mod tests {
     use super::*;
 
     fn layers(ls: &[u32]) -> Vec<LayerId> {
-        ls.iter().map(|&l| LayerId(l)).collect()
+        ls.iter().map(|&l| LayerId::new(l)).collect()
     }
 
     /// A rolled run and the unrolled layers of the same tensor share one block: each unrolled
@@ -181,16 +181,16 @@ mod tests {
     #[test]
     fn unrolled_layers_reuse_the_rolled_run() {
         let mut s = SourceSlots::default();
-        let (ix, w) = (SourceIx(3), WeightTensor::Weight);
+        let (ix, w) = (SourceIx::new(3), WeightTensor::Weight);
         let singles: Vec<RunId> = (0..4).map(|l| s.run(ix, w, layers(&[l]))).collect();
         let rolled = s.run(ix, w, layers(&[1, 2, 3]));
-        let other = s.run(SourceIx(4), w, layers(&[0, 1]));
+        let other = s.run(SourceIx::new(4), w, layers(&[0, 1]));
         let slots = s.number();
-        assert_eq!(slots.slot(rolled), SourceSlot(0));
-        let at: Vec<u32> = singles.iter().map(|&r| slots.slot(r).0).collect();
+        assert_eq!(slots.slot(rolled), SourceSlot::new(0));
+        let at: Vec<usize> = singles.iter().map(|&r| slots.slot(r).get()).collect();
         assert_eq!(at, [3, 0, 1, 2]);
-        assert_eq!(slots.slot(other), SourceSlot(4));
+        assert_eq!(slots.slot(other), SourceSlot::new(4));
         assert_eq!(slots.blocks()[0].layers, layers(&[1, 2, 3, 0]));
-        assert_eq!(slots.blocks()[1].first, SourceSlot(4));
+        assert_eq!(slots.blocks()[1].first, SourceSlot::new(4));
     }
 }

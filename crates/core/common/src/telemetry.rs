@@ -49,7 +49,20 @@ pub fn init_tracing(log_level: &str) {
 #[derive(Debug, Clone)]
 pub struct OtelConfig {
     /// OTLP endpoint (e.g. "http://localhost:4317" for gRPC).
-    pub endpoint: String,
+    endpoint: String,
+}
+
+#[cfg(feature = "otel")]
+impl OtelConfig {
+    /// The configuration that exports to `endpoint`.
+    pub fn new(endpoint: String) -> Self {
+        Self { endpoint }
+    }
+
+    /// The OTLP endpoint.
+    pub fn get(&self) -> &str {
+        &self.endpoint
+    }
 }
 
 /// Build an OTLP span exporter for the given endpoint.
@@ -197,18 +210,14 @@ mod tests {
 
         #[test]
         fn test_otel_config_debug() {
-            let config = OtelConfig {
-                endpoint: "http://localhost:4317".to_string(),
-            };
+            let config = OtelConfig::new("http://localhost:4317".to_string());
             let debug_str = format!("{config:?}");
             assert!(debug_str.contains("localhost:4317"));
         }
 
         #[test]
         fn test_otel_config_clone() {
-            let config = OtelConfig {
-                endpoint: "http://collector:4317".to_string(),
-            };
+            let config = OtelConfig::new("http://collector:4317".to_string());
             let cloned = config.clone();
             assert_eq!(config.endpoint, cloned.endpoint);
         }

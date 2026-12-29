@@ -95,6 +95,9 @@ struct Walk<'a> {
     /// Where each test-only `mod name;` (`#[cfg(test)] mod name;`) lives: its file, and its
     /// directory for the modules under it.
     test_mods: Vec<String>,
+    /// The file's newtypes: each struct of one private field, whose `new` and `get` are the one
+    /// way in and the one way out (P5.b), not a raw scalar crossing an API.
+    newtypes: std::collections::HashSet<String>,
 }
 
 /// What one Rust file holds: its sites, its fn bodies for the duplicate meter, and the paths of
@@ -126,6 +129,7 @@ pub fn scan(file: &File, text: &str, names: &Names) -> Scanned {
         ratchet: ratchet::reads(&file.rel),
         mod_dir,
         test_mods: Vec::new(),
+        newtypes: newtypes(&ast.items),
     };
     let top = Own {
         name: FILE_OWNER.to_string(),
@@ -220,7 +224,7 @@ impl Walk<'_> {
                     };
                     self.enter(it.span(), &own);
                     if let syn::TraitItem::Fn(f) = it {
-                        self.sig(&f.sig, &t.vis, &own);
+                        self.sig(&f.sig, &t.vis, &own, Sig::Api);
                         if let Some(block) = &f.default {
                             self.body(block, &own);
                         }
@@ -231,7 +235,7 @@ impl Walk<'_> {
             syn::Item::Fn(f) => {
                 let own = child(f.sig.ident.to_string(), &f.attrs);
                 self.enter(f.span(), &own);
-                self.sig(&f.sig, &f.vis, &own);
+                self.sig(&f.sig, &f.vis, &own, Sig::Api);
                 self.body(&f.block, &own);
                 self.owner_tokens(f.to_token_stream(), &own);
             }
@@ -344,7 +348,12 @@ impl Walk<'_> {
                 syn::ImplItem::Fn(f) => {
                     // A trait impl's signature is the trait's, counted once at the trait.
                     if !of_trait {
-                        self.sig(&f.sig, &f.vis, &item_own);
+                        let of = if self.newtypes.contains(&ty) && is_door(&f.sig) {
+                            Sig::Door
+                        } else {
+                            Sig::Api
+                        };
+                        self.sig(&f.sig, &f.vis, &item_own, of);
                     }
                     self.body(&f.block, &item_own);
                     self.owner_tokens(f.to_token_stream(), &item_own);
@@ -392,8 +401,9 @@ impl Walk<'_> {
     }
 
     /// A signature: string errors, raw scalars and bools across it, and escape-hatch names.
-    fn sig(&mut self, sig: &syn::Signature, vis: &syn::Visibility, own: &Own) {
-        let public = matches!(vis, syn::Visibility::Public(_));
+    fn sig(&mut self, sig: &syn::Signature, vis: &syn::Visibility, own: &Own, of: Sig) {
+        let door = of == Sig::Door;
+        let public = matches!(vis, syn::Visibility::Public(_)) && !door;
         let line = sig.span().start().line;
         let name = sig.ident.to_string();
         if name == "from_untyped"
@@ -417,7 +427,7 @@ impl Walk<'_> {
                 continue;
             };
             let pat = arg.pat.to_token_stream().to_string();
-            if is_path(&arg.ty, "bool") {
+            if is_path(&arg.ty, "bool") && !door {
                 self.site(Leaf::P5BoolParams, own, line, format!("`{pat}: bool`"));
             }
             if public && raw_scalar(&arg.ty).is_some() {
@@ -974,6 +984,53 @@ fn path_attr(attrs: &[syn::Attribute]) -> Option<String> {
 }
 
 /// The last path segment of a type, `_` for a type with none.
+/// What a signature is to the scalar meters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sig {
+    /// A newtype's own `new` or `get`: its scalar is the newtype's, not an API's.
+    Door,
+    /// Any other fn.
+    Api,
+}
+
+/// The structs of one private field among `items`, nested modules' included.
+fn newtypes(items: &[syn::Item]) -> std::collections::HashSet<String> {
+    let mut found = std::collections::HashSet::new();
+    for item in items {
+        match item {
+            syn::Item::Struct(s) => {
+                let mut fields = s.fields.iter();
+                if let (Some(f), None) = (fields.next(), fields.next())
+                    && matches!(f.vis, syn::Visibility::Inherited)
+                {
+                    found.insert(s.ident.to_string());
+                }
+            }
+            syn::Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
+                    found.extend(newtypes(inner));
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// A newtype's door: `new`, of one argument, to `Self`; or `get`, of its receiver alone.
+fn is_door(sig: &syn::Signature) -> bool {
+    let receiver = matches!(sig.inputs.first(), Some(syn::FnArg::Receiver(_)));
+    match sig.ident.to_string().as_str() {
+        "new" => {
+            sig.inputs.len() == 1
+                && !receiver
+                && matches!(&sig.output, syn::ReturnType::Type(_, ty) if is_path(ty, "Self"))
+        }
+        "get" => sig.inputs.len() == 1 && receiver,
+        _ => false,
+    }
+}
+
 fn last_segment(ty: &syn::Type) -> String {
     match ty {
         syn::Type::Path(p) => p

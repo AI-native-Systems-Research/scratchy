@@ -44,10 +44,15 @@ pub struct TapeVariant {
 /// per-kernel constants struct migrates the literals to typed slot
 /// references.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
-pub struct ConstSlot(pub u16);
+pub struct ConstSlot(u16);
 
 impl ConstSlot {
-    pub fn get(self) -> u16 {
+    /// The function-constant slot `v`.
+    pub const fn new(v: u16) -> Self {
+        Self(v)
+    }
+
+    pub const fn get(self) -> u16 {
         self.0
     }
 }

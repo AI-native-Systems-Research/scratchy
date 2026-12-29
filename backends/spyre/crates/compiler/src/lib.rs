@@ -10,6 +10,8 @@ pub use bake::fill_tape_glue;
 mod ktir_tokens;
 mod weights;
 
+use std::path::PathBuf;
+
 use proc_macro2::TokenStream;
 use quote::quote;
 use scratchy_forward_compiler_macro::target::{
@@ -21,7 +23,17 @@ pub struct Spyre {
     /// The float8 (e4m3) KV cache (`kv/fp8`, the spyre CLI's card default (`spyre-hw`)): every
     /// model the build bakes whose KV heads are whole float8 sticks ([`FP8_HEADS`]) stores it as
     /// float8, the reference's `kv_cache_dtype=fp8`; every other model keeps its 16-bit cache.
-    pub kv_fp8: bool,
+    kv_fp8: bool,
+    /// Where the bake writes each bundle's dxp input (`superdsc-dump`): the tape build script's
+    /// own output directory, the one place that knows it. `None` writes no dump.
+    dump_dir: Option<PathBuf>,
+}
+
+impl Spyre {
+    /// Whether it bakes the float8 KV cache.
+    pub const fn kv_fp8(&self) -> bool {
+        self.kv_fp8
+    }
 }
 
 /// ⭐ THE HEADS SPYRE'S FLOAT8 KV STORE HOLDS — whole sticks of the card's float8 format, its
@@ -47,7 +59,13 @@ impl Spyre {
     pub const fn of_kv_features(kv_fp8: bool, kv_dense: bool) -> Self {
         Self {
             kv_fp8: kv_fp8 && !kv_dense,
+            dump_dir: None,
         }
+    }
+
+    /// This emitter, its bake writing each bundle's dxp input under `dump_dir` (`None`: no dump).
+    pub fn with_dump_dir(self, dump_dir: Option<PathBuf>) -> Self {
+        Self { dump_dir, ..self }
     }
 }
 
@@ -221,7 +239,7 @@ impl TargetEmitter for Spyre {
 
             #(
                 ::scratchy_forward_compiler::inventory::submit! {
-                    ::scratchy_target_spyre::SpyreArchRegistration(#rows)
+                    ::scratchy_target_spyre::SpyreArchRegistration::new(#rows)
                 }
             )*
         }
@@ -243,7 +261,7 @@ impl TargetEmitter for Spyre {
                 cx.inferred,
                 decode_bounds,
                 &mut out,
-                cx.dump_dir,
+                self.dump_dir.as_deref(),
             ),
             None => eprintln!(
                 "[wavefront] {}: no decode (num_tokens=1) workload point",

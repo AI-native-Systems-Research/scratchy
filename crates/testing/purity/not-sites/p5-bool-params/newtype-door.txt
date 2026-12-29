@@ -1,0 +1,13 @@
+crates/fixture/src/p5_bool_door.rs
+/// A newtype over a `bool` is the type a `bool` parameter should be; its `new` is its way in.
+pub struct Fp8(bool);
+
+impl Fp8 {
+    pub const fn new(v: bool) -> Self {
+        Self(v)
+    }
+
+    pub const fn get(self) -> bool {
+        self.0
+    }
+}

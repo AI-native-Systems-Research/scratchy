@@ -46,7 +46,7 @@ fn rope_on_read_decode_parity_bench() {
     };
     let device = di.device.clone();
     let (machinery_bar, rot_bar) =
-        if scratchy_target_metal::targets::is_nax_capable(di.profile.generation) {
+        if scratchy_target_metal::tape::targets::is_nax_capable(di.profile.generation) {
             (1.15, 2.0)
         } else {
             (1.35, 3.0)

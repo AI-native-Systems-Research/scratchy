@@ -574,9 +574,9 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
                 let mut exec = Executor::load(
                     card,
                     code,
-                    Vocab(vocab),
-                    KvDim(kv_dim),
-                    PoolPages(num_blocks as i64),
+                    Vocab::new(vocab),
+                    KvDim::new(kv_dim),
+                    PoolPages::new(num_blocks as i64),
                 )?;
                 // ⭐ THE GRAPH'S OWN SOURCE FACTS — the count and the resident ids are stamped on the
                 // layout this session's `code` carries, so the completeness walk covers exactly the
@@ -669,8 +669,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
             })?;
         let exec = ranks.first();
         Ok(Self {
-            vocab: exec.vocab.0,
-            kv_dim: exec.kv_dim.0,
+            vocab: exec.vocab.get(),
+            kv_dim: exec.kv_dim.get(),
             pmask_slots: exec.pmask_slots(),
             ranks,
         })
@@ -799,7 +799,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
     pub fn step_body(&mut self, start: usize) -> Result<crate::superdsc_exec::StepBody> {
         // Every rank runs the same bundle at the same position, so every rank selects the same body.
         self.lead()
-            .step_body(crate::superdsc_exec::SeqPos(start as i64))
+            .step_body(crate::superdsc_exec::SeqPos::new(start as i64))
     }
 
     /// ⭐ BIND AND SUBMIT ONE PIPELINED STEP — the step's binds packed ONCE for the world into
@@ -842,8 +842,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
                 let landed = e.submit_step(
                     step,
                     card,
-                    NewTokens(n_new as i64),
-                    SeqPos(seq_pos as i64),
+                    NewTokens::new(n_new as i64),
+                    SeqPos::new(seq_pos as i64),
                     form,
                 )?;
                 if rb_time {

@@ -36,7 +36,7 @@ fn main() {
         println!(
             "{prefix}{:?} -> %{:?} = op({}) [{}] dim={} value={} ty={:?}",
             o.op_type,
-            o.result.map(|r| r.0).unwrap_or(u32::MAX),
+            o.result.map(|r| r.get()).unwrap_or(u32::MAX),
             o.operands.len(),
             names.join(", "),
             dim,
@@ -45,7 +45,7 @@ fn main() {
         );
     };
     if let Some(w) = ssa_want {
-        let s = ktir_core::ir::Ssa(w);
+        let s = ktir_core::ir::Ssa::new(w);
         // producers, two levels up
         let mut frontier = vec![s];
         for level in 0..3 {

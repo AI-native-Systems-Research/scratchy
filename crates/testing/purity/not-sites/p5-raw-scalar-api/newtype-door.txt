@@ -1,0 +1,13 @@
+crates/fixture/src/p5_raw_door.rs
+/// A newtype's own constructor and accessor are its one way in and out, not an API's raw scalar.
+pub struct Rows(u32);
+
+impl Rows {
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}

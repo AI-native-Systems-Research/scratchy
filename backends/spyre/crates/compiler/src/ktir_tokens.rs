@@ -56,8 +56,8 @@ fn variant(name: &'static str) -> proc_macro2::TokenStream {
 }
 
 fn ssa(s: ktir_core::ir::Ssa) -> proc_macro2::TokenStream {
-    let n = proc_macro2::Literal::u32_unsuffixed(s.0);
-    quote! { __KSsa(#n) }
+    let n = proc_macro2::Literal::u32_unsuffixed(s.get());
+    quote! { __KSsa::new(#n) }
 }
 
 fn dtype(d: ktir_core::dtypes::DType) -> proc_macro2::TokenStream {

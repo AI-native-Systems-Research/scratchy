@@ -238,14 +238,14 @@ impl SourceReads {
         };
         for ix in bound {
             let mut named = false;
-            let reads = self.weights.entry(ix.0).or_default();
+            let reads = self.weights.entry(ix.get()).or_default();
             for &r in &rows.rows {
                 let row = sources.get(r as usize).map_or(&[][..], Vec::as_slice);
                 named |= row.iter().any(|s| s.ix == ix);
                 reads.extend(read_through(step_operands, rows.half, r, ix));
             }
             if !named {
-                (self.unnamed.entry(ix.0)).or_insert_with(|| format!("{:?}", cmd.kernel()));
+                (self.unnamed.entry(ix.get())).or_insert_with(|| format!("{:?}", cmd.kernel()));
             }
         }
     }
@@ -403,9 +403,12 @@ impl CommandPool {
             .map_err(|e| BakeDefect(format!("an affine matmul's weight: {e}")))?;
         for (half, row, ix, g) in reads {
             let read = (g.n.get(), g.k.get(), g.bits.get(), g.group_size.get());
-            self.packed_reads.entry(ix.0).or_default().insert(read);
+            self.packed_reads.entry(ix.get()).or_default().insert(read);
             let read = read_through(operands, half, row, ix);
-            self.packed_weights.entry(ix.0).or_default().extend(read);
+            self.packed_weights
+                .entry(ix.get())
+                .or_default()
+                .extend(read);
         }
         Ok(())
     }
@@ -414,11 +417,11 @@ impl CommandPool {
         let ix = self.table.intern(cmd).map_err(|e| {
             BakeDefect(format!(
                 "more than {} distinct commands: a command index cannot address them",
-                e.distinct - 1
+                e.get() - 1
             ))
         })?;
-        let ix = proc_macro2::Literal::u16_unsuffixed(ix.0);
-        Ok(quote! { I(#ix) })
+        let ix = proc_macro2::Literal::usize_unsuffixed(ix.get());
+        Ok(quote! { I::new(#ix) })
     }
 
     /// Add the baked kernels `commands` name for tape `variant` at activation `dtype` to the
@@ -535,7 +538,8 @@ impl CommandPool {
             .collect::<Result<Vec<_>, BakeDefect>>()?;
         let gemm_ats = (parts.gemms.iter())
             .map(|at| {
-                let (entry, slot) = (at.entry.raw(), slots.slot(at.layer).0);
+                let entry = at.entry.raw();
+                let slot = proc_macro2::Literal::usize_unsuffixed(slots.slot(at.layer).get());
                 let operands = at.operands.raw();
                 quote!(gemm_at(#entry, #slot, #operands))
             })
@@ -599,7 +603,7 @@ impl CommandPool {
                 ) -> __tl::GemmAt<__ti::SourceSlot> {
                     __tl::GemmAt {
                         entry: __ti::PartIx::at(entry),
-                        layer: __ti::SourceSlot(slot),
+                        layer: __ti::SourceSlot::new(slot),
                         operands: __ti::PartIx::at(operands),
                     }
                 }
@@ -651,14 +655,14 @@ impl CommandPool {
                 #(#statics)*
                 pub(super) static TABLE: __tl::CommandTable<__ti::SourceSlot> = __tl::CommandTable {
                     commands: &COMMANDS,
-                    symbols: __ti::PartArray(&SYMBOLS),
-                    constants: __ti::PartArray(&CONSTANTS),
-                    dispatches: __ti::PartArray(&DISPATCHES),
-                    bindings: __ti::PartArray(&BINDINGS),
-                    gemms: __ti::PartArray(&GEMMS),
-                    gemm_entries: __ti::PartArray(&GEMM_ENTRIES),
-                    gemm_operands: __ti::PartArray(&GEMM_OPERANDS),
-                    gates: __ti::PartArray(&GATES),
+                    symbols: __ti::PartArray::new(&SYMBOLS),
+                    constants: __ti::PartArray::new(&CONSTANTS),
+                    dispatches: __ti::PartArray::new(&DISPATCHES),
+                    bindings: __ti::PartArray::new(&BINDINGS),
+                    gemms: __ti::PartArray::new(&GEMMS),
+                    gemm_entries: __ti::PartArray::new(&GEMM_ENTRIES),
+                    gemm_operands: __ti::PartArray::new(&GEMM_OPERANDS),
+                    gates: __ti::PartArray::new(&GATES),
                 };
                 pub(super) static KERNELS: [__tl::BakedKernel; #kernels_len] = [ #(#kernels),* ];
             }
@@ -847,7 +851,7 @@ impl TypedGemms {
             |g: &&scratchy_target_metal::tape::lowered::GemmEntry| Self::typed_weight(typed, g);
         let read: std::collections::BTreeSet<u32> =
             (parts.gemm_entries.iter().filter(typed_weight))
-                .map(|g| g.ix.0)
+                .map(|g| g.ix.get())
                 .collect();
         // Each read slot's GEMMs' DSL weights, by marker: a slot no GEMM's op names a weight of
         // refuses the bake.
@@ -858,12 +862,12 @@ impl TypedGemms {
             })
             .collect::<Result<_, BakeDefect>>()?;
         let gemm_dims = (parts.gemm_entries.iter().filter(typed_weight))
-            .map(|g| (g.ix.0, g.dims.n, g.dims.k))
+            .map(|g| (g.ix.get(), g.dims.n, g.dims.k))
             .collect();
         // A typed family a command binds and no row it was lowered from names: its rows' ops say
         // nothing of what the slot must hold.
         if let Some((ix, kernel)) =
-            (sources.unnamed.iter()).find(|(ix, _)| typed.contains(&SourceIx(**ix)))
+            (sources.unnamed.iter()).find(|(ix, _)| typed.contains(&SourceIx::new(**ix)))
         {
             return Err(BakeDefect(format!(
                 "a {kernel} command binds typed weight family {ix}, which no row it was lowered \
@@ -876,7 +880,7 @@ impl TypedGemms {
         let held = |ix: u32| -> Result<Option<HeldMarkers>, BakeDefect> {
             match sources.weights.get(&ix).filter(|ids| !ids.is_empty()) {
                 Some(ids) => held_markers(ix, Some(ids), weight_markers, "commands").map(Some),
-                None if named.contains(&SourceIx(ix)) => Ok(None),
+                None if named.contains(&SourceIx::new(ix)) => Ok(None),
                 None => Err(BakeDefect(format!(
                     "typed weight family {ix} is bound by commands whose rows read no weight \
                      through it, and the model does not name it"
@@ -893,8 +897,8 @@ impl TypedGemms {
                 } else {
                     &mut bound
                 };
-                if let std::collections::btree_map::Entry::Vacant(v) = to.entry(ix.0) {
-                    v.insert(held(ix.0)?);
+                if let std::collections::btree_map::Entry::Vacant(v) = to.entry(ix.get()) {
+                    v.insert(held(ix.get())?);
                 }
             }
         }
@@ -902,15 +906,15 @@ impl TypedGemms {
         for g in &parts.gemm_entries {
             if typed.contains(&g.ix)
                 && !Self::typed_weight(typed, g)
-                && let std::collections::btree_map::Entry::Vacant(v) = bound.entry(g.ix.0)
+                && let std::collections::btree_map::Entry::Vacant(v) = bound.entry(g.ix.get())
             {
-                v.insert(held(g.ix.0)?);
+                v.insert(held(g.ix.get())?);
             }
         }
         // Each typed family's one affine read: two are no one slot's.
         let mut affine = std::collections::BTreeMap::new();
         for (&ix, reads) in packed_reads {
-            if !typed.contains(&SourceIx(ix)) {
+            if !typed.contains(&SourceIx::new(ix)) {
                 continue;
             }
             let [(n, k, bits, group)] = reads.iter().copied().collect::<Vec<_>>()[..] else {
@@ -951,7 +955,7 @@ impl TypedGemms {
                     ix,
                     which: WeightTensor::Weight,
                     ..
-                } if typed.contains(ix) => Some(ix.0),
+                } if typed.contains(ix) => Some(ix.get()),
                 _ => None,
             });
             match weight {
@@ -967,7 +971,7 @@ impl TypedGemms {
                             .find(|v| v.index == at)
                             .map(|v| v.bits)
                     };
-                    let (k, n) = (value(AFFINE_K.0), value(AFFINE_N.0));
+                    let (k, n) = (value(AFFINE_K.get()), value(AFFINE_N.get()));
                     if (k, n) != (Some(read.k), Some(read.n)) {
                         return Err(BakeDefect(format!(
                             "{kernel:?} over typed weight family {ix} is baked at k {k:?}, n \
@@ -998,7 +1002,7 @@ impl TypedGemms {
     }
 
     fn part(slot: SourceIx) -> proc_macro2::Ident {
-        quote::format_ident!("__SCALES{}", slot.0)
+        quote::format_ident!("__SCALES{}", slot.get())
     }
 
     fn packed_slot(slot: u32) -> proc_macro2::Ident {
@@ -1015,11 +1019,11 @@ impl TypedGemms {
     }
 
     fn gemm(slot: SourceIx) -> proc_macro2::Ident {
-        quote::format_ident!("__GEMM{}", slot.0)
+        quote::format_ident!("__GEMM{}", slot.get())
     }
 
     fn source(slot: SourceIx) -> proc_macro2::Ident {
-        quote::format_ident!("__SOURCE{}", slot.0)
+        quote::format_ident!("__SOURCE{}", slot.get())
     }
 
     /// GEMM entry `g`'s tokens, for one over a typed weight: its slot's index and dims, and its
@@ -1109,8 +1113,8 @@ impl TypedGemms {
         // holds each of them has one (`gemm_slot`, `holds`).
         let weights = self.gemm_weights.iter().map(|(&ix, (first, rest))| {
             let (c, s) = (
-                Self::gemm(SourceIx(ix)),
-                crate::canonical::slot(SourceIx(ix)),
+                Self::gemm(SourceIx::new(ix)),
+                crate::canonical::slot(SourceIx::new(ix)),
             );
             quote!(const #c: #tt::GemmSlotWeight = {
                 #(#tt::holds::<super::#s, super::__weights::#rest>();)*
@@ -1118,14 +1122,14 @@ impl TypedGemms {
             };)
         });
         let gemm_dims = self.gemm_dims.iter().map(|&(ix, n, k)| {
-            let s = crate::canonical::slot(SourceIx(ix));
+            let s = crate::canonical::slot(SourceIx::new(ix));
             let (n, k) = (unsigned(n), unsigned(k));
             quote!(const _: () = #tt::gemm_dims_agree::<super::#s, #n, #k>();)
         });
         // Each bound slot's index, as its commands' rows' ops read it (`source_slot`, `holds`); a
         // slot read through no operand by its index alone.
         let sources = self.bound.iter().map(|(&ix, held)| {
-            let ix = SourceIx(ix);
+            let ix = SourceIx::new(ix);
             let (c, s) = (Self::source(ix), crate::canonical::slot(ix));
             match held {
                 Some((first, rest)) => quote!(const #c: __ti::SourceIx = {
@@ -1138,7 +1142,7 @@ impl TypedGemms {
         // Each slot an affine part of which is bound: likewise, and only an affine slot has one
         // (`packed_part`, `packed_part_of`).
         let parts = self.parts.iter().map(|(&ix, held)| {
-            let ix = SourceIx(ix);
+            let ix = SourceIx::new(ix);
             let (c, s) = (Self::part(ix), crate::canonical::slot(ix));
             match held {
                 Some((first, rest)) => quote!(const #c: __ti::SourceIx = {
@@ -1149,7 +1153,10 @@ impl TypedGemms {
             }
         });
         let affine = self.affine.iter().map(|(&ix, r)| {
-            let (c, s) = (Self::packed_slot(ix), crate::canonical::slot(SourceIx(ix)));
+            let (c, s) = (
+                Self::packed_slot(ix),
+                crate::canonical::slot(SourceIx::new(ix)),
+            );
             let w = quote!(::scratchy_tensors::typed);
             let (b, g) = (
                 quote::format_ident!("B{}", r.bits),
@@ -1322,7 +1329,19 @@ use scratchy_target_metal::tape::targets::MetalTargetProfile;
 pub const CLASSES: [GenClass; 4] = [GenClass::M1, GenClass::Mid, GenClass::M5, GenClass::M5Wide];
 
 /// Why a bucket's tape could not bake — a defect; the caller panics with it.
-pub struct BakeDefect(pub String);
+pub struct BakeDefect(String);
+
+impl BakeDefect {
+    /// The defect `v` describes.
+    pub fn new(v: String) -> Self {
+        Self(v)
+    }
+
+    /// What it says.
+    pub fn get(&self) -> &String {
+        &self.0
+    }
+}
 
 impl std::fmt::Display for BakeDefect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1379,7 +1398,7 @@ pub fn kv_cap_ladder(
         .max(floor);
     let rungs = std::iter::successors(Some(floor), |r| r.checked_mul(2));
     let rungs = rungs.take_while(|&r| r < top).chain([top]);
-    rungs.map(MaxBlocksPerSeq).collect()
+    rungs.map(MaxBlocksPerSeq::new).collect()
 }
 
 fn profile_for(class: GenClass) -> MetalTargetProfile {
@@ -1487,7 +1506,7 @@ fn name_operands(
                 let ix = g.weight.ix;
                 let read =
                     (rows.rows.iter()).flat_map(|&r| read_through(step_operands, rows.half, r, ix));
-                gemm_weights.entry(ix.0).or_default().extend(read);
+                gemm_weights.entry(ix.get()).or_default().extend(read);
             }
             let command = match cmd.command {
                 TapeCommand::Gemm(g) => TapeCommand::Gemm(Gemm {
