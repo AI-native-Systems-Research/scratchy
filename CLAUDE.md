@@ -223,6 +223,13 @@ cargo run -p scratchy-purity -- effect upstream/main  # the block for the PR des
 - `<base>` is the revision the PR merges into: `upstream/main` in a clone whose `upstream` fetches
   `AI-native-Systems-Research/scratchy`, `origin/main` in one where `origin` does.
 
+## Purity lints (`lints/scratchy-purity-lints`)
+P11's comment, escape-hatch and opt-out rules and P12's error-code rule, which the metric pins
+at zero, are also rustc lints, run by dylint, each `forbid`: the **purity** jobs fail on any
+site, at the line it is typed. `scripts/purity.sh --scope all` runs
+every scope this host builds, and `--file <path>` the package that owns one file, for a check
+while iterating. A finding is the verdict: fix the code, never opt the site out.
+
 ## Commits & PR titles
 Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) for
 both, scoped to the crate or area touched (`fix(metal): ...`).

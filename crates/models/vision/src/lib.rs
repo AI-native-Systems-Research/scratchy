@@ -126,79 +126,16 @@ impl VisionConfig {
         grid_thw: &[(u32, u32, u32)],
         total_l: usize,
     ) -> (Vec<u16>, Vec<u16>) {
-        let head_dim = self.head_dim();
-        let half_rot = head_dim / 2;
-        let freq_axis_dim = half_rot / 2;
-        let s = self.spatial_merge_size as usize;
-
-        let inv_freq: Vec<f32> = (0..freq_axis_dim)
-            .map(|i| 1.0 / ROPE_THETA.powf((2 * i) as f32 / (half_rot as f32)))
-            .collect();
-
-        let mut cos = Vec::<u16>::with_capacity(total_l * half_rot);
-        let mut sin = Vec::<u16>::with_capacity(total_l * half_rot);
-        for &(t, h, w) in grid_thw {
-            let (h, w, t) = (h as usize, w as usize, t as usize);
-            debug_assert_eq!(h % s, 0, "h must be divisible by spatial_merge_size");
-            debug_assert_eq!(w % s, 0, "w must be divisible by spatial_merge_size");
-            let h_blocks = h / s;
-            let w_blocks = w / s;
-            let frame_len = h * w;
-            let mut hpos = vec![0u32; frame_len];
-            let mut wpos = vec![0u32; frame_len];
-            let mut idx = 0usize;
-            for hb in 0..h_blocks {
-                for wb in 0..w_blocks {
-                    for sh in 0..s {
-                        for sw in 0..s {
-                            hpos[idx] = (hb * s + sh) as u32;
-                            wpos[idx] = (wb * s + sw) as u32;
-                            idx += 1;
-                        }
-                    }
-                }
-            }
-            for _ in 0..t {
-                for token in 0..frame_len {
-                    let hp = hpos[token] as f32;
-                    let wp = wpos[token] as f32;
-                    match self.rope_style {
-                        VisionRopeStyle::NeoxHw => {
-                            for &f in inv_freq.iter() {
-                                let theta_h = hp * f;
-                                cos.push(f32_to_bf16(theta_h.cos()));
-                                sin.push(f32_to_bf16(theta_h.sin()));
-                            }
-                            for &f in inv_freq.iter() {
-                                let theta_w = wp * f;
-                                cos.push(f32_to_bf16(theta_w.cos()));
-                                sin.push(f32_to_bf16(theta_w.sin()));
-                            }
-                        }
-                        VisionRopeStyle::InterleavedXy => {
-                            // x (= column) angle first, then y, per freq.
-                            for &f in inv_freq.iter() {
-                                let theta_x = wp * f;
-                                cos.push(f32_to_bf16(theta_x.cos()));
-                                sin.push(f32_to_bf16(theta_x.sin()));
-                                let theta_y = hp * f;
-                                cos.push(f32_to_bf16(theta_y.cos()));
-                                sin.push(f32_to_bf16(theta_y.sin()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        debug_assert_eq!(cos.len(), total_l * half_rot);
+        let freqs = self.build_rope_freqs_f32(grid_thw, total_l);
+        let cos = freqs.iter().map(|theta| f32_to_bf16(theta.cos())).collect();
+        let sin = freqs.iter().map(|theta| f32_to_bf16(theta.sin())).collect();
         (cos, sin)
     }
 
     /// Build the raw per-token 2D-RoPE angle table (`freqs`, f32),
     /// shape `[total_l, half_rot]` row-major (theta_h's then theta_w's
-    /// per token). Identical position logic to
-    /// [`Self::build_rope_cos_sin_bf16`] but emits the raw angles
-    /// `theta = pos * inv_freq` instead of their cos/sin — the
+    /// per token): the raw angles `theta = pos * inv_freq`, which
+    /// [`Self::build_rope_cos_sin_bf16`] takes the cos/sin of — the
     /// `vision_rope_2d` kernel reads `freqs` and computes cos/sin
     /// internally.
     pub fn build_rope_freqs_f32(&self, grid_thw: &[(u32, u32, u32)], total_l: usize) -> Vec<f32> {
@@ -686,24 +623,22 @@ fn invert_permutation(perm: &[u32]) -> Vec<u32> {
     inv
 }
 
-/// Permute a row-major `[total_l, inner]` bf16 tensor by S²-block
+/// Permute a row-major `[total_l, inner]` tensor by S²-block
 /// granularity using a `[total_l / S²]` permutation. Each merged cell
 /// (S²-row block) is moved as a unit; intra-block row order is
 /// preserved. Mirrors the Qwen2.5-VL host-side cos/sin permutation
 /// pattern: reshape to `[L/S², S²·inner]`, gather by `window_index`,
-/// reshape back to `[L, inner]`.
-/// f32 sibling of [`permute_rows_block_grouped_bf16`] — same S²-block
-/// row permutation over an f32 table. Used for the `freqs`
-/// angle extern on windowed towers (Qwen2.5-VL): the `vision_rope_2d`
-/// kernel reads per-token angle rows, so window-permuted tokens need
-/// window-permuted rows.
-pub fn permute_rows_block_grouped_f32(
-    src: &[f32],
+/// reshape back to `[L, inner]`. Windowed towers (Qwen2.5-VL) apply it
+/// to the bf16 cos/sin tables and to the f32 `freqs` angle extern: the
+/// `vision_rope_2d` kernel reads per-token angle rows, so
+/// window-permuted tokens need window-permuted rows.
+pub fn permute_rows_block_grouped<T: Copy + Default>(
+    src: &[T],
     total_l: usize,
     inner: usize,
     spatial_merge_size: usize,
     permutation: &[u32],
-) -> Vec<f32> {
+) -> Vec<T> {
     let s2 = spatial_merge_size * spatial_merge_size;
     debug_assert_eq!(total_l % s2, 0, "total_l ({total_l}) must be ÷ S² ({s2})");
     debug_assert_eq!(src.len(), total_l * inner, "src length mismatch");
@@ -713,33 +648,7 @@ pub fn permute_rows_block_grouped_f32(
         "permutation length mismatch"
     );
     let block_elems = s2 * inner;
-    let mut out = vec![0f32; src.len()];
-    for (dst_block, &src_block) in permutation.iter().enumerate() {
-        let dst_start = dst_block * block_elems;
-        let src_start = (src_block as usize) * block_elems;
-        out[dst_start..dst_start + block_elems]
-            .copy_from_slice(&src[src_start..src_start + block_elems]);
-    }
-    out
-}
-
-pub fn permute_rows_block_grouped_bf16(
-    src: &[u16],
-    total_l: usize,
-    inner: usize,
-    spatial_merge_size: usize,
-    permutation: &[u32],
-) -> Vec<u16> {
-    let s2 = spatial_merge_size * spatial_merge_size;
-    debug_assert_eq!(total_l % s2, 0, "total_l ({total_l}) must be ÷ S² ({s2})");
-    debug_assert_eq!(src.len(), total_l * inner, "src length mismatch");
-    debug_assert_eq!(
-        permutation.len(),
-        total_l / s2,
-        "permutation length mismatch"
-    );
-    let block_elems = s2 * inner;
-    let mut out = vec![0u16; src.len()];
+    let mut out = vec![T::default(); src.len()];
     for (dst_block, &src_block) in permutation.iter().enumerate() {
         let dst_start = dst_block * block_elems;
         let src_start = (src_block as usize) * block_elems;

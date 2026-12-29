@@ -186,9 +186,9 @@ impl std::error::Error for UnrollError {}
 
 impl Fuf {
     /// Rewire every shared attention's cache to the target layer its class reads: a drafter that
-    /// reads its target's KV (`reads_target_kv`) has no KV of its own, and its configs name the
+    /// reads its target's KV (`reads_target_kv`) has no KV of its own, and its config states the
     /// target's last sliding and last full layer (`target_kv_sliding_layer`,
-    /// `target_kv_full_layer`). Any other KV-touching op in such a model is refused.
+    /// `target_kv_full_layer`, read off its target's config). Any other KV-touching op in such a model is refused.
     pub fn read_target_kv(&mut self, model: &crate::config::ModelParams) -> Result<(), String> {
         let bound = |k: &str| {
             (model.bounds.get(k).copied()).ok_or_else(|| format!("its config does not name `{k}`"))

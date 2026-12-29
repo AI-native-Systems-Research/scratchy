@@ -18,7 +18,7 @@
 
 use crate::tape::codes::CodesFormat;
 use crate::tape::facts::{
-    attention, base, class, drafter, final_softcap, gdn, global, intermediate, kernel_drafts,
+    attention, base, class, drafter, final_softcap, gdn, intermediate, kernel_drafts,
     kernel_window, masked, q_heads, rope_on_read, target, vision, vocab,
 };
 use crate::tape::ids::ArenaSlotIdx as Slot;
@@ -89,7 +89,7 @@ pub struct BakePoint<'a> {
     ///
     /// [`ConstantType::KvCap`]: super::constants::ConstantType::KvCap
     pub block_cap: u32,
-    pub profile: Option<&'a crate::targets::MetalTargetProfile>,
+    pub profile: Option<&'a crate::tape::targets::MetalTargetProfile>,
     /// The chip class the tape serves (`GenClass::for_device` picks it at load).
     pub class: crate::tape::lowered::GenClass,
 }
@@ -344,7 +344,7 @@ fn sample_rows(
     plain: Vec<GatedCommand>,
     bucket_m: u32,
     w: RowSources<'_>,
-    profile: Option<&crate::targets::MetalTargetProfile>,
+    profile: Option<&crate::tape::targets::MetalTargetProfile>,
     class: crate::tape::lowered::GenClass,
     as_stored: &AsStoredCodes<'_>,
 ) -> Result<(Vec<GatedCommand>, Option<LogitsRows>), LoweringError> {
@@ -477,7 +477,7 @@ fn writes_logits(tape: Option<LogitsRows>, step: Option<LogitsRows>) -> Option<L
 ///   reads the codes as written: it stays offset-8.
 fn codes_for(
     p: &ModelFacts,
-    profile: Option<&crate::targets::MetalTargetProfile>,
+    profile: Option<&crate::tape::targets::MetalTargetProfile>,
     class: crate::tape::lowered::GenClass,
     as_stored: &AsStoredCodes<'_>,
     ix: SourceIx,
@@ -950,7 +950,7 @@ const BQ_STEEL: u32 = 32;
 fn mla_attend(
     p: &ModelFacts,
     chunked: bool,
-    profile: Option<&crate::targets::MetalTargetProfile>,
+    profile: Option<&crate::tape::targets::MetalTargetProfile>,
     (q_latent, q, out): (u32, u32, u32),
     (mla, kv_layer): (&crate::tape::step::Mla, super::ids::LayerId),
     (bucket_m, eff_m): (u32, u32),
@@ -996,7 +996,7 @@ fn mla_attend(
     let tiles = (bucket_m > crate::op_abi::METAL_VERIFY_ROWS)
         .then(|| {
             use super::kernel_constants::MlaTileUnit as U;
-            let nax = profile.is_some_and(|p| crate::targets::is_nax_capable(p.generation));
+            let nax = profile.is_some_and(|p| crate::tape::targets::is_nax_capable(p.generation));
             let units = [U::Matrix, U::Simdgroup];
             (units.into_iter())
                 .filter(|u| nax || *u == U::Simdgroup)
@@ -1030,9 +1030,9 @@ fn mla_attend(
             dispatch: DispatchShape {
                 threadgroups: ((bucket_m * mla.heads().get()).div_ceil(queries), 1, 1),
                 threads_per_threadgroup: (tiles.threads().get(), 1, 1),
-                m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                m_scaling: Some(crate::tape::lowered::MScaling {
                     set_axis: Some(crate::tape::lowered::SetAxis::Seqs(
-                        crate::interpreter::metal::lowered::MScaleAxis::Z,
+                        crate::tape::lowered::MScaleAxis::Z,
                     )),
                     axis: crate::tape::lowered::MScaleAxis::X,
                     bucket_m: super::ids::BucketM(bucket_m),
@@ -1055,7 +1055,7 @@ fn mla_attend(
         }
         .into_baked()
     };
-    let m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+    let m_scaling = Some(crate::tape::lowered::MScaling {
         set_axis: None,
         axis: crate::tape::lowered::MScaleAxis::X,
         bucket_m: super::ids::BucketM(bucket_m),
@@ -1127,7 +1127,7 @@ fn mla_attend(
 /// where that tiles the head, and the decompressions its matmuls where they take the shape.
 fn mla_own_rows(
     p: &ModelFacts,
-    profile: Option<&crate::targets::MetalTargetProfile>,
+    profile: Option<&crate::tape::targets::MetalTargetProfile>,
     f: &crate::tape::step::MlaUnabsorbed,
     (latent_slot, k_pe, q, out): (u32, u32, u32, u32),
     (mla, kv_layer, cache): (
@@ -1145,7 +1145,7 @@ fn mla_own_rows(
     use super::kernel_constants::{CodesLayout, PackedHeadQmmTConstants, PackedQmmTConstants};
     let (heads, latent) = (mla.heads().get(), mla.latent().get());
     let (nope, head) = (mla.nope().get(), mla.q_head());
-    let nax = profile.filter(|p| crate::targets::is_nax_capable(p.generation));
+    let nax = profile.filter(|p| crate::tape::targets::is_nax_capable(p.generation));
     let tile = nax.and_then(|_| crate::steel_paged::NaxTile::dense(head, cache.block_size.get()));
     let runtime = |kind, binding_index| Binding::Runtime {
         kind,
@@ -1443,7 +1443,7 @@ fn route_small_m(
     cmds: Vec<GatedCommand>,
     bucket_m: u32,
     w: RowSources<'_>,
-    profile: Option<&crate::targets::MetalTargetProfile>,
+    profile: Option<&crate::tape::targets::MetalTargetProfile>,
     class: crate::tape::lowered::GenClass,
     as_stored: &AsStoredCodes<'_>,
     splitk_scratch_bytes: &mut u32,
@@ -1565,7 +1565,7 @@ fn route_small_m(
     if let Some(kernel) = short {
         let (dtype, rows) = (dequant_dtype_for(p), W4A8_SMALL_M_ROWS);
         *splitk_scratch_bytes = (*splitk_scratch_bytes).max(w4a8_scratch_bytes(rows, k));
-        let scaling = Some(crate::interpreter::metal::lowered::MScaling {
+        let scaling = Some(crate::tape::lowered::MScaling {
             set_axis: None,
             axis: crate::tape::lowered::MScaleAxis::Y,
             bucket_m: super::ids::BucketM(bucket_m),
@@ -1662,7 +1662,7 @@ fn route_small_m(
         dispatch: DispatchShape {
             threadgroups: (n / SMALL_M_TILE_COLS, bucket_m.div_ceil(tile.rows()), 1),
             threads_per_threadgroup: (32 * crate::quantized::SMALL_M_SIMDGROUPS, 1, 1),
-            m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+            m_scaling: Some(crate::tape::lowered::MScaling {
                 set_axis: None,
                 axis: crate::tape::lowered::MScaleAxis::Y,
                 bucket_m: super::ids::BucketM(bucket_m),
@@ -1992,7 +1992,7 @@ fn int8_decode_commands(
     let query_rows = QueryRows::for_bucket(bucket_m);
     let (sinks, kv_layer) = (w.sinks(), super::ids::LayerId(layer));
     let symbol = |f16, bf16| pick_specialized_symbol(f16, bf16, p.act_dtype());
-    let m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+    let m_scaling = Some(crate::tape::lowered::MScaling {
         set_axis: None,
         axis: crate::tape::lowered::MScaleAxis::X,
         bucket_m: super::ids::BucketM(bucket_m),
@@ -2142,7 +2142,7 @@ fn quantizing_norm(norm: &GatedCommand, quant: &GatedCommand) -> Option<GatedCom
     let (hidden, threads) = (constant(n, 1)?, n.dispatch.threads_per_threadgroup.0);
     let scaling = |c: &LoweredCommand| c.dispatch.m_scaling.map(|s| (s.bucket_m, s.set_axis));
     // The row (2-byte activations) and the row sum's partials in threadgroup memory.
-    let fits = 2 * hidden + 4 * threads <= 32768;
+    let fits = 2 * hidden + 4 * threads <= crate::tape::targets::THREADGROUP_MEMORY_BYTES;
     // The 8-row bucket's small-M pre-pass runs on its small-M steps alone (`OnlyIfSmallMTokens`)
     // and its norm on every step: the quantizing norm runs on every step too, the scratch it
     // writes read only on the small-M steps (its other steps' matvecs read the normed rows).
@@ -2203,6 +2203,18 @@ fn quantizing_symbol(plain: &str) -> Option<&'static str> {
     })
 }
 
+/// One command of the lowered stream, with what the tape carries beside it.
+struct PlacedCommand {
+    gated: GatedCommand,
+    /// The fence before it.
+    fence: Fence,
+    /// The plays short of the whole forward that run it: its row's (a row past the walk's runs
+    /// in every play), and a pre-pass runs in every play a row reusing it runs in.
+    live: PlayLive,
+    /// The rows it was lowered from: its own, and each whose command folded into it.
+    rows: Vec<u32>,
+}
+
 /// A loop span the walk has entered but not yet left.
 struct OpenSpan {
     /// First command of the body, in the emitted command stream.
@@ -2223,12 +2235,11 @@ fn close_spans(
     open: &mut Vec<OpenSpan>,
     at: usize,
     loops: &mut Vec<super::lowered::TapeLoop>,
-    commands: &[GatedCommand],
+    commands: &[PlacedCommand],
     rows: &[StepRow],
     m_divisor: &mut u32,
 ) {
-    while open.last().is_some_and(|s| s.body.end == at) {
-        let s = open.pop().expect("checked by the guard");
+    while let Some(s) = open.pop_if(|s| s.body.end == at) {
         loops.push(super::lowered::TapeLoop {
             start: s.cmd_start as u32,
             period: (commands.len() - s.cmd_start) as u32,
@@ -2291,13 +2302,7 @@ fn lower(
         class,
         ..
     } = *at;
-    let mut commands: Vec<GatedCommand> = Vec::with_capacity(rows.len());
-    let mut barrier_before: Vec<Fence> = Vec::with_capacity(rows.len());
-    // Per command, the plays short of the whole forward that run it: its row's (a row past the
-    // walk's runs in every play), and a pre-pass runs in every play a row reusing it runs in.
-    let mut live_cmds: Vec<PlayLive> = Vec::with_capacity(rows.len());
-    // Per command, the rows it was lowered from: its own, and each whose command folded into it.
-    let mut rows_cmds: Vec<Vec<u32>> = Vec::with_capacity(rows.len());
+    let mut commands: Vec<PlacedCommand> = Vec::with_capacity(rows.len());
     let mut quantized_at: Option<usize> = None;
     // The layer loop, if this tape has one. Set by the `StepRow::Loop` arm below,
     // which records the body instead of unrolling it.
@@ -2358,8 +2363,8 @@ fn lower(
         // iteration's first command too.
         if carried != Fence::None {
             for l in &loops[closed..] {
-                if let Some(b) = barrier_before.get_mut(l.start as usize) {
-                    *b = carried.max(*b);
+                if let Some(c) = commands.get_mut(l.start as usize) {
+                    c.fence = carried.max(c.fence);
                 }
             }
         }
@@ -2465,8 +2470,8 @@ fn lower(
                 if reuses {
                     cmds.remove(0);
                     if let Some(at) = quantized_at {
-                        live_cmds[at] = live_cmds[at].or(live);
-                        rows_cmds[at].push(i as u32);
+                        commands[at].live = commands[at].live.or(live);
+                        commands[at].rows.push(i as u32);
                     }
                 } else if !cmds.is_empty() {
                     // The 8-row bucket's own wide matvec, and the 16-row bucket's simdgroup GEMM
@@ -2493,22 +2498,21 @@ fn lower(
                     // The pre-pass over the rows the norm just before it wrote: the norm writes
                     // the scratch itself, and the pre-pass goes.
                     let folded = quantized.zip(norm_at).and_then(|(quant, at)| {
-                        quantizing_norm(&commands[at], &quant).map(|norm| (at, norm))
+                        quantizing_norm(&commands[at].gated, &quant).map(|norm| (at, norm))
                     });
                     if let Some((at, norm)) = folded {
-                        commands[at] = norm;
-                        live_cmds[at] = live_cmds[at].or(live);
-                        rows_cmds[at].push(i as u32);
-                        // The norm now writes the scratch: it waits for the previous reader.
-                        barrier_before[at] = barrier_before[at].max(Fence::Ordered);
+                        let c = &mut commands[at];
+                        c.gated = norm;
+                        c.live = c.live.or(live);
+                        c.rows.push(i as u32);
+                        // The norm writes the scratch: it waits for the previous reader.
+                        c.fence = c.fence.max(Fence::Ordered);
                         quantized_at = Some(at);
                         cmds.remove(0);
                         fused_norm = true;
                     }
                 }
                 let n_cmds = cmds.len();
-                live_cmds.extend(std::iter::repeat_n(live, n_cmds));
-                rows_cmds.extend(std::iter::repeat_n(vec![i as u32], n_cmds));
                 // The hazard fences track arena slots, not the shared scratch: a command that
                 // writes it (a W4A8 pre-pass, a split-K partial) must wait for the previous reader.
                 let writes_scratch = if !reuses
@@ -2519,7 +2523,6 @@ fn lower(
                 } else {
                     Fence::None
                 };
-                commands.extend(cmds);
                 if n_cmds >= 1 {
                     let flag = flag_for(i).max(writes_scratch).max(carried);
                     // A GEMM whose pre-pass folded into the norm reads the scratch the norm wrote.
@@ -2532,13 +2535,17 @@ fn lower(
                     // an earlier one wrote: RAW, Coherent. One no step runs with any before it (a
                     // small-M twin and the GEMM it replaces) is the step's first wherever it runs,
                     // and fences as the step does: its siblings run between the same barriers.
-                    let step = &commands[commands.len() - n_cmds..];
-                    barrier_before.extend(step.iter().enumerate().map(|(j, c)| {
-                        let alone = step[..j].iter().all(|e| match (e.gate, c.gate) {
+                    commands.extend(cmds.iter().enumerate().map(|(j, &gated)| {
+                        let alone = cmds[..j].iter().all(|e| match (e.gate, gated.gate) {
                             (Some(e), Some(c)) => e.excludes(c),
                             _ => false,
                         });
-                        if alone { flag } else { Fence::Coherent }
+                        PlacedCommand {
+                            gated,
+                            fence: if alone { flag } else { Fence::Coherent },
+                            live,
+                            rows: vec![i as u32],
+                        }
                     }));
                     carried = Fence::None;
                     let norm = |c: &GatedCommand| {
@@ -2547,7 +2554,7 @@ fn lower(
                             Some(KernelId::RmsNorm | KernelId::FusedAddRmsNorm)
                         )
                     };
-                    norm_at = (n_cmds == 1 && norm(&commands[commands.len() - 1]))
+                    norm_at = (n_cmds == 1 && norm(&commands[commands.len() - 1].gated))
                         .then(|| commands.len() - 1);
                 } else {
                     carried = carried.max(flag_for(i));
@@ -2565,26 +2572,32 @@ fn lower(
         rows,
         &mut m_divisor,
     );
-    pair_w4a8_gemms(
-        &mut commands,
-        &mut barrier_before,
-        &mut live_cmds,
-        &mut rows_cmds,
-        &mut loops,
-        class,
-    );
+    pair_w4a8_gemms(&mut commands, &mut loops, class);
     // ⛔ OUTERMOST FIRST. Spans close innermost-first, but the expander resolves a nest by
     // taking the first loop that starts at a position and recursing into the REST of the list —
     // so an inner loop ahead of its parent would be read as the parent.
     loops.sort_by_key(|l| (l.start, std::cmp::Reverse(l.period)));
-    debug_assert_eq!(commands.len(), barrier_before.len());
-    debug_assert_eq!(commands.len(), live_cmds.len());
-    debug_assert_eq!(commands.len(), rows_cmds.len());
+    let mut gated = Vec::with_capacity(commands.len());
+    let mut barrier_before = Vec::with_capacity(commands.len());
+    let mut live_cmds = Vec::with_capacity(commands.len());
+    let mut rows_cmds = Vec::with_capacity(commands.len());
+    for PlacedCommand {
+        gated: command,
+        fence,
+        live,
+        rows,
+    } in commands
+    {
+        gated.push(command);
+        barrier_before.push(fence);
+        live_cmds.push(live);
+        rows_cmds.push(rows);
+    }
     let tape = LoweredMetalTape {
         bucket_m,
         num_arena_slots,
         live: baked(live_cmds),
-        commands: baked_commands(commands).map_err(LoweringError::TooManyCommands)?,
+        commands: baked_commands(gated).map_err(LoweringError::TooManyCommands)?,
         barrier_before: baked(barrier_before),
         loops: baked(loops),
         splitk_scratch_bytes,
@@ -2603,10 +2616,7 @@ fn lower(
 /// output is the bits of its own GEMM. Run on the finished command list, the loops' spans and
 /// periods shrink with it.
 fn pair_w4a8_gemms(
-    commands: &mut Vec<GatedCommand>,
-    barrier_before: &mut Vec<Fence>,
-    live_cmds: &mut Vec<PlayLive>,
-    rows_cmds: &mut Vec<Vec<u32>>,
+    commands: &mut Vec<PlacedCommand>,
     loops: &mut [super::lowered::TapeLoop],
     class: crate::tape::lowered::GenClass,
 ) {
@@ -2697,24 +2707,26 @@ fn pair_w4a8_gemms(
     let mut keep = vec![true; commands.len()];
     let mut run_start = 0;
     // A run ends before every command a barrier or a loop edge precedes, and at the tape's end.
-    let ends = (barrier_before.iter().enumerate().skip(1))
-        .filter(|&(at, fence)| *fence != Fence::None || edges.contains(&at))
+    let ends = (commands.iter().enumerate().skip(1))
+        .filter(|&(at, c)| c.fence != Fence::None || edges.contains(&at))
         .map(|(at, _)| at)
         .chain([commands.len()]);
     for end in ends.collect::<Vec<_>>() {
         for i in run_start..end {
-            if !keep[i] || commands[i].command.kernel() != Some(KernelId::PackedQmmW4a8) {
+            if !keep[i] || commands[i].gated.command.kernel() != Some(KernelId::PackedQmmW4a8) {
                 continue;
             }
             for j in i + 1..end {
                 if !keep[j] {
                     continue;
                 }
-                if let Some(fused) = pairs(&commands[i], &commands[j]) {
-                    commands[i] = fused;
-                    live_cmds[i] = live_cmds[i].or(live_cmds[j]);
-                    let paired = std::mem::take(&mut rows_cmds[j]);
-                    rows_cmds[i].extend(paired);
+                if let Some(fused) = pairs(&commands[i].gated, &commands[j].gated) {
+                    let live = commands[j].live;
+                    let paired = std::mem::take(&mut commands[j].rows);
+                    let c = &mut commands[i];
+                    c.gated = fused;
+                    c.live = c.live.or(live);
+                    c.rows.extend(paired);
                     keep[j] = false;
                     break;
                 }
@@ -2738,14 +2750,8 @@ fn pair_w4a8_gemms(
         l.start = new_at[s];
         l.period = new_at[e] - new_at[s];
     }
-    let mut k = keep.iter();
-    commands.retain(|_| *k.next().expect("one keep a command"));
-    let mut k = keep.iter();
-    barrier_before.retain(|_| *k.next().expect("one keep a fence"));
-    let mut k = keep.iter();
-    live_cmds.retain(|_| *k.next().expect("one keep a live set"));
-    *rows_cmds = (std::mem::take(rows_cmds).into_iter().zip(&keep))
-        .filter_map(|(rows, &kept)| kept.then_some(rows))
+    *commands = (std::mem::take(commands).into_iter().zip(&keep))
+        .filter_map(|(c, &kept)| kept.then_some(c))
         .collect();
 }
 
@@ -2825,7 +2831,7 @@ fn sdpa_paged_command(
     let dispatch = DispatchShape {
         threadgroups: (q_heads, bucket_m, 1),
         threads_per_threadgroup: (1024, 1, 1),
-        m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+        m_scaling: Some(crate::tape::lowered::MScaling {
             set_axis: None,
             axis: crate::tape::lowered::MScaleAxis::Y,
             bucket_m: super::ids::BucketM(bucket_m),
@@ -2835,7 +2841,9 @@ fn sdpa_paged_command(
         crate::tape::lowered::MetalDtype::Bf16 => {
             LoweredCommand::for_kernel::<AttentionSdpaPagedBf16>(constants, bindings, dispatch)
         }
-        _ => LoweredCommand::for_kernel::<AttentionSdpaPagedF16>(constants, bindings, dispatch),
+        crate::tape::lowered::MetalDtype::F16 => {
+            LoweredCommand::for_kernel::<AttentionSdpaPagedF16>(constants, bindings, dispatch)
+        }
     }
 }
 
@@ -2979,9 +2987,9 @@ fn steel_paged_dispatch(q_heads: u32, bucket_m: u32, bq: u32, threads: u32) -> D
     DispatchShape {
         threadgroups: (bucket_m.div_ceil(bq), q_heads, 1),
         threads_per_threadgroup: (threads, 1, 1),
-        m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+        m_scaling: Some(crate::tape::lowered::MScaling {
             set_axis: Some(crate::tape::lowered::SetAxis::Seqs(
-                crate::interpreter::metal::lowered::MScaleAxis::Z,
+                crate::tape::lowered::MScaleAxis::Z,
             )),
             axis: crate::tape::lowered::MScaleAxis::X,
             bucket_m: super::ids::BucketM(bucket_m),
@@ -3060,7 +3068,7 @@ fn lower_one(
     // sites (block-table row stride + scratch bound) and the rope-once
     // `roped_k_scratch` `num_pages` so long context isn't truncated.
     block_cap: u32,
-    profile: Option<&crate::targets::MetalTargetProfile>,
+    profile: Option<&crate::tape::targets::MetalTargetProfile>,
     // The chip class the tape serves: the W4A8 GEMM splits K on the wide class.
     gen_class: crate::tape::lowered::GenClass,
     // The as-stored weights, whose vote every reader consumes (`codes_for`).
@@ -3193,7 +3201,7 @@ fn lower_one(
                 dispatch: DispatchShape {
                     threadgroups: (bucket_m, 1, 1),
                     threads_per_threadgroup: (super::kernel_constants::NORM_THREADS, 1, 1),
-                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                    m_scaling: Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -3225,7 +3233,7 @@ fn lower_one(
             // proportionally with actual M at dispatch time.
             dispatch: {
                 let mut d = DispatchShape::dispatch_1d(bucket_m, THREADS_PER_GROUP);
-                d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                d.m_scaling = Some(crate::tape::lowered::MScaling {
                     set_axis: None,
                     axis: crate::tape::lowered::MScaleAxis::X,
                     bucket_m: super::ids::BucketM(bucket_m),
@@ -3298,7 +3306,7 @@ fn lower_one(
             dispatch: DispatchShape {
                 threadgroups: (bucket_m * *m_multiplier, 1, 1),
                 threads_per_threadgroup: (norm_threads(QSize(*hidden_size)), 1, 1),
-                m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                m_scaling: Some(crate::tape::lowered::MScaling {
                     set_axis: None,
                     axis: crate::tape::lowered::MScaleAxis::X,
                     bucket_m: super::ids::BucketM(bucket_m),
@@ -3349,7 +3357,7 @@ fn lower_one(
             dispatch: DispatchShape {
                 threadgroups: (bucket_m * *m_multiplier, 1, 1),
                 threads_per_threadgroup: (norm_threads(QSize(*hidden_size)), 1, 1),
-                m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                m_scaling: Some(crate::tape::lowered::MScaling {
                     set_axis: None,
                     axis: crate::tape::lowered::MScaleAxis::X,
                     bucket_m: super::ids::BucketM(bucket_m),
@@ -3404,7 +3412,7 @@ fn lower_one(
             dispatch: DispatchShape {
                 threadgroups: (bucket_m * *m_multiplier, 1, 1),
                 threads_per_threadgroup: (norm_threads(QSize(*hidden_size)), 1, 1),
-                m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                m_scaling: Some(crate::tape::lowered::MScaling {
                     set_axis: None,
                     axis: crate::tape::lowered::MScaleAxis::X,
                     bucket_m: super::ids::BucketM(bucket_m),
@@ -3440,7 +3448,7 @@ fn lower_one(
                     eff_m * (p.hidden().get() as u32),
                     THREADS_PER_GROUP,
                 );
-                d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                d.m_scaling = Some(crate::tape::lowered::MScaling {
                     set_axis: None,
                     axis: crate::tape::lowered::MScaleAxis::X,
                     bucket_m: super::ids::BucketM(bucket_m),
@@ -3491,7 +3499,7 @@ fn lower_one(
                 dispatch: DispatchShape {
                     threadgroups: (bucket_m, 1, 1),
                     threads_per_threadgroup: (norm_threads(QSize(*hidden_size)), 1, 1),
-                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                    m_scaling: Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -3543,7 +3551,7 @@ fn lower_one(
             dispatch: DispatchShape {
                 threadgroups: (bucket_m, 1, 1),
                 threads_per_threadgroup: (norm_threads(QSize(p.hidden().get() as u32)), 1, 1),
-                m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                m_scaling: Some(crate::tape::lowered::MScaling {
                     set_axis: None,
                     axis: crate::tape::lowered::MScaleAxis::X,
                     bucket_m: super::ids::BucketM(bucket_m),
@@ -3590,7 +3598,7 @@ fn lower_one(
                 dispatch: DispatchShape {
                     threadgroups: (bucket_m, 1, 1),
                     threads_per_threadgroup: (norm_threads(QSize(*hidden)), 1, 1),
-                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                    m_scaling: Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -3632,7 +3640,7 @@ fn lower_one(
                 dispatch: DispatchShape {
                     threadgroups: (bucket_m, 1, 1),
                     threads_per_threadgroup: (norm_threads(QSize(*hidden_size)), 1, 1),
-                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                    m_scaling: Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -3749,7 +3757,8 @@ fn lower_one(
             // handful of threadgroups and the NAX GEMM's 64-column tile ONE (Qwen3.8-27B's GDN `a`
             // and `b`, 48 x 5120, at the 64-row bucket its 4-lane verify plays: 108 µs a dispatch,
             // ~10 ms a cycle).
-            let is_nax = profile.is_some_and(|p| crate::targets::is_nax_capable(p.generation));
+            let is_nax =
+                profile.is_some_and(|p| crate::tape::targets::is_nax_capable(p.generation));
             if is_nax && narrow_matvec(n_v, k_v, bits_v, bucket_m) {
                 let layer = super::ids::LayerId(*layer + layer_offset);
                 let codes = codes_for(p, profile, gen_class, as_stored, ix, bits_v, k_v, group);
@@ -3785,8 +3794,8 @@ fn lower_one(
                 // MLX gates affine qmv_wide on arch gen >= 15 (quantized.cpp:537-539) —
                 // M3 and later (M4 is gen 16, M5 is gen 17). `affine_qmv_wide_ok` mirrors
                 // that boundary; M1/M2 keep the fold twin.
-                let wide_ok =
-                    profile.is_some_and(|pr| crate::targets::affine_qmv_wide_ok(pr.generation));
+                let wide_ok = profile
+                    .is_some_and(|pr| crate::tape::targets::affine_qmv_wide_ok(pr.generation));
                 // Every matvec-band kernel takes the folded ends (`qmv_fast_impl`,
                 // `qmv_impl` and `qmv_quad_impl` since #242, `qmv_wide_impl` since the
                 // wide gained them) — at any row count the bucket dispatches it.
@@ -3901,7 +3910,7 @@ fn lower_one(
                     *splitk_scratch_bytes =
                         (*splitk_scratch_bytes).max(w4a8_scratch_bytes(bucket_m, k_v));
                     let rows = || {
-                        Some(crate::interpreter::metal::lowered::MScaling {
+                        Some(crate::tape::lowered::MScaling {
                             set_axis: None,
                             axis: crate::tape::lowered::MScaleAxis::Y,
                             bucket_m: super::ids::BucketM(bucket_m),
@@ -3972,43 +3981,13 @@ fn lower_one(
                     return dispatched(vec![quant, gemm]);
                 }
                 match kernel {
-                    QmmTKernel::Nax(_) => {
+                    QmmTKernel::Nax(_) | QmmTKernel::Standard => {
                         let (tg, tpg) = qmm_t_dispatch_shape(kernel, bucket_m, n_v, /*B=*/ 1);
                         LoweredCommand {
-                            kernel: KernelId::PackedQmmTNax,
-                            library,
-                            function,
-                            constants: super::kernel_constants::PackedQmmTConstants {
-                                k: super::ids::KDimI32(k_v as i32),
-                                n: super::ids::NDimI32(n_v as i32),
-                                m: super::ids::MDimI32(bucket_m as i32),
-                                codes: codes_for(
-                                    p, profile, gen_class, as_stored, ix, bits_v, k_v, group,
-                                ),
-                            }
-                            .into_baked(),
-                            dispatch: DispatchShape {
-                                threadgroups: tg,
-                                threads_per_threadgroup: tpg,
-                                // qmm_t NAX grid = (n_tiles, m_tiles=ceil(M/64), B)
-                                m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
-                                    set_axis: None,
-                                    axis: crate::tape::lowered::MScaleAxis::Y,
-                                    bucket_m: super::ids::BucketM(bucket_m),
-                                }),
+                            kernel: match kernel {
+                                QmmTKernel::Nax(_) => KernelId::PackedQmmTNax,
+                                _ => KernelId::PackedQmmT,
                             },
-                            bindings: baked(affine_qmm_bindings(
-                                *in_slot,
-                                *out_slot,
-                                super::ids::LayerId(*layer + layer_offset),
-                                w.of(WeightKind::Linear, 0)?,
-                            )),
-                        }
-                    }
-                    QmmTKernel::Standard => {
-                        let (tg, tpg) = qmm_t_dispatch_shape(kernel, bucket_m, n_v, /*B=*/ 1);
-                        LoweredCommand {
-                            kernel: KernelId::PackedQmmT,
                             library,
                             function,
                             constants: super::kernel_constants::PackedQmmTConstants {
@@ -4023,8 +4002,9 @@ fn lower_one(
                             dispatch: DispatchShape {
                                 threadgroups: tg,
                                 threads_per_threadgroup: tpg,
-                                // qmm_t Standard grid = (n_tiles, m_tiles=ceil(M/32), B)
-                                m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                                // qmm_t grid = (n_tiles, m_tiles=ceil(M/tile), B): a
+                                // 64-row tile on NAX, 32 on Standard
+                                m_scaling: Some(crate::tape::lowered::MScaling {
                                     set_axis: None,
                                     axis: crate::tape::lowered::MScaleAxis::Y,
                                     bucket_m: super::ids::BucketM(bucket_m),
@@ -4082,7 +4062,7 @@ fn lower_one(
                                 threadgroups: tg,
                                 threads_per_threadgroup: tpg,
                                 // qmm_t SplitK grid = (n_tiles, m_tiles=ceil(M/32), split_k)
-                                m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                                m_scaling: Some(crate::tape::lowered::MScaling {
                                     set_axis: None,
                                     axis: crate::tape::lowered::MScaleAxis::Y,
                                     bucket_m: super::ids::BucketM(bucket_m),
@@ -4115,7 +4095,7 @@ fn lower_one(
                                 // groups = ceil(bucket_m * n_v / TPG) is linear
                                 // in M; proportional scaling shrinks it for
                                 // actual num_tokens.
-                                d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                                d.m_scaling = Some(crate::tape::lowered::MScaling {
                                     set_axis: None,
                                     axis: crate::tape::lowered::MScaleAxis::X,
                                     bucket_m: super::ids::BucketM(bucket_m),
@@ -4175,7 +4155,7 @@ fn lower_one(
                 // proportionally with M at dispatch time.
                 dispatch: {
                     let mut d = DispatchShape::dispatch_1d(n, THREADS_PER_GROUP);
-                    d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                    d.m_scaling = Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -4218,7 +4198,7 @@ fn lower_one(
                 .into_baked(),
                 dispatch: {
                     let mut d = DispatchShape::dispatch_1d(n, THREADS_PER_GROUP);
-                    d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                    d.m_scaling = Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -4258,7 +4238,7 @@ fn lower_one(
                 .into_baked(),
                 dispatch: {
                     let mut d = DispatchShape::dispatch_1d(n, THREADS_PER_GROUP);
-                    d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                    d.m_scaling = Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -4605,7 +4585,7 @@ fn lower_one(
             let one = |groups: u32, threads: u32| DispatchShape {
                 threadgroups: (groups, 1, 1),
                 threads_per_threadgroup: (threads, 1, 1),
-                m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                m_scaling: Some(crate::tape::lowered::MScaling {
                     set_axis: None,
                     axis: crate::tape::lowered::MScaleAxis::X,
                     bucket_m: super::ids::BucketM(bucket_m),
@@ -4724,7 +4704,7 @@ fn lower_one(
                 .into_baked(),
                 dispatch: {
                     let mut d = DispatchShape::dispatch_1d(n, THREADS_PER_GROUP);
-                    d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                    d.m_scaling = Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -4770,7 +4750,7 @@ fn lower_one(
                 .into_baked(),
                 dispatch: {
                     let mut d = DispatchShape::dispatch_1d(n, THREADS_PER_GROUP);
-                    d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                    d.m_scaling = Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -4860,7 +4840,7 @@ fn lower_one(
                 dispatch: DispatchShape {
                     threadgroups: (groups_x, bucket_m, 1),
                     threads_per_threadgroup: (THREADS_PER_GROUP, 1, 1),
-                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                    m_scaling: Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::Y,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -5086,7 +5066,7 @@ fn lower_one(
                 dispatch: DispatchShape {
                     threadgroups: (bucket_m, n_q_heads, 1),
                     threads_per_threadgroup: (hd, 1, 1),
-                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                    m_scaling: Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -5136,7 +5116,7 @@ fn lower_one(
                 dispatch: DispatchShape {
                     threadgroups: (bucket_m, n_kv, 1),
                     threads_per_threadgroup: (hd, 1, 1),
-                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                    m_scaling: Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -5204,7 +5184,7 @@ fn lower_one(
                 dispatch: DispatchShape {
                     threadgroups: (bucket_m, n_q_heads, 1),
                     threads_per_threadgroup: (hd, 1, 1),
-                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                    m_scaling: Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -5231,10 +5211,20 @@ fn lower_one(
         }
 
         // ── Decode-bucket attention (single query token / seq) ─────
-        I::AttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer)) => {
-            // Spans rope-on-read (GLOBAL class). All-None when !ROPE_ON_READ.
-            let (cache, rope_table) =
-                decode_cache(p, scratchy_ir::model_facts::AttnClass::Full, chunked, w)?;
+        // One decode for both attention classes: the GLOBAL class's geometry
+        // (on uniform arches the only one), or the SLIDING class's (Gemma2/3/4
+        // local layers), whose `ATTN_WINDOW` function constant carries
+        // `p.sliding_window` (the decode kernel skips keys with
+        // `kv_len-1 - k >= window`).
+        I::AttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer))
+        | I::SlidingAttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer)) => {
+            let attn_class = match inst {
+                I::SlidingAttentionViaCache(..) => AttnClass::Sliding,
+                _ => AttnClass::Full,
+            };
+            // Spans rope-on-read (the layer's class). All-None when !ROPE_ON_READ.
+            let (cache, rope_table) = decode_cache(p, attn_class, chunked, w)?;
+            let geometry = self::class(p, attn_class)?;
             // 2D dispatch: (batch, num_q_heads). Each threadgroup
             // computes one head's attention output for one sequence.
             // `bucket_m == batch` for decode buckets.
@@ -5253,9 +5243,9 @@ fn lower_one(
             // once for the whole group instead of once per query head; the
             // threadgroups count drops to the KV heads' head groups.
             let served = super::ids::DecodeHeads::largest_group(
-                super::ids::HeadDim(global(p)?.head_dim().get()),
+                super::ids::HeadDim(geometry.head_dim().get()),
                 super::ids::NumQHeads(n_q_heads),
-                super::ids::NumKvHeads(global(p)?.kv_heads().get()),
+                super::ids::NumKvHeads(geometry.kv_heads().get()),
             );
             LoweredCommand {
                 kernel: KernelId::AttentionViaCache,
@@ -5281,7 +5271,7 @@ fn lower_one(
                     // AttentionViaCache (decode) — bucket_m == 1 here
                     // (decode bucket). Scaling is a no-op but kept
                     // for uniformity in case decode shares a bucket.
-                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                    m_scaling: Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -5345,9 +5335,10 @@ fn lower_one(
             };
             let steel_dtype_tag: &str = match p.act_dtype() {
                 crate::tape::lowered::MetalDtype::Bf16 => "bf16",
-                _ => "f16",
+                crate::tape::lowered::MetalDtype::F16 => "f16",
             };
-            let is_nax = profile.is_some_and(|p| crate::targets::is_nax_capable(p.generation));
+            let is_nax =
+                profile.is_some_and(|p| crate::tape::targets::is_nax_capable(p.generation));
             let nax_kernel = is_nax
                 .then(|| crate::steel_paged::NaxTile::of(head_dim, block_size))
                 .flatten();
@@ -5671,7 +5662,7 @@ fn lower_one(
                     };
                     let elem_bytes = match p.act_dtype() {
                         crate::tape::lowered::MetalDtype::Bf16 => 2u32,
-                        _ => 2u32,
+                        crate::tape::lowered::MetalDtype::F16 => 2u32,
                     };
                     // Size the rope-once scratch to the PER-SEQUENCE block capacity
                     // (the rung's cap), not one prefill bucket: a chunked-prefill
@@ -5752,7 +5743,7 @@ fn lower_one(
                             // 32 keeps this within the 1024-thread cap).
                             threadgroups: (num_kv_heads, bucket_m, 1),
                             threads_per_threadgroup: (32 * gqa, 1, 1),
-                            m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                            m_scaling: Some(crate::tape::lowered::MScaling {
                                 set_axis: None,
                                 axis: crate::tape::lowered::MScaleAxis::Y,
                                 bucket_m: super::ids::BucketM(bucket_m),
@@ -5821,61 +5812,6 @@ fn lower_one(
             }
         }
 
-        // ── Sliding-window decode attention (Gemma2/3/4 local layers) ─
-        // Identical to `AttentionViaCache` except the kernel's
-        // `ATTN_WINDOW` function constant carries `p.sliding_window`
-        // (the decode kernel skips keys with `kv_len-1 - k >= window`).
-        I::SlidingAttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer)) => {
-            // Spans rope-on-read (SLIDING class). All-None when !ROPE_ON_READ.
-            let (cache, rope_table) =
-                decode_cache(p, scratchy_ir::model_facts::AttnClass::Sliding, chunked, w)?;
-            let n_q_heads = q_heads(p)?;
-            // The sliding class serves its own GQA group per threadgroup
-            // (the global arm's note), on the sliding geometry.
-            let served = super::ids::DecodeHeads::largest_group(
-                super::ids::HeadDim(base(p)?.head_dim().get()),
-                super::ids::NumQHeads(n_q_heads),
-                super::ids::NumKvHeads(base(p)?.kv_heads().get()),
-            );
-            LoweredCommand {
-                kernel: KernelId::AttentionViaCache,
-                library: "attention",
-                function: pick_specialized_symbol(
-                    "attention_via_cache_v2_f16_specialized",
-                    "attention_via_cache_v2_bf16_specialized",
-                    p.act_dtype(),
-                ),
-                constants: super::kernel_constants::AttentionViaCacheConstants {
-                    cache,
-                    sinks: match w.sinks() {
-                        Some(_) => super::kernel_constants::SinkColumn::Present,
-                        None => super::kernel_constants::SinkColumn::Absent,
-                    },
-                    heads: served,
-                    query_rows: QueryRows::for_bucket(bucket_m),
-                }
-                .into_baked(),
-                dispatch: DispatchShape {
-                    threadgroups: (bucket_m, n_q_heads / served.get(), 1),
-                    threads_per_threadgroup: (1024, 1, 1),
-                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
-                        set_axis: None,
-                        axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
-                    }),
-                },
-                bindings: super::kernel_bindings::AttentionViaCacheBindingSet {
-                    output: super::ids::ArenaSlotIdx(*out_slot),
-                    q: super::ids::ArenaSlotIdx(*q_slot),
-                    kv_layer: super::ids::LayerId(*layer + layer_offset),
-                    rope_on_read: rope_table,
-                    sinks: w.sinks(),
-                    query_rows: QueryRows::for_bucket(bucket_m),
-                }
-                .into_baked(),
-            }
-        }
-
         // ── Plain residual add ─────────────────────────────────────
         I::Add(Slot(delta_slot), Slot(residual_slot), width) => LoweredCommand {
             kernel: KernelId::Add,
@@ -5894,7 +5830,7 @@ fn lower_one(
             // block-residual adds (they precede the merger reshape).
             dispatch: {
                 let mut d = DispatchShape::dispatch_1d(eff_m * width.get(), THREADS_PER_GROUP);
-                d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                d.m_scaling = Some(crate::tape::lowered::MScaling {
                     set_axis: None,
                     axis: crate::tape::lowered::MScaleAxis::X,
                     bucket_m: super::ids::BucketM(bucket_m),
@@ -6086,7 +6022,7 @@ fn lower_one(
                     // keeps the FULL bucket_m so the runtime num_tokens
                     // rescale stays relative to the whole bucket.
                     let mut d = DispatchShape::dispatch_1d(eff_m * *n, THREADS_PER_GROUP);
-                    d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                    d.m_scaling = Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -6131,14 +6067,16 @@ fn lower_one(
             )?);
         }
         I::Moe(block, step) => {
-            let is_nax = profile.is_some_and(|p| crate::targets::is_nax_capable(p.generation));
+            let is_nax =
+                profile.is_some_and(|p| crate::tape::targets::is_nax_capable(p.generation));
             let at = MoeBake {
                 bucket_m,
                 fewest_rows,
                 layer_offset,
                 is_nax,
-                f16_compute: profile
-                    .is_some_and(|p| crate::targets::bf16_simdgroup_is_slow_path(p.generation)),
+                f16_compute: profile.is_some_and(|p| {
+                    crate::tape::targets::bf16_simdgroup_is_slow_path(p.generation)
+                }),
                 codes: super::kernel_constants::CodesLayoutTarget::of(profile),
             };
             return lower_moe_step(p, block, *step, w, at, moe_scratch_bytes);
@@ -6177,7 +6115,7 @@ fn lower_one(
                 dispatch: DispatchShape {
                     threadgroups: (eff_m, mla.heads().get(), 1),
                     threads_per_threadgroup: (threads.get(), 1, 1),
-                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                    m_scaling: Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -6225,7 +6163,7 @@ fn lower_one(
                 dispatch: DispatchShape {
                     threadgroups: (eff_m, 1, 1),
                     threads_per_threadgroup: (threads.get(), 1, 1),
-                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                    m_scaling: Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -6464,7 +6402,7 @@ fn lower_one(
                 && seq_rows + kernel_drafts(p) < 32
                 && seq_rows * (2 * hk + 2 * hv) * 4
                     + (2 * seq_rows + kernel_drafts(p) + 1 + 3 * seq_rows) * 4
-                    <= 32768)
+                    <= crate::tape::targets::THREADGROUP_MEMORY_BYTES)
                 .then(|| {
                     let rows = [
                         ConstantValue::uint(7, seq_rows),
@@ -6633,46 +6571,7 @@ fn lower_one(
         // and binding index 3 points at the WEIGHT buffer so the
         // argument is a valid allocation the kernel never dereferences
         // (Metal requires the binding to exist even when unread).
-        I::MeanSubRmsNorm(Slot(in_slot), Slot(out_slot), LayerId(layer), width) => {
-            let layer_id = super::ids::LayerId(*layer + layer_offset);
-            let ix = w.of(WeightKind::RmsNorm, 0)?;
-            LoweredCommand {
-                kernel: KernelId::VisionLayerNorm,
-                library: "vision_layernorm",
-                function: vision_layernorm_static_name(
-                    p.act_dtype(),
-                    norm_gain_dtype(p, WeightKind::RmsNorm),
-                ),
-                constants: baked(vec![
-                    ConstantValue::uint(0, eff_m),
-                    ConstantValue::uint(1, width.get()),
-                    ConstantValue::float(2, p.eps().get()),
-                    ConstantValue::uint(3, 0),
-                ]),
-                dispatch: DispatchShape {
-                    threadgroups: (eff_m, 1, 1),
-                    threads_per_threadgroup: (THREADS_PER_GROUP, 1, 1),
-                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
-                        set_axis: None,
-                        axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
-                    }),
-                },
-                bindings: baked(vec![
-                    Binding::ArenaSlot {
-                        slot: *out_slot,
-                        binding_index: 0,
-                    },
-                    Binding::ArenaSlot {
-                        slot: *in_slot,
-                        binding_index: 1,
-                    },
-                    source(ix, WeightTensor::Weight, layer_id, 2),
-                    source(ix, WeightTensor::Weight, layer_id, 3),
-                ]),
-            }
-        }
-
+        //
         // Faithful to the cuda `Instruction::MeanSubRmsNormBiasAdd` eval
         // (`instr.rs`): one fused `(x-mean)*rsqrt(var+eps)*weight + bias`
         // pass over the row-width. The `vision_layernorm` kernel does one
@@ -6681,26 +6580,31 @@ fn lower_one(
         // `LN_M` / the grid are `eff_m` (= bucket_m here — all three
         // norms precede the merger reshape). Weight + bias resolve from
         // one `LayerNorm` source, mirroring the multi-tensor `GatedDeltaNet` binding pattern.
-        I::MeanSubRmsNormBiasAdd(Slot(in_slot), Slot(out_slot), LayerId(layer), width) => {
+        I::MeanSubRmsNorm(Slot(in_slot), Slot(out_slot), LayerId(layer), width)
+        | I::MeanSubRmsNormBiasAdd(Slot(in_slot), Slot(out_slot), LayerId(layer), width) => {
+            // The bias flag (`LN_HAS_BIAS`) and binding 3's tensor: the
+            // weight-only norm binds its weight there, never read.
+            let (kind, has_bias, slot3) = match inst {
+                I::MeanSubRmsNorm(..) => (WeightKind::RmsNorm, 0, WeightTensor::Weight),
+                _ => (WeightKind::LayerNorm, 1, WeightTensor::Bias),
+            };
             let layer_id = super::ids::LayerId(*layer + layer_offset);
-            let ix = w.of(WeightKind::LayerNorm, 0)?;
+            let gain = norm_gain_dtype(p, &kind);
+            let ix = w.of(kind, 0)?;
             LoweredCommand {
                 kernel: KernelId::VisionLayerNorm,
                 library: "vision_layernorm",
-                function: vision_layernorm_static_name(
-                    p.act_dtype(),
-                    norm_gain_dtype(p, WeightKind::LayerNorm),
-                ),
+                function: vision_layernorm_static_name(p.act_dtype(), gain),
                 constants: baked(vec![
                     ConstantValue::uint(0, eff_m),
                     ConstantValue::uint(1, width.get()),
                     ConstantValue::float(2, p.eps().get()),
-                    ConstantValue::uint(3, 1),
+                    ConstantValue::uint(3, has_bias),
                 ]),
                 dispatch: DispatchShape {
                     threadgroups: (eff_m, 1, 1),
                     threads_per_threadgroup: (THREADS_PER_GROUP, 1, 1),
-                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                    m_scaling: Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -6716,7 +6620,7 @@ fn lower_one(
                         binding_index: 1,
                     },
                     source(ix, WeightTensor::Weight, layer_id, 2),
-                    source(ix, WeightTensor::Bias, layer_id, 3),
+                    source(ix, slot3, layer_id, 3),
                 ]),
             }
         }
@@ -6746,7 +6650,7 @@ fn lower_one(
                 constants: gelu_constants(n_elems),
                 dispatch: {
                     let mut d = DispatchShape::dispatch_1d(n_elems, THREADS_PER_GROUP);
-                    d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                    d.m_scaling = Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -6785,7 +6689,7 @@ fn lower_one(
                 .into_baked(),
                 dispatch: {
                     let mut d = DispatchShape::dispatch_1d(n_elems, THREADS_PER_GROUP);
-                    d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                    d.m_scaling = Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -6841,7 +6745,7 @@ fn lower_one(
                 .into_baked(),
                 dispatch: {
                     let mut d = DispatchShape::dispatch_1d(n_elems, THREADS_PER_GROUP);
-                    d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                    d.m_scaling = Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -6889,7 +6793,7 @@ fn lower_one(
             };
             let dispatch = || {
                 let mut d = DispatchShape::dispatch_1d(n_elems, THREADS_PER_GROUP);
-                d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                d.m_scaling = Some(crate::tape::lowered::MScaling {
                     set_axis: None,
                     axis: crate::tape::lowered::MScaleAxis::X,
                     bucket_m: super::ids::BucketM(bucket_m),
@@ -6966,7 +6870,7 @@ fn lower_one(
                 ]),
                 dispatch: {
                     let mut d = DispatchShape::dispatch_1d(eff_m * nh, 64);
-                    d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                    d.m_scaling = Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -7033,7 +6937,7 @@ fn lower_one(
                 dispatch: {
                     // 1 thread per (query token, head); 64 threads/tg.
                     let mut d = DispatchShape::dispatch_1d(eff_m * nh, 64);
-                    d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                    d.m_scaling = Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -7091,7 +6995,7 @@ fn lower_one(
                 .into_baked(),
                 dispatch: {
                     let mut d = DispatchShape::dispatch_1d(n_elems, THREADS_PER_GROUP);
-                    d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                    d.m_scaling = Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -7150,7 +7054,7 @@ fn lower_one(
                 dispatch: DispatchShape {
                     threadgroups: (hidden.div_ceil(THREADS_PER_GROUP), bucket_m, 1),
                     threads_per_threadgroup: (THREADS_PER_GROUP, 1, 1),
-                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                    m_scaling: Some(crate::tape::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::Y,
                         bucket_m: super::ids::BucketM(bucket_m),
@@ -7437,23 +7341,20 @@ const MLA_MERGE_THREADS: u32 = 256;
 const MLA_HEADS_PER_TG: u32 = 1;
 
 /// The threadgroup memory an MLA attention's merge holds its simdgroups' latent partials in: half
-/// a threadgroup's 32 KiB, a hand-picked budget.
-const MLA_MERGE_BYTES: u32 = 16 * 1024;
+/// a threadgroup's memory, a hand-picked budget.
+const MLA_MERGE_BYTES: u32 = crate::tape::targets::THREADGROUP_MEMORY_BYTES / 2;
 
-/// The most simdgroups a threadgroup runs: a pipeline's default `maxTotalThreadsPerThreadgroup`
-/// (1024 threads) over a simdgroup's 32 lanes.
-pub(crate) const MAX_SIMDGROUPS_PER_THREADGROUP: u32 = 1024 / 32;
-
-/// The threadgroup memory every Metal target holds (`threadgroup_memory_bytes` in
-/// [`crate::tape::targets`]).
-pub(crate) const METAL_THREADGROUP_BYTES: u32 = 32768;
+/// The most simdgroups a threadgroup runs: a threadgroup's most threads
+/// ([`crate::tape::targets::MAX_THREADS_PER_THREADGROUP`]) over a simdgroup's 32 lanes.
+pub(crate) const MAX_SIMDGROUPS_PER_THREADGROUP: u32 =
+    crate::tape::targets::MAX_THREADS_PER_THREADGROUP / 32;
 
 // The attention's threadgroup memory: its simdgroups' latent partials (`tg_o`, within
 // MLA_MERGE_BYTES by the tiling) and each served head's softmax max and sum per simdgroup (`tg_m`,
 // `tg_l`, f32). At the most heads and simdgroups the tiling picks, they fit a threadgroup.
 const _: () = assert!(
     MLA_MERGE_BYTES + 2 * 4 * MLA_HEADS_PER_TG * MAX_SIMDGROUPS_PER_THREADGROUP
-        <= METAL_THREADGROUP_BYTES,
+        <= crate::tape::targets::THREADGROUP_MEMORY_BYTES,
     "MLA attention: the merge budget and the softmax partials overflow a threadgroup"
 );
 
@@ -7470,7 +7371,7 @@ const HEAD_MATMUL_ROWS_PER_SG: u32 = 4;
 /// (`_c_f16_`) kernels are instantiated for int4 alone, and the matrix unit has hardware bf16.
 fn qmm_t_symbol(
     p: &ModelFacts,
-    profile: Option<&crate::targets::MetalTargetProfile>,
+    profile: Option<&crate::tape::targets::MetalTargetProfile>,
     kernel: QmmTKernel,
     bits: PackedBits,
     group: PackedGroupSize,
@@ -7482,7 +7383,7 @@ fn qmm_t_symbol(
         QmmTKernel::Standard | QmmTKernel::SplitK { .. } => ("quantized_qmm", kernel.tile()),
     };
     let f16_compute = profile
-        .is_some_and(|p| crate::targets::bf16_simdgroup_is_slow_path(p.generation))
+        .is_some_and(|p| crate::tape::targets::bf16_simdgroup_is_slow_path(p.generation))
         && dtype == DequantDtype::Bf16
         && !matches!(kernel, QmmTKernel::Nax(_))
         && bits == PackedBits::B4;
@@ -7503,12 +7404,12 @@ fn qmm_t_symbol(
 }
 
 /// A per-head matmul's command: the affine kernel over packed blocks, or the dense one. From an
-/// affine weight's matvec/matmul boundary on (the device's `get_qmv_batch_limit` at a head's
-/// shape), the matmul: `qmm_t`'s tile a head (grid z) — the matrix unit's where the chip has one —,
-/// its weight block read once a row tile rather than once a row.
+/// affine weight's matvec/matmul boundary on (the device's `get_qmv_batch_limit` at a
+/// head's shape), the matmul: `qmm_t`'s tile a head (grid z) — the matrix unit's where the chip
+/// has one —, its weight block read once a row tile rather than once a row.
 fn lower_head_matmul(
     p: &ModelFacts,
-    profile: Option<&crate::targets::MetalTargetProfile>,
+    profile: Option<&crate::tape::targets::MetalTargetProfile>,
     hm: &crate::tape::step::HeadMatmul,
     w: RowSources<'_>,
     eff_m: u32,
@@ -7530,7 +7431,7 @@ fn lower_head_matmul(
     {
         // The matrix unit's tile where the chip has one and it takes the shape, else the standard
         // one.
-        let is_nax = crate::targets::is_nax_capable(profile.generation);
+        let is_nax = crate::tape::targets::is_nax_capable(profile.generation);
         let kernel = QmmTKernel::from(pick_qmm_t_batch_kernel(
             bucket_m,
             fewest_rows,
@@ -7561,7 +7462,7 @@ fn lower_head_matmul(
             dispatch: DispatchShape {
                 threadgroups: tg,
                 threads_per_threadgroup: tpg,
-                m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                m_scaling: Some(crate::tape::lowered::MScaling {
                     set_axis: None,
                     axis: crate::tape::lowered::MScaleAxis::Y,
                     bucket_m: super::ids::BucketM(bucket_m),
@@ -7613,7 +7514,7 @@ fn lower_head_matmul(
                 1,
             ),
             threads_per_threadgroup: (32, HEAD_MATMUL_SIMDGROUPS, 1),
-            m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+            m_scaling: Some(crate::tape::lowered::MScaling {
                 set_axis: None,
                 axis: crate::tape::lowered::MScaleAxis::X,
                 bucket_m: super::ids::BucketM(bucket_m),
@@ -7792,7 +7693,7 @@ fn gdn_rms_norm_gated_simd_static_name(dtype: DequantDtype) -> &'static str {
 ///
 /// Reading one as the other is a bit-reinterpretation, not a rounding
 /// error: an f16 0.575 read as bf16 is 7.3e-05.
-fn norm_gain_dtype(p: &ModelFacts, bundle: WeightKind) -> ScaleDtype {
+fn norm_gain_dtype(p: &ModelFacts, bundle: &WeightKind) -> ScaleDtype {
     match bundle {
         WeightKind::RmsNorm => scale_dtype_for(p),
         WeightKind::LayerNorm => match p.act_dtype() {
@@ -7897,7 +7798,7 @@ fn fused_gate_up_mul_cmd(
             m_scaling: if bucket_m == 1 {
                 None
             } else {
-                Some(crate::interpreter::metal::lowered::MScaling {
+                Some(crate::tape::lowered::MScaling {
                     set_axis: None,
                     axis: crate::tape::lowered::MScaleAxis::Y,
                     bucket_m: super::ids::BucketM(bucket_m),
@@ -8901,7 +8802,7 @@ struct MoeBake {
     /// lever; the steel grouped GEMM is ~5-10x slower per call).
     is_nax: bool,
     /// M1 fast-path: this target's bf16 simdgroup MMA is software emulation
-    /// ([`crate::targets::bf16_simdgroup_is_slow_path`] — Apple7 only), so a
+    /// ([`crate::tape::targets::bf16_simdgroup_is_slow_path`] — Apple7 only), so a
     /// bf16 model's grouped expert GEMMs run `T_compute=F16` — the same flip
     /// the qmm_t lowering applies to its Standard kernel, extended to the
     /// MoE twin that dominates MoE prefill. b4 only; the lowering gates it.
@@ -9681,19 +9582,18 @@ fn lower_moe_step(
             let mpad = s.l.mpad_max as i32;
             let pad = s.grouping.pad().expect("a sorted bake pads");
             let sentinel = s.grouping.sentinel(e) as i32;
+            // Each command's threads reach its kernel compiled in (`MG_THREADS`, slot 5).
+            let offsets_threads = super::kernel_constants::MOE_GROUP_OFFSETS_THREADS;
             // One command groups the routes and fills the padding (Splash's `group_routes`).
             let offsets = vec![
                 C::int(0, pairs as i32),
                 C::int(1, e as i32),
                 C::int(2, mpad),
                 C::int(3, k as i32),
+                C::uint(5, offsets_threads),
                 C::int(6, pad as i32),
                 C::int(7, sentinel),
             ];
-            let scatter = [0, 1, 2, 3, 4]
-                .into_iter()
-                .zip([pairs, e, s.l.mpad_max, k, hidden]);
-            let scatter = scatter.map(|(i, v)| C::int(i, v as i32)).collect();
             let (l, lib) = (&s.l, "moe_group");
             // W4A8: the bucket's token rows are quantized once, into the `down_out` region
             // (unused until the unsort), and scattered as int8 rows + scales into `x_pad` — not
@@ -9728,6 +9628,12 @@ fn lower_moe_step(
                     hidden.min(256),
                 )
             };
+            let scatter = [0, 1, 2, 3, 4]
+                .into_iter()
+                .zip([pairs, e, s.l.mpad_max, k, hidden]);
+            let scatter = (scatter.map(|(i, v)| C::int(i, v as i32)))
+                .chain([C::uint(5, scatter_threads)])
+                .collect();
             let at = |i, off| scratch_at(i, off);
             quant
                 .into_iter()
@@ -9737,7 +9643,11 @@ fn lower_moe_step(
                         lib,
                         "moe_group_offsets",
                         offsets,
-                        grid((l.mpad_max.max(e).div_ceil(256), 1, 1), (256, 1, 1), None),
+                        grid(
+                            (l.mpad_max.max(e).div_ceil(offsets_threads), 1, 1),
+                            (offsets_threads, 1, 1),
+                            None,
+                        ),
                         vec![
                             s.at(0, R::TopKIndices),
                             at(1, l.grp_count),
@@ -10105,6 +10015,7 @@ fn moe_per_expert_scale_symbol(p: &ModelFacts) -> &'static str {
 mod tests {
     use super::*;
     use crate::tape::ids::DecodeRows;
+    use crate::tape::targets::{AppleSilicon, MetalTarget};
     use scratchy_ir::CanonicalParams;
     use scratchy_ir::KvCodec;
 
@@ -10378,7 +10289,7 @@ mod tests {
     /// The tests' bake point: 8 arena slots, the test rotary tables, block capacity 128.
     fn bake_point(
         bucket_m: u32,
-        profile: Option<&crate::targets::MetalTargetProfile>,
+        profile: Option<&crate::tape::targets::MetalTargetProfile>,
     ) -> BakePoint<'_> {
         BakePoint {
             chunked: false,
@@ -10405,7 +10316,7 @@ mod tests {
     /// where they drop it: the writer encoding its rows (its encodes folded in), then the
     /// attention's decode or prefill form around it.
     fn coded_with(
-        guards: &scratchy_subtile::kv_codec::GuardGates<GuardRun>,
+        guards: &scratchy_subtile::kv_codec::GuardGates<GuardRun, crate::op_abi::Ungated>,
         writer: MetalStep,
         attention: MetalStep,
     ) -> Vec<StepRow> {
@@ -10640,8 +10551,7 @@ mod tests {
             assert!(bound(i), "binding {i}");
         }
         assert!(!bound(20) && !bound(22));
-        let splits =
-            (128 * a(&p).global().page().get()).div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS);
+        let splits = (128 * a(&p).global().page().get()).div_ceil(AppleSilicon::DECODE_SPLIT_KEYS);
         assert_eq!(split.dispatch.threadgroups.2, splits + 1);
         assert!(matches!(
             lower_subtile_tape_to_metal(&tape, &p, bake_point(2, None)),
@@ -11240,8 +11150,7 @@ mod tests {
         // A threadgroup a (query-head group, split) of head_dim threads — the fixture's group of
         // 8 a KV head's — its combine one a query head of two simdgroups — head_dim 64's share
         // of every lane's elements.
-        let splits =
-            (128 * a(&p).global().page().get()).div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS);
+        let splits = (128 * a(&p).global().page().get()).div_ceil(AppleSilicon::DECODE_SPLIT_KEYS);
         assert_eq!(
             (
                 split.dispatch.threadgroups,
@@ -11554,8 +11463,7 @@ mod tests {
         );
         let dense = &tape.commands.get(1).lowered();
         // 128 blocks of 16 keys: eight threadgroups of `ATTN_SPLIT_KEYS`.
-        let splits =
-            (128 * a(&p).global().page().get()).div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS);
+        let splits = (128 * a(&p).global().page().get()).div_ceil(AppleSilicon::DECODE_SPLIT_KEYS);
         assert_eq!(splits, 8);
         assert_eq!(
             (
@@ -11757,8 +11665,7 @@ mod tests {
             &tape.commands.get(2).lowered(),
             &tape.commands.get(3).lowered(),
         );
-        let splits =
-            (128 * a(&p).global().page().get()).div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS);
+        let splits = (128 * a(&p).global().page().get()).div_ceil(AppleSilicon::DECODE_SPLIT_KEYS);
         assert_eq!(splits, 8);
         assert_eq!(gqa.dispatch.threadgroups, (1, 4, splits));
         assert_eq!(gqa.dispatch.threads_per_threadgroup, (128, 1, 1));
@@ -11864,8 +11771,9 @@ mod tests {
     }
 
     /// The NAX paged attention's tile law: four warps along a 64-row Q block, two 16-key
-    /// fragments a step, the head dims in slices of `NAX_WARP_HEAD_DIMS` a warp — one slice the
-    /// narrow kernel, which takes one fragment a page (16-token pages), several the wide one.
+    /// fragments a step, the head dims in slices of `MetalTarget::NAX_WARP_HEAD_DIMS` a warp — one
+    /// slice the narrow kernel, which takes one fragment a page (16-token pages), several the wide
+    /// one.
     #[test]
     fn the_nax_tile_follows_the_head_dim_and_page() {
         use crate::steel_paged::NaxTile;
@@ -11922,7 +11830,7 @@ mod tests {
                 .find(|k| k.index == slot)
                 .map(|k| k.bits)
         };
-        let m5 = lower(Some(&crate::targets::M5_10CORE));
+        let m5 = lower(Some(&crate::tape::targets::M5_10CORE));
         let kernels = |t: &LoweredMetalTape| {
             (t.commands.iter())
                 .map(|c| c.lowered().kernel)
@@ -11976,7 +11884,7 @@ mod tests {
             lower_subtile_tape_to_metal(&row_tape(rows.clone()), &p, bake_point(bucket, profile))
                 .expect("lowers")
         };
-        let m5 = lower(64, Some(&crate::targets::M5_10CORE));
+        let m5 = lower(64, Some(&crate::tape::targets::M5_10CORE));
         let steps: Vec<_> = (m5.commands.iter())
             .map(|c| (c.lowered().kernel, c.gate))
             .collect();
@@ -12033,7 +11941,10 @@ mod tests {
         let has_trio = |t: &LoweredMetalTape| {
             (t.commands.iter()).any(|c| c.lowered().kernel == KernelId::AttentionVerifySplit)
         };
-        assert!(!has_trio(&lower(512, Some(&crate::targets::M5_10CORE))));
+        assert!(!has_trio(&lower(
+            512,
+            Some(&crate::tape::targets::M5_10CORE)
+        )));
         assert!(!has_trio(&lower(64, None)));
     }
 
@@ -12078,8 +11989,8 @@ mod tests {
         assert_eq!(constant(2), Some(ConstantValue::uint(2, 4)));
         assert_eq!(constant(7), Some(ConstantValue::int(7, 1024)));
         let window_splits = 1024u32
-            .div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS)
-            .clamp(1, crate::kv_int8::DECODE_MAX_SPLITS);
+            .div_ceil(AppleSilicon::DECODE_SPLIT_KEYS)
+            .clamp(1, AppleSilicon::DECODE_MAX_SPLITS);
         assert_eq!(sliding_split.dispatch.threadgroups.2, window_splits);
 
         let global_attention = attention(MetalStep::AttentionPrefillPaged, 0);
@@ -12144,7 +12055,7 @@ mod tests {
             )
             .expect("lower_subtile_tape_to_metal")
         };
-        let m5 = Some(&crate::targets::M5_10CORE);
+        let m5 = Some(&crate::tape::targets::M5_10CORE);
         for (bucket_m, own, tile) in [
             // The matvec branch's multi-row pick on NAX is the wide
             // kernel (`qmv_wide`, M ≥ 2) — weight groups dequantized
@@ -12207,7 +12118,7 @@ mod tests {
             (gemm(4), 4, m5),
             (gemm(4), 512, m5),
             (gemm(8), 8, m5),
-            (gemm(4), 8, Some(&crate::targets::M1_8CORE)),
+            (gemm(4), 8, Some(&crate::tape::targets::M1_8CORE)),
         ] {
             let tape = lower_at(instruction, bucket_m, profile);
             assert!(
@@ -12279,7 +12190,7 @@ mod tests {
             )
             .expect("lower_subtile_tape_to_metal")
         };
-        let m5 = Some(&crate::targets::M5_10CORE);
+        let m5 = Some(&crate::tape::targets::M5_10CORE);
         for bucket_m in [2, 4, 8, 16, 32, 64] {
             let tape = lower_at(gemm(48, 4), bucket_m, m5);
             assert_eq!(
@@ -12304,7 +12215,7 @@ mod tests {
         for (n, bits, profile) in [
             (128, 4, m5),
             (48, 8, m5),
-            (48, 4, Some(&crate::targets::M4_10CORE)),
+            (48, 4, Some(&crate::tape::targets::M4_10CORE)),
         ] {
             assert!(
                 !kernels(gemm(n, bits), 64, profile).contains(&KernelId::PackedQmvFast),
@@ -12343,7 +12254,7 @@ mod tests {
         let lower = |class, bucket_m, n, k| {
             let at = BakePoint {
                 class,
-                ..bake_point(bucket_m, Some(&crate::targets::M5_10CORE))
+                ..bake_point(bucket_m, Some(&crate::tape::targets::M5_10CORE))
             };
             lower_subtile_tape_to_metal(&gemm(n, k), &p, at).expect("lowers")
         };
@@ -12436,7 +12347,7 @@ mod tests {
         };
         let at = BakePoint {
             class: M5Wide,
-            ..bake_point(8, Some(&crate::targets::M5_10CORE))
+            ..bake_point(8, Some(&crate::tape::targets::M5_10CORE))
         };
         // (n, k, ways): gate/up, down, gdn z, k/v, lm_head.
         for (n, k, ways) in [
@@ -12577,7 +12488,7 @@ mod tests {
         ] {
             let at = BakePoint {
                 class,
-                ..bake_point(8, Some(&crate::targets::M5_10CORE))
+                ..bake_point(8, Some(&crate::tape::targets::M5_10CORE))
             };
             let tape = lower_subtile_tape_to_metal(&row_tape(plain(&[gemm(n)])), &tp(), at)
                 .expect("lowers");
@@ -12610,7 +12521,7 @@ mod tests {
                 Slot(0),
                 PackedGroupSize::new(64).unwrap(),
                 PackedBits::new(4).unwrap(),
-                crate::interpreter::metal::lowered::ActivationWidth::of_cols(width),
+                crate::tape::lowered::ActivationWidth::of_cols(width),
             )
         };
         let (n, k) = (
@@ -12619,7 +12530,7 @@ mod tests {
         );
         let at = BakePoint {
             class: crate::tape::lowered::GenClass::M5Wide,
-            ..bake_point(8, Some(&crate::targets::M5_10CORE))
+            ..bake_point(8, Some(&crate::tape::targets::M5_10CORE))
         };
         let planes = |tape: &crate::tape::lowered::LoweredMetalTape| {
             tape.commands
@@ -12664,7 +12575,7 @@ mod tests {
     #[test]
     fn qmv_wide_band_follows_the_gen_15_boundary() {
         fn lower_at(
-            profile: &crate::targets::MetalTargetProfile,
+            profile: &crate::tape::targets::MetalTargetProfile,
         ) -> crate::tape::lowered::LoweredMetalTape {
             lower_subtile_tape_to_metal(
                 &row_tape(plain(&[MetalStep::PackedQmm(q_proj())])),
@@ -12673,7 +12584,10 @@ mod tests {
             )
             .expect("lower_subtile_tape_to_metal")
         }
-        for profile in [&crate::targets::M4_10CORE, &crate::targets::M5_10CORE] {
+        for profile in [
+            &crate::tape::targets::M4_10CORE,
+            &crate::tape::targets::M5_10CORE,
+        ] {
             let command = &lower_at(profile).commands.get(0).lowered();
             assert_eq!(
                 command.kernel,
@@ -12686,7 +12600,10 @@ mod tests {
                 "affine_qmv_wide_bf16_s_f16_gs_64_b_4_nv_4_kl_8_batch_0"
             );
         }
-        let command = &lower_at(&crate::targets::M1_MAX).commands.get(0).lowered();
+        let command = &lower_at(&crate::tape::targets::M1_MAX)
+            .commands
+            .get(0)
+            .lowered();
         assert_eq!(
             command.kernel,
             KernelId::PackedQmvFast,
@@ -12836,7 +12753,7 @@ mod tests {
         use crate::tape::lowered::Fence as F;
         use crate::tape::lowered::RuntimeGate::UnlessEveryRowSampled;
         use KernelId as K;
-        let m5 = Some(&crate::targets::M5_10CORE);
+        let m5 = Some(&crate::tape::targets::M5_10CORE);
         let cases = [
             (1, None, K::PackedQmvFast),
             (8, None, K::PackedQmvFast),
@@ -12944,7 +12861,7 @@ mod tests {
                 .map(|c| CodesLayout::of_constants(c.lowered().constants))
                 .collect()
         };
-        let m5 = Some(&crate::targets::M5_10CORE);
+        let m5 = Some(&crate::tape::targets::M5_10CORE);
 
         let tape = lower_at(backbone(gemm(64, 4)), m5);
         assert_eq!(
@@ -13000,7 +12917,7 @@ mod tests {
             (gemm(32, 4), m5, CodesLayout::Offset8),
             (
                 gemm(64, 4),
-                Some(&crate::targets::M1_8CORE),
+                Some(&crate::tape::targets::M1_8CORE),
                 CodesLayout::AsWritten,
             ),
         ] {
@@ -13080,7 +12997,7 @@ mod tests {
         for (class, bucket_m, n, k, kernel, grid, threads) in cases {
             let at = BakePoint {
                 class,
-                ..bake_point(bucket_m, Some(&crate::targets::M5_10CORE))
+                ..bake_point(bucket_m, Some(&crate::tape::targets::M5_10CORE))
             };
             let tape = lower_subtile_tape_to_metal(&gemm(n, k), &tp(), at).expect("lowers");
             let qmm = &tape.commands.get(1).lowered();
@@ -13157,7 +13074,7 @@ mod tests {
         let lower = |bucket_m| {
             let at = BakePoint {
                 class: M5Wide,
-                ..bake_point(bucket_m, Some(&crate::targets::M5_10CORE))
+                ..bake_point(bucket_m, Some(&crate::tape::targets::M5_10CORE))
             };
             let tape = MetalStepTape {
                 backbone_barriers: vec![Fence::Coherent; rows.len()],
@@ -13259,7 +13176,7 @@ mod tests {
     fn w4a8_matmuls_of_one_activation_share_its_pre_pass() {
         use crate::tape::ids::{BodyLen, LayerStride, LoopIters};
         use KernelId::{PackedQmmW4a8 as Gemm, PackedW4a8Quant as Quant};
-        let m5 = Some(&crate::targets::M5_10CORE);
+        let m5 = Some(&crate::tape::targets::M5_10CORE);
         let gemm = |input, output, n| {
             StepRow::Step(
                 MetalStep::PackedQmm(PackedMatmul {
@@ -14611,7 +14528,7 @@ mod tests {
             is_nax: true,
             f16_compute: false,
             codes: super::super::kernel_constants::CodesLayoutTarget::of(Some(
-                &crate::targets::M5_10CORE,
+                &crate::tape::targets::M5_10CORE,
             )),
         };
         let lower =

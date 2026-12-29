@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Standalone verification for `subtile_tape_to_tile_ir::lower_tape_to_tile_ir` — builds a REAL
-//! `SubtileIR`+`SubtileTape` from real fixtures and runs the pass end-to-end. Bypasses the
+//! Standalone verification for `ir::bridge::subtile_tape_tile_op::lower_tape_to_tile_ir` — builds
+//! a REAL `SubtileIR`+`SubtileTape` from real fixtures and runs the pass end-to-end. Bypasses the
 //! bit-rotted `#[cfg(test)]` module in `lower_subtile_tape_to_superdsc.rs` (pre-existing, unrelated
 //! signature drift — `cargo test -p scratchy-subtile` fails to even COMPILE independent of this file;
 //! confirmed via `git stash` before adding this pass).
 //!
 //!   cargo run -p scratchy-subtile --features superdsc --example verify_subtile_tape_to_tile_ir
 
+use ktir_superdsc::ir::island::tile_op::TileOpKind;
 use scratchy_subtile::subtile_ir::{ValidatedGraph, lower_region};
 use scratchy_subtile::subtile_tape::lower_dag_to_tape;
-use scratchy_target_spyre::subtile_tape_to_tile_ir::lower_tape_to_tile_ir;
-use scratchy_target_spyre::tile_op::TileOpKind;
+use scratchy_target_spyre::ir::bridge::subtile_tape_tile_op::lower_tape_to_tile_ir;
 use std::num::NonZeroU32;
 
 fn main() {

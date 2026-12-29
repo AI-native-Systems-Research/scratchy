@@ -8,6 +8,7 @@ use objc2_metal::MTLSize;
 use scratchy_target_metal::aot::baked_pipeline;
 use scratchy_target_metal::device::detect_device;
 use scratchy_target_metal::tape::constants::{ConstSlot, ConstantValue};
+use scratchy_target_metal::tape::kernel_constants::MOE_GROUP_OFFSETS_THREADS;
 
 const BM: u32 = 64;
 
@@ -49,6 +50,7 @@ fn offsets_count_every_expert() {
             ConstantValue::int(ConstSlot(0), pairs as i32),
             ConstantValue::int(ConstSlot(1), experts as i32),
             ConstantValue::int(ConstSlot(3), top_k as i32),
+            ConstantValue::uint(ConstSlot(5), MOE_GROUP_OFFSETS_THREADS),
             ConstantValue::int(ConstSlot(6), BM as i32),
         ];
         let pso = baked_pipeline(&device, "moe_group", "moe_group_offsets", constants)
@@ -64,7 +66,7 @@ fn offsets_count_every_expert() {
             depth: 1,
         };
         let threads = MTLSize {
-            width: 256,
+            width: MOE_GROUP_OFFSETS_THREADS as usize,
             height: 1,
             depth: 1,
         };

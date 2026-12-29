@@ -23,7 +23,7 @@ use scratchy_target_metal::mtl4_dispatch::{
     Mtl4DispatchBatch, Pipeline, shared_slice, shared_zeroed,
 };
 use scratchy_target_metal::specialized_pipeline_cache::{PipelineKey, SpecializedPipelineCache};
-use scratchy_target_metal::targets::is_nax_capable;
+use scratchy_target_metal::tape::targets::is_nax_capable;
 
 /// Dispatches per timed command buffer.
 const ITERS: usize = 64;
@@ -89,11 +89,7 @@ fn gemm_tile_blocked_nax_crossover_on_this_gpu() {
     for &(n, k, _) in geoms {
         for &m in ms {
             for body in GemmBody::ALL {
-                keys.push(
-                    gemm_pipeline(MetalDtype::Bf16, GemmDims { m, n, k }, body)
-                        .expect("gemm key")
-                        .0,
-                );
+                keys.push(gemm_pipeline(MetalDtype::Bf16, GemmDims { m, n, k }, body).0);
             }
         }
     }
@@ -129,8 +125,7 @@ fn gemm_tile_blocked_nax_crossover_on_this_gpu() {
 
             let mut best = [f64::MAX, f64::MAX, f64::MAX];
             for body in GemmBody::ALL {
-                let (key, shape) =
-                    gemm_pipeline(MetalDtype::Bf16, GemmDims { m, n, k }, body).expect("gemm key");
+                let (key, shape) = gemm_pipeline(MetalDtype::Bf16, GemmDims { m, n, k }, body);
                 let pso = baked_build(&cache, &key).expect("pipeline");
                 let grid = size(shape.threadgroups);
                 let threads = threads3(shape.threads_per_threadgroup);

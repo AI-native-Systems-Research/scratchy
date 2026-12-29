@@ -104,7 +104,7 @@ async fn execute_query_inner(
         .map(|c| c.block_size)
         .unwrap_or(16);
 
-    let cfg = SpanConfig::from_tokenizer(block_size, tokenizer);
+    let cfg = SpanConfig::unpadded(block_size);
 
     let query = match body {
         QueryBody::Spnl(query) => query,
@@ -318,7 +318,7 @@ pub(crate) async fn anthropic_spans_completion(
         .as_ref()
         .map(|c| c.block_size)
         .unwrap_or(16);
-    let cfg = SpanConfig::from_tokenizer(block_size, tokenizer);
+    let cfg = SpanConfig::unpadded(block_size);
 
     let query: SpnlQuery = serde_json::from_str(spnl_json)
         .map_err(|e| ServeError::Validation(format!("anthropic spans query: {e}")))?;

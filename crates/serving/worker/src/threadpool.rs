@@ -23,9 +23,9 @@ use scratchy_serving_engine::executor::{Executor, ModelRunnerOutput};
 use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 use tracing::info;
 
-use crate::error::ExecutorResult;
 use crate::parallel::ResolvedParallelConfig;
-use crate::worker::Worker;
+use scratchy_serving_engine::error::ExecutorResult;
+use scratchy_serving_engine::worker::Worker;
 
 // ---------------------------------------------------------------------------
 // Worker handle (OS thread + channels)
@@ -304,7 +304,8 @@ impl Executor for ThreadPoolExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worker::{NoopWorker, StopRecordingWorker};
+    use crate::test_support::StopRecordingWorker;
+    use scratchy_serving_engine::worker::NoopWorker;
 
     /// The engine's stop tokens reach every worker thread, each of which samples on its rank.
     #[test]
@@ -320,7 +321,7 @@ mod tests {
             .collect();
         let mut exec =
             ThreadPoolExecutor::new(workers, ResolvedParallelConfig::tensor_parallel(2, 0));
-        exec.set_grammar_vocab(crate::worker::test_grammar_vocab(&[2, 0]).as_ref());
+        exec.set_grammar_vocab(crate::test_support::test_grammar_vocab(&[2, 0]).as_ref());
         for h in &handed {
             assert_eq!(*h.lock().unwrap(), [2, 0]);
         }

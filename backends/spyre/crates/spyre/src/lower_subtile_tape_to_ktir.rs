@@ -1603,13 +1603,13 @@ fn declare_dims<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 /// The PRODUCER half over a whole UNROLLED graph: one KTIR program per node, plus the bundle layout
 /// every one of them resolves its addresses through.
 ///
-/// ⛔⛔⛔ THIS USED TO BE CALLED `lower_graph_to_superdsc`, AND KEEPING THAT NAME THROUGH THE SPLIT IS
-/// WHAT WENT WRONG. It is `ibm/main`'s function, text unchanged — but main's `lower_one_node` returned
-/// SuperDSC descriptors and this one returns KTIR programs, so the body silently stopped producing what
-/// its name, its doc and its own worklist error (`"{} SuperDSC op(s) emitted ok"`) all still claim. A
-/// caller that asked it for descriptors got `EmittedOp::bare` — `op: None`, `time: 1` — and every
-/// question it then asked of them ("how many descriptors?", "is this op tiled?") was answered about a
-/// program instead. The WHOLE lowering is [`lower_graph_to_superdsc`] below; this is its first half.
+/// ⛔⛔⛔ THIS IS NOT `lower_graph_to_superdsc`, AND THE NAME IS WHAT KEEPS THE TWO APART. It is
+/// `ibm/main`'s function, text unchanged — but main's `lower_one_node` returns SuperDSC descriptors
+/// and this one returns KTIR programs, so under main's name the body would silently not produce what
+/// its name, its doc and its own worklist error (`"{} SuperDSC op(s) emitted ok"`) all claim. A
+/// caller asking it for descriptors would get `EmittedOp::bare` — `op: None`, `time: 1` — and every
+/// question it then asked of them ("how many descriptors?", "is this op tiled?") would be answered
+/// about a program instead. The WHOLE lowering is [`lower_graph_to_superdsc`] below; this is its first half.
 pub fn lower_graph_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     ir: &SubtileIR<F>,
     weight_ids: &std::collections::HashSet<u32>,
@@ -2474,10 +2474,10 @@ pub fn load_consts_of_ir<F: RopeForm>(
     // reciprocal — are PER-STEP operands the runtime binds every decode step;
     // they are deliberately NOT in this list (a load-time constant staged
     // over them would freeze one draw's seed into every step).
-    let mut mints = ir
-        .nodes
-        .iter()
-        .filter(|n| matches!(n.op, SubOp::Sample { .. }));
+    let mut mints = ir.nodes.iter().filter_map(|n| match n.op {
+        SubOp::Sample { vocab, rows } => Some((n, vocab, rows)),
+        _ => None,
+    });
     let sample: Vec<_> = match (mints.next(), mints.next()) {
         (None, _) => Vec::new(),
         (Some(_), Some(_)) => {
@@ -2487,10 +2487,7 @@ pub fn load_consts_of_ir<F: RopeForm>(
                     .to_string(),
             ));
         }
-        (Some(node), None) => {
-            let SubOp::Sample { vocab, rows } = node.op else {
-                unreachable!("the filter matched a Sample")
-            };
+        (Some((node, vocab, rows)), None) => {
             assert_eq!(
                 node.inputs.len(),
                 scratchy_subtile::subtile_ir::SAMPLE_ARITY,
@@ -2531,10 +2528,10 @@ pub fn load_consts_of_ir<F: RopeForm>(
     // operands 1 and 2 of the kind), staged ONCE at load exactly like the
     // sampler's nine. A second ChainStage is a build error, not a
     // last-write-wins — the same one-node law the Sample arm states.
-    let mut stages = ir
-        .nodes
-        .iter()
-        .filter(|n| matches!(n.op, SubOp::ChainStage { .. }));
+    let mut stages = ir.nodes.iter().filter_map(|n| match n.op {
+        SubOp::ChainStage { table_rows, k, .. } => Some((n, table_rows, k)),
+        _ => None,
+    });
     let chain: Vec<(u32, crate::wiring::LoadConst)> = match (stages.next(), stages.next()) {
         (None, _) => Vec::new(),
         (Some(_), Some(_)) => {
@@ -2544,10 +2541,7 @@ pub fn load_consts_of_ir<F: RopeForm>(
                     .to_string(),
             ));
         }
-        (Some(node), None) => {
-            let SubOp::ChainStage { table_rows, k, .. } = node.op else {
-                unreachable!("the filter matched a ChainStage")
-            };
+        (Some((node, table_rows, k)), None) => {
             assert_eq!(
                 node.inputs.len(),
                 5,
@@ -2739,10 +2733,10 @@ pub fn staggered_of_ir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 pub fn sample_seat_of_ir<F: RopeForm>(
     ir: &SubtileIR<F>,
 ) -> Result<Option<crate::wiring::SampleSeat>, SuperDscError> {
-    let mut mints = ir
-        .nodes
-        .iter()
-        .filter(|n| matches!(n.op, SubOp::Sample { .. }));
+    let mut mints = ir.nodes.iter().filter_map(|n| match n.op {
+        SubOp::Sample { vocab, rows } => Some((n, vocab, rows)),
+        _ => None,
+    });
     match (mints.next(), mints.next()) {
         (None, _) => Ok(None),
         (Some(_), Some(_)) => Err(SuperDscError(
@@ -2750,10 +2744,7 @@ pub fn sample_seat_of_ir<F: RopeForm>(
              means two mints ran over one graph"
                 .to_string(),
         )),
-        (Some(node), None) => {
-            let SubOp::Sample { vocab, rows } = node.op else {
-                unreachable!("the filter matched a Sample")
-            };
+        (Some((node, vocab, rows)), None) => {
             assert_eq!(
                 node.inputs.len(),
                 scratchy_subtile::subtile_ir::SAMPLE_ARITY,

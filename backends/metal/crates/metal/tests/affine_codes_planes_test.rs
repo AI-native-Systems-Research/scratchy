@@ -138,7 +138,7 @@ fn every_planes_reader_matches_its_rows_twin_bit_for_bit() {
         eprintln!("skipping: no Metal device");
         return;
     };
-    if !scratchy_target_metal::targets::is_nax_capable(di.profile.generation) {
+    if !scratchy_target_metal::tape::targets::is_nax_capable(di.profile.generation) {
         eprintln!("skipping: no NAX matrix unit");
         return;
     }
