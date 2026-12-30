@@ -717,8 +717,9 @@ mtp = ["mtp-heads"]
 # huggingface.co (one tag search per compiled arch, then one `config.json` per
 # candidate to verify shape + quant family), which is hundreds of HTTPS
 # requests at `all` scope — about 100 and ~1 s at one-model scope, networked.
-# For a model with no checkpoint in the Hugging Face cache it also downloads a
-# matching repo's `tokenizer.json`, which the binary has compiled in.
+# It also asks which `tokenizer.json` each of those repos has and downloads each
+# distinct one once, for the binary to have compiled in: a few, 40 to 214 MB for
+# the models measured, kept in the target dir.
 # The CLIs turn it ON (`scr`/`spyre` default features name
 # `model/hf-completions`; the query is a build-dependency, never linked into
 # the binary, cache-first out of the target dir), which means the CI steps
@@ -733,7 +734,7 @@ mtp = ["mtp-heads"]
 # public API), and `scr model names` then completes no model names at all.
 # A cargo feature, NOT an env var — the build script reads `cfg!(feature = ...)`,
 # so the choice is recorded in the artifact rather than in a shell's environment.
-hf-completions = ["dep:ureq", "dep:scratchy-tls"]
+hf-completions = ["dep:ureq", "dep:scratchy-tls", "dep:hf-hub-downloader"]
 
 [dependencies]
 # The quant presets the scope names: its build script publishes them as `links` metadata, which
@@ -756,3 +757,5 @@ rayon = { workspace = true }
 ureq = { workspace = true, optional = true }
 # The TLS config that query's agents take (the tree's one client-TLS door).
 scratchy-tls = { workspace = true, optional = true }
+# Where the Hub's cache is, which a tokenizer file is taken from if it is there.
+hf-hub-downloader = { workspace = true, optional = true }

@@ -2,9 +2,9 @@
 //! What a tokenizer is written as: its tables, and the items beside them.
 
 use std::collections::BTreeMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 
 use scratchy_tokenizer_core::data::{U32s, Width};
+use sha2::{Digest, Sha256};
 
 use crate::HOME;
 use crate::dfa;
@@ -17,25 +17,16 @@ pub struct Tables(BTreeMap<String, Vec<u8>>);
 impl Tables {
     /// The name of the table that is `bytes`, which is one of these from now on.
     fn put(&mut self, bytes: Vec<u8>) -> String {
-        let mut hash = DefaultHasher::new();
-        bytes.hash(&mut hash);
-        let mut name = format!("T{:016X}", hash.finish());
-        // Two tables whose names would be one are told apart by more of it.
-        while self.0.get(&name).is_some_and(|other| *other != bytes) {
-            name.push('X');
-        }
+        let hash = Sha256::digest(&bytes);
+        let hash = hash.iter().take(16).map(|byte| format!("{byte:02X}"));
+        let name = format!("T{}", hash.collect::<String>());
         self.0.entry(name.clone()).or_insert(bytes);
         name
     }
 
-    /// These and those of `other`: or nothing, where two of them are of one name and not one table.
-    pub fn and(mut self, other: Tables) -> Option<Tables> {
-        for (name, table) in other.0 {
-            if *self.0.entry(name).or_insert_with(|| table.clone()) != table {
-                return None;
-            }
-        }
-        Some(self)
+    /// Has those of `other` too.
+    pub fn extend(&mut self, other: Tables) {
+        self.0.extend(other.0);
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {

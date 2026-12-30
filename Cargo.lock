@@ -2883,6 +2883,7 @@ name = "scratchy-models"
 version = "0.1.0"
 dependencies = [
  "rayon",
+ "scratchy-hf-hub-downloader",
  "scratchy-models-build",
  "scratchy-quantizations",
  "scratchy-tls",
@@ -2899,9 +2900,11 @@ dependencies = [
  "scratchy-core-model",
  "scratchy-forward-compiler-macro",
  "scratchy-hf-hub-downloader",
+ "scratchy-tokenizer-compiler",
  "serde_json",
  "sha1",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]
@@ -3111,6 +3114,7 @@ dependencies = [
  "regex-syntax",
  "scratchy-tokenizer-core",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

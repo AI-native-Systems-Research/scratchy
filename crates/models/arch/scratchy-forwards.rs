@@ -8,8 +8,8 @@
 //!   models crate reads back to compile the same selection with its emitter
 //!   (`scratchy_models_build::ScopeMetadata`);
 //! - writes the shell-completion registry (`hf_registry.rs`), a fact of the scope alone;
-//! - fetches the tokenizer of each selected model no checkpoint on this machine is of, for a
-//!   target's models crate to compile in.
+//! - fetches the tokenizer files of every repo in that registry, for a backend's models crate to
+//!   compile in.
 //!
 //! It compiles no model: every target's models crate does, for its target.
 use scratchy_models_build::{ScopeMetadata, write_if_changed};
@@ -70,7 +70,7 @@ fn main() {
     // build script this is. The quant presets come from the crate that owns their feature flags:
     // scratchy-quantizations' build script publishes its `enabled_presets()`, and cargo hands
     // them to this script, its direct dependent, as `DEP_SCRATCHY_QUANTIZATIONS_PRESETS`.
-    let mut metadata = ScopeMetadata {
+    let metadata = ScopeMetadata {
         root: manifest.clone(),
         features: std::env::vars()
             .filter_map(|(k, _)| k.strip_prefix("CARGO_FEATURE_").map(str::to_string))
@@ -83,7 +83,7 @@ fn main() {
             .filter(|p| !p.is_empty())
             .map(str::to_string)
             .collect(),
-        tokenizers: None,
+        tokenizers: out_dir.join("tokenizers.txt"),
     };
     // Shell-completion registry. Resolving it needs the network, so it happens
     // only under `hf-completions`; WRITING it is unconditional, because
@@ -112,8 +112,11 @@ fn main() {
         hf_registry_build::resolve_hf_registry(&hf_registry_targets, &quant_union, &repo_root)
     };
     #[cfg(not(feature = "hf-completions"))]
-    let (hf_ids, tokenizers) = (Vec::<String>::new(), None);
-    metadata.tokenizers = tokenizers;
+    let (hf_ids, tokenizers) = (Vec::<String>::new(), Vec::<PathBuf>::new());
+    let lines: String = (tokenizers.iter())
+        .map(|directory| format!("{}\n", directory.display()))
+        .collect();
+    write_if_changed(&metadata.tokenizers, &lines);
     metadata.publish();
     write_hf_registry_file(&out_dir, &hf_ids);
 }

@@ -18,7 +18,7 @@ serde_json = { workspace = true }
 fs2 = { workspace = true }
 inventory = { workspace = true }
 # The tokenizers a build compiles in, and the hash that says which one a checkpoint has.
-scratchy-tokenizer = { workspace = true }
+scratchy-tokenizer = { workspace = true, features = ["meaning"] }
 sha2 = "0.11"
 
 [dev-dependencies]

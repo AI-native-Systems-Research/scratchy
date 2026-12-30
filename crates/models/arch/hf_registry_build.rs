@@ -55,9 +55,12 @@
 //! module entirely and emits the registry empty.
 
 use rayon::prelude::*;
+use scratchy_models_build::tokenizers::{Hub, Repository, Store, Unanswered};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use ureq::typestate::WithoutBody;
 
 const CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -89,9 +92,11 @@ type Shape = (i64, i64, Option<i64>);
 /// build compiles, resolve Hub-matching repo ids (cache-first) and verify each
 /// against this arch's own compiled shape(s) and quant preset(s).
 ///
-/// Returns, beside where the tokenizers of the models no checkpoint here is of were put
-/// ([`fetch_tokenizer`]), the deduped union in the Hub's popularity order: most downloads
-/// first, ties by id, so the canonical checkpoint leads its fine-tunes. The
+/// Returns the deduped union in the Hub's popularity order: most downloads
+/// first, ties by id, so the canonical checkpoint leads its fine-tunes; and
+/// beside it the directories its repos' tokenizer files were put in
+/// ([`scratchy_models_build::tokenizers::Store`]), for a binary has compiled in
+/// the tokenizer of every repo it completes. The
 /// caller (`scratchy-forwards.rs::write_hf_registry_file`) renders it — writing
 /// happens on every build, resolving only under `hf-completions`, so both paths
 /// share one renderer and `$OUT_DIR/hf_registry.rs` always exists.
@@ -103,7 +108,7 @@ pub fn resolve_hf_registry(
     targets: &[(String, PathBuf)],
     enabled_quant_presets: &BTreeSet<String>,
     repo_root: &Path,
-) -> (Vec<String>, Option<PathBuf>) {
+) -> (Vec<String>, Vec<PathBuf>) {
     let quant_tags: BTreeSet<&str> = enabled_quant_presets
         .iter()
         .map(|p| preset_hub_tag(p))
@@ -119,11 +124,6 @@ pub fn resolve_hf_registry(
     // keeps one entry), and the gated ids that could not be verified.
     let mut ranked: BTreeMap<String, u64> = BTreeMap::new();
     let mut gated: BTreeMap<String, u64> = BTreeMap::new();
-    // The compiled shapes no checkpoint on this machine has: a tokenizer for each is fetched.
-    let cached: BTreeSet<Shape> = (scratchy_models_build::cached_snapshots().iter())
-        .filter_map(|snapshot| shape_in(&snapshot.join("config.json")))
-        .collect();
-    let mut fetched = None;
     for (arch, configs_dir) in targets {
         // One query per DISTINCT `model_type` among this arch's compiled
         // configs, not one per arch directory: the Hub tags by `model_type`, and
@@ -154,17 +154,6 @@ pub fn resolve_hf_registry(
                     (c, v)
                 })
                 .collect();
-            for shape in shapes.iter().filter(|shape| !cached.contains(shape)) {
-                // The most downloaded first, as the Hub lists them.
-                let mut loadable = (verdicts.iter())
-                    .filter(|(_, verdict)| matches!(verdict, Verdict::Loadable))
-                    .map(|(c, _)| (&c.id, config_cache_dir.join(sanitize(&c.id) + ".json")))
-                    .filter(|(_, config)| shape_in(config).as_ref() == Some(shape));
-                let dir = cache_dir.join("tokenizers");
-                if loadable.any(|(id, config)| fetch_tokenizer(id, &config, &dir)) {
-                    fetched = Some(dir);
-                }
-            }
             for (c, verdict) in verdicts {
                 match verdict {
                     Verdict::Loadable => {
@@ -201,37 +190,76 @@ pub fn resolve_hf_registry(
             }
         );
     }
-    let ids = by_downloads(&ranked)
+    let ids: Vec<String> = by_downloads(&ranked)
         .into_iter()
         .map(str::to_string)
         .collect();
-    (ids, fetched)
+    let tokenizers = refresh_tokenizers(&ids, &cache_dir, &config_cache_dir);
+    (ids, tokenizers)
 }
 
-/// The shape of the `config.json` at `path`.
-fn shape_in(path: &Path) -> Option<Shape> {
-    shape_of(&serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?)
-}
-
-/// Puts the files `id`'s tokenizer is made of in a directory of their own in `dir`, beside its
-/// `config`, and says whether they are there: a binary has its tokenizers compiled in, so one built
-/// before its model is pulled needs them from the Hub.
-fn fetch_tokenizer(id: &str, config: &Path, dir: &Path) -> bool {
-    let dir = dir.join(sanitize(id));
-    if dir.join("config.json").is_file() {
-        return true;
-    }
-    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).is_ok();
-    let Ok(tokenizer) = fetch(id, "tokenizer.json") else {
-        return false;
+/// The directories of the tokenizer files of `ids`, brought up to date with the
+/// Hub. What it did not answer for is asked for again by the next build.
+fn refresh_tokenizers(ids: &[String], cache_dir: &Path, configs: &Path) -> Vec<PathBuf> {
+    let store = Store {
+        root: cache_dir.join("tokenizers"),
+        fresh: CACHE_TTL,
+        cache: hf_hub_downloader::cache::default_root(),
     };
-    // Its special tokens, which not every repository has a file for.
-    let special = fetch(id, "tokenizer_config.json").unwrap_or_default();
-    // The config last: with it the directory is whole.
-    std::fs::create_dir_all(&dir).is_ok()
-        && write("tokenizer.json", &tokenizer)
-        && write("tokenizer_config.json", &special)
-        && std::fs::copy(config, dir.join("config.json")).is_ok()
+    let repositories: Vec<Repository> = ids
+        .iter()
+        .map(|id| Repository {
+            id: id.clone(),
+            config: configs.join(sanitize(id) + ".json"),
+        })
+        .collect();
+    let (directories, unanswered) = store
+        .refresh(&HuggingFace, &repositories)
+        .unwrap_or_else(|e| panic!("write {}: {e}", store.root.display()));
+    if let Some(first) = unanswered.first() {
+        println!(
+            "cargo:warning=hf-completions: the Hub did not answer for the tokenizers of {} repo(s) \
+             ({first}, ...); the next build asks again",
+            unanswered.len(),
+        );
+        // A file that is never there is always newer than this build.
+        println!(
+            "cargo:rerun-if-changed={}",
+            store.root.join("unanswered").display()
+        );
+    }
+    directories
+}
+
+/// huggingface.co, as the builds' tokenizers are asked of it.
+struct HuggingFace;
+
+impl Hub for HuggingFace {
+    /// Of the first response alone: what a file is stored under is said there,
+    /// whether it is then sent or its place is.
+    fn hash(&self, id: &str, file: &str) -> Result<Option<String>, Unanswered> {
+        let response = authorized(agent().head(resolve_url(id, file)))
+            .config()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build();
+        let response = call(response).map_err(|_| Unanswered)?;
+        match response.status().as_u16() {
+            404 => Ok(None),
+            200..400 => {
+                let hash = response.headers().get("x-linked-etag");
+                let hash = hash.or_else(|| response.headers().get("etag"));
+                let hash = hash.and_then(|hash| hash.to_str().ok()).ok_or(Unanswered)?;
+                Ok(Some(hash.trim_matches('"').to_string()))
+            }
+            _ => Err(Unanswered),
+        }
+    }
+
+    fn read(&self, id: &str, file: &str) -> Result<Vec<u8>, Unanswered> {
+        let text = fetch(id, file).map_err(|_| Unanswered)?;
+        Ok(text.into_bytes())
+    }
 }
 
 /// The ids of `counts` most downloaded first, ties by id.
@@ -514,12 +542,17 @@ enum Fetch {
 /// these timeouts existed). Three seconds to connect, ten per read; the
 /// one-strike breaker ([`NETWORK_DOWN`]) is what keeps the TOTAL no-network
 /// cost at one failed connect, not one per request.
-fn agent() -> ureq::Agent {
-    scratchy_tls::agent_config()
-        .timeout_connect(Some(Duration::from_secs(3)))
-        .timeout_per_read(Some(Duration::from_secs(10)))
-        .build()
-        .into()
+///
+/// One for the whole build, whose requests then share its connections.
+fn agent() -> &'static ureq::Agent {
+    static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+        scratchy_tls::agent_config()
+            .timeout_connect(Some(Duration::from_secs(3)))
+            .timeout_per_read(Some(Duration::from_secs(10)))
+            .build()
+            .into()
+    });
+    &AGENT
 }
 
 /// Set by the first request that fails on the network — a transport failure
@@ -553,6 +586,36 @@ fn hub_unreachable(e: &ureq::Error) -> bool {
     )
 }
 
+/// Where `file` of a repo is had: `resolve` and not `raw`, which answers for a
+/// large file with where it is kept.
+fn resolve_url(id: &str, file: &str) -> String {
+    format!("https://huggingface.co/{id}/resolve/main/{file}")
+}
+
+/// `request` as the builder, if `HF_TOKEN` says who that is.
+fn authorized(request: ureq::RequestBuilder<WithoutBody>) -> ureq::RequestBuilder<WithoutBody> {
+    match std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty()) {
+        Some(token) => request.header("Authorization", format!("Bearer {token}")),
+        None => request,
+    }
+}
+
+/// The response to `request`, or why there is none: nothing, if the network is
+/// known to be down and it was not made.
+fn call(
+    request: ureq::RequestBuilder<WithoutBody>,
+) -> Result<ureq::http::Response<ureq::Body>, Option<ureq::Error>> {
+    if network_down() {
+        return Err(None);
+    }
+    request.call().map_err(|e| {
+        if hub_unreachable(&e) {
+            mark_network_down();
+        }
+        Some(e)
+    })
+}
+
 /// Fetches with `HF_TOKEN` (same env var `hf-hub-downloader` reads at
 /// runtime) when set — without it, a gated repo (e.g. `meta-llama/*`, which
 /// requires accepting a license) 401s and its shape can't be verified, so
@@ -562,23 +625,10 @@ fn hub_unreachable(e: &ureq::Error) -> bool {
 /// all), the same gate that's already been cleared for real usage is cleared
 /// here too.
 fn fetch(id: &str, file: &str) -> Result<String, Fetch> {
-    if network_down() {
-        return Err(Fetch::Failed);
-    }
-    // `resolve` and not `raw`, which answers for a large file with where it is kept.
-    let url = format!("https://huggingface.co/{id}/resolve/main/{file}");
-    let mut req = agent().get(&url);
-    if let Some(token) = std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty()) {
-        req = req.header("Authorization", format!("Bearer {token}"));
-    }
-    let res = req.call().map_err(|e| {
-        if hub_unreachable(&e) {
-            mark_network_down();
-        }
-        match e {
-            ureq::Error::StatusCode(401 | 403) => Fetch::Gated,
-            _ => Fetch::Failed,
-        }
+    let request = authorized(agent().get(resolve_url(id, file)));
+    let res = call(request).map_err(|e| match e {
+        Some(ureq::Error::StatusCode(401 | 403)) => Fetch::Gated,
+        _ => Fetch::Failed,
     })?;
     let mut body = String::new();
     match std::io::Read::read_to_string(&mut res.into_body().into_reader(), &mut body) {
@@ -779,9 +829,6 @@ fn sanitize(tag: &str) -> String {
 /// `filter=` params) with their download counts, most downloaded first.
 /// `None` on any network/parse failure — the caller falls back to cache.
 fn query_hub(tags: &[&str]) -> Option<Vec<Ranked>> {
-    if network_down() {
-        return None;
-    }
     let filters: String = tags
         .iter()
         .map(|t| format!("filter={}", urlencoding_minimal(t)))
@@ -790,15 +837,7 @@ fn query_hub(tags: &[&str]) -> Option<Vec<Ranked>> {
     let url = format!(
         "https://huggingface.co/api/models?{filters}&sort=downloads&direction=-1&limit=200"
     );
-    let res = match agent().get(&url).call() {
-        Ok(res) => res,
-        Err(e) => {
-            if hub_unreachable(&e) {
-                mark_network_down();
-            }
-            return None;
-        }
-    };
+    let res = call(agent().get(&url)).ok()?;
     let mut body = String::new();
     if std::io::Read::read_to_string(&mut res.into_body().into_reader(), &mut body).is_err() {
         mark_network_down();

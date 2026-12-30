@@ -1278,11 +1278,21 @@ fn backend_device_total_bytes_and_name() -> Option<(u64, String)> {
         .and_then(|f| f.device_total_bytes_and_name())
 }
 
+/// The tokenizer of the configured model ([`checkpoint_tokenizer`]), found before anything resolves
+/// the model's weights: a checkpoint whose tokenizer this binary does not have is refused before
+/// they are downloaded. `None` if the model's files are not to be had without them.
+fn described_tokenizer(config: &VllmConfig) -> Result<Option<Option<Tokenizer>>> {
+    let dir =
+        scratchy_serving_worker::worker_factory::describe_model_path(&config.model, &config.hub);
+    dir.ok().map(|dir| checkpoint_tokenizer(&dir)).transpose()
+}
+
 /// Shared by [`initialize_stack`] (async server path) and
 /// [`initialize_stack_sync`] (sync LLM path). `is_offline` selects the
 /// device-aware batched-token default (offline LLM vs online server context).
 fn initialize_core(
     config: &VllmConfig,
+    described: Option<Option<Tokenizer>>,
     speculation: &Speculation,
     is_offline: bool,
 ) -> Result<InitializedCore> {
@@ -1290,18 +1300,6 @@ fn initialize_core(
 
     let model_path = config.model.clone();
     let model_name = extract_model_name(&model_path).into_owned();
-
-    // The model dir and its tokenizer before the weights: a checkpoint whose tokenizer this
-    // binary does not have is refused before anything of it is loaded.
-    // For cached models `resolve_model_path` is sub-ms; for HF download
-    // it does the download once, then `worker.load_model` re-resolves
-    // the same cached path (cheap).
-    let prefetched_model_dir =
-        scratchy_serving_worker::worker_factory::resolve_model_path(&model_path, &config.hub).ok();
-    let mut tokenizer = match &prefetched_model_dir {
-        Some(dir) => checkpoint_tokenizer(dir)?,
-        None => None,
-    };
 
     // ⭐ THE CONFIGURED KV BLOCK SIZE, MINTED ONCE — this is the door where the CLI's number is
     // read. Everything below ([`create_worker`], [`init_cache`], `compute_kv_blocks`,
@@ -1323,9 +1321,11 @@ fn initialize_core(
         info!("Resolved model architecture: {}", arch);
     }
 
-    if let (None, Some(dir)) = (&prefetched_model_dir, &model_dir) {
-        tokenizer = checkpoint_tokenizer(dir)?;
-    }
+    let tokenizer = match (described, &model_dir) {
+        (Some(tokenizer), _) => tokenizer,
+        (None, Some(dir)) => checkpoint_tokenizer(dir)?,
+        (None, None) => None,
+    };
 
     let max_model_len = config
         .max_model_len
@@ -1562,11 +1562,12 @@ fn load_generation_defaults(
 }
 
 pub fn initialize_stack_sync(config: &VllmConfig) -> Result<InitializedSyncStack> {
+    let described = described_tokenizer(config)?;
     let speculation = resolve_speculative_decoding(config)?;
     let init_start = Instant::now();
 
     // Offline LLM/throughput context → device-aware offline batch defaults.
-    let core = initialize_core(config, &speculation, true)?;
+    let core = initialize_core(config, described, &speculation, true)?;
     info!(
         "init engine (load model, create kv cache) took {:.2} seconds",
         init_start.elapsed().as_secs_f64()
@@ -1656,11 +1657,12 @@ fn auto_install_reasoning_parser(engine: &mut AsyncEngine, arch: &str) {
 }
 
 pub fn initialize_stack(config: &VllmConfig) -> Result<InitializedStack> {
+    let described = described_tokenizer(config)?;
     let speculation = resolve_speculative_decoding(config)?;
     let init_start = Instant::now();
 
     // Online-server context → keep the (smaller) server batch defaults.
-    let core = initialize_core(config, &speculation, false)?;
+    let core = initialize_core(config, described, &speculation, false)?;
 
     let client = Box::new(core.client);
 

@@ -279,7 +279,11 @@ impl Rewrite {
                     let what = stage["prepend"].as_str().ok_or("a Prepend of nothing")?;
                     before = Some((what.to_string(), "Every"));
                 }
-                other => return Err(missing("normalizer", other)),
+                // Each may be a stage there is, and there is none that is them all.
+                _ => {
+                    let all: Vec<&str> = stages.iter().map(kind).collect();
+                    return Err(missing("normalizer", &all.join("Then")));
+                }
             }
         }
         let (from, to) = replace.ok_or_else(|| missing("normalizer", "PrependAlone"))?;

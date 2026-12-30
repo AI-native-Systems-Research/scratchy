@@ -46,7 +46,7 @@ impl Tokenizer {
     /// The tokenizer of the checkpoint in `dir`, which this binary has compiled in or refuses.
     pub fn of_checkpoint(dir: &Path) -> ServeResult<Self> {
         let compiled = CompiledTokenizer::of(dir).map_err(|e| ServeError::Engine(e.to_string()))?;
-        tracing::info!("Tokenizer compiled in (tokenizer.json {})", compiled.sha256);
+        tracing::info!("Tokenizer compiled in ({})", compiled.meaning);
         Ok(Self::new(compiled.tokenizer))
     }
 

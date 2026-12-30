@@ -335,6 +335,17 @@ pub fn resolve_model_path(model_path: &str, hub: &Hub) -> ExecutorResult<PathBuf
         .map_err(|e| ExecutorError::WorkerInit(e.to_string()))
 }
 
+/// The directory [`resolve_model_path`] resolves to, once it says which model it is and has its
+/// tokenizer: its weights may not be there yet.
+pub fn describe_model_path(model_path: &str, hub: &Hub) -> ExecutorResult<PathBuf> {
+    let path = Path::new(model_path);
+    if path.is_dir() {
+        return Ok(path.to_path_buf());
+    }
+    hub.describe(model_path)
+        .map_err(|e| ExecutorError::WorkerInit(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Served, Unserved};
