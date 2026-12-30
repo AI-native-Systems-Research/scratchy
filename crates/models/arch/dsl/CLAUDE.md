@@ -25,16 +25,16 @@ each item something that has gone wrong.
 ## 3. The tokenizer: nothing to declare, two things to check
 
 - There's no per-model step. The build turns the `tokenizer.json` of every Hub-cache checkpoint that
-  matches a compiled config into Rust (`crates/tokenizer`, invoked by `scratchy-models-build`'s
-  `compile_tokenizers`). For a model with no checkpoint in the cache, the `hf-completions` query
-  fetches the most downloaded matching repo's. Never add per-model lists, sidecar files or special
+  matches a compiled config into Rust, and of every repo the `hf-completions` query lists
+  (`scratchy-tokenizer-compiler`, called by `scratchy-models-build`'s `tokenizers`). Never add per-model lists, sidecar files or special
   cases: a mechanism that covers only the model being measured is a benchmark hack.
-- **Check that it compiles.** A stage `crates/tokenizer` doesn't have is a compile error that names
-  the stage. Add the stage there, and hold it to Hugging Face's `tokenizers` in
+- **Check that it compiles.** A stage `crates/tokenizer` doesn't have is a build warning that names
+  the checkpoint and the stage, and its repo isn't offered. Add the stage there, and hold it to Hugging Face's `tokenizers` in
   `crates/tokenizer/parity`, with a feature for the checkpoint if no fixture has the stage.
 - **Check that it's the checkpoint's.** Nothing parses a `tokenizer.json` at startup: a run logs
-  `Tokenizer compiled in (tokenizer.json <digest>)`, or refuses a checkpoint whose tokenizer the
-  binary doesn't have. Pull the model first, then build.
+  `Tokenizer compiled in`, with the digest of what it means, or refuses a checkpoint whose tokenizer
+  means something no tokenizer in the binary does. For a repo the query doesn't list, pull its
+  `tokenizer.json` and `config.json` first, then build.
 
 ## 4. Measure startup the way it's judged
 

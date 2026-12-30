@@ -15,8 +15,8 @@
 //! (`scratchy_target_spyre::SpyreArchRegistration`), so a consumer
 //! `extern crate scratchy_target_spyre_models as _;` to force-link it.
 
-// The tokenizers of the models this build compiles, each a `tokenizer!` the build script wrote for
-// a checkpoint of one of them (`scratchy_core_model::compiled_tokenizer`).
+// The tokenizers of the models this build compiles, as the build script wrote
+// them out (`scratchy_models_build::tokenizers`), registered with `scratchy_core_model`.
 include!(concat!(env!("OUT_DIR"), "/compiled_tokenizers.rs"));
 
 include!(concat!(env!("OUT_DIR"), "/modules.rs"));

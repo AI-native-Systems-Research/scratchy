@@ -186,6 +186,11 @@ jobs:
       # tokenizers `parity` also has are features: each is read from a Hugging Face cache.
       - name: Tokenizer tests
         run: cargo test -p scratchy-tokenizer -p scratchy-tokenizer-core -p scratchy-tokenizer-macros
+          -p scratchy-tokenizer-compiler --features scratchy-tokenizer/meaning
+      # What the build keeps of the Hub's tokenizers and compiles of them, against a Hub that is a
+      # test's own: no network. (What a run does with them, `scratchy-core-model`, is tested below.)
+      - name: The models' tokenizers, fetched and compiled
+        run: cargo test -p scratchy-models-build --lib -- tokenizers
       - name: Tokenizer parity (fixtures)
         run: cargo test --release --no-default-features
         working-directory: crates/tokenizer/parity

@@ -609,6 +609,7 @@ dependencies = [
  "regex-syntax",
  "scratchy-tokenizer-core",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

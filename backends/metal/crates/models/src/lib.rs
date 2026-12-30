@@ -16,8 +16,8 @@
 //! `inventory::submit!` (see `scratchy_forward_compiler`), so a consumer
 //! `extern crate scratchy_target_metal_models as _;` to force-link it.
 
-// The tokenizers of the models this binary compiles, each a `tokenizer!` the build script wrote for
-// a checkpoint of one of them (`scratchy_core_model::compiled_tokenizer`).
+// The tokenizers of the models this binary compiles, as the build script wrote
+// them out (`scratchy_models_build::tokenizers`), registered with `scratchy_core_model`.
 include!(concat!(env!("OUT_DIR"), "/compiled_tokenizers.rs"));
 
 // Every baked metal kernel the arches below name (`crate::__metal_bake::K_<key>`), each once,

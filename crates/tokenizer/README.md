@@ -51,8 +51,17 @@ The digest is the name of the blob the snapshot's `tokenizer.json` links to:
 - **Code for your pattern.** A GPT-style split pattern is written out by the macro as the Rust
   that finds every word of sixty-four bytes at once, in any script; what it cannot write out
   that way it compiles to an automaton. There is no regex engine at run time.
-- **No `unsafe`, and two small dependencies**: [`bitcannon`], and `unicode-normalization-alignments` (the tables `tokenizers` composes by) for
-  `NFC`, behind the `nfc` feature.
+- **No `unsafe`, and next to no dependencies**: `unicode-normalization-alignments` (the tables
+  `tokenizers` composes by) for `NFC`, behind the `nfc` feature, and a JSON reader and a hash behind
+  `meaning`.
+
+## Which tokenizer a file is
+
+A program that has several tokenizers compiled in, and a `tokenizer.json` in hand, can ask which of
+them it is. With the `meaning` feature, `meaning::Meaning` reads what the file says that bears on an
+id or a text, and two files of one digest are one tokenizer: how a file is laid out, and what else
+it carries, do not count. A build script gets the same from
+`scratchy-tokenizer-compiler`, the library `tokenizer!` is a front of.
 
 ## What a `tokenizer.json` may name
 
@@ -120,7 +129,6 @@ A process that has just started reads its tables from the binary as it first nee
 [`Tokenizer::load`] reads them all at once, for a program that would rather wait before its first
 text than during it.
 
-[`bitcannon`]: https://docs.rs/bitcannon
 [`regex-automata`]: https://docs.rs/regex-automata
 [`tokenizers`]: https://docs.rs/tokenizers
 [tokbench]: https://github.com/huggingface/tokbench
