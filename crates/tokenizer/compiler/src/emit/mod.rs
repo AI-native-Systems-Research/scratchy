@@ -65,7 +65,7 @@ impl Blobs {
 
     /// The table of `values`, each of as few bytes as the largest has.
     pub(crate) fn u32s(&mut self, values: &[u32]) -> String {
-        self.numbers(values, Width::of(values.iter().copied().max().unwrap_or(0)))
+        self.numbers(values, Width::of(values))
     }
 
     /// The table of `values`, each of four bytes: one that is read too often to be cut out of
@@ -75,8 +75,9 @@ impl Blobs {
     }
 
     fn numbers(&mut self, values: &[u32], width: Width) -> String {
+        let bytes = usize::from(width.bytes());
         let mut table: Vec<u8> = (values.iter())
-            .flat_map(|value| value.to_le_bytes().into_iter().take(width.bytes()))
+            .flat_map(|value| value.to_le_bytes().into_iter().take(bytes))
             .collect();
         if width == Width::Three {
             table.extend([0; U32s::AFTER]);

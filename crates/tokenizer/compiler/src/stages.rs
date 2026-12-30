@@ -482,7 +482,7 @@ fn added_tokens(doc: &Value, rewrite: Option<&Rewrite>) -> Result<Vec<AddedToken
 fn listed(tokens: &[&AddedToken]) -> String {
     let token = |t: &&AddedToken| {
         format!(
-            "{HOME}::added_tokens::AddedToken {{ content: {}, id: {HOME}::units::TokenId::new({}), special: {}, lstrip: {}, rstrip: {} }}, ",
+            "{HOME}::added_tokens::AddedToken {{ content: {}, id: {HOME}::units::TokenId::constant::<{}>(), special: {}, lstrip: {}, rstrip: {} }}, ",
             quote(&t.content),
             t.id,
             t.special,
@@ -723,7 +723,7 @@ pub(crate) fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
     otherwise.sort_unstable();
     let named = |(id, name): &(u32, &str)| {
         format!(
-            "{HOME}::post_processor::Named {{ id: {HOME}::units::TokenId::new({id}), name: {} }}, ",
+            "{HOME}::post_processor::Named {{ id: {HOME}::units::TokenId::constant::<{id}>(), name: {} }}, ",
             quote(name)
         )
     };

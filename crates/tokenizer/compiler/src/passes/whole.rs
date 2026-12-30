@@ -23,6 +23,7 @@
 use std::collections::HashMap;
 
 use scratchy_tokenizer_core::keyed::width;
+use scratchy_tokenizer_core::units::Length;
 use scratchy_tokenizer_core::units::Number;
 
 use super::derive::Derived;
@@ -34,7 +35,7 @@ use crate::grammar::Grammar;
 /// of one that starts before it.
 fn ends(piece: &[u8]) -> bool {
     let lead = piece.iter().rposition(|byte| !(0x80..0xC0).contains(byte));
-    lead.is_none_or(|lead| width(piece[lead]) == piece.len() - lead)
+    lead.is_none_or(|lead| width(&piece[lead..]) == Length::from(piece.len() - lead))
 }
 
 /// A set of bytes, a bit each.

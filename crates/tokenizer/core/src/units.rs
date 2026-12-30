@@ -40,15 +40,19 @@ quantity! {
 }
 
 impl TokenId {
-    /// The token of this id, as a constant of the program.
-    pub const fn new(id: u32) -> Self {
-        Self(id)
+    /// The token of the id `ID`, as a constant of the program.
+    pub const fn constant<const ID: u32>() -> Self {
+        Self(ID)
     }
 }
 
 impl Length {
-    /// So many bytes, as a constant of the program.
-    pub const fn new(bytes: usize) -> Self {
+    /// `BYTES` bytes, as a constant of the program.
+    pub const fn constant<const BYTES: usize>() -> Self {
+        Self(BYTES)
+    }
+
+    pub(crate) const fn new(bytes: usize) -> Self {
         Self(bytes)
     }
 
@@ -65,18 +69,42 @@ pub struct Number(u32);
 impl Number {
     pub const BITS: u32 = 21;
 
-    /// The number `number`, if it is one.
-    pub const fn new(number: u32) -> Option<Self> {
-        if number >> Self::BITS == 0 {
-            Some(Self(number))
-        } else {
-            None
-        }
+    /// The number `NUMBER`, as a constant of the program, which does not compile if it is not one.
+    pub const fn constant<const NUMBER: u32>() -> Self {
+        const {
+            assert!(
+                NUMBER >> Self::BITS == 0,
+                "a token's number has more bits than `Number::BITS`"
+            )
+        };
+        Self(NUMBER)
     }
 
     #[inline(always)]
-    pub const fn get(self) -> u32 {
+    pub(crate) const fn get(self) -> u32 {
         self.0
+    }
+}
+
+/// A number of more than [`Number::BITS`] bits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TooWide;
+
+impl TryFrom<u32> for Number {
+    type Error = TooWide;
+
+    fn try_from(number: u32) -> Result<Self, TooWide> {
+        match number >> Self::BITS {
+            0 => Ok(Self(number)),
+            _ => Err(TooWide),
+        }
+    }
+}
+
+impl From<Number> for u32 {
+    #[inline(always)]
+    fn from(number: Number) -> Self {
+        number.0
     }
 }
 

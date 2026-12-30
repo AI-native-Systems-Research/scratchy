@@ -32,7 +32,7 @@ pub(crate) fn tokens(
     }
     let halves: Vec<(u32, u32)> = (0..made)
         .map(|number| match derived.split[id(number)] {
-            Some((left, right, _)) => (numbers.of(left).get(), numbers.of(right).get()),
+            Some((left, right, _)) => (numbers.of(left).into(), numbers.of(right).into()),
             None => (number as u32, number as u32),
         })
         .collect();

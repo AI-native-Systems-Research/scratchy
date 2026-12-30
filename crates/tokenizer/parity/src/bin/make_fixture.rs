@@ -15,15 +15,6 @@ use tokenizers::pre_tokenizers::byte_level::ByteLevel;
 use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
 use tokenizers::{AddedToken, SplitDelimiterBehavior, Tokenizer};
 
-/// The patterns checkpoints split by, as their files write them, each by the name of its fixture.
-const PATTERNS: [(&str, &str); 5] = [
-    ("one_digit.json", ONE_DIGIT),
-    ("one_digit_marks.json", QWEN35),
-    ("cased.json", O200K),
-    ("cased_one_digit.json", TEKKEN),
-    ("cased_han.json", KIMI_K2),
-];
-
 /// [`CL100K`] with one digit to a match, as Qwen 2.5 has it.
 const ONE_DIGIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
@@ -68,14 +59,19 @@ fn main() {
     let stage = doc["pre_tokenizer"].as_object_mut().expect("a stage");
     stage.remove("use_regex").expect("a flag");
     write("bytes.json", &doc);
-    // The same, split by each pattern there is a program for besides the one below.
-    for (name, pattern) in PATTERNS {
+    // The same, split by each other pattern checkpoints split by, as their files write it.
+    let mut split_by = |name: &str, pattern: &str| {
         doc["pre_tokenizer"] = json!({"type": "Sequence", "pretokenizers": [
             {"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": false},
             {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
         ]});
         write(name, &doc);
-    }
+    };
+    split_by("one_digit.json", ONE_DIGIT);
+    split_by("one_digit_marks.json", QWEN35);
+    split_by("cased.json", O200K);
+    split_by("cased_one_digit.json", TEKKEN);
+    split_by("cased_han.json", KIMI_K2);
     // And as Phi-4's file writes it: all that the pattern does not match left out, which is nothing.
     doc["pre_tokenizer"] = json!({"type": "Sequence", "pretokenizers": [
         {

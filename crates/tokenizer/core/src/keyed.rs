@@ -349,22 +349,22 @@ impl Joins {
     }
 }
 
-/// How many bytes the character that starts with `lead` is. A byte that starts none is counted as
-/// one of its own.
+/// How many bytes the character that `text`, which is not empty, starts with is, as its first byte
+/// says. A byte that starts none is counted as one of its own.
 #[inline(always)]
-pub const fn width(lead: u8) -> usize {
-    match lead {
+pub const fn width(text: &[u8]) -> Length {
+    Length::new(match text[0] {
         0xF0.. => 4,
         0xE0..0xF0 => 3,
         0xC0..0xE0 => 2,
         ..0xC0 => 1,
-    }
+    })
 }
 
 /// The character `text` starts with, as its bytes, the first the lowest.
 #[inline(always)]
 fn starts(text: &[u8]) -> u32 {
-    let wide = width(text[0]);
+    let wide = width(text).get();
     let four = match text.first_chunk() {
         Some(four) => u32::from_le_bytes(*four),
         None => text
@@ -392,7 +392,7 @@ fn ends(text: &[u8]) -> u32 {
 /// with, and how many bytes it is.
 #[inline(always)]
 pub(crate) fn character(text: &[u8]) -> (u32, usize) {
-    let wide = width(text[0]);
+    let wide = width(text).get();
     let lead = text[0] as u32 & (0x7F >> wide);
     let character =
         (text.iter().take(wide).skip(1)).fold(lead, |all, byte| all << 6 | *byte as u32 & 0x3F);

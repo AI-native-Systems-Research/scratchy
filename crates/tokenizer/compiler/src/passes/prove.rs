@@ -16,6 +16,7 @@
 use std::collections::HashSet;
 
 use scratchy_tokenizer_core::keyed::width;
+use scratchy_tokenizer_core::units::Length;
 
 use super::derive::Derived;
 use crate::grammar::Grammar;
@@ -29,9 +30,8 @@ pub(crate) fn character(bytes: &[u8]) -> u32 {
 
 /// The character `piece` starts with, where it has all of it.
 fn first(piece: &[u8]) -> Option<&[u8]> {
-    let lead = *piece.first()?;
-    let whole = !(0x80..0xC0).contains(&lead) && piece.len() >= width(lead);
-    whole.then(|| &piece[..width(lead)])
+    let starts = !(0x80..0xC0).contains(piece.first()?);
+    piece.get(..width(piece).into()).filter(|_| starts)
 }
 
 /// The character `piece` ends in, where it has all of it.
@@ -39,7 +39,7 @@ fn last(piece: &[u8]) -> Option<&[u8]> {
     let from = (piece.len().saturating_sub(4)..piece.len())
         .rev()
         .find(|at| !(0x80..0xC0).contains(&piece[*at]))?;
-    (width(piece[from]) == piece.len() - from).then(|| &piece[from..])
+    (width(&piece[from..]) == Length::from(piece.len() - from)).then(|| &piece[from..])
 }
 
 #[derive(Clone)]

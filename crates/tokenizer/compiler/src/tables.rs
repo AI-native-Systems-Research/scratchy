@@ -30,7 +30,7 @@ pub(crate) fn grammar(
 ) -> Result<String, Fail> {
     let atoms: HashMap<&[u8], u32> = (0..grammar.ids)
         .filter(|id| derived.atoms[*id])
-        .map(|id| (&grammar.pieces[id][..], numbers.of(id as u32).get()))
+        .map(|id| (&grammar.pieces[id][..], u32::from(numbers.of(id as u32))))
         .collect();
     let bytes: Vec<u32> = (0..=255u8)
         .map(|byte| atoms.get(&[byte][..]).copied().unwrap_or(EMPTY))
@@ -38,7 +38,7 @@ pub(crate) fn grammar(
     let others = match grammar.byte_level() {
         true => "Bytes".to_string(),
         false => {
-            let number = |token: u32| numbers.of(token).get();
+            let number = |token: u32| u32::from(numbers.of(token));
             let stand_in = |byte| grammar.stand_in(byte).map_or(EMPTY, number);
             let spelled = grammar.byte_fallback.then(|| {
                 let tokens: Vec<u32> = (0..=u8::MAX).map(stand_in).collect();
@@ -46,7 +46,7 @@ pub(crate) fn grammar(
             });
             // Unwrapped where it is a constant: a number that is none does not compile.
             let unk = grammar.unk.map(number);
-            let unk = unk.map(|unk| format!("{HOME}::units::Number::new({unk}).unwrap()"));
+            let unk = unk.map(|unk| format!("{HOME}::units::Number::constant::<{unk}>()"));
             format!(
                 "Unknown {{ spelled: {}, token: {}, fused: {} }}",
                 option(spelled),
@@ -127,7 +127,7 @@ fn words(grammar: &Grammar, derived: &Derived, blobs: &mut Blobs) -> Result<Stri
         .collect();
     let words = layout::Words::of(&all).ok_or("two tokens of one text")?;
     Ok(format!(
-        "{HOME}::tables::Words::of({HOME}::tables::By::{:?}, {HOME}::units::Length::new({}), {}, {}, {})",
+        "{HOME}::tables::Words::of({HOME}::tables::By::{:?}, {HOME}::units::Length::constant::<{}>(), {}, {}, {})",
         words.by,
         usize::from(words.longest),
         once(&words.short, blobs),

@@ -52,7 +52,7 @@ pub(crate) fn number(grammar: &Grammar, derived: &Derived) -> Option<Numbers> {
     let mut unmap: Vec<u32> = (0..grammar.ids as u32).collect();
     unmap.sort_by_key(|token| (kind(*token), *token));
     let mut numbered: Vec<(u32, Number)> = (unmap.iter().zip(0..))
-        .map(|(token, number)| Some((*token, Number::new(number)?)))
+        .map(|(token, number)| Some((*token, Number::try_from(number).ok()?)))
         .collect::<Option<_>>()?;
     numbered.sort_unstable();
     let intern = numbered.into_iter().map(|(_, number)| number).collect();

@@ -5,6 +5,8 @@
 //! program starts. Integers are little-endian and read a byte at a time, so reading one needs
 //! no `unsafe`.
 
+use crate::units::Length;
+
 /// The slot of a table that holds nothing. It is a table's alone: what reads a slot says with an
 /// `Option` whether there was something in it ([`held`]).
 pub const EMPTY: u32 = u32::MAX;
@@ -45,9 +47,9 @@ pub enum Width {
 }
 
 impl Width {
-    /// The least that `most` is a number of.
-    pub const fn of(most: u32) -> Self {
-        match most {
+    /// The least that has every one of `numbers`.
+    pub fn of(numbers: &[u32]) -> Self {
+        match numbers.iter().copied().max().unwrap_or(0) {
             ..0x100 => Self::One,
             0x100..0x1_0000 => Self::Two,
             0x1_0000..0x100_0000 => Self::Three,
@@ -56,8 +58,8 @@ impl Width {
     }
 
     #[inline(always)]
-    pub const fn bytes(self) -> usize {
-        self as usize + 1
+    pub const fn bytes(self) -> Length {
+        Length::new(self as usize + 1)
     }
 }
 
@@ -83,7 +85,7 @@ impl U32s {
 
     #[inline(always)]
     pub(crate) fn get(&self, index: usize) -> u32 {
-        let at = index * self.width.bytes();
+        let at = index * self.width.bytes().get();
         match self.width {
             Width::One => self.table[at].into(),
             Width::Two => {
@@ -93,7 +95,7 @@ impl U32s {
             Width::Three | Width::Four => {
                 let bytes = &self.table[at..at + 4];
                 let read = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                read & (u32::MAX >> (32 - 8 * self.width.bytes()))
+                read & (u32::MAX >> (32 - 8 * self.width.bytes().get()))
             }
         }
     }
@@ -102,19 +104,19 @@ impl U32s {
     /// not both.
     #[inline(always)]
     pub(crate) fn two(&self, index: usize) -> Option<(u32, u32)> {
-        let from = self.table.get(index * self.width.bytes()..)?;
+        let from = self.table.get(index * self.width.bytes().get()..)?;
         let both = match self.width {
             Width::One => u16::from_le_bytes(*from.first_chunk()?).into(),
             Width::Two => u32::from_le_bytes(*from.first_chunk()?).into(),
             Width::Three | Width::Four => u64::from_le_bytes(*from.first_chunk()?),
         };
-        let bits = 8 * self.width.bytes();
+        let bits = 8 * self.width.bytes().get();
         let mask = u32::MAX >> (32 - bits);
         Some((both as u32 & mask, (both >> bits) as u32 & mask))
     }
 
     pub(crate) const fn len(&self) -> usize {
-        self.table.len() / self.width.bytes()
+        self.table.len() / self.width.bytes().get()
     }
 }
 
