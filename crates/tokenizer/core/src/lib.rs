@@ -11,6 +11,8 @@ pub mod bpe;
 pub mod data;
 pub mod decode;
 pub mod dfa;
+#[cfg(feature = "meaning")]
+pub mod digest;
 pub mod keyed;
 pub mod kind;
 pub mod layout;

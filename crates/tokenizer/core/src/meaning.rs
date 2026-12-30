@@ -13,32 +13,12 @@
 use std::fmt;
 
 use serde_json::{Map, Value, json};
-use sha2::{Digest as _, Sha256};
+
+use crate::digest::Digest;
 
 /// What one `tokenizer.json` means.
 #[derive(Debug, PartialEq)]
 pub struct Meaning(Value);
-
-/// What a meaning is known by.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct Digest([u8; 32]);
-
-impl Digest {
-    /// The digest that is these bytes, as a program that was handed one has it.
-    pub const fn new(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    pub const fn bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
-
-impl fmt::Display for Digest {
-    fn fmt(&self, to: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|byte| write!(to, "{byte:02x}"))
-    }
-}
 
 /// A file that is no `tokenizer.json`.
 #[derive(Debug)]
@@ -89,37 +69,32 @@ impl Meaning {
     }
 
     pub fn digest(&self) -> Digest {
-        let mut hash = Sha256::new();
-        digest(&self.0, &mut hash);
-        Digest(hash.finalize().into())
+        digest(&self.0, Digest::EMPTY)
     }
 }
 
-/// Digests `value`, its keys in order: which order a map has them in is the program's to say.
-fn digest(value: &Value, hash: &mut Sha256) {
-    let mut text = |kind: u8, text: &str| {
-        hash.update([kind]);
-        hash.update((text.len() as u64).to_le_bytes());
-        hash.update(text);
+/// The digest of what `before` is of and then `value`, its keys in order: which order a map has them
+/// in is the program's to say.
+fn digest(value: &Value, before: Digest) -> Digest {
+    let sized = |before: Digest, text: &str| {
+        let size = (text.len() as u64).to_le_bytes();
+        before.then(&size).then(text.as_bytes())
     };
+    let text = |kind: u8, text: &str| sized(before.then(&[kind]), text);
     match value {
         Value::Null => text(b'0', ""),
         Value::Bool(is) => text(b'b', if *is { "1" } else { "" }),
         Value::Number(number) => text(b'n', &number.to_string()),
         Value::String(string) => text(b's', string),
         Value::Array(all) => {
-            text(b'a', &all.len().to_string());
-            all.iter().for_each(|one| digest(one, hash));
+            let start = text(b'a', &all.len().to_string());
+            all.iter().fold(start, |before, one| digest(one, before))
         }
         Value::Object(map) => {
-            text(b'o', &map.len().to_string());
+            let start = text(b'o', &map.len().to_string());
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
             entries.sort_unstable_by_key(|(key, _)| *key);
-            for (key, one) in entries {
-                hash.update((key.len() as u64).to_le_bytes());
-                hash.update(key);
-                digest(one, hash);
-            }
+            (entries.into_iter()).fold(start, |before, (key, one)| digest(one, sized(before, key)))
         }
     }
 }

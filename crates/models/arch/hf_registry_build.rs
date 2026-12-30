@@ -55,7 +55,7 @@
 //! module entirely and emits the registry empty.
 
 use rayon::prelude::*;
-use scratchy_models_build::tokenizers::{Hub, Repository, Store, Unanswered};
+use scratchy_models_build::tokenizers::{Hub, Repository, Store, Stored, Unanswered};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -237,7 +237,7 @@ struct HuggingFace;
 impl Hub for HuggingFace {
     /// Of the first response alone: what a file is stored under is said there,
     /// whether it is then sent or its place is.
-    fn hash(&self, id: &str, file: &str) -> Result<Option<String>, Unanswered> {
+    fn stored(&self, id: &str, file: &str) -> Result<Option<Stored>, Unanswered> {
         let response = authorized(agent().head(resolve_url(id, file)))
             .config()
             .max_redirects(0)
@@ -247,10 +247,14 @@ impl Hub for HuggingFace {
         match response.status().as_u16() {
             404 => Ok(None),
             200..400 => {
-                let hash = response.headers().get("x-linked-etag");
-                let hash = hash.or_else(|| response.headers().get("etag"));
-                let hash = hash.and_then(|hash| hash.to_str().ok()).ok_or(Unanswered)?;
-                Ok(Some(hash.trim_matches('"').to_string()))
+                let says = |linked: &str, own: &str| {
+                    let headers = response.headers();
+                    let said = headers.get(linked).or_else(|| headers.get(own));
+                    said.and_then(|said| said.to_str().ok()).ok_or(Unanswered)
+                };
+                let etag = says("x-linked-etag", "etag")?;
+                let size = says("x-linked-size", "content-length")?;
+                Stored::from_headers(etag, size).map(Some).ok_or(Unanswered)
             }
             _ => Err(Unanswered),
         }

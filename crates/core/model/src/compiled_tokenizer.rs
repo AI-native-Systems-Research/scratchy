@@ -4,8 +4,8 @@
 //! The build finds the tokenizers of the checkpoints its models can be, and has Rust made of each
 //! (`scratchy_models_build::tokenizers`). When the program runs, all that is asked of a checkpoint is
 //! which of them it has. A file the build saw is known by the name its cache keeps it under, and is
-//! not opened. Any other is read for what it means ([`Meaning`]): a checkpoint that was saved again
-//! has a file of other bytes and the same tokenizer.
+//! not opened, or by the digest of its bytes. Any other is read for what it means ([`Meaning`]): a
+//! checkpoint that was saved again has a file of other bytes and the same tokenizer.
 
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use scratchy_tokenizer::Tokenizer;
 pub use scratchy_tokenizer::meaning::Digest;
 use scratchy_tokenizer::meaning::Meaning;
-use sha2::Sha256;
 
 /// A checkpoint's own files a tokenizer is made of: `tokenizer.json`, and in
 /// `tokenizer_config.json` the special tokens it adds ([`registered`]).
@@ -33,10 +32,10 @@ pub struct CompiledTokenizer {
 
 /// A `tokenizer.json`, and the special tokens a checkpoint names beside it.
 pub struct File {
-    /// The SHA-256 of the `tokenizer.json`, as the Hub's cache names a large file's blob.
-    pub sha256: &'static str,
-    /// Git's SHA-1 of it, as that cache names a small one's.
-    pub git_sha1: &'static str,
+    /// The [`blob`]s the `tokenizer.json` is.
+    pub blobs: &'static [&'static str],
+    /// The digest of its bytes.
+    pub bytes: Digest,
     /// The checkpoint's [`registered`].
     pub registered: &'static [&'static str],
 }
@@ -62,9 +61,13 @@ pub fn registered(dir: &Path) -> Vec<String> {
     read().unwrap_or_default()
 }
 
-/// Lowercase hexadecimal.
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+/// The name of the blob `file` is, if it is in a Hub's cache: there a file is a link to
+/// `blobs/<its hash>`, so to know which it is is to read the link.
+pub fn blob(file: &Path) -> Option<String> {
+    let blob = std::fs::read_link(file).ok()?;
+    let name = blob.file_name()?.to_str()?;
+    (matches!(name.len(), 40 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| name.to_string())
 }
 
 /// A checkpoint whose tokenizer this binary was not built with.
@@ -97,26 +100,23 @@ impl CompiledTokenizer {
     ) -> std::io::Result<&'static CompiledTokenizer> {
         let compiled: Vec<_> = compiled.into_iter().collect();
         let file = dir.join(TOKENIZER);
-        let read = || {
-            std::fs::read(&file).map_err(|e| {
-                Error::new(e.kind(), format!("could not read {}: {e}", file.display()))
-            })
-        };
         let registered = registered(dir);
-        // In the Hub's cache the file is a link to `blobs/<its hash>`: to know it is to read the
-        // link. A directory of another kind has the file itself, which is hashed.
-        let linked = std::fs::read_link(&file).ok();
-        let hash = match linked.and_then(|blob| hash_of(&blob)) {
-            Some(hash) => hash,
-            None => hex(&<Sha256 as sha2::Digest>::digest(&read()?)),
+        let seen = |is: &dyn Fn(&File) -> bool| {
+            let is = |file: &File| is(file) && file.registered == registered;
+            (compiled.iter().copied()).find(|compiled| compiled.files.iter().any(is))
         };
-        let seen = |file: &File| {
-            (file.sha256 == hash || file.git_sha1 == hash) && file.registered == registered
-        };
-        if let Some(found) = (compiled.iter()).find(|compiled| compiled.files.iter().any(seen)) {
+        let blob = blob(&file);
+        let known = blob.and_then(|blob| seen(&|file| file.blobs.contains(&blob.as_str())));
+        if let Some(found) = known {
             return Ok(found);
         }
-        let meaning = Meaning::read(&read()?, &registered)
+        let text = std::fs::read(&file)
+            .map_err(|e| Error::new(e.kind(), format!("could not read {}: {e}", file.display())))?;
+        let bytes = Digest::of(&text);
+        if let Some(found) = seen(&|file| file.bytes == bytes) {
+            return Ok(found);
+        }
+        let meaning = Meaning::read(&text, &registered)
             .map_err(|e| Error::new(ErrorKind::InvalidData, format!("{}: {e}", file.display())))?
             .digest();
         (compiled.into_iter())
@@ -126,13 +126,6 @@ impl CompiledTokenizer {
                 Error::new(ErrorKind::NotFound, NotCompiledIn { dir })
             })
     }
-}
-
-/// The hash a blob is named by, if that is what its name is.
-fn hash_of(blob: &Path) -> Option<String> {
-    let name = blob.file_name()?.to_str()?;
-    (matches!(name.len(), 40 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| name.to_string())
 }
 
 #[cfg(test)]
@@ -145,12 +138,11 @@ mod tests {
 
     /// `BYTES` as a build that saw `BYTES_JSON` has it.
     fn compiled() -> &'static CompiledTokenizer {
-        let sha256 = hex(&<Sha256 as sha2::Digest>::digest(BYTES_JSON));
         Box::leak(Box::new(CompiledTokenizer {
             meaning: Meaning::read(BYTES_JSON, &[]).unwrap().digest(),
             files: Box::leak(Box::new([File {
-                sha256: sha256.leak(),
-                git_sha1: "0123456789012345678901234567890123456789",
+                blobs: &["0123456789012345678901234567890123456789"],
+                bytes: Digest::of(BYTES_JSON),
                 registered: &[],
             }])),
             repos: &["a/one"],
@@ -170,13 +162,10 @@ mod tests {
     #[test]
     fn a_file_the_build_saw_is_known_and_not_read() {
         let dir = tempfile::tempdir().unwrap();
-        for name in [compiled().files[0].sha256, compiled().files[0].git_sha1] {
-            let file = dir.path().join(TOKENIZER);
-            let _ = std::fs::remove_file(&file);
-            // A link to nothing: to read it would be an error.
-            std::os::unix::fs::symlink(Path::new("../../blobs").join(name), &file).unwrap();
-            assert!(has(dir.path()).unwrap());
-        }
+        let blob = Path::new("../../blobs").join(compiled().files[0].blobs[0]);
+        // A link to nothing: to read it would be an error.
+        std::os::unix::fs::symlink(blob, dir.path().join(TOKENIZER)).unwrap();
+        assert!(has(dir.path()).unwrap());
     }
 
     #[test]

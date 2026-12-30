@@ -59,7 +59,8 @@ pub mod added_tokens {
 /// What a `tokenizer.json` means, whatever its bytes: two files of one meaning are one tokenizer.
 #[cfg(feature = "meaning")]
 pub mod meaning {
-    pub use scratchy_tokenizer_core::meaning::{Digest, Meaning, NotATokenizer};
+    pub use scratchy_tokenizer_core::digest::Digest;
+    pub use scratchy_tokenizer_core::meaning::{Meaning, NotATokenizer};
 }
 
 /// The quantities the stages pass to each other.

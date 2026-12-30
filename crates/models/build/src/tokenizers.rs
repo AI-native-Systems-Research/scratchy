@@ -11,8 +11,6 @@
 use rayon::prelude::*;
 use scratchy_core_model::compiled_tokenizer::{self, CONFIG, TOKENIZER};
 use scratchy_tokenizer_compiler::{Compiled, Digest, Fail, Meaning, Tables, compile};
-use sha1::Sha1;
-use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -21,9 +19,28 @@ use crate::write_if_changed;
 
 /// What answers for the repositories' files: the Hub.
 pub trait Hub: Sync {
-    /// The hash `file` of `repo` is stored under, if it has one.
-    fn hash(&self, repo: &str, file: &str) -> Result<Option<String>, Unanswered>;
+    /// What `file` of `repo` is stored as, if it has one.
+    fn stored(&self, repo: &str, file: &str) -> Result<Option<Stored>, Unanswered>;
     fn read(&self, repo: &str, file: &str) -> Result<Vec<u8>, Unanswered>;
+}
+
+/// What the Hub has a file as.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Stored {
+    /// The hash of it that is its name.
+    hash: String,
+    /// How many bytes it is.
+    size: u64,
+}
+
+impl Stored {
+    /// As the headers of an answer say it: the `etag`, and the size in decimal.
+    pub fn from_headers(etag: &str, size: &str) -> Option<Self> {
+        Some(Self {
+            hash: etag.trim_matches('"').to_string(),
+            size: size.parse().ok()?,
+        })
+    }
 }
 
 /// The Hub did not say. That a repository has no such file is an answer.
@@ -64,33 +81,35 @@ impl Store {
             .filter(|repository| !self.is_fresh(repository));
         let answers: Vec<(&Repository, Option<Vec<_>>)> = stale
             .map(|repository| {
-                let hash = |file| Some((file, hub.hash(&repository.id, file).ok()?));
+                let stored = |file| Some((file, hub.stored(&repository.id, file).ok()?));
                 (
                     repository,
-                    [TOKENIZER, CONFIG].into_iter().map(hash).collect(),
+                    [TOKENIZER, CONFIG].into_iter().map(stored).collect(),
                 )
             })
             .collect();
         // Each file there is, and a repository that has it.
-        let files: BTreeMap<&str, (&str, &str)> = answers
+        let files: BTreeMap<&Stored, (&str, &str)> = answers
             .iter()
             .flat_map(|(repository, files)| {
                 files.iter().flatten().map(|file| (&repository.id, file))
             })
-            .filter_map(|(id, (file, hash))| Some((hash.as_deref()?, (id.as_str(), *file))))
+            .filter_map(|(id, (file, stored))| Some((stored.as_ref()?, (id.as_str(), *file))))
             .collect();
         files
             .par_iter()
-            .filter(|(hash, _)| !self.blob(hash).is_file())
-            .try_for_each(|(hash, (id, file))| match self.bytes(hub, hash, id, file) {
-                Some(bytes) => replace(&self.blob(hash), |to| std::fs::write(to, bytes)),
-                None => Ok(()),
-            })?;
+            .filter(|(stored, _)| !self.blob(stored).is_file())
+            .try_for_each(
+                |(stored, (id, file))| match self.bytes(hub, stored, id, file) {
+                    Some(bytes) => replace(&self.blob(stored), |to| std::fs::write(to, bytes)),
+                    None => Ok(()),
+                },
+            )?;
 
         let mut unanswered = Vec::new();
         for (repository, files) in answers {
-            let here = |(_, hash): &(_, Option<String>)| {
-                hash.as_ref().is_none_or(|hash| self.blob(hash).is_file())
+            let here = |(_, stored): &(_, Option<Stored>)| {
+                (stored.as_ref()).is_none_or(|stored| self.blob(stored).is_file())
             };
             match files.filter(|files| files.iter().all(here)) {
                 Some(files) => self.link(repository, &files)?,
@@ -104,8 +123,8 @@ impl Store {
         Ok((known, unanswered))
     }
 
-    fn blob(&self, hash: &str) -> PathBuf {
-        self.root.join("blobs").join(hash)
+    fn blob(&self, stored: &Stored) -> PathBuf {
+        self.root.join("blobs").join(&stored.hash)
     }
 
     fn directory(&self, id: &str) -> PathBuf {
@@ -119,13 +138,13 @@ impl Store {
         age.is_some_and(|age| age < self.fresh)
     }
 
-    /// The file stored under `hash`, which `id` has as `file`: from the cache, or from the Hub. What
-    /// is not of that hash is not it.
-    fn bytes(&self, hub: &dyn Hub, hash: &str, id: &str, file: &str) -> Option<Vec<u8>> {
-        let is_it = |bytes: &Vec<u8>| Hashes::of(bytes).are(hash);
+    /// The file that is `stored`, which `id` has as `file`: from the cache, or from the Hub. What is
+    /// not of its size is not all of it.
+    fn bytes(&self, hub: &dyn Hub, stored: &Stored, id: &str, file: &str) -> Option<Vec<u8>> {
+        let is_it = |bytes: &Vec<u8>| bytes.len() as u64 == stored.size;
         let cached = std::fs::read_dir(&self.cache).into_iter().flatten();
         let cached = cached.flatten().find_map(|repo| {
-            let blob = repo.path().join("blobs").join(hash);
+            let blob = repo.path().join("blobs").join(&stored.hash);
             std::fs::read(blob).ok().filter(is_it)
         });
         cached.or_else(|| hub.read(id, file).ok().filter(is_it))
@@ -135,7 +154,7 @@ impl Store {
     fn link(
         &self,
         repository: &Repository,
-        files: &[(&str, Option<String>)],
+        files: &[(&str, Option<Stored>)],
     ) -> std::io::Result<()> {
         let directory = self.directory(&repository.id);
         std::fs::create_dir_all(&directory)?;
@@ -144,9 +163,9 @@ impl Store {
                 std::os::unix::fs::symlink(to, link)
             })
         };
-        for (file, hash) in files {
-            match hash {
-                Some(hash) => link(file, &self.blob(hash))?,
+        for (file, stored) in files {
+            match stored {
+                Some(stored) => link(file, &self.blob(stored))?,
                 None => match std::fs::remove_file(directory.join(file)) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
                     _ => {}
@@ -166,28 +185,6 @@ fn replace(path: &Path, write: impl FnOnce(&Path) -> std::io::Result<()>) -> std
     temporary.push(format!(".{}", std::process::id()));
     write(Path::new(&temporary))?;
     std::fs::rename(&temporary, path)
-}
-
-/// What the Hub may store a file under: the SHA-256 of a large one, and what git has for a small one.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Hashes {
-    sha256: String,
-    git_sha1: String,
-}
-
-impl Hashes {
-    fn of(bytes: &[u8]) -> Self {
-        use sha2::Digest;
-        let git = Sha1::new_with_prefix(format!("blob {}\0", bytes.len()));
-        Self {
-            sha256: compiled_tokenizer::hex(&Sha256::digest(bytes)),
-            git_sha1: compiled_tokenizer::hex(&git.chain_update(bytes).finalize()),
-        }
-    }
-
-    fn are(&self, hash: &str) -> bool {
-        self.sha256 == hash || self.git_sha1 == hash
-    }
 }
 
 /// A checkpoint's directory, and the repository it is of.
@@ -250,15 +247,16 @@ impl Shape {
 struct File {
     text: Vec<u8>,
     registered: Vec<String>,
+    blobs: BTreeSet<String>,
     repos: BTreeSet<String>,
     shapes: BTreeSet<Shape>,
 }
 
-/// One tokenizer: the files that mean it, by their hashes and what is registered beside them, and
-/// the repositories that have one of them.
+/// One tokenizer: the files that mean it, by the digest of their bytes and what is registered beside
+/// them, each with the blobs it is; and the repositories that have one of them.
 struct Tokenizer {
     meaning: Meaning,
-    files: BTreeSet<(Hashes, Vec<String>)>,
+    files: BTreeMap<(Digest, Vec<String>), BTreeSet<String>>,
     repos: BTreeSet<String>,
     shapes: BTreeSet<Shape>,
 }
@@ -355,9 +353,12 @@ fn tokenizers(
         let file = file.or_insert_with(|| File {
             text: std::fs::read(&path).expect("read a checkpoint's tokenizer.json"),
             registered,
+            blobs: BTreeSet::new(),
             repos: BTreeSet::new(),
             shapes: BTreeSet::new(),
         });
+        file.blobs
+            .extend(compiled_tokenizer::blob(&directory.join(TOKENIZER)));
         file.repos.insert(repo);
         file.shapes.insert(shape);
     }
@@ -365,7 +366,8 @@ fn tokenizers(
         .into_par_iter()
         .filter_map(|(_, file)| {
             let meaning = Meaning::read(&file.text, &file.registered).ok()?;
-            let files = BTreeSet::from([(Hashes::of(&file.text), file.registered)]);
+            let bytes = Digest::of(&file.text);
+            let files = BTreeMap::from([((bytes, file.registered), file.blobs)]);
             let (repos, shapes) = (file.repos, file.shapes);
             let digest = meaning.digest();
             let tokenizer = Tokenizer {
@@ -381,7 +383,9 @@ fn tokenizers(
     for (digest, one) in read {
         match tokenizers.get_mut(&digest) {
             Some(same) => {
-                same.files.extend(one.files);
+                for (file, blobs) in one.files {
+                    same.files.entry(file).or_default().extend(blobs);
+                }
                 same.repos.extend(one.repos);
                 same.shapes.extend(one.shapes);
             }
@@ -397,9 +401,10 @@ fn tokenizers(
 fn entry(digest: &Digest, module: &str, tokenizer: &Tokenizer) -> String {
     const HOME: &str = "::scratchy_core_model::compiled_tokenizer";
     let files: String = (tokenizer.files.iter())
-        .map(|(Hashes { sha256, git_sha1 }, registered)| {
+        .map(|((bytes, registered), blobs)| {
+            let blobs: Vec<&String> = blobs.iter().collect();
             format!(
-                "{HOME}::File {{ sha256: {sha256:?}, git_sha1: {git_sha1:?}, registered: &{registered:?} }}, "
+                "{HOME}::File {{ blobs: &{blobs:?}, bytes: {HOME}::Digest::constant::<0x{bytes}>(), registered: &{registered:?} }}, "
             )
         })
         .collect();
@@ -407,12 +412,11 @@ fn entry(digest: &Digest, module: &str, tokenizer: &Tokenizer) -> String {
     format!(
         "::scratchy_forward_compiler::inventory::submit! {{\n    \
          {HOME}::CompiledTokenizer {{\n        \
-         meaning: {HOME}::Digest::new({:?}),\n        \
+         meaning: {HOME}::Digest::constant::<0x{digest}>(),\n        \
          files: &[{files}],\n        \
          repos: &{repos:?},\n        \
          tokenizer: &{module}::TOKENIZER,\n    \
-         }}\n}}\n",
-        digest.bytes(),
+         }}\n}}\n"
     )
 }
 
@@ -450,7 +454,7 @@ mod tests {
         files: BTreeMap<(&'static str, &'static str), Vec<u8>>,
         down: BTreeSet<(&'static str, &'static str)>,
         cut: BTreeSet<(&'static str, &'static str)>,
-        hashed: Mutex<usize>,
+        asked: Mutex<usize>,
         read: Mutex<Vec<String>>,
     }
 
@@ -475,11 +479,18 @@ mod tests {
         }
     }
 
+    /// What the Hub has a file of `bytes` as.
+    fn stored(bytes: &[u8]) -> Stored {
+        Stored {
+            hash: format!("{:0>64}", Digest::of(bytes).to_string()),
+            size: bytes.len() as u64,
+        }
+    }
+
     impl Hub for Fake {
-        fn hash(&self, repo: &str, file: &str) -> Result<Option<String>, Unanswered> {
-            *self.hashed.lock().unwrap() += 1;
-            let bytes = self.at(repo, file)?;
-            Ok(bytes.map(|bytes| Hashes::of(bytes).sha256))
+        fn stored(&self, repo: &str, file: &str) -> Result<Option<Stored>, Unanswered> {
+            *self.asked.lock().unwrap() += 1;
+            Ok(self.at(repo, file)?.map(|bytes| stored(bytes)))
         }
 
         fn read(&self, repo: &str, file: &str) -> Result<Vec<u8>, Unanswered> {
@@ -585,9 +596,9 @@ mod tests {
         assert_eq!(room.read("a/one", CONFIG).unwrap(), b"{}");
 
         // Neither is asked for again while the answer is fresh.
-        let asked = *hub.hashed.lock().unwrap();
+        let asked = *hub.asked.lock().unwrap();
         room.refresh(&hub, &["a/one"]);
-        assert_eq!(*hub.hashed.lock().unwrap(), asked);
+        assert_eq!(*hub.asked.lock().unwrap(), asked);
     }
 
     #[test]
@@ -622,7 +633,7 @@ mod tests {
         let room = Room::new();
         let blobs = room.store.cache.join("models--z--other/blobs");
         std::fs::create_dir_all(&blobs).unwrap();
-        std::fs::write(blobs.join(Hashes::of(b"cached").sha256), b"cached").unwrap();
+        std::fs::write(blobs.join(stored(b"cached").hash), b"cached").unwrap();
         room.refresh(&hub, &["a/one"]);
         assert_eq!(hub.read(), [format!("{CONFIG} of a/one")]);
         assert_eq!(room.read("a/one", TOKENIZER).unwrap(), b"cached");
@@ -636,7 +647,7 @@ mod tests {
         let room = Room::new();
         let blobs = room.store.cache.join("models--a--one/blobs");
         std::fs::create_dir_all(&blobs).unwrap();
-        std::fs::write(blobs.join(Hashes::of(b"whole").sha256), b"cut sh").unwrap();
+        std::fs::write(blobs.join(stored(b"whole").hash), b"cut sh").unwrap();
         hub.cut.insert(("a/one", TOKENIZER));
         let (known, unanswered) = room.refresh(&hub, &["a/one"]);
         assert_eq!((known.len(), unanswered.len()), (0, 1));

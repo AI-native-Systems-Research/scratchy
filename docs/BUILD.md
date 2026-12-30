@@ -353,7 +353,7 @@ never touches the network.**
 
 **The build compiles in the tokenizer of every repo it lists**, and of every matching checkpoint in
 the Hugging Face cache: a binary interprets no `tokenizer.json`. The files are kept under the target
-directory, one copy of each, and only their digests are asked for again. Tokenizers that mean the
+directory, one copy of each, and only what the Hub has them as is asked for again. Tokenizers that mean the
 same are compiled once, and a checkpoint is matched by what its `tokenizer.json` means, so one that
 was re-saved or reformatted runs. One the build could not compile is a build warning that names it,
 and its repo is left out of the completions. A checkpoint with a tokenizer of its own, neither

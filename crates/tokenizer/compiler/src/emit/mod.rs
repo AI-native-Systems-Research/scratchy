@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use scratchy_tokenizer_core::data::{U32s, Width};
-use sha2::{Digest, Sha256};
+use scratchy_tokenizer_core::digest::Digest;
 
 use crate::HOME;
 use crate::dfa;
@@ -17,9 +17,7 @@ pub struct Tables(BTreeMap<String, Vec<u8>>);
 impl Tables {
     /// The name of the table that is `bytes`, which is one of these from now on.
     fn put(&mut self, bytes: Vec<u8>) -> String {
-        let hash = Sha256::digest(&bytes);
-        let hash = hash.iter().take(16).map(|byte| format!("{byte:02X}"));
-        let name = format!("T{}", hash.collect::<String>());
+        let name = format!("T{}", Digest::of(&bytes)).to_uppercase();
         self.0.entry(name.clone()).or_insert(bytes);
         name
     }

@@ -1306,7 +1306,6 @@ dependencies = [
  "scratchy-tokenizer",
  "serde",
  "serde_json",
- "sha2 0.11.1",
  "thiserror 2.0.21",
 ]
 
@@ -1409,8 +1408,6 @@ dependencies = [
  "scratchy-hf-hub-downloader",
  "scratchy-tokenizer-compiler",
  "serde_json",
- "sha1",
- "sha2 0.11.1",
 ]
 
 [[package]]
@@ -1661,7 +1658,6 @@ dependencies = [
  "regex-syntax",
  "scratchy-tokenizer-core",
  "serde_json",
- "sha2 0.11.1",
 ]
 
 [[package]]
@@ -1669,7 +1665,6 @@ name = "scratchy-tokenizer-core"
 version = "0.1.0"
 dependencies = [
  "serde_json",
- "sha2 0.11.1",
  "unicode-normalization-alignments",
 ]
 
@@ -1748,17 +1743,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "sha1"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.3.0",
- "digest 0.11.3",
 ]
 
 [[package]]

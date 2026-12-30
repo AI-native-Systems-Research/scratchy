@@ -22,7 +22,8 @@ mod steps;
 mod tables;
 
 pub use emit::Tables;
-pub use scratchy_tokenizer_core::meaning::{Digest, Meaning, NotATokenizer};
+pub use scratchy_tokenizer_core::digest::Digest;
+pub use scratchy_tokenizer_core::meaning::{Meaning, NotATokenizer};
 pub use stages::Fail;
 
 use emit::Blobs;

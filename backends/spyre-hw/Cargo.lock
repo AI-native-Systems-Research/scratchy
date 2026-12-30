@@ -2075,7 +2075,6 @@ dependencies = [
  "scratchy-tokenizer",
  "serde",
  "serde_json",
- "sha2",
  "thiserror",
 ]
 
@@ -2194,8 +2193,6 @@ dependencies = [
  "scratchy-hf-hub-downloader",
  "scratchy-tokenizer-compiler",
  "serde_json",
- "sha1",
- "sha2",
 ]
 
 [[package]]
@@ -2633,7 +2630,6 @@ dependencies = [
  "regex-syntax",
  "scratchy-tokenizer-core",
  "serde_json",
- "sha2",
 ]
 
 [[package]]
@@ -2641,7 +2637,6 @@ name = "scratchy-tokenizer-core"
 version = "0.1.0"
 dependencies = [
  "serde_json",
- "sha2",
  "unicode-normalization-alignments",
 ]
 

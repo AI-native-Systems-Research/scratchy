@@ -52,8 +52,7 @@ The digest is the name of the blob the snapshot's `tokenizer.json` links to:
   that finds every word of sixty-four bytes at once, in any script; what it cannot write out
   that way it compiles to an automaton. There is no regex engine at run time.
 - **No `unsafe`, and next to no dependencies**: `unicode-normalization-alignments` (the tables
-  `tokenizers` composes by) for `NFC`, behind the `nfc` feature, and a JSON reader and a hash behind
-  `meaning`.
+  `tokenizers` composes by) for `NFC`, behind the `nfc` feature, and a JSON reader behind `meaning`.
 
 ## Which tokenizer a file is
 
