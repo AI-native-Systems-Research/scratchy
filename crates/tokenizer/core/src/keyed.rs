@@ -6,33 +6,44 @@
 //! is a constant of the grammar's type, so how large it is and how far a key is shifted to
 //! read it are constants of the code that reads it.
 
-use crate::data::{Bits, EMPTY, U32s};
+use crate::data::{Bits, U32s, held};
 use crate::kind::Kind;
-use crate::units::Marked;
+use crate::units::{Length, Marked, Number};
 
 /// What keys are multiplied by.
 pub(crate) const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// How many bits a token's number is, at most: two of them and what they make are one entry
-/// of [`Pairs`].
-pub const NUMBER: u32 = 21;
+/// How many bits a token's number is, at most.
+pub(crate) const NUMBER: u32 = Number::BITS;
 
-/// What two eights mix to, the second turned by `by`, or multiplied by it where it is more than a
-/// turn can be. A turn is the quicker, and with one or another of them no two of most
-/// vocabularies' tokens mix to one; a multiplier parts those of any.
-#[inline(always)]
-pub(crate) const fn mix(first: u64, second: u64, by: u64) -> u64 {
-    let second = match by {
-        0..64 => second.rotate_left(by as u32),
-        _ => second.wrapping_mul(by),
-    };
-    (first ^ second).wrapping_mul(MIX)
+/// What the second eight bytes of a word go through before they are mixed with the first, for which
+/// no two tokens of a vocabulary mix alike. A turn is the quicker, and one or another of them
+/// parts the tokens of most vocabularies; a multiplier parts those of any.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum By {
+    Turned(u32),
+    Times(u64),
 }
 
-/// What a word that mixes to `mixed` by its first `at` bytes mixes to with the eight there.
+/// What a word of `len` bytes mixes to: the one way a word is known by a number, where the tables
+/// are written and where they are read. `first` is its first two eights and `eight` reads the one
+/// at any later place, each with zeros past the word's end.
 #[inline(always)]
-pub(crate) const fn mix_more(mixed: u64, eight: u64, at: usize) -> u64 {
-    mixed ^ eight.wrapping_mul(MIX.wrapping_add((at as u64) << 1))
+pub(crate) fn mixed(
+    by: By,
+    len: usize,
+    first: (u64, u64),
+    mut eight: impl FnMut(usize) -> u64,
+) -> u64 {
+    let second = match by {
+        By::Turned(by) => first.1.rotate_left(by),
+        By::Times(by) => first.1.wrapping_mul(by),
+    };
+    let mut mixed = (first.0 ^ second).wrapping_mul(MIX) ^ len as u64;
+    for at in (16..len).step_by(8) {
+        mixed ^= eight(at).wrapping_mul(MIX.wrapping_add((at as u64) << 1));
+    }
+    mixed
 }
 
 /// The eight bytes from the one at `at` of a slot, and the four.
@@ -142,28 +153,29 @@ impl<const SLOT: usize> Once<SLOT> {
 /// those are the word's.
 #[derive(Clone, Copy)]
 pub struct Words {
-    /// How far the second eight bytes are turned, for which no two tokens mix alike.
-    pub(crate) by: u64,
+    pub(crate) by: By,
     short: Once<{ Self::SHORT }>,
     long: Once<{ Self::LONG }>,
     /// How long the longest token is.
-    pub(crate) longest: usize,
+    pub(crate) longest: Length,
     /// The bytes of the long tokens.
     pool: &'static [u8],
 }
 
 impl Words {
-    /// The words of two tables whose keys are turned by `BY`, the longest of them `LONGEST` bytes.
-    pub const fn of<const BY: u64, const LONGEST: usize>(
+    /// The words of two tables whose keys are mixed `by` this, the longest of them `longest`.
+    pub const fn of(
+        by: By,
+        longest: Length,
         short: Once<{ Self::SHORT }>,
         long: Once<{ Self::LONG }>,
         pool: &'static [u8],
     ) -> Self {
         Self {
-            by: BY,
+            by,
             short,
             long,
-            longest: LONGEST,
+            longest,
             pool,
         }
     }
@@ -181,40 +193,27 @@ impl Words {
     pub(crate) const LONG: usize = 20;
 
     /// What is kept of the token that is the `len` bytes `first` and `second`, sixteen at
-    /// most, which mix to `mixed`; or [`EMPTY`].
+    /// most, which mix to `mixed`.
     #[inline(always)]
-    pub(crate) fn short(&self, mixed: u64, (first, second): (u64, u64), len: usize) -> u32 {
-        let found = self.short.find_marked(mixed);
-        let Some(slot) = found.and_then(|at| self.short.held(at)) else {
-            return EMPTY;
-        };
+    pub(crate) fn short(&self, mixed: u64, (first, second): (u64, u64), len: usize) -> Option<u32> {
+        let slot = self.short.held(self.short.find_marked(mixed)?)?;
         let kept = four_of(slot, 16);
         let length = kept >> Self::LENGTH & Self::LENGTHS;
         let other = (eight_of(slot, 0) ^ first)
             | (eight_of(slot, 8) ^ second)
             | (length as u64 ^ len as u64);
-        if other == 0 {
-            kept & !(Self::LENGTHS << Self::LENGTH)
-        } else {
-            EMPTY
-        }
+        (other == 0).then_some(kept & !(Self::LENGTHS << Self::LENGTH))
     }
 
     /// The same of a longer word.
     #[inline(always)]
-    pub(crate) fn long(&self, mixed: u64, word: &[u8]) -> u32 {
-        let found = self.long.find_marked(mixed);
-        let Some(slot) = found.and_then(|at| self.long.held(at)) else {
-            return EMPTY;
-        };
+    pub(crate) fn long(&self, mixed: u64, word: &[u8]) -> Option<u32> {
+        let slot = self.long.held(self.long.find_marked(mixed)?)?;
         if eight_of(slot, 0) != mixed || four_of(slot, 8) as usize != word.len() {
-            return EMPTY;
+            return None;
         }
         let (id, start) = (four_of(slot, 12), four_of(slot, 16) as usize);
-        match self.pool.get(start..start + word.len()) {
-            Some(token) if token == word => id,
-            _ => EMPTY,
-        }
+        (self.pool.get(start..start + word.len())? == word).then_some(id)
     }
 }
 
@@ -243,19 +242,16 @@ impl Pairs {
         ((left as u64) << 32 | right as u64).wrapping_mul(MIX)
     }
 
-    /// The number of what `left` and `right` make, or [`EMPTY`].
+    /// The number of what `left` and `right` make.
     #[inline(always)]
-    pub(crate) fn make(&self, left: u32, right: u32) -> u32 {
+    pub(crate) fn make(&self, left: u32, right: u32) -> Option<u32> {
         if (left | right) < Self::SIDE {
-            self.grid.get((left * Self::SIDE + right) as usize)
+            held(self.grid.get((left * Self::SIDE + right) as usize))
         } else {
             let slot = self.slots.held(self.slots.find(Self::mixed(left, right)));
             let slot = slot.map_or(u64::MAX, |slot| u64::from_le_bytes(*slot));
-            if slot & ((1 << (2 * NUMBER)) - 1) == Self::pair(left, right) {
-                (slot >> (2 * NUMBER)) as u32
-            } else {
-                EMPTY
-            }
+            let is = slot & ((1 << (2 * NUMBER)) - 1) == Self::pair(left, right);
+            is.then_some((slot >> (2 * NUMBER)) as u32)
         }
     }
 }
@@ -276,28 +272,25 @@ impl Characters {
     /// How many characters a block holds, as a power of two.
     pub(crate) const BLOCK: u32 = 6;
 
-    /// The number of the token `character` is after the byte `before`, or [`EMPTY`].
+    /// The number of the token `character` is after the byte `before`.
     #[inline(always)]
-    pub(crate) fn get(&self, character: u32, before: Option<u8>) -> u32 {
+    pub(crate) fn get(&self, character: u32, before: Option<u8>) -> Option<u32> {
         let block = (character >> Self::BLOCK) as usize;
         if block >= self.blocks.len() {
-            return EMPTY;
+            return None;
         }
         let place = self.blocks.get(block) << Self::BLOCK | character & ((1 << Self::BLOCK) - 1);
-        let token = self.tokens.get(place as usize);
-        if token == EMPTY {
-            return EMPTY;
-        }
+        let token = held(self.tokens.get(place as usize))?;
         // Where the one set there is is the empty one, there is nothing to ask.
         if self.after.len() > 32
             && let Some(before) = before
         {
             let set = Bits::of(self.after);
             if set.get((token >> NUMBER) << 8 | before as u32) {
-                return EMPTY;
+                return None;
             }
         }
-        token & ((1 << NUMBER) - 1)
+        Some(token & ((1 << NUMBER) - 1))
     }
 }
 
@@ -356,9 +349,10 @@ impl Joins {
     }
 }
 
-/// How many bytes the character that starts with `lead` is.
+/// How many bytes the character that starts with `lead` is. A byte that starts none is counted as
+/// one of its own.
 #[inline(always)]
-const fn width(lead: u8) -> usize {
+pub const fn width(lead: u8) -> usize {
     match lead {
         0xF0.. => 4,
         0xE0..0xF0 => 3,

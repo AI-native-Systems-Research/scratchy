@@ -6,8 +6,8 @@
 use std::cmp::Reverse;
 
 use crate::data::EMPTY;
-use crate::keyed::{self, MIX, NUMBER, mix, mix_more};
-use crate::units::{Length, Number, TokenId, Turn};
+use crate::keyed::{self, By, MIX, NUMBER};
+use crate::units::{Length, Number, TokenId};
 
 /// [`keyed::Once`], as the two tables it reads.
 pub struct Once {
@@ -73,23 +73,17 @@ fn seated<const SLOT: usize>(
     Some((turns, seats))
 }
 
-/// The bytes of a word eight at a time, with zeros after its last.
-fn eights(bytes: &[u8]) -> impl Iterator<Item = u64> + '_ {
-    bytes.chunks(8).map(|chunk| {
+/// What a word mixes to.
+fn mixed(word: &[u8], by: By) -> u64 {
+    // The eight bytes from `at` on, with zeros after the word's last.
+    let eight = |at: usize| {
         let mut eight = [0u8; 8];
-        eight[..chunk.len()].copy_from_slice(chunk);
+        for (to, byte) in eight.iter_mut().zip(word.iter().skip(at)) {
+            *to = *byte;
+        }
         u64::from_le_bytes(eight)
-    })
-}
-
-/// What a word mixes to, as the model works it out.
-fn mixed(word: &[u8], by: u64) -> u64 {
-    let mut eights = eights(word);
-    let (first, second) = (eights.next().unwrap_or(0), eights.next().unwrap_or(0));
-    (eights.zip((16..).step_by(8))).fold(
-        mix(first, second, by) ^ word.len() as u64,
-        |mixed, (eight, at)| mix_more(mixed, eight, at),
-    )
+    };
+    keyed::mixed(by, word.len(), (eight(0), eight(8)), eight)
 }
 
 /// A token as [`Words`] has it.
@@ -103,7 +97,7 @@ pub struct Word<'p> {
 /// [`keyed::Words`], as the tables it reads.
 pub struct Words {
     /// The constants [`keyed::Words::of`] takes.
-    pub by: Turn,
+    pub by: By,
     pub longest: Length,
     pub short: Once,
     pub long: Once,
@@ -113,13 +107,15 @@ pub struct Words {
 impl Words {
     /// The tables of `words`; or nothing, where two are of one text.
     pub fn of(words: &[Word<'_>]) -> Option<Self> {
-        let apart = |by: &u64| {
+        let apart = |by: &By| {
             let mut all: Vec<u64> = words.iter().map(|word| mixed(word.piece, *by)).collect();
             all.sort_unstable();
             all.windows(2).all(|two| two[0] != two[1])
         };
-        let turns = 1..u64::from(u64::BITS);
-        let multipliers = (3..64).step_by(2).map(|odd| MIX.wrapping_mul(odd));
+        let turns = (1..u64::BITS).map(By::Turned);
+        let multipliers = (3..64)
+            .step_by(2)
+            .map(|odd| By::Times(MIX.wrapping_mul(odd)));
         let by = turns.chain(multipliers).find(apart)?;
         let (mut short, mut long) = (Vec::new(), Vec::new());
         let (mut pool, mut longest) = (Vec::new(), 0);
@@ -143,7 +139,7 @@ impl Words {
             }
         }
         Some(Self {
-            by: by.into(),
+            by,
             longest: longest.into(),
             short: Once::of(&short)?,
             long: Once::of(&long)?,
@@ -165,7 +161,7 @@ impl Pairs {
         const SIDE: u32 = keyed::Pairs::SIDE;
         let mut grid = vec![EMPTY; (SIDE * SIDE) as usize];
         let mut apart = Vec::new();
-        for [left, right, made] in made.iter().map(|made| made.map(u32::from)) {
+        for [left, right, made] in made.iter().map(|made| made.map(Number::get)) {
             if (left | right) < SIDE {
                 grid[(left * SIDE + right) as usize] = made;
             } else {
@@ -221,7 +217,7 @@ impl Characters {
                 tokens.resize(tokens.len() + SIZE, EMPTY);
             }
             tokens[*block as usize * SIZE + character % SIZE] =
-                u32::from(one.token) | (set as u32) << NUMBER;
+                one.token.get() | (set as u32) << NUMBER;
         }
         let after = sets.iter().flatten().flat_map(|bits| bits.to_le_bytes());
         Self {

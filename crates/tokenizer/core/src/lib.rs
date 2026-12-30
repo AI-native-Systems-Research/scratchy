@@ -14,6 +14,8 @@ pub mod dfa;
 pub mod keyed;
 pub mod kind;
 pub mod layout;
+#[cfg(feature = "meaning")]
+pub mod meaning;
 pub mod names;
 pub mod normalizer;
 pub mod pre;
@@ -488,13 +490,5 @@ impl<'a, M: Model> pre::Words<'a> for Tokenized<'_, 'a, '_, M> {
         // Every start is within 64 bytes of `base`.
         let to = base + 64;
         (self.model).words::<K>(text.as_bytes(), (from, to), ends, self.memory, self.out)
-    }
-
-    #[inline(always)]
-    fn parts(&mut self, text: &'a str, from: At, ends: &[bitcannon::Span]) {
-        let from = usize::from(from);
-        let to = from + ends.last().map_or(0, |span| span.end as usize);
-        let ends = ends.iter().map(|span| from + span.end as usize);
-        (self.model).words::<pre::Any>(text.as_bytes(), (from, to), ends, self.memory, self.out)
     }
 }

@@ -154,8 +154,7 @@ fn alone(
         }
     }
     Some(format!(
-        "{HOME}::model::Alone::of::<{}, {wide}>({})",
-        from as u32,
+        "{HOME}::model::Alone::of({from:?}, {})",
         blobs.bytes(table.iter().flat_map(|token| token.to_le_bytes()).collect())
     ))
 }

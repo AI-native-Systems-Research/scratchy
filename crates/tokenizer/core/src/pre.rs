@@ -3,8 +3,6 @@
 
 use std::marker::PhantomData;
 
-use bitcannon::Span;
-
 use crate::data::{self, U32s};
 use crate::units::{At, Marked};
 
@@ -58,18 +56,6 @@ pub trait Words<'a> {
             word = end;
         }
     }
-
-    /// The words of `text` that start at `from` and end, one after another, `from` and each
-    /// of `ends`.
-    #[inline(always)]
-    fn parts(&mut self, text: &'a str, from: At, ends: &[Span]) {
-        let mut word = from;
-        for span in ends {
-            let end = At::from(usize::from(from) + span.end as usize);
-            self.part(text, word, end);
-            word = end;
-        }
-    }
 }
 
 impl<'a, F: FnMut(&'a str)> Words<'a> for F {
@@ -105,18 +91,6 @@ pub trait PreTokenize {
         let mut part = from;
         for start in starts {
             let end = At::from(usize::from(base) + start);
-            self.split_part(text, part, end, each);
-            part = end;
-        }
-    }
-
-    /// [`Self::split`] the parts of a text that start at `from` and end, one after another,
-    /// `from` and each of `ends`.
-    #[inline(always)]
-    fn split_parts<'a, F: Words<'a>>(&self, text: &'a str, from: At, ends: &[Span], each: &mut F) {
-        let mut part = from;
-        for span in ends {
-            let end = At::from(usize::from(from) + span.end as usize);
             self.split_part(text, part, end, each);
             part = end;
         }
@@ -193,8 +167,6 @@ impl<L: Literal> PreTokenize for SplitLiteral<L, MergedWithPrevious> {
 /// pattern is, in constants, and as code where it can be. [`SplitRegex`] is written once, over
 /// any pattern, and compiled once for each.
 pub trait Pattern {
-    /// How the pattern's matches are found in a long text.
-    type Program: Program;
     /// The pattern is written out as code that finds every start in a block at once, and
     /// [`Self::stream`] is that code.
     const STARTS: bool;
@@ -203,10 +175,6 @@ pub trait Pattern {
     /// They are handed to `each` a block at a time ([`Words::between`]), as the kind of word
     /// that block has.
     fn stream<'a, F: Words<'a>>(text: &'a str, from: At, each: &mut F) -> At;
-    /// The pattern is written out as code, and [`Self::scan`] is that code.
-    const SCANS: bool;
-    /// Where the match that starts at `at` of `text` ends, if one does.
-    fn scan(text: &[u8], at: At) -> Option<At>;
     /// The pattern's automaton, as the table a text is walked by match after match without stopping: the walk never ends.
     /// Where a match ends or the automaton dies, the next state is a copy of the one the start goes
     /// to on the byte read, and which copy says what happened. The last column is what the end of the text leads to: a match
@@ -241,67 +209,6 @@ pub trait Pattern {
 fn next<P: Pattern>(state: u32, byte: u8) -> u32 {
     let class = const { P::CLASSES }[byte as usize];
     const { P::ROWS }.get(state as usize + class as usize)
-}
-
-/// How a pattern's matches are found in a long text: by its automaton ([`Walked`]), or by a
-/// program over the classes of the text's bytes, which finds where every match of a stretch of
-/// text starts at once, 64 bytes to a word.
-pub trait Program {
-    /// There is a program, and [`Self::spans`] runs it.
-    const RUNS: bool;
-    /// The matches in `text`, which starts where a match does, as they are written to `out`. `tags`
-    /// is the class of each byte; `starts` and `flag` hold a bit a byte, and `later` two.
-    fn spans<'o>(text: &[u8], tags: &[u8], bits: Bits<'_>, out: &'o mut [Span]) -> &'o [Span];
-}
-
-/// The bits a [`Program`] works in: one a byte of text in `starts` and `flag`, two in `later`.
-pub struct Bits<'a> {
-    pub starts: &'a mut [u64],
-    pub flag: &'a mut [u64],
-    pub later: &'a mut [u64],
-}
-
-/// The pattern's automaton finds its matches.
-pub struct Walked;
-
-impl Program for Walked {
-    const RUNS: bool = false;
-    fn spans<'o>(_: &[u8], _: &[u8], _: Bits<'_>, _: &'o mut [Span]) -> &'o [Span] {
-        &[]
-    }
-}
-
-macro_rules! programs {
-    ($($(#[$doc:meta])* $name:ident => |$text:ident, $tags:ident, $bits:ident, $out:ident| $run:expr;)*) => {$(
-        $(#[$doc])*
-        pub struct $name;
-
-        impl Program for $name {
-            const RUNS: bool = true;
-            #[inline]
-            fn spans<'o>($text: &[u8], $tags: &[u8], $bits: Bits<'_>, $out: &'o mut [Span]) -> &'o [Span] {
-                let found = $run;
-                &$out[..found]
-            }
-        }
-    )*};
-}
-
-programs! {
-    /// [`bitcannon::regexes::GPT2`].
-    Gpt2 => |text, tags, bits, out| bitcannon::bitcannon_byte_level(text, tags, bits.starts, bits.flag, out);
-    /// [`bitcannon::regexes::CL100K`].
-    Cl100k => |text, tags, bits, out| bitcannon::bitcannon_cl100k(text, tags, bits.starts, bits.flag, out);
-    /// [`bitcannon::regexes::CL100K`] with one digit to a match.
-    Qwen => |text, tags, bits, out| bitcannon::bitcannon_qwen(text, tags, bits.starts, bits.flag, out);
-    /// [`bitcannon::regexes::QWEN35`].
-    Qwen35 => |text, tags, bits, out| bitcannon::bitcannon_qwen35(text, tags, bits.starts, out);
-    /// [`bitcannon::regexes::O200K`].
-    O200k => |text, tags, bits, out| bitcannon::bitcannon_o200k(text, tags, bits.starts, bits.flag, bits.later, out);
-    /// [`bitcannon::regexes::TEKKEN`].
-    Tekken => |text, tags, bits, out| bitcannon::bitcannon_tekken(text, tags, bits.starts, bits.flag, bits.later, out);
-    /// [`bitcannon::regexes::KIMI_K2`].
-    Kimi => |text, tags, bits, out| bitcannon::bitcannon_kimi(text, tags, bits.starts, bits.flag, bits.later, out);
 }
 
 /// `{"type": "Split", "pattern": {"Regex": …}}`, for the pattern `P`.
@@ -500,13 +407,13 @@ impl<P: Pattern> PreTokenize for SplitRegex<P, Isolated> {
         // The lanes keep a block's worth of notes, which a short text should not pay to set up.
         match bytes.len() {
             ..SHARED => self.split_short(text, each),
-            ..TAGGED_SMALL if P::Program::RUNS => {
-                self.split_tagged::<TAGGED_SMALL, 4, F>(text, each)
+            _ if P::STARTS => self.split_streamed(text, each),
+            _ => {
+                let mut from = 0;
+                while from < bytes.len() {
+                    from = self.walk(text, from, bytes.len(), each);
+                }
             }
-            ..TAGGED_MID if P::Program::RUNS => self.split_tagged::<TAGGED_MID, 16, F>(text, each),
-            _ if P::Program::RUNS => self.split_tagged::<TAGGED, 64, F>(text, each),
-            SHARED..SMALL => self.split_blocks::<SMALL, LANES, F>(text, each),
-            _ => self.split_blocks::<BLOCK, 4, F>(text, each),
         }
     }
 }
@@ -522,163 +429,69 @@ pub fn bits(bytes: &[u8; 64]) -> Marked {
     bits.into()
 }
 
-/// How many bytes the character at `p` of `text`, which is text, is, if it is in one of `ranges`,
-/// which are in order.
-#[inline(always)]
-pub fn among(text: &[u8], p: At, ranges: &[(u32, u32)]) -> Option<usize> {
-    let (character, wide) = character(text, p.into());
-    let after = ranges.partition_point(|(_, end)| *end < character);
-    let range = ranges.get(after)?;
-    (range.0 <= character).then_some(wide)
-}
-
-/// The character at `p` of `text`, and how many bytes it is.
-#[inline(always)]
-fn character(text: &[u8], p: usize) -> (u32, usize) {
-    let next = |at: usize| text.get(p + at).map_or(0, |byte| *byte as u32 & 0x3F);
-    match text[p] as u32 {
-        lead @ 0xF0.. => (
-            (lead & 0x07) << 18 | next(1) << 12 | next(2) << 6 | next(3),
-            4,
-        ),
-        lead @ 0xE0.. => ((lead & 0x0F) << 12 | next(1) << 6 | next(2), 3),
-        lead @ 0xC0.. => ((lead & 0x1F) << 6 | next(1), 2),
-        lead => (lead, 1),
-    }
-}
-
-/// Where the character before `p` of `text` starts.
-#[inline(always)]
-pub fn before(text: &[u8], p: At) -> At {
-    let mut start = usize::from(p).saturating_sub(1);
-    while start > 0 && text[start] & 0xC0 == 0x80 {
-        start -= 1;
-    }
-    start.into()
-}
-
-/// How many bytes a [`Program`] is run on at once, by how long the text is: what it works in
-/// is on the stack, and a short text should not pay to clear a long one's.
-const TAGGED: usize = 4096;
-const TAGGED_MID: usize = 1024;
-const TAGGED_SMALL: usize = 256;
-/// A match that ends this far before where a stretch of text was cut off, and not in white
-/// space that runs up to there, is a match of the whole text: no pattern with a program looks
-/// further ahead than a contraction, or counts more than three digits.
-const MARGIN: usize = 16;
+/// How many bytes are walked in one go, at the most, before the pattern's own code is tried again.
+const WALK: usize = 4 * BLOCK;
 
 impl<P: Pattern> SplitRegex<P, Isolated> {
-    /// [`PreTokenize::split`] by the pattern's [`Program`], `N` bytes at a time, in `W` words
-    /// of 64 bits.
-    fn split_tagged<'a, const N: usize, const W: usize, F: Words<'a>>(
-        &self,
-        text: &'a str,
-        each: &mut F,
-    ) {
+    /// [`PreTokenize::split`] by the pattern's own code, from where a match starts, for as long as
+    /// the text is ASCII: every start in a block at once. Where that finds none (the match is
+    /// long, or is not ASCII), the match is found alone, and after a few of those in a row the
+    /// text is taken not to be ASCII and is walked: a little of it after blocks of ASCII, which a
+    /// stretch of other text interrupts, and more while it goes on.
+    fn split_streamed<'a, F: Words<'a>>(&self, text: &'a str, each: &mut F) {
         let bytes = text.as_bytes();
-        // How many bytes the pattern's [`Program`] is next run on: few after blocks of ASCII,
-        // which a stretch of other text interrupts, and more while it goes on.
-        let mut step = N;
-        let mut from = 0;
+        let (mut from, mut step) = (0, WALK);
         while from < bytes.len() {
-            // The pattern's own code, from where a match starts, for as long as the text is
-            // ASCII: every start in a block at once. Where that finds none (the match is
-            // long, or is not ASCII), the match is found alone, and after a few of those in a
-            // row the text is taken not to be ASCII.
             let mut alone = 0;
-            while P::STARTS && alone < 4 && from < bytes.len() {
+            while alone < 4 && from < bytes.len() {
                 let word = usize::from(P::stream(text, from.into(), each));
                 if word > from {
-                    (from, alone, step) = (word, 0, TAGGED_SMALL);
-                } else if let Some(end) =
-                    P::scan(bytes, from.into()).filter(|end| *end > from.into())
-                {
-                    each.part(text, from.into(), end);
-                    from = end.into();
-                    alone += (bytes.len() - from >= 64) as usize;
-                } else {
+                    (from, alone, step) = (word, 0, SMALL);
+                    continue;
+                }
+                let end = match_at::<P>(text, from);
+                if end == from {
                     break;
                 }
+                each.part(text, from.into(), end.into());
+                from = end;
+                alone += (bytes.len() - from >= 64) as usize;
             }
-            if from == bytes.len() {
-                break;
+            if from < bytes.len() {
+                from = self.walk(text, from, (from + step).min(bytes.len()), each);
+                step = WALK.min(step * 4);
             }
-            // The stretch is no longer than is asked for, and neither is what it is worked out
-            // in, which is made anew for each.
-            let stretch = N.min(step).min(bytes.len() - from);
-            step *= 4;
-            from = match stretch {
-                ..=TAGGED_SMALL => self.stretch::<TAGGED_SMALL, 4, F>(text, from, each),
-                _ if stretch <= TAGGED_MID => self.stretch::<TAGGED_MID, 16, F>(text, from, each),
-                _ => self.stretch::<TAGGED, 64, F>(text, from, each),
-            };
         }
     }
 
-    /// The matches of the `N` bytes of `text` from `from`, or of what there is, by the
-    /// pattern's [`Program`], to where they are sure; and where that is.
-    #[inline(never)]
-    fn stretch<'a, const N: usize, const W: usize, F: Words<'a>>(
-        &self,
-        text: &'a str,
-        from: usize,
-        each: &mut F,
-    ) -> usize {
-        let bytes = text.as_bytes();
-        let (mut tags, mut out) = ([0u8; N], [Span::new(0, 0); N]);
-        let (mut starts, mut flag, mut later) = ([0u64; W], [0u64; W], [[0u64; W]; 2]);
-        {
-            let mut to = (from + N).min(bytes.len());
-            let last = to == bytes.len();
-            while !text.is_char_boundary(to) {
-                to -= 1;
-            }
-            let tags = &mut tags[..to - from];
-            bitcannon::classify::classify(&bytes[from..to], tags);
-            let bits = Bits {
-                starts: &mut starts,
-                flag: &mut flag,
-                later: later.as_flattened_mut(),
-            };
-            let found = P::Program::spans(&bytes[from..to], tags, bits, &mut out);
-            let mut sure = to;
-            if !last {
-                sure = to.saturating_sub(MARGIN).max(from);
-                while !text.is_char_boundary(sure) {
-                    sure -= 1;
-                }
-                while let Some(space) = text[from..sure].chars().next_back()
-                    && space.is_whitespace()
-                {
-                    sure -= space.len_utf8();
-                }
-            }
-            let sure = found.partition_point(|span| from + span.end as usize <= sure);
-            let sure = &found[..sure];
-            each.parts(text, from.into(), sure);
-            let word = sure.last().map_or(from, |last| from + last.end as usize);
-            // Nothing sure: one match is longer than a stretch, or white space runs to its end.
-            if word == from {
-                self.carefully(text, from, each)
-            } else {
-                word
-            }
+    /// The matches of `text` from `from`, where one starts, that end by `to`, and where the last of
+    /// them ends; or the next, if none does.
+    fn walk<'a, F: Words<'a>>(&self, text: &'a str, from: usize, to: usize, each: &mut F) -> usize {
+        match to - from {
+            ..SMALL => self.split_blocks::<SMALL, LANES, F>(text, from, to, each),
+            _ => self.split_blocks::<BLOCK, LANES, F>(text, from, to, each),
         }
     }
 }
 
 impl<P: Pattern> SplitRegex<P, Isolated> {
-    /// [`PreTokenize::split`], `N` bytes at a time.
+    /// [`Self::walk`], `N` bytes at a time.
+    #[inline(never)]
     fn split_blocks<'a, const N: usize, const L: usize, F: Words<'a>>(
         &self,
         text: &'a str,
+        from: usize,
+        to: usize,
         each: &mut F,
-    ) {
-        let bytes = text.as_bytes();
+    ) -> usize {
+        let bytes = &text.as_bytes()[..to];
         let start = P::START;
         // The word being walked starts at `word` and has left the walk in `state` at `at`.
-        let (mut word, mut at, mut state) = (0, 0, start);
-        let mut seen = Seen { end: 0, state: 0 };
+        let (mut word, mut at, mut state) = (from, from, start);
+        let mut seen = Seen {
+            end: from,
+            state: 0,
+        };
         // What each lane entered at each byte, and where it entered a copied row: the bytes
         // at which something happened. Both are kept a lane after a lane.
         let mut walked = [0u32; N];
@@ -817,10 +630,12 @@ impl<P: Pattern> SplitRegex<P, Isolated> {
             }
             at = base + block.len();
         }
-        // The last match ends with the text, which only the careful walk sees.
-        while word < bytes.len() {
+        // The last match may end with the text, which only the careful walk sees, or be longer than
+        // what was walked.
+        while word == from || to == text.len() && word < to {
             word = self.carefully(text, word, each);
         }
+        word
     }
 }
 
@@ -873,11 +688,6 @@ impl PreTokenize for ByteLevel {
     ) {
         each.between::<K>(text, from, base, starts)
     }
-
-    #[inline(always)]
-    fn split_parts<'a, F: Words<'a>>(&self, text: &'a str, from: At, ends: &[Span], each: &mut F) {
-        each.parts(text, from, ends)
-    }
 }
 
 /// `{"type": "Sequence", "pretokenizers": [first, then]}`: each word of the first, split by the
@@ -910,10 +720,5 @@ impl<'a, B: PreTokenize, W: Words<'a>> Words<'a> for Each<'_, B, W> {
     fn between<K: Known>(&mut self, text: &'a str, from: At, base: At, starts: Marked) {
         self.0
             .split_between::<K, _>(text, from, base, starts, self.1)
-    }
-
-    #[inline(always)]
-    fn parts(&mut self, text: &'a str, from: At, ends: &[Span]) {
-        self.0.split_parts(text, from, ends, self.1)
     }
 }

@@ -28,10 +28,6 @@ macro_rules! quantity {
 quantity! {
     /// The id of a token, as the vocabulary numbers it and as a model is given it.
     TokenId of u32;
-    /// The number a model knows a token by, which says when it is made.
-    Number of u32;
-    /// How far the second eight bytes of a word are turned before they are mixed with the first.
-    Turn of u64;
     /// A place in a text: how many of its bytes are before it.
     At of usize;
     /// How far a run of ids is written.
@@ -44,9 +40,43 @@ quantity! {
 }
 
 impl TokenId {
-    /// The token of id `ID`.
-    pub const fn of<const ID: u32>() -> Self {
-        Self(ID)
+    /// The token of this id, as a constant of the program.
+    pub const fn new(id: u32) -> Self {
+        Self(id)
+    }
+}
+
+impl Length {
+    /// So many bytes, as a constant of the program.
+    pub const fn new(bytes: usize) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) const fn get(self) -> usize {
+        self.0
+    }
+}
+
+/// The number a model knows a token by, which says when it is made: one of [`Self::BITS`] bits.
+/// Two of them and what they make are one entry of a table, so a number of more does not exist.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Number(u32);
+
+impl Number {
+    pub const BITS: u32 = 21;
+
+    /// The number `number`, if it is one.
+    pub const fn new(number: u32) -> Option<Self> {
+        if number >> Self::BITS == 0 {
+            Some(Self(number))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub const fn get(self) -> u32 {
+        self.0
     }
 }
 

@@ -15,6 +15,12 @@ pub struct Case {
 tokenizer!(pub static BYTES = file("../tests/data/bytes.json"));
 tokenizer!(pub static CHARS = file("../tests/data/chars.json"));
 tokenizer!(pub static INVERTED = file("../tests/data/inverted.json"));
+// `BYTES`, split by each of the other patterns there is a program for.
+tokenizer!(pub static ONE_DIGIT = file("../tests/data/one_digit.json"));
+tokenizer!(pub static ONE_DIGIT_MARKS = file("../tests/data/one_digit_marks.json"));
+tokenizer!(pub static CASED = file("../tests/data/cased.json"));
+tokenizer!(pub static CASED_ONE_DIGIT = file("../tests/data/cased_one_digit.json"));
+tokenizer!(pub static CASED_HAN = file("../tests/data/cased_han.json"));
 tokenizer!(pub static PREFIXED = file("../tests/data/prefixed.json"));
 tokenizer!(pub static METASPACE = file("../tests/data/metaspace.json"));
 // Words with no merges between them, some of which only look like the token of a byte.
@@ -34,6 +40,11 @@ macro_rules! cases {
                 Case { name: "bytes", compiled: &BYTES, file: data.join("bytes.json") },
                 Case { name: "chars", compiled: &CHARS, file: data.join("chars.json") },
                 Case { name: "inverted", compiled: &INVERTED, file: data.join("inverted.json") },
+                Case { name: "one_digit", compiled: &ONE_DIGIT, file: data.join("one_digit.json") },
+                Case { name: "one_digit_marks", compiled: &ONE_DIGIT_MARKS, file: data.join("one_digit_marks.json") },
+                Case { name: "cased", compiled: &CASED, file: data.join("cased.json") },
+                Case { name: "cased_one_digit", compiled: &CASED_ONE_DIGIT, file: data.join("cased_one_digit.json") },
+                Case { name: "cased_han", compiled: &CASED_HAN, file: data.join("cased_han.json") },
                 Case { name: "prefixed", compiled: &PREFIXED, file: data.join("prefixed.json") },
                 Case { name: "metaspace", compiled: &METASPACE, file: data.join("metaspace.json") },
                 Case { name: "words", compiled: &WORDS, file: data.join("sentencepiece.json") },

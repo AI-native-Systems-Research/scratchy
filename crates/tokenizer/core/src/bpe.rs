@@ -14,12 +14,12 @@ use std::collections::BinaryHeap;
 use std::marker::PhantomData;
 
 use crate::Model;
-use crate::data::{EMPTY, U32s};
-use crate::keyed::{Characters, Joins, NUMBER, Pairs, Words, character, mix, mix_more};
+use crate::data::{U32s, held};
+use crate::keyed::{Characters, Joins, NUMBER, Pairs, Words, character, mixed};
 use crate::kind::{Ascii, Ask, Each, Kind, Whole};
 use crate::pre::Known;
 use crate::search::Tokens;
-use crate::units::{TokenId, Written};
+use crate::units::{Number, TokenId, Written};
 
 /// One grammar: a vocabulary and a merge list.
 ///
@@ -32,7 +32,7 @@ pub trait Grammar: 'static {
     const IGNORE_MERGES: bool;
     /// The words that are one token.
     const WORDS: Words;
-    /// The number of each byte's token, or [`EMPTY`]. In a grammar of characters only a
+    /// The number of each byte's token, or [`EMPTY`](crate::data::EMPTY). In a grammar of characters only a
     /// character of one byte has one here.
     const BYTES: U32s;
     /// The characters of more bytes that are a token from the start.
@@ -62,9 +62,9 @@ pub enum Others {
         /// `byte_fallback`: the number of each byte's token `<0xNN>`, which it is spelled with
         /// if each of its bytes has one.
         spelled: Option<U32s>,
-        /// The number of the `unk_token`, which it is otherwise, or [`EMPTY`], and it is
+        /// The number of the `unk_token`, which it is otherwise; where there is none, it is
         /// nothing.
-        token: u32,
+        token: Option<Number>,
         /// `fuse_unk`: any number of them in a row are one unknown token.
         fused: bool,
     },
@@ -80,6 +80,9 @@ impl<G> Bpe<G> {
 /// What the model of a grammar keeps: words that are more than one token, with their tokens,
 /// and what a long word is merged in. It is of the grammar's type: what one grammar's words
 /// are is nothing another's model can be handed.
+///
+/// How many words it keeps is set by hand, and is the same for every grammar: 32,768 short ones
+/// (2 MB) and 8,192 longer ones in a megabyte of text, about what a core's own cache holds.
 pub struct Memory<G> {
     short: Short<{ 1 << 15 }>,
     long: Long<{ 1 << 13 }, { 1 << 20 }>,
@@ -201,16 +204,12 @@ fn own<G: Grammar, K: Kind>(
     word::<G, K>(on, len, memory, ids, at)
 }
 
-/// Whether `id`, as [`Words`] gave it, is what a word is, or a part of one no merge reaches
-/// out of.
+/// The token a word is, or a part of one no merge reaches out of, of what [`Words`] has of it.
 #[inline(always)]
-fn is_token<G: Grammar, K: Kind>(id: u32) -> bool {
-    // An id that is none has every bit set.
-    if G::IGNORE_MERGES && K::IS_PART {
-        id & Words::WHOLE == 0
-    } else {
-        id != EMPTY
-    }
+fn token<G: Grammar, K: Kind>(kept: Option<u32>) -> Option<u32> {
+    let id = kept?;
+    let only_whole = G::IGNORE_MERGES && K::IS_PART && id & Words::WHOLE != 0;
+    (!only_whole).then_some(id & !Words::WHOLE)
 }
 
 /// Writes the tokens of the word that is the first `len` bytes of `on` at `at` of `ids`, and
@@ -230,7 +229,8 @@ fn word<G: Grammar, K: Kind>(
         return longer::<G, K>(on, len, memory, ids, at);
     }
     let (first, second) = sixteen(on, len as u64, 0);
-    let mixed = mix(first, second, const { G::WORDS.by }) ^ len as u64;
+    // It has no eight past its second.
+    let mixed = mixed(const { G::WORDS.by }, len, (first, second), |_| 0);
     let key = [first, second, 0];
     let kept_as = kept_as::<G, K>(len);
     let kept_first = K::Ask::KEPT_FIRST;
@@ -238,8 +238,7 @@ fn word<G: Grammar, K: Kind>(
         return give(ids, at, tokens, count);
     }
     let id = const { G::WORDS }.short(mixed, (first, second), len);
-    if is_token::<G, K>(id) {
-        let id = id & !Words::WHOLE;
+    if let Some(id) = token::<G, K>(id) {
         if kept_first {
             memory.short.keep(mixed, &key, kept_as, &[id]);
         }
@@ -264,17 +263,16 @@ fn longer<G: Grammar, K: Kind>(
 ) -> usize {
     // One this long is a text, not a word to be seen again.
     const KEPT: usize = 256;
-    let longest = const { G::WORDS.longest };
+    let longest = const { G::WORDS.longest.get() };
     if len > KEPT && len > longest {
         return learn::<G, K>(on, len, memory, ids, at);
     }
     let (first, second) = sixteen(on, len as u64, 0);
-    let mut mixed = mix(first, second, const { G::WORDS.by }) ^ len as u64;
     let mut last = 0;
-    for place in (16..len).step_by(8) {
+    let mixed = mixed(const { G::WORDS.by }, len, (first, second), |place| {
         last = eight(on, len as u64, place as u64);
-        mixed = mix_more(mixed, last, place);
-    }
+        last
+    });
     // So many bytes are seldom a token's, and a word of them that comes again is at hand
     // where it is kept: that is asked first, and a token is kept as any other word is.
     let word = &on[..len];
@@ -292,11 +290,11 @@ fn longer<G: Grammar, K: Kind>(
     }
     let id = match len <= longest {
         true => const { G::WORDS }.long(mixed, word),
-        false => EMPTY,
+        false => None,
     };
-    let to = match is_token::<G, K>(id) {
-        true => push(ids, at, id & !Words::WHOLE),
-        false => learn::<G, K>(on, len, memory, ids, at),
+    let to = match token::<G, K>(id) {
+        Some(id) => push(ids, at, id),
+        None => learn::<G, K>(on, len, memory, ids, at),
     };
     if len <= 24 {
         memory.short.keep(mixed, &key, kept_as, &ids[at..to]);
@@ -415,7 +413,7 @@ fn merge<G: Grammar, K: Kind>(word: &[u8], work: &mut Work, ids: &mut [u32], at:
     if word.len() > 64 {
         return many::<G, K>(word, work, ids, at);
     }
-    let (mut symbols, mut count) = ([EMPTY; 64], 0);
+    let (mut symbols, mut count) = ([0; 64], 0);
     spell::<G, K>(word, |symbol| {
         if let Some(to) = symbols.get_mut(count) {
             *to = symbol;
@@ -437,7 +435,7 @@ fn spell<G: Grammar, K: Kind>(word: &[u8], mut push: impl FnMut(u32)) {
     let mut after_unknown = false;
     while let Some(lead) = word.get(at) {
         let (token, wide) = if K::ASCII || *lead < 0x80 {
-            (const { G::BYTES }.get(*lead as usize), 1)
+            (held(const { G::BYTES }.get(*lead as usize)), 1)
         } else {
             let (character, wide) = character(&word[at..]);
             let before = at.checked_sub(1).map(|at| word[at]);
@@ -445,7 +443,7 @@ fn spell<G: Grammar, K: Kind>(word: &[u8], mut push: impl FnMut(u32)) {
         };
         let bytes = &word[at..word.len().min(at + wide)];
         at += wide;
-        if token != EMPTY {
+        if let Some(token) = token {
             push(token);
             after_unknown = false;
             continue;
@@ -453,8 +451,7 @@ fn spell<G: Grammar, K: Kind>(word: &[u8], mut push: impl FnMut(u32)) {
         match const { G::OTHERS } {
             Others::Bytes => {
                 for byte in bytes {
-                    let token = const { G::BYTES }.get(*byte as usize);
-                    if token != EMPTY {
+                    if let Some(token) = held(const { G::BYTES }.get(*byte as usize)) {
                         push(token);
                     }
                 }
@@ -466,11 +463,13 @@ fn spell<G: Grammar, K: Kind>(word: &[u8], mut push: impl FnMut(u32)) {
             } => {
                 let of = |tokens: U32s, byte: &u8| tokens.get(*byte as usize);
                 let spelled =
-                    spelled.filter(|all| bytes.iter().all(|byte| of(*all, byte) != EMPTY));
+                    spelled.filter(|all| bytes.iter().all(|byte| held(of(*all, byte)).is_some()));
                 if let Some(tokens) = spelled {
                     bytes.iter().for_each(|byte| push(of(tokens, byte)));
-                } else if token != EMPTY && !(fused && after_unknown) {
-                    push(token);
+                } else if let Some(token) = token
+                    && !(fused && after_unknown)
+                {
+                    push(token.get());
                 }
                 after_unknown = spelled.is_none();
             }
@@ -491,18 +490,20 @@ fn few<G: Grammar, const N: usize>(
 ) -> usize {
     const { assert!(N <= 64 && NUMBER + 6 < u32::BITS) };
     let mut symbols: [u32; N] = std::array::from_fn(|at| symbols[at]);
-    let lane = |left: u32, right: u32, place: usize| match const { G::PAIRS }.make(left, right) {
-        EMPTY => EMPTY,
-        made => made << 6 | place as u32,
+    // The lane of a symbol that makes nothing is over every other.
+    const NOTHING: u32 = u32::MAX;
+    let lane = |left: u32, right: u32, place: usize| {
+        let made = const { G::PAIRS }.make(left, right);
+        made.map_or(NOTHING, |made| made << 6 | place as u32)
     };
-    let mut lanes = [EMPTY; N];
+    let mut lanes = [NOTHING; N];
     for place in 1..count.min(N) {
         lanes[place - 1] = lane(symbols[place - 1], symbols[place], place - 1);
     }
     let mut live = (1u128 << count.min(N)).wrapping_sub(1) as u64;
     loop {
-        let least = lanes.iter().fold(EMPTY, |least, lane| least.min(*lane));
-        if least == EMPTY {
+        let least = lanes.iter().fold(NOTHING, |least, lane| least.min(*lane));
+        if least == NOTHING {
             break;
         }
         let (made, place) = (least >> 6, least as usize % N);
@@ -513,10 +514,10 @@ fn few<G: Grammar, const N: usize>(
             after & after.wrapping_sub(1),
         );
         live &= !(1 << gone);
-        lanes[gone] = EMPTY;
+        lanes[gone] = NOTHING;
         symbols[place] = made;
         lanes[place] = match next {
-            0 => EMPTY,
+            0 => NOTHING,
             next => lane(made, symbols[next.trailing_zeros() as usize % N], place),
         };
         let before = live & ((1 << place) - 1);
@@ -533,6 +534,10 @@ fn few<G: Grammar, const N: usize>(
     at
 }
 
+/// What is written where there is no symbol, or none a symbol makes, in [`Work`]: more than any
+/// number.
+const NONE: u32 = u32::MAX;
+
 /// What a word of many symbols is merged in, kept so that it is allocated once.
 #[derive(Default)]
 pub struct Work {
@@ -540,7 +545,7 @@ pub struct Work {
     /// Where the symbol before each is, and the one after.
     before: Vec<u32>,
     after: Vec<u32>,
-    /// What each symbol and the one after it make, or [`EMPTY`].
+    /// What each symbol and the one after it make, or [`NONE`].
     made: Vec<u32>,
     /// The merges there may be to make: what each makes, and below that its place.
     due: BinaryHeap<Reverse<u64>>,
@@ -570,15 +575,16 @@ fn many<G: Grammar, K: Kind>(
     after.clear();
     after.extend(1..=count as u32);
     made.clear();
-    made.resize(count, EMPTY);
+    made.resize(count, NONE);
     due.clear();
     // What the symbol at `left` and the one at `right` make is due.
     let pair = |symbols: &[u32], made: &mut [u32], left: usize, right: usize| {
         made[left] = match symbols.get(right) {
             Some(right) => const { G::PAIRS }.make(symbols[left], *right),
-            None => EMPTY,
-        };
-        (made[left] != EMPTY).then(|| Reverse((made[left] as u64) << 32 | left as u64))
+            None => None,
+        }
+        .unwrap_or(NONE);
+        (made[left] != NONE).then(|| Reverse((made[left] as u64) << 32 | left as u64))
     };
     due.extend((0..count).filter_map(|left| pair(symbols, made, left, left + 1)));
     while let Some(Reverse(next)) = due.pop() {
@@ -591,18 +597,18 @@ fn many<G: Grammar, K: Kind>(
         let gone = after[place] as usize;
         let next = after[gone] as usize;
         symbols[place] = token;
-        symbols[gone] = EMPTY;
-        made[gone] = EMPTY;
+        symbols[gone] = NONE;
+        made[gone] = NONE;
         after[place] = next as u32;
         if let Some(before) = before.get_mut(next) {
             *before = place as u32;
         }
         due.extend(pair(symbols, made, place, next));
-        if before[place] != EMPTY {
+        if before[place] != NONE {
             due.extend(pair(symbols, made, before[place] as usize, place));
         }
     }
-    for symbol in symbols.iter().filter(|symbol| **symbol != EMPTY) {
+    for symbol in symbols.iter().filter(|symbol| **symbol != NONE) {
         at = push(ids, at, const { G::IDS }.get(*symbol as usize));
     }
     at

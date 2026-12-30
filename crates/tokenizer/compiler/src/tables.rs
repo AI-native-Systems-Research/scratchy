@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 
 use scratchy_tokenizer_core::data::EMPTY;
-use scratchy_tokenizer_core::keyed::NUMBER;
 use scratchy_tokenizer_core::layout::{self, Character, Word};
 use scratchy_tokenizer_core::units::Number;
 
@@ -29,12 +28,9 @@ pub(crate) fn grammar(
     numbers: &Numbers,
     blobs: &mut Blobs,
 ) -> Result<String, Fail> {
-    if grammar.ids >= 1 << NUMBER {
-        return Err(format!("a vocabulary of {} tokens", grammar.ids).into());
-    }
     let atoms: HashMap<&[u8], u32> = (0..grammar.ids)
         .filter(|id| derived.atoms[*id])
-        .map(|id| (&grammar.pieces[id][..], numbers.of(id as u32)))
+        .map(|id| (&grammar.pieces[id][..], numbers.of(id as u32).get()))
         .collect();
     let bytes: Vec<u32> = (0..=255u8)
         .map(|byte| atoms.get(&[byte][..]).copied().unwrap_or(EMPTY))
@@ -42,15 +38,19 @@ pub(crate) fn grammar(
     let others = match grammar.byte_level() {
         true => "Bytes".to_string(),
         false => {
-            let stand_in = |byte| numbers.of(grammar.id_of(&format!("<0x{byte:02X}>")));
+            let number = |token: u32| numbers.of(token).get();
+            let stand_in = |byte| grammar.stand_in(byte).map_or(EMPTY, number);
             let spelled = grammar.byte_fallback.then(|| {
-                let tokens: Vec<u32> = (0..256).map(stand_in).collect();
+                let tokens: Vec<u32> = (0..=u8::MAX).map(stand_in).collect();
                 blobs.u32s(&tokens)
             });
+            // Unwrapped where it is a constant: a number that is none does not compile.
+            let unk = grammar.unk.map(number);
+            let unk = unk.map(|unk| format!("{HOME}::units::Number::new({unk}).unwrap()"));
             format!(
                 "Unknown {{ spelled: {}, token: {}, fused: {} }}",
                 option(spelled),
-                numbers.of(grammar.unk),
+                option(unk),
                 grammar.fuse_unk
             )
         }
@@ -127,8 +127,8 @@ fn words(grammar: &Grammar, derived: &Derived, blobs: &mut Blobs) -> Result<Stri
         .collect();
     let words = layout::Words::of(&all).ok_or("two tokens of one text")?;
     Ok(format!(
-        "{HOME}::tables::Words::of::<{}, {}>({}, {}, {})",
-        u64::from(words.by),
+        "{HOME}::tables::Words::of({HOME}::tables::By::{:?}, {HOME}::units::Length::new({}), {}, {}, {})",
+        words.by,
         usize::from(words.longest),
         once(&words.short, blobs),
         once(&words.long, blobs),
@@ -140,7 +140,7 @@ fn pairs(derived: &Derived, numbers: &Numbers, blobs: &mut Blobs) -> Result<Stri
     let made: Vec<[Number; 3]> = (derived.split.iter().enumerate())
         .filter_map(|(id, split)| {
             let (left, right, _) = (*split)?;
-            Some([left, right, id as u32].map(|token| numbers.of(token).into()))
+            Some([left, right, id as u32].map(|token| numbers.of(token)))
         })
         .collect();
     let pairs = layout::Pairs::of(&made).ok_or("two merges of one pair")?;
@@ -157,9 +157,9 @@ fn characters(
     numbers: &Numbers,
     blobs: &mut Blobs,
 ) -> String {
-    let found = |character, token: u32, not_after| Character {
+    let found = |character, token, not_after| Character {
         character,
-        token: token.into(),
+        token,
         not_after,
     };
     let mut characters: Vec<Character> = match grammar.byte_level() {

@@ -15,7 +15,7 @@
 //! makes the half's whole. A grammar names a few merges before a half of theirs: a token made
 //! by one, or of one, is marked, and a word that comes to it is merged.
 
-use crate::data::{EMPTY, U32s};
+use crate::data::U32s;
 use crate::keyed::Pairs;
 
 /// The tokens a word can hold, by their numbers, laid out by what each starts with.
@@ -50,28 +50,26 @@ impl Tokens {
         }
     }
 
-    /// The longest token `text` starts with, or [`EMPTY`].
+    /// The longest token `text` starts with.
     #[inline(always)]
-    fn longest(&self, text: &[u8]) -> u32 {
-        let (mut from, mut longest) = (0, EMPTY);
+    fn longest(&self, text: &[u8]) -> Option<u32> {
+        let (mut from, mut longest) = (0, None);
         for byte in text {
             let step = self.step(from + *byte as usize);
             if step & (Self::STEP | 0xFF) != Self::STEP | *byte as u64 {
                 break;
             }
             from = (step >> Self::NEXT) as usize & ((1 << Self::NEXT_BITS) - 1);
-            longest = (step >> 32) as u32;
+            longest = Some((step >> 32) as u32);
         }
         longest
     }
 
-    /// The longest token `token` starts with that is not it, or [`EMPTY`].
+    /// The longest token `token` starts with that is not it.
     #[inline(always)]
-    fn shorter(&self, token: u32) -> u32 {
-        match self.shorter.get(token as usize) {
-            none if none == token => EMPTY,
-            shorter => shorter,
-        }
+    fn shorter(&self, token: u32) -> Option<u32> {
+        let shorter = self.shorter.get(token as usize);
+        (shorter != token).then_some(shorter)
     }
 
     #[inline(always)]
@@ -88,9 +86,9 @@ impl Tokens {
     #[inline(always)]
     fn apart(&self, pairs: &Pairs, mut left: u32, mut right: u32) -> bool {
         // A pair merges across if what it makes is made before this.
-        let mut before = EMPTY;
+        let mut before = u32::MAX;
         loop {
-            if pairs.make(left, right) < before {
+            if pairs.make(left, right).is_some_and(|made| made < before) {
                 return false;
             }
             // The one made later is taken apart, the left into its right half and the right
@@ -125,11 +123,8 @@ impl Tokens {
         let (mut at, mut count) = (0, 0);
         // A bit for each place in the word no row of tokens goes on from.
         let mut ends = 0u128;
-        let mut token = self.longest(word);
+        let mut token = self.longest(word)?;
         for _ in 0..4 * word.len() {
-            if token == EMPTY {
-                return None;
-            }
             let size = self.sizes.get(token as usize);
             if size & Self::ODD != 0 {
                 return None;
@@ -143,26 +138,22 @@ impl Tokens {
                 if at >= word.len() {
                     return Some(count);
                 }
-                token = self.longest(&word[at..]);
+                token = self.longest(&word[at..])?;
                 continue;
             }
-            token = self.shorter(token);
-            if token == EMPTY {
-                // Nothing goes on from here: the token before is taken back, for a shorter.
+            let mut shorter = self.shorter(token);
+            token = loop {
+                if let Some(shorter) = shorter {
+                    break shorter;
+                }
+                // Nothing goes on from here: the token before is taken back, for a shorter; and
+                // where it has none, the one before that.
                 ends |= 1 << at;
                 count = count.checked_sub(1)?;
                 let last = found[count];
                 at -= (self.sizes.get(last as usize) >> 1) as usize;
-                token = self.shorter(last);
-                // One with none shorter is taken back as well, by the next turn.
-                while token == EMPTY {
-                    ends |= 1 << at;
-                    count = count.checked_sub(1)?;
-                    let last = found[count];
-                    at -= (self.sizes.get(last as usize) >> 1) as usize;
-                    token = self.shorter(last);
-                }
-            }
+                shorter = self.shorter(last);
+            };
         }
         None
     }

@@ -17,6 +17,8 @@ categories = ["text-processing", "science"]
 default = ["nfc"]
 # The `NFC` normalizer (Qwen's). Off, a `tokenizer.json` that names it does not compile.
 nfc = ["scratchy-tokenizer-core/nfc"]
+# `meaning`: which of the tokenizers compiled into a program a `tokenizer.json` is.
+meaning = ["scratchy-tokenizer-core/meaning"]
 
 [dependencies]
 scratchy-tokenizer-core = { path = "core", version = "0.1.0" }

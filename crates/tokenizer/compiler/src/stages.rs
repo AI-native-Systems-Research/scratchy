@@ -14,13 +14,25 @@ use crate::passes::{derive, number};
 use crate::tables;
 
 /// Why there is no tokenizer.
-pub(crate) enum Fail {
+#[derive(Debug)]
+pub enum Fail {
     /// The file is not a `tokenizer.json` this can read at all.
     File(String),
     /// The file names a stage this crate does not have: the path the stage would be at. The
     /// expansion names it, so the compiler reports a type it cannot find.
     Stage(String),
 }
+
+impl std::fmt::Display for Fail {
+    fn fmt(&self, to: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fail::File(why) => to.write_str(why),
+            Fail::Stage(path) => write!(to, "there is no {path}"),
+        }
+    }
+}
+
+impl std::error::Error for Fail {}
 
 impl From<String> for Fail {
     fn from(why: String) -> Self {
@@ -58,27 +70,9 @@ pub(crate) struct Stages {
     pub(crate) fields: String,
 }
 
-/// What a `ByteLevel` pre-tokenizer splits on when it splits (`use_regex`).
-use bitcannon::regexes::GPT2;
-
-/// The program of a pattern that has none of its own: its automaton.
-const WALKED: &str = "Walked";
-
-/// The program that finds `pattern`'s matches, if it is one a program is written for.
-fn program(pattern: &str) -> &'static str {
-    use bitcannon::regexes::{CL100K, KIMI_K2, O200K, QWEN35, TEKKEN};
-    let qwen = CL100K.replace(r"\p{N}{1,3}", r"\p{N}");
-    match pattern {
-        GPT2 => WALKED,
-        CL100K => "Cl100k",
-        QWEN35 => "Qwen35",
-        O200K => "O200k",
-        TEKKEN => "Tekken",
-        KIMI_K2 => "Kimi",
-        _ if pattern == qwen => "Qwen",
-        _ => WALKED,
-    }
-}
+/// What a `ByteLevel` pre-tokenizer splits on when it splits (`use_regex`): GPT-2's pattern, which
+/// `tokenizers` has in its code and no file states.
+const BYTE_LEVEL: &str = r"'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 
 pub(crate) fn kind(stanza: &Value) -> &str {
     stanza["type"].as_str().unwrap_or("None")
@@ -95,20 +89,18 @@ fn pre_tokenizer(stanza: &Value, blobs: &mut Blobs) -> Result<(String, String, b
         let (patterns, gives_back) = dfa::split_patterns(pattern);
         let table = dfa::compile(&patterns)?;
         let words = dfa::words(&table, &gives_back);
-        // A text no program splits is walked by these rows, one for every byte of it.
-        let program = program(pattern);
-        let rows = match program {
-            WALKED => blobs.wide(&words.table),
-            _ => blobs.u32s(&words.table),
-        };
-        let name = format!("Split{}", blobs.0.len());
-        let scan = crate::scanner::scan(&patterns, &gives_back, &home);
         let starts = crate::scanner::stream(&patterns, &gives_back);
+        // With no code of its own to find its matches, a text is walked by these rows, one for
+        // every byte of it.
+        let rows = match starts {
+            None => blobs.wide(&words.table),
+            Some(_) => blobs.u32s(&words.table),
+        };
+        let name = format!("Split{}", blobs.items.len());
         let back = blobs.bits(&words.gives_back);
         let item = format!(
             "pub struct {name};
             impl {home}::Pattern for {name} {{
-                type Program = {home}::{program};
                 const STARTS: bool = {starts_known};
                 #[inline(always)]
                 fn stream<'a, F: {home}::Words<'a>>(whole: &'a str, from: {home}::At, each: &mut F) -> {home}::At {{
@@ -121,17 +113,6 @@ fn pre_tokenizer(stanza: &Value, blobs: &mut Blobs) -> Result<(String, String, b
                         {all_starts}
                     }}
                     stream(whole, from.into(), each).into()
-                }}
-                const SCANS: bool = {scans};
-                #[inline(always)]
-                fn scan(text: &[u8], at: {home}::At) -> Option<{home}::At> {{
-                    #[inline(always)]
-                    fn before(text: &[u8], p: usize) -> usize {{ {home}::before(text, p.into()).into() }}
-                    #[inline(always)]
-                    fn scan(text: &[u8], at: usize) -> Option<usize> {{
-                        {scan}
-                    }}
-                    Some(scan(text, at.into())?.into())
                 }}
                 const ROWS: {HOME}::tables::U32s = {rows};
                 const STRIDE: u32 = {stride};
@@ -148,8 +129,6 @@ fn pre_tokenizer(stanza: &Value, blobs: &mut Blobs) -> Result<(String, String, b
             ",
             starts_known = starts.is_some(),
             all_starts = starts.as_deref().unwrap_or("let _ = (text, each, bits, Any, Ascii); from"),
-            scans = scan.is_some(),
-            scan = scan.as_deref().unwrap_or("let _ = (text, at, before); None"),
             start = words.start,
             last_match = words.last_match,
             starts = words.starts_from,
@@ -160,7 +139,7 @@ fn pre_tokenizer(stanza: &Value, blobs: &mut Blobs) -> Result<(String, String, b
             careful = words.careful_from,
             classes = table.classes,
         );
-        blobs.1 += &item;
+        blobs.items += &item;
         Ok((
             format!("{home}::SplitRegex<{name}, {home}::{behavior}>"),
             format!("{home}::SplitRegex::NEW"),
@@ -205,8 +184,8 @@ fn pre_tokenizer(stanza: &Value, blobs: &mut Blobs) -> Result<(String, String, b
             (Value::String(on), _) => (
                 (
                     {
-                        let name = format!("Literal{}", blobs.1.len());
-                        blobs.1 += &format!(
+                        let name = format!("Literal{}", blobs.items.len());
+                        blobs.items += &format!(
                             "pub struct {name};
                             impl {home}::Literal for {name} {{
                                 const ON: &'static str = {};
@@ -227,7 +206,7 @@ fn pre_tokenizer(stanza: &Value, blobs: &mut Blobs) -> Result<(String, String, b
             return Err(missing("pre_tokenizer", "ByteLevelWithPrefixSpace"));
         }
         "ByteLevel" if flag(stanza, "use_regex") => {
-            (then(split_regex(GPT2, "Isolated")?, byte_level), true)
+            (then(split_regex(BYTE_LEVEL, "Isolated")?, byte_level), true)
         }
         "ByteLevel" => (byte_level, true),
         "Digits" if flag(stanza, "individual_digits") => (
@@ -493,7 +472,7 @@ fn added_tokens(doc: &Value, rewrite: Option<&Rewrite>) -> Result<Vec<AddedToken
 fn listed(tokens: &[&AddedToken]) -> String {
     let token = |t: &&AddedToken| {
         format!(
-            "{HOME}::added_tokens::AddedToken {{ content: {}, id: {HOME}::units::TokenId::of::<{}>(), special: {}, lstrip: {}, rstrip: {} }}, ",
+            "{HOME}::added_tokens::AddedToken {{ content: {}, id: {HOME}::units::TokenId::new({}), special: {}, lstrip: {}, rstrip: {} }}, ",
             quote(&t.content),
             t.id,
             t.special,
@@ -534,11 +513,12 @@ fn looked_for(name: &str, tokens: &[&AddedToken], blobs: &mut Blobs) -> Result<(
         }
     }
     let pairs = blobs.bits(&pairs);
-    let added_dfa = blobs.dfa(&added_dfa);
-    blobs.1 += &format!(
+    let (dfa, of) = blobs.dfa(&added_dfa);
+    blobs.items += &format!(
         "pub struct {name};
         impl {HOME}::added_tokens::AddedTokens for {name} {{
-            const DFA: &'static {HOME}::tables::Dfa = &{added_dfa};
+            type Dfa = {dfa};
+            const DFA: &'static Self::Dfa = &{of};
             #[inline(always)]
             fn maybe(block: &[u8; 64]) -> {HOME}::units::Marked {{
                 let mut maybe = [0u8; 64];
@@ -627,7 +607,7 @@ pub(crate) fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
         let before = before.as_ref().map_or("None".to_string(), |(before, at)| {
             format!("Some(({}, {home}::Before::{at}))", quote(before))
         });
-        blobs.1 += &format!(
+        blobs.items += &format!(
             "pub struct Replaced;
             impl {home}::Replacement for Replaced {{
                 const FROM: &'static str = {};
@@ -656,9 +636,10 @@ pub(crate) fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
     };
     let grammar = Grammar::read(model, ids, words, alphabet)?;
     let derived = derive::derive(&grammar);
-    let numbers = number::number(&grammar, &derived);
+    let numbers = number::number(&grammar, &derived)
+        .ok_or_else(|| format!("a vocabulary of {} tokens", grammar.ids))?;
     let item = tables::grammar(&grammar, &derived, &numbers, blobs)?;
-    blobs.1 += &item;
+    blobs.items += &item;
     let model_type = format!("{HOME}::model::Bpe<Grammar>");
     let model = format!("{HOME}::model::Bpe::NEW");
     let (ids, vocab) = (grammar.ids, &grammar.vocab);
@@ -731,7 +712,7 @@ pub(crate) fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
     otherwise.sort_unstable();
     let named = |(id, name): &(u32, &str)| {
         format!(
-            "{HOME}::post_processor::Named {{ id: {HOME}::units::TokenId::of::<{id}>(), name: {} }}, ",
+            "{HOME}::post_processor::Named {{ id: {HOME}::units::TokenId::new({id}), name: {} }}, ",
             quote(name)
         )
     };
@@ -776,7 +757,7 @@ pub(crate) fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
         blobs.bits(&special),
         blobs.bits(&raw),
     );
-    blobs.1 += &vocabulary;
+    blobs.items += &vocabulary;
     let fields = format!(
         "vocabulary: ::core::marker::PhantomData, added: {HOME}::added_tokens::Added::NEW, \
          normalizer: {normalizer}, normalized: {HOME}::added_tokens::Added::NEW, pre: {pre}, model: {model}, decoder: {decoder}",

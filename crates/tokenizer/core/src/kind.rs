@@ -32,22 +32,18 @@ pub trait Kind: 'static {
 /// off the word: it is merged when the grammar is compiled, and never looked up or kept.
 #[derive(Clone, Copy)]
 pub struct Alone {
-    /// The first of the characters, by its number, and how many bytes each is: two or three.
-    first: u32,
-    wide: usize,
+    /// The first of the characters. The others are after it, and of as many bytes.
+    first: char,
     /// [`Self::MOST`] for each character, and then as many for each after a space. The first
     /// of them has how many there are above it. Each is a `u32`.
     tokens: &'static [u8],
 }
 
 impl Alone {
-    /// The tokens of the characters from the one numbered `FIRST` on, `WIDE` bytes each.
-    pub const fn of<const FIRST: u32, const WIDE: usize>(tokens: &'static [u8]) -> Self {
-        Self {
-            first: FIRST,
-            wide: WIDE,
-            tokens,
-        }
+    /// The tokens of the characters from `first` on, which are of two bytes each or of three.
+    pub const fn of(first: char, tokens: &'static [u8]) -> Self {
+        assert!(matches!(first.len_utf8(), 2 | 3));
+        Self { first, tokens }
     }
 
     /// A space and a character are four bytes at most, and so four tokens.
@@ -62,7 +58,7 @@ impl Alone {
     /// nothing, where the word is not a space, if that, and characters of the script.
     #[inline(always)]
     pub(crate) fn write(&self, word: &[u8], ids: &mut [u32], at: usize) -> Option<usize> {
-        match self.wide {
+        match self.first.len_utf8() {
             2 => self.write_wide::<2>(word, ids, at),
             _ => self.write_wide::<3>(word, ids, at),
         }
@@ -92,7 +88,7 @@ impl Alone {
             };
             let number = (character[1..].iter())
                 .fold(bits, |number, byte| number << 6 | *byte as u32 & 0x3F)
-                .wrapping_sub(self.first) as usize;
+                .wrapping_sub(self.first as u32) as usize;
             if !is || number >= each {
                 return None;
             }

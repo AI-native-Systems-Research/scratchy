@@ -22,9 +22,11 @@
 
 use std::collections::HashMap;
 
+use scratchy_tokenizer_core::keyed::width;
+use scratchy_tokenizer_core::units::Number;
+
 use super::derive::Derived;
 use super::number::Numbers;
-use super::prove;
 use crate::grammar::Grammar;
 
 /// Whether a character may end where `piece` does: the last character it has the first
@@ -32,7 +34,7 @@ use crate::grammar::Grammar;
 /// of one that starts before it.
 fn ends(piece: &[u8]) -> bool {
     let lead = piece.iter().rposition(|byte| !(0x80..0xC0).contains(byte));
-    lead.is_none_or(|lead| prove::wide(piece[lead]) == piece.len() - lead)
+    lead.is_none_or(|lead| width(piece[lead]) == piece.len() - lead)
 }
 
 /// A set of bytes, a bit each.
@@ -44,14 +46,14 @@ pub(crate) fn whole(
     grammar: &Grammar,
     derived: &Derived,
     numbers: &Numbers,
-) -> HashMap<char, (u32, Bytes)> {
+) -> HashMap<char, (Number, Bytes)> {
     // What each two tokens make, and the merge named first of those each token is the
     // left half of with a neighbour of a character as the other half, and of those it is
     // the right half of, by the last byte of the left: a merge is named when what it makes
     // is numbered.
-    let mut makes: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut after: HashMap<u32, u32> = HashMap::new();
-    let mut before: HashMap<u32, HashMap<u8, u32>> = HashMap::new();
+    let mut makes: HashMap<(Number, Number), Number> = HashMap::new();
+    let mut after: HashMap<Number, Number> = HashMap::new();
+    let mut before: HashMap<Number, HashMap<u8, Number>> = HashMap::new();
     for (id, split) in derived.split.iter().enumerate() {
         let Some((left, right, _)) = *split else {
             continue;
@@ -70,15 +72,19 @@ pub(crate) fn whole(
             *first = (*first).min(made);
         }
     }
-    let atom: HashMap<u8, u32> = (0..grammar.ids)
+    let atom: HashMap<u8, Number> = (0..grammar.ids)
         .filter(|id| derived.atoms[*id] && grammar.pieces[*id].len() == 1)
         .map(|id| (grammar.pieces[id][0], numbers.of(id as u32)))
         .collect();
-    let later = |token: u32, last: u32| after.get(&token).is_none_or(|named| *named > last);
+    // Whether every merge that joins `token` to what is after it is named after `last`, the latest
+    // made, if one is.
+    let later = |token: Number, last: Option<Number>| {
+        (after.get(&token)).is_none_or(|named| Some(*named) > last)
+    };
     // The bytes after which `token` is the right half of a merge named no later than `last`.
-    let joined = |not: &mut Bytes, token: u32, last: u32| {
+    let joined = |not: &mut Bytes, token: Number, last: Option<Number>| {
         for (byte, named) in before.get(&token).into_iter().flatten() {
-            if *named <= last {
+            if Some(*named) <= last {
                 not[*byte as usize / 64] |= 1 << (byte % 64);
             }
         }
@@ -96,20 +102,20 @@ pub(crate) fn whole(
         // Its bytes merged alone. Each part there is on the way, with the latest merge
         // made while it is there: the one it is a half of at last, and any before it.
         let Some(mut parts) = (piece.iter())
-            .map(|byte| Some((*atom.get(byte)?, 0)))
-            .collect::<Option<Vec<(u32, u32)>>>()
+            .map(|byte| Some((*atom.get(byte)?, None)))
+            .collect::<Option<Vec<(Number, Option<Number>)>>>()
         else {
             continue;
         };
         let (mut apart, mut not) = (true, Bytes::default());
-        let mut last = 0;
+        let mut last = None;
         while let Some((made, at)) = (parts.windows(2).enumerate())
             .filter_map(|(at, pair)| Some((*makes.get(&(pair[0].0, pair[1].0))?, at)))
             .min()
         {
-            last = last.max(made);
+            last = last.max(Some(made));
             for part in &mut parts {
-                part.1 = part.1.max(made);
+                part.1 = part.1.max(Some(made));
             }
             // The two halves are gone: no merge named before the latest either was
             // there for may join the first part to what is before the character, or
@@ -119,7 +125,7 @@ pub(crate) fn whole(
                 joined(&mut not, parts[0].0, parts[0].1);
             }
             apart &= !ends || later(parts[at + 1].0, parts[at + 1].1);
-            parts[at] = (made, 0);
+            parts[at] = (made, None);
             parts.remove(at + 1);
         }
         // And none the whole character is a half of is named before the last inside it.

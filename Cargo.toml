@@ -20,6 +20,7 @@ members = [
     "crates/cli/scr",
     "crates/tensors",
     "crates/tokenizer",
+    "crates/tokenizer/compiler",
     "crates/tokenizer/core",
     "crates/tokenizer/macros",
     "crates/layers",

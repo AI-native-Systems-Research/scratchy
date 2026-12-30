@@ -24,9 +24,8 @@ pub mod normalizer {
 /// `"pre_tokenizer"`.
 pub mod pre_tokenizer {
     pub use scratchy_tokenizer_core::pre::{
-        Any, Ascii, ByteLevel, Cl100k, Gpt2, IndividualDigits, Isolated, Kimi, Known, Literal,
-        MergedWithPrevious, O200k, Pattern, PreTokenize, Program, Qwen, Qwen35, SplitLiteral,
-        SplitRegex, Tekken, Then, Walked, Whole, Words, among, before, bits,
+        Any, Ascii, ByteLevel, IndividualDigits, Isolated, Known, Literal, MergedWithPrevious,
+        Pattern, PreTokenize, SplitLiteral, SplitRegex, Then, Whole, Words, bits,
     };
     pub use scratchy_tokenizer_core::units::{At, Marked};
 }
@@ -57,17 +56,23 @@ pub mod added_tokens {
     pub use scratchy_tokenizer_core::added::{Added, AddedToken, AddedTokens, NoTokens};
 }
 
+/// What a `tokenizer.json` means, whatever its bytes: two files of one meaning are one tokenizer.
+#[cfg(feature = "meaning")]
+pub mod meaning {
+    pub use scratchy_tokenizer_core::meaning::{Digest, Meaning, NotATokenizer};
+}
+
 /// The quantities the stages pass to each other.
 pub mod units {
-    pub use scratchy_tokenizer_core::units::{At, Length, Marked, TokenId, Written};
+    pub use scratchy_tokenizer_core::units::{At, Length, Marked, Number, TokenId, Written};
 }
 
 /// The tables the macro writes.
 #[doc(hidden)]
 pub mod tables {
-    pub use scratchy_tokenizer_core::data::{Bits, Lined, Pieces, U32s};
+    pub use scratchy_tokenizer_core::data::{Bits, Lined, Pieces, U32s, Width};
     pub use scratchy_tokenizer_core::dfa::Dfa;
-    pub use scratchy_tokenizer_core::keyed::{Characters, Joins, Once, Pairs, Words};
+    pub use scratchy_tokenizer_core::keyed::{By, Characters, Joins, Once, Pairs, Words};
     pub use scratchy_tokenizer_core::search::Tokens;
 }
 

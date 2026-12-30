@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Writes `../tests/data/{bytes,inverted,chars,prefixed,metaspace}.json`: the small tokenizers `scratchy-tokenizer`'s own
-//! tests and examples compile. Each is trained by `tokenizers` on `tests/data/sample.txt`, so
+//! Writes the small tokenizers `scratchy-tokenizer`'s own tests and examples compile, in
+//! `../tests/data`: `bytes.json` and `chars.json`, and theirs with a stage changed. Each is trained by `tokenizers` on `tests/data/sample.txt`, so
 //! they are real `tokenizer.json`s and small enough to check in.
 //!
 //! `cargo run --bin make_fixture`
 
+use bitcannon::regexes::{CL100K, KIMI_K2, O200K, QWEN35, TEKKEN};
 use serde_json::{Value, json};
 use tokenizers::decoders::byte_level::ByteLevel as ByteLevelDecoder;
 use tokenizers::models::TrainerWrapper;
@@ -13,6 +14,18 @@ use tokenizers::normalizers::replace::Replace;
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
 use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
 use tokenizers::{AddedToken, SplitDelimiterBehavior, Tokenizer};
+
+/// The patterns checkpoints split by, as their files write them, each by the name of its fixture.
+const PATTERNS: [(&str, &str); 5] = [
+    ("one_digit.json", ONE_DIGIT),
+    ("one_digit_marks.json", QWEN35),
+    ("cased.json", O200K),
+    ("cased_one_digit.json", TEKKEN),
+    ("cased_han.json", KIMI_K2),
+];
+
+/// [`CL100K`] with one digit to a match, as Qwen 2.5 has it.
+const ONE_DIGIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 fn main() {
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -42,7 +55,6 @@ fn main() {
     bytes
         .train_from_files(&mut trainer, prose.clone())
         .expect("training");
-    bytes.save(data.join("bytes.json"), false).expect("saving");
     let write = |name: &str, doc: &Value| {
         let text = serde_json::to_string(doc).expect("json");
         // What is written is a tokenizer `tokenizers` itself reads.
@@ -50,14 +62,25 @@ fn main() {
             .expect("the edited tokenizer loads");
         std::fs::write(data.join(name), text).expect("saving");
     };
-    // The same, split as Phi-4's file writes it: all that the pattern does not match left out,
-    // which is nothing.
     let mut doc: Value =
         serde_json::from_str(&bytes.to_string(false).expect("json")).expect("json");
+    // Files written before there was a `use_regex` do not say it is set.
+    let stage = doc["pre_tokenizer"].as_object_mut().expect("a stage");
+    stage.remove("use_regex").expect("a flag");
+    write("bytes.json", &doc);
+    // The same, split by each pattern there is a program for besides the one below.
+    for (name, pattern) in PATTERNS {
+        doc["pre_tokenizer"] = json!({"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": false},
+            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+        ]});
+        write(name, &doc);
+    }
+    // And as Phi-4's file writes it: all that the pattern does not match left out, which is nothing.
     doc["pre_tokenizer"] = json!({"type": "Sequence", "pretokenizers": [
         {
             "type": "Split",
-            "pattern": {"Regex": r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"},
+            "pattern": {"Regex": CL100K},
             "behavior": "Removed",
             "invert": true,
         },

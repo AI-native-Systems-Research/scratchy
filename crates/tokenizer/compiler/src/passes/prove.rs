@@ -15,7 +15,7 @@
 
 use std::collections::HashSet;
 
-use scratchy_tokenizer_core::data::EMPTY;
+use scratchy_tokenizer_core::keyed::width;
 
 use super::derive::Derived;
 use crate::grammar::Grammar;
@@ -27,21 +27,11 @@ pub(crate) fn character(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(four)
 }
 
-/// How many bytes the character is that starts with `lead`.
-pub(crate) fn wide(lead: u8) -> usize {
-    match lead {
-        ..0x80 => 1,
-        0x80..0xE0 => 2,
-        0xE0..0xF0 => 3,
-        _ => 4,
-    }
-}
-
 /// The character `piece` starts with, where it has all of it.
 fn first(piece: &[u8]) -> Option<&[u8]> {
     let lead = *piece.first()?;
-    let whole = !(0x80..0xC0).contains(&lead) && piece.len() >= wide(lead);
-    whole.then(|| &piece[..wide(lead)])
+    let whole = !(0x80..0xC0).contains(&lead) && piece.len() >= width(lead);
+    whole.then(|| &piece[..width(lead)])
 }
 
 /// The character `piece` ends in, where it has all of it.
@@ -49,7 +39,7 @@ fn last(piece: &[u8]) -> Option<&[u8]> {
     let from = (piece.len().saturating_sub(4)..piece.len())
         .rev()
         .find(|at| !(0x80..0xC0).contains(&piece[*at]))?;
-    (wide(piece[from]) == piece.len() - from).then(|| &piece[from..])
+    (width(piece[from]) == piece.len() - from).then(|| &piece[from..])
 }
 
 #[derive(Clone)]
@@ -110,9 +100,9 @@ pub(crate) fn joins(grammar: &Grammar, derived: &Derived) -> Option<Joins> {
     };
     // A character that is no token is the tokens of its bytes, where there is one for each
     // byte; or the unknown token, which is one of its own unless such are fused; or nothing.
-    let spelled = grammar.byte_fallback
-        && (0..256).all(|byte| grammar.id_of(&format!("<0x{byte:02X}>")) != EMPTY);
-    let stands = spelled || (grammar.unk != EMPTY && !grammar.fuse_unk);
+    let spelled =
+        grammar.byte_fallback && (0..=u8::MAX).all(|byte| grammar.stand_in(byte).is_some());
+    let stands = spelled || (grammar.unk.is_some() && !grammar.fuse_unk);
     // The bytes a character of more than one is made of.
     let wide = (0x80..0xC0).chain(0xC2..0xF5);
     Some(Joins {

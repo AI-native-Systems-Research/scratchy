@@ -4,9 +4,9 @@
 
 use std::marker::PhantomData;
 
-use crate::data::{Bits, U32s};
-use crate::dfa::Dfa;
-use crate::units::{Marked, TokenId};
+use crate::data::{Bits, U32s, Width};
+use crate::dfa::{Dfa, Search};
+use crate::units::{At, Marked, TokenId};
 
 pub struct AddedToken {
     pub content: &'static str,
@@ -24,7 +24,8 @@ pub struct AddedToken {
 pub trait AddedTokens {
     /// One pattern per token, the longer first: of two tokens that start at one place, the
     /// longer is the one that is there.
-    const DFA: &'static Dfa;
+    const DFA: &'static Self::Dfa;
+    type Dfa: Search + 'static;
     /// Of sixty-four bytes, the first sixty-two at most, those that tokens start with: compared to
     /// the text as code.
     fn maybe(block: &[u8; 64]) -> Marked;
@@ -35,11 +36,15 @@ pub trait AddedTokens {
     const TOKENS: &'static [AddedToken];
 }
 
+/// The numbers of a table that has none.
+const NONE: U32s = U32s::of(&[], Width::One);
+
 /// No tokens to look for.
 pub struct NoTokens;
 
 impl AddedTokens for NoTokens {
-    const DFA: &'static Dfa = &Dfa::of::<1, 0, 0>([0; 256], U32s::of::<4>(&[]), U32s::of::<4>(&[]));
+    type Dfa = Dfa<1, 0, 0>;
+    const DFA: &'static Self::Dfa = &Dfa::of([0; 256], NONE, NONE);
     fn maybe(_: &[u8; 64]) -> Marked {
         Marked::default()
     }
@@ -62,6 +67,14 @@ pub enum Segment<'a> {
     Token(TokenId, usize),
 }
 
+/// The token at `at` of the text: where it ends, and which it is.
+#[inline(always)]
+fn token_at<T: AddedTokens>(text: &[u8], at: usize) -> Option<(usize, usize)> {
+    let (end, token) = T::DFA.match_at(text, At::from(at))?;
+    let end = usize::from(end);
+    (end > at).then_some((end, token))
+}
+
 impl<T: AddedTokens> Added<T> {
     #[inline]
     pub fn split<'a, F: FnMut(Segment<'a>)>(&self, text: &'a str, each: &mut F) {
@@ -81,7 +94,7 @@ impl<T: AddedTokens> Added<T> {
                     let here = at + here;
                     let pair = [bytes[here], bytes.get(here + 1).copied().unwrap_or(0)];
                     if T::PAIRS.get(u16::from_le_bytes(pair) as u32) {
-                        found = Some(here).zip(T::DFA.match_at(bytes, here).filter(|m| m.0 > here));
+                        found = Some(here).zip(token_at::<T>(bytes, here));
                     }
                 }
                 at = found.map_or(at + 62, |(here, _)| here);
@@ -91,14 +104,14 @@ impl<T: AddedTokens> Added<T> {
                 let Some(byte) = bytes.get(at) else { break };
                 let pair = [*byte, bytes.get(at + 1).copied().unwrap_or(0)];
                 if T::PAIRS.get(u16::from_le_bytes(pair) as u32) {
-                    found = Some(at).zip(T::DFA.match_at(bytes, at).filter(|m| m.0 > at));
+                    found = Some(at).zip(token_at::<T>(bytes, at));
                 }
             }
             let Some((_, (mut end, token))) = found else {
                 at += 1;
                 continue;
             };
-            let token = &T::TOKENS[token as usize];
+            let token = &T::TOKENS[token];
             let mut start = at;
             if token.lstrip {
                 start = from + text[from..start].trim_end().len();

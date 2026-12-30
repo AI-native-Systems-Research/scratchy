@@ -1,85 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! A split pattern written out as the Rust that matches it: a function per character class,
-//! and for each alternative, in order, the tests and loops its syntax spells. Nothing is
-//! looked up in a table of states; what runs is this code, as rustc compiles it.
+//! A split pattern written out as the Rust that finds its matches a block of text at a time, for
+//! the patterns whose syntax says where every match in a block starts. The pattern's automaton
+//! ([`crate::dfa`]) finds those of any pattern, a byte at a time.
 
-use regex_syntax::hir::{Class, Hir, HirKind, Look};
-
-/// The classes of one pattern, each written once.
-#[derive(Default)]
-struct Classes(Vec<Vec<(u32, u32)>>);
-
-impl Classes {
-    fn of(&mut self, class: &Class) -> Option<usize> {
-        let ranges: Vec<(u32, u32)> = match class {
-            Class::Unicode(class) => class
-                .ranges()
-                .iter()
-                .map(|range| (range.start() as u32, range.end() as u32))
-                .collect(),
-            Class::Bytes(class) if class.is_ascii() => class
-                .ranges()
-                .iter()
-                .map(|range| (range.start() as u32, range.end() as u32))
-                .collect(),
-            Class::Bytes(_) => return None,
-        };
-        Some(
-            self.0
-                .iter()
-                .position(|known| *known == ranges)
-                .unwrap_or_else(|| {
-                    self.0.push(ranges);
-                    self.0.len() - 1
-                }),
-        )
-    }
-
-    /// `fn c{n}(text, p) -> Option<usize>`: how many bytes the character at `p` is, if it is of
-    /// the class.
-    fn functions(&self, home: &str) -> String {
-        let mut functions = String::new();
-        for (name, ranges) in self.0.iter().enumerate() {
-            let ascii: Vec<String> = ranges
-                .iter()
-                .filter(|(start, _)| *start < 0x80)
-                .map(|(start, end)| format!("{start}..={}", (*end).min(0x7F)))
-                .collect();
-            let ascii = match ascii.is_empty() {
-                true => "false".to_string(),
-                false => format!("matches!(byte, {})", ascii.join(" | ")),
-            };
-            let other: Vec<String> = ranges
-                .iter()
-                .filter(|(_, end)| *end >= 0x80)
-                .map(|(start, end)| format!("({}, {end})", (*start).max(0x80)))
-                .collect();
-            let other = match other.is_empty() {
-                true => "None".to_string(),
-                false => format!(
-                    "{{
-                        static OTHER: [(u32, u32); {}] = [{}];
-                        {home}::among(text, p.into(), &OTHER)
-                    }}",
-                    other.len(),
-                    other.join(", "),
-                ),
-            };
-            functions += &format!(
-                "#[inline(always)]
-                fn c{name}(text: &[u8], p: usize) -> Option<usize> {{
-                    let byte = *text.get(p)?;
-                    if byte < 0x80 {{
-                        return if {ascii} {{ Some(1) }} else {{ None }};
-                    }}
-                    {other}
-                }}
-                "
-            );
-        }
-        functions
-    }
-}
+use regex_syntax::hir::{Class, Hir, HirKind};
 
 fn bare(mut node: &Hir) -> &Hir {
     while let HirKind::Capture(capture) = node.kind() {
@@ -88,196 +12,19 @@ fn bare(mut node: &Hir) -> &Hir {
     node
 }
 
-/// An expression that is where a match of `node` and then of `then` ends, if `node` matches at
-/// `p`. `then` is an expression of the same kind, of the `p` the match of `node` ends at.
-fn matcher(node: &Hir, then: &str, classes: &mut Classes) -> Option<String> {
-    Some(match bare(node).kind() {
-        HirKind::Empty => then.to_string(),
-        HirKind::Literal(literal) => format!(
-            "if text[p..].starts_with(&{:?}) {{ let p = p + {}; {then} }} else {{ None }}",
-            literal.0,
-            literal.0.len(),
-        ),
-        HirKind::Class(class) => format!(
-            "match c{}(text, p) {{ Some(wide) => {{ let p = p + wide; {then} }} None => None }}",
-            classes.of(class)?,
-        ),
-        HirKind::Look(Look::End) => format!("if p == text.len() {{ {then} }} else {{ None }}"),
-        HirKind::Look(_) => return None,
-        HirKind::Concat(nodes) => {
-            let mut rest = then.to_string();
-            for node in nodes.iter().rev() {
-                rest = matcher(node, &rest, classes)?;
-            }
-            rest
-        }
-        HirKind::Alternation(nodes) => {
-            let mut tries = "None".to_string();
-            for node in nodes.iter().rev() {
-                let one = matcher(node, "then(p)", classes)?;
-                tries = format!("match {{ {one} }} {{ Some(end) => Some(end), None => {tries} }}");
-            }
-            format!("{{ let then = |p: usize| -> Option<usize> {{ {then} }}; {tries} }}")
-        }
-        HirKind::Repetition(repeat) if repeat.greedy => {
-            let (least, most) = (repeat.min, repeat.max.unwrap_or(u32::MAX));
-            match bare(&repeat.sub).kind() {
-                // As many of the class as there are, and then fewer, until what follows
-                // matches.
-                HirKind::Class(class) => format!(
-                    "{{
-                        let then = |p: usize| -> Option<usize> {{ {then} }};
-                        let (mut p, mut found) = (p, 0u32);
-                        while found < {most} && let Some(wide) = c{}(text, p) {{
-                            p += wide;
-                            found += 1;
-                        }}
-                        loop {{
-                            if found < {least} {{ break None; }}
-                            if let Some(end) = then(p) {{ break Some(end); }}
-                            if found == {least} {{ break None; }}
-                            p = before(text, p);
-                            found -= 1;
-                        }}
-                    }}",
-                    classes.of(class)?,
-                ),
-                _ if (least, most) == (0, 1) => {
-                    let one = matcher(&repeat.sub, "then(p)", classes)?;
-                    format!(
-                        "{{
-                            let then = |p: usize| -> Option<usize> {{ {then} }};
-                            match {{ {one} }} {{ Some(end) => Some(end), None => then(p) }}
-                        }}"
-                    )
-                }
-                _ => return None,
-            }
-        }
-        _ => return None,
-    })
-}
-
-/// The bytes a match of `node` can start with, as a bit each of 128 for ASCII and one more
-/// (bit 128) for any other byte, and whether it can match nothing.
-fn first(node: &Hir) -> ([u128; 2], bool) {
-    let none = ([0; 2], false);
-    let either = |a: [u128; 2], b: [u128; 2]| [a[0] | b[0], a[1] | b[1]];
-    match bare(node).kind() {
-        HirKind::Empty | HirKind::Look(_) => ([0; 2], true),
-        HirKind::Literal(literal) => match literal.0.first() {
-            Some(byte @ ..0x80) => ([1 << byte, 0], false),
-            Some(_) => ([0, 1], false),
-            None => ([0; 2], true),
-        },
-        HirKind::Class(Class::Unicode(class)) => {
-            let mut bytes = [0u128; 2];
-            for range in class.ranges() {
-                for byte in range.start() as u32..=(range.end() as u32).min(0x7F) {
-                    bytes[0] |= 1 << byte;
-                }
-                bytes[1] |= (range.end() as u32 >= 0x80) as u128;
-            }
-            (bytes, false)
-        }
-        HirKind::Class(Class::Bytes(class)) => {
-            let mut bytes = [0u128; 2];
-            for range in class.ranges() {
-                for byte in range.start()..=range.end().min(0x7F) {
-                    bytes[0] |= 1 << byte;
-                }
-                bytes[1] |= (range.end() >= 0x80) as u128;
-            }
-            (bytes, false)
-        }
-        HirKind::Concat(nodes) => {
-            let mut bytes = [0; 2];
-            for node in nodes {
-                let (more, nothing) = first(node);
-                bytes = either(bytes, more);
-                if !nothing {
-                    return (bytes, false);
-                }
-            }
-            (bytes, true)
-        }
-        HirKind::Alternation(nodes) => nodes
-            .iter()
-            .map(first)
-            .fold(none, |all, one| (either(all.0, one.0), all.1 || one.1)),
-        HirKind::Repetition(repeat) => {
-            let (bytes, nothing) = first(&repeat.sub);
-            (bytes, nothing || repeat.min == 0)
-        }
-        HirKind::Capture(_) => none,
-    }
-}
-
-/// The body of `fn scan(text: &[u8], at: usize) -> Option<usize>` for the alternatives of a
-/// pattern, the first that matches at `at` being the match, or `None` if the pattern has
-/// syntax this does not write out.
-///
-/// The byte at `at` decides which alternatives are tried: those that can start with it, which
-/// is known here and is not for rustc to find out.
-pub(crate) fn scan(patterns: &[String], gives_back: &[bool], home: &str) -> Option<String> {
-    let mut classes = Classes::default();
-    let mut tries = Vec::new();
-    for (pattern, gives_back) in patterns.iter().zip(gives_back) {
-        let node = regex_syntax::ParserBuilder::new()
-            .build()
-            .parse(pattern)
-            .ok()?;
-        let end = match gives_back {
-            true => "before(text, end)".to_string(),
-            false => "end".to_string(),
-        };
-        let code = format!(
-            "if let Some(end) = {{ let p = at; {} }} {{ return Some({end}); }}\n",
-            matcher(&node, "Some(p)", &mut classes)?,
-        );
-        let (bytes, nothing) = first(&node);
-        // What can match nothing is tried whatever the byte is.
-        tries.push((code, if nothing { [u128::MAX; 2] } else { bytes }));
-    }
-    // The bytes that the same alternatives can start with are one arm.
-    let which = |byte: usize| -> Vec<usize> {
-        let (half, bit) = (byte / 128, byte % 128);
-        (0..tries.len())
-            .filter(|at| tries[*at].1[half] >> bit & 1 == 1)
-            .collect()
-    };
-    let mut arms: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
-    for byte in 0..=128 {
-        let tried = which(byte);
-        match arms.iter_mut().find(|arm| arm.0 == tried) {
-            Some(arm) => arm.1.push(byte),
-            None => arms.push((tried, vec![byte])),
-        }
-    }
-    let mut body = String::new();
-    for (tried, bytes) in arms {
-        let bytes: Vec<String> = bytes
-            .iter()
-            .map(|byte| {
-                if *byte == 128 {
-                    "0x80..".to_string()
-                } else {
-                    byte.to_string()
-                }
-            })
-            .collect();
-        let tried: String = tried.iter().map(|at| tries[*at].0.as_str()).collect();
-        body += &format!("{} => {{ {tried} }}\n", bytes.join(" | "));
-    }
-    Some(format!(
-        "{}\nmatch *text.get(at)? {{ {body} }}\nNone",
-        classes.functions(home)
-    ))
-}
-
 /// The ASCII bytes of a class, a bit each.
 fn ascii(class: &Class) -> u128 {
-    first(&Hir::class(class.clone())).0[0]
+    let bytes: Vec<(u32, u32)> = match class {
+        Class::Unicode(class) => (class.ranges().iter())
+            .map(|range| (range.start().into(), range.end().into()))
+            .collect(),
+        Class::Bytes(class) => (class.ranges().iter())
+            .map(|range| (range.start().into(), range.end().into()))
+            .collect(),
+    };
+    (bytes.into_iter())
+        .flat_map(|(start, end)| start..=end.min(0x7F))
+        .fold(0, |bytes, byte| bytes | 1 << byte)
 }
 
 /// `node` as a class repeated `least` to `most` times, greedily.

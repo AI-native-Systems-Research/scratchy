@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use proc_macro::{Delimiter, TokenStream, TokenTree};
 
-use crate::stages::Fail;
+use scratchy_tokenizer_compiler::Fail;
 
 pub(crate) enum Source {
     /// A repository of the Hugging Face cache, and the digest its `tokenizer.json` is stored by.

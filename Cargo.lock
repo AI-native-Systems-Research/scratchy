@@ -486,12 +486,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bitcannon"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7679245cd188023e2341351faff056aac362e0505e09310a673de79df2b5fce3"
-
-[[package]]
 name = "bitflags"
 version = "2.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3110,10 +3104,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "scratchy-tokenizer-compiler"
+version = "0.1.0"
+dependencies = [
+ "regex-automata",
+ "regex-syntax",
+ "scratchy-tokenizer-core",
+ "serde_json",
+]
+
+[[package]]
 name = "scratchy-tokenizer-core"
 version = "0.1.0"
 dependencies = [
- "bitcannon",
+ "serde_json",
+ "sha2",
  "unicode-normalization-alignments",
 ]
 
@@ -3121,11 +3126,7 @@ dependencies = [
 name = "scratchy-tokenizer-macros"
 version = "0.1.0"
 dependencies = [
- "bitcannon",
- "regex-automata",
- "regex-syntax",
- "scratchy-tokenizer-core",
- "serde_json",
+ "scratchy-tokenizer-compiler",
 ]
 
 [[package]]

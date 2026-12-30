@@ -5,8 +5,18 @@
 //! program starts. Integers are little-endian and read a byte at a time, so reading one needs
 //! no `unsafe`.
 
-/// The slot of a table that holds nothing, and the id of a token that does not exist.
+/// The slot of a table that holds nothing. It is a table's alone: what reads a slot says with an
+/// `Option` whether there was something in it ([`held`]).
 pub const EMPTY: u32 = u32::MAX;
+
+/// What a slot holds.
+#[inline(always)]
+pub(crate) const fn held(slot: u32) -> Option<u32> {
+    match slot {
+        EMPTY => None,
+        held => Some(held),
+    }
+}
 
 /// The bytes of a table, starting where a line of the cache does: an entry the compiler
 /// laid out to be within one line of the table is then within one line of the cache, and
@@ -25,6 +35,32 @@ impl<const N: usize> Lined<N> {
     }
 }
 
+/// How many bytes a number of a table is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Width {
+    One,
+    Two,
+    Three,
+    Four,
+}
+
+impl Width {
+    /// The least that `most` is a number of.
+    pub const fn of(most: u32) -> Self {
+        match most {
+            ..0x100 => Self::One,
+            0x100..0x1_0000 => Self::Two,
+            0x1_0000..0x100_0000 => Self::Three,
+            _ => Self::Four,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn bytes(self) -> usize {
+        self as usize + 1
+    }
+}
+
 /// An array of numbers, each of as few bytes as the largest of them has.
 ///
 /// The table is a constant of the code that reads it, and so is how wide a number is: a read
@@ -32,7 +68,7 @@ impl<const N: usize> Lined<N> {
 #[derive(Clone, Copy)]
 pub struct U32s {
     table: &'static [u8],
-    wide: usize,
+    width: Width,
 }
 
 impl U32s {
@@ -40,24 +76,24 @@ impl U32s {
     /// four, and two as the first six of eight.
     pub const AFTER: usize = 2;
 
-    /// The numbers of `table`, `WIDE` bytes each.
-    pub const fn of<const WIDE: usize>(table: &'static [u8]) -> Self {
-        Self { table, wide: WIDE }
+    /// The numbers of `table`, `width` each.
+    pub const fn of(table: &'static [u8], width: Width) -> Self {
+        Self { table, width }
     }
 
     #[inline(always)]
     pub(crate) fn get(&self, index: usize) -> u32 {
-        let at = index * self.wide;
-        match self.wide {
-            1 => self.table[at].into(),
-            2 => {
+        let at = index * self.width.bytes();
+        match self.width {
+            Width::One => self.table[at].into(),
+            Width::Two => {
                 let bytes = &self.table[at..at + 2];
                 u16::from_le_bytes([bytes[0], bytes[1]]).into()
             }
-            wide => {
+            Width::Three | Width::Four => {
                 let bytes = &self.table[at..at + 4];
                 let read = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                read & (u32::MAX >> (32 - 8 * wide))
+                read & (u32::MAX >> (32 - 8 * self.width.bytes()))
             }
         }
     }
@@ -66,18 +102,19 @@ impl U32s {
     /// not both.
     #[inline(always)]
     pub(crate) fn two(&self, index: usize) -> Option<(u32, u32)> {
-        let from = self.table.get(index * self.wide..)?;
-        let both = match self.wide {
-            1 => u16::from_le_bytes(*from.first_chunk()?).into(),
-            2 => u32::from_le_bytes(*from.first_chunk()?).into(),
-            _ => u64::from_le_bytes(*from.first_chunk()?),
+        let from = self.table.get(index * self.width.bytes()..)?;
+        let both = match self.width {
+            Width::One => u16::from_le_bytes(*from.first_chunk()?).into(),
+            Width::Two => u32::from_le_bytes(*from.first_chunk()?).into(),
+            Width::Three | Width::Four => u64::from_le_bytes(*from.first_chunk()?),
         };
-        let (bits, mask) = (8 * self.wide, u32::MAX >> (32 - 8 * self.wide));
+        let bits = 8 * self.width.bytes();
+        let mask = u32::MAX >> (32 - bits);
         Some((both as u32 & mask, (both >> bits) as u32 & mask))
     }
 
     pub(crate) const fn len(&self) -> usize {
-        self.table.len() / self.wide
+        self.table.len() / self.width.bytes()
     }
 }
 

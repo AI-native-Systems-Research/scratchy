@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 
-use scratchy_tokenizer_core::data::EMPTY;
 use scratchy_tokenizer_core::names::bytes_of;
 use serde_json::Value;
 
@@ -31,8 +30,8 @@ pub(crate) struct Grammar<'d> {
     pub(crate) merged: Vec<u32>,
     pub(crate) ignore_merges: bool,
     pub(crate) byte_fallback: bool,
-    /// `unk_token`, or [`EMPTY`].
-    pub(crate) unk: u32,
+    /// `unk_token`.
+    pub(crate) unk: Option<u32>,
     pub(crate) fuse_unk: bool,
 }
 
@@ -117,11 +116,8 @@ impl<'d> Grammar<'d> {
         let mut ranks: HashMap<(u32, u32), u32> = HashMap::new();
         let mut merged = Vec::new();
         for (rank, merge) in model["merges"].as_array().into_iter().flatten().enumerate() {
-            let (left, right) = match merge {
-                Value::String(both) => both.split_once(' '),
-                _ => merge[0].as_str().zip(merge[1].as_str()),
-            }
-            .ok_or_else(|| format!("merge {rank} is not a pair of tokens"))?;
+            let (left, right) = (merge[0].as_str().zip(merge[1].as_str()))
+                .ok_or_else(|| format!("merge {rank} is not a pair of tokens"))?;
             let id = |token: &str| {
                 vocab
                     .get(token)
@@ -133,8 +129,7 @@ impl<'d> Grammar<'d> {
         }
         let unk = model["unk_token"]
             .as_str()
-            .and_then(|token| vocab.get(token).copied())
-            .unwrap_or(EMPTY);
+            .and_then(|token| vocab.get(token).copied());
         Ok(Grammar {
             alphabet,
             words,
@@ -156,9 +151,9 @@ impl<'d> Grammar<'d> {
         self.alphabet == Alphabet::Bytes
     }
 
-    /// The id of `token`, or [`EMPTY`].
-    pub(crate) fn id_of(&self, token: &str) -> u32 {
-        self.vocab.get(token).copied().unwrap_or(EMPTY)
+    /// The token `byte` is spelled with where a model of characters falls back to bytes.
+    pub(crate) fn stand_in(&self, byte: u8) -> Option<u32> {
+        self.vocab.get(&*format!("<0x{byte:02X}>")).copied()
     }
 
     /// What the model reads a token written `token` as, if the alphabet can spell it.
@@ -183,16 +178,9 @@ impl<'d> Grammar<'d> {
     /// The tokens that stand for text other than their own: the unknown token, and the
     /// tokens of bytes a model of characters falls back to.
     pub(crate) fn stand_ins(&self) -> Vec<u32> {
-        let mut stand_ins: Vec<u32> = Some(self.unk)
-            .into_iter()
-            .filter(|id| *id != EMPTY)
-            .collect();
+        let mut stand_ins = Vec::from_iter(self.unk);
         if !self.byte_level() && self.byte_fallback {
-            stand_ins.extend(
-                (0..256)
-                    .map(|byte| self.id_of(&format!("<0x{byte:02X}>")))
-                    .filter(|id| *id != EMPTY),
-            );
+            stand_ins.extend((0..=u8::MAX).filter_map(|byte| self.stand_in(byte)));
         }
         stand_ins
     }
