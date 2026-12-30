@@ -156,6 +156,11 @@ fn pre_tokenizer(stanza: &Value, blobs: &mut Blobs) -> Result<(String, String, b
         )
     };
     let behavior = stanza["behavior"].as_str().unwrap_or("NoBehavior");
+    // The one behavior there is of each kind of split.
+    let has = |only: &str, split: &str| match behavior == only {
+        true => Ok(()),
+        false => Err(missing("pre_tokenizer", &format!("{split}{behavior}"))),
+    };
     let (stage, bytes) = match kind(stanza) {
         "Sequence" => {
             let mut stages = stanza["pretokenizers"].as_array().into_iter().flatten();
@@ -184,6 +189,7 @@ fn pre_tokenizer(stanza: &Value, blobs: &mut Blobs) -> Result<(String, String, b
             (Value::String(on), _) => (
                 (
                     {
+                        has("MergedWithPrevious", "SplitLiteral")?;
                         let name = format!("Literal{}", blobs.items.len());
                         blobs.items += &format!(
                             "pub struct {name};
@@ -199,7 +205,10 @@ fn pre_tokenizer(stanza: &Value, blobs: &mut Blobs) -> Result<(String, String, b
                 ),
                 false,
             ),
-            (_, Value::String(pattern)) => (split_regex(pattern, behavior)?, false),
+            (_, Value::String(pattern)) => {
+                has("Isolated", "SplitRegex")?;
+                (split_regex(pattern, behavior)?, false)
+            }
             _ => return Err("a Split with no pattern".into()),
         },
         "ByteLevel" if flag(stanza, "add_prefix_space") => {
@@ -302,15 +311,12 @@ impl Rewrite {
 
 fn normalizer(stanza: &Value) -> Result<(String, String), Fail> {
     let home = format!("{HOME}::normalizer");
-    Ok(match kind(stanza) {
-        _ if stanza.is_null() => (format!("{home}::Identity"), format!("{home}::Identity")),
-        // A unit stage is written by its name: one this crate has (`NFC`) is found, and one it
-        // has not is the compiler's to report.
-        other => {
-            let path = path_of("normalizer", other);
-            (path.clone(), path)
-        }
-    })
+    let stage = match kind(stanza) {
+        _ if stanza.is_null() => "Identity",
+        "NFC" => "NFC",
+        other => return Err(missing("normalizer", other)),
+    };
+    Ok((format!("{home}::{stage}"), format!("{home}::{stage}")))
 }
 
 /// What a decoder replaces in each token, one after another.
@@ -498,11 +504,13 @@ fn looked_for(name: &str, tokens: &[&AddedToken], blobs: &mut Blobs) -> Result<(
     firsts.dedup();
     let first = match firsts.len() {
         1..=16 => {
-            let compares: Vec<String> =
-                firsts.iter().map(|byte| format!("(a == {byte})")).collect();
+            let compares: Vec<String> = (firsts.iter())
+                .map(|byte| format!("(block[at] == {byte}) as u8"))
+                .collect();
             compares.join(" | ")
         }
-        _ => "true".to_string(),
+        // Any byte: there is no 255 in a text.
+        _ => "(block[at] != 255) as u8".to_string(),
     };
     // A bit for each two bytes a token starts with, the first byte the low one: all of the
     // bits of its byte for a token of one byte, which may be followed by any byte or by none.
@@ -527,8 +535,7 @@ fn looked_for(name: &str, tokens: &[&AddedToken], blobs: &mut Blobs) -> Result<(
             fn maybe(block: &[u8; 64]) -> {HOME}::units::Marked {{
                 let mut maybe = [0u8; 64];
                 for at in 0..62 {{
-                    let a = block[at];
-                    maybe[at] = ({first}) as u8;
+                    maybe[at] = {first};
                 }}
                 {HOME}::pre_tokenizer::bits(&maybe)
             }}
@@ -774,4 +781,58 @@ pub(crate) fn stages(doc: &Value, blobs: &mut Blobs) -> Result<Stages, Fail> {
         decoder: decoder_type,
         fields,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{Fail, stages};
+    use crate::emit::Blobs;
+
+    /// A stage there is none of is said to be missing, by its path, and is not written: what is
+    /// written has to compile.
+    #[test]
+    fn a_stage_there_is_none_of_is_named() {
+        let file: Value =
+            serde_json::from_str(include_str!("../../tests/data/bytes.json")).unwrap();
+        assert!(stages(&file, &mut Blobs::default()).is_ok());
+        let split = |pattern: Value, behavior: &str| json!({ "type": "Split", "pattern": pattern, "behavior": behavior, "invert": false });
+        for (stanza, value, path) in [
+            (
+                "normalizer",
+                json!({ "type": "Lowercase" }),
+                "normalizer::Lowercase",
+            ),
+            ("normalizer", json!({ "type": "NFKC" }), "normalizer::NFKC"),
+            (
+                "pre_tokenizer",
+                json!({ "type": "Whitespace" }),
+                "pre_tokenizer::Whitespace",
+            ),
+            (
+                "pre_tokenizer",
+                split(json!({ "String": " " }), "Removed"),
+                "pre_tokenizer::SplitLiteralRemoved",
+            ),
+            (
+                "pre_tokenizer",
+                split(json!({ "Regex": "\\s+" }), "MergedWithNext"),
+                "pre_tokenizer::SplitRegexMergedWithNext",
+            ),
+            ("model", json!({ "type": "Unigram" }), "model::Unigram"),
+            (
+                "decoder",
+                json!({ "type": "WordPiece" }),
+                "decoder::WordPiece",
+            ),
+        ] {
+            let mut file = file.clone();
+            file[stanza] = value;
+            let Err(Fail::Stage(missing)) = stages(&file, &mut Blobs::default()) else {
+                panic!("{path} is written, and there is none");
+            };
+            assert_eq!(missing, format!("::scratchy_tokenizer::{path}"));
+        }
+    }
 }

@@ -52,7 +52,24 @@ fn sequence(node: &Hir) -> Option<Vec<(u128, u32, u32)>> {
     }
 }
 
-/// An expression that is whether the byte `b` has its bit in `class`.
+/// An expression that is whether the byte `b` is one of the `count` from `start` on.
+fn within(start: u32, count: u32) -> String {
+    match count {
+        1 => format!("b == {start}"),
+        _ => format!("b.wrapping_sub({start}) <= {}", count - 1),
+    }
+}
+
+/// An expression that is 1 where one of `tests` holds, and else 0.
+fn any(tests: &[String]) -> String {
+    match tests {
+        [] => "0".to_string(),
+        [test] => format!("({test}) as u8"),
+        tests => format!("(({})) as u8", tests.join(") | (")),
+    }
+}
+
+/// An expression that is 1 where the byte `b` has its bit in `class`, and else 0.
 fn member(class: u128) -> String {
     let mut ranges = Vec::new();
     let mut byte = 0u32;
@@ -65,12 +82,9 @@ fn member(class: u128) -> String {
         while byte < 128 && class >> byte & 1 == 1 {
             byte += 1;
         }
-        ranges.push(format!("(b.wrapping_sub({start}) <= {})", byte - 1 - start));
+        ranges.push(within(start, byte - start));
     }
-    match ranges.is_empty() {
-        true => "false".to_string(),
-        false => ranges.join(" | "),
-    }
+    any(&ranges)
 }
 
 /// The literals `node` is one of, in the order they are tried, if it is nothing else.
@@ -312,15 +326,9 @@ pub(crate) fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String>
             };
             let tests: Vec<String> = (0xC2..=0xF5u32)
                 .filter(|lead| is(*lead) && !is(lead - 1))
-                .map(|start| {
-                    let span = (start..).take_while(|lead| is(*lead)).count() - 1;
-                    format!("b.wrapping_sub({start}) <= {span}")
-                })
+                .map(|start| within(start, (start..).take_while(|lead| is(*lead)).count() as u32))
                 .collect();
-            match tests.is_empty() {
-                true => "false".to_string(),
-                false => tests.join(" || "),
-            }
+            any(&tests)
         })
         .collect();
     let kind_quick = written(&kind_quick);
@@ -349,22 +357,22 @@ pub(crate) fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String>
         return None;
     }
     let tries: String = lits
-        .iter()
-        .map(|lit| {
-            format!(
-                "if rest.starts_with(&{:?}) {{ {} }} else ",
-                &lit[1..],
-                lit.len()
-            )
+        .chunk_by(|one, next| one.len() == next.len())
+        .map(|alike| {
+            let tests: Vec<String> = (alike.iter())
+                .map(|lit| format!("rest.starts_with(&{:?})", &lit[1..]))
+                .collect();
+            let long = alike[0].len();
+            format!("if {} {{ {long} }} else ", tests.join(" || "))
         })
         .collect();
     let groups = match cap {
         1 => "let groups = n & !cont;".to_string(),
         u32::MAX => "let groups = n & !after(n, was.n);".to_string(),
         _ => {
-            let full: Vec<String> = (0..=cap).map(|back| format!("(n << {back})")).collect();
+            let full: Vec<String> = (1..=cap).map(|back| format!("(n << {back})")).collect();
             format!(
-                "let full = {};
+                "let full = n & {};
                 let mut groups = n & !after(n, was.n);
                 if n & cont == 0 {{
                     // A run that came in from the block before goes on counting from there.
@@ -386,7 +394,7 @@ pub(crate) fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String>
                     let mut count = if was.n {{ digits }} else {{ 0 }};
                     groups = 0;
                     while leads != 0 {{
-                        let bit = leads & leads.wrapping_neg();
+                        let bit = leads & !(leads - 1);
                         if run_starts & bit != 0 {{
                             count = 0;
                         }}
@@ -418,10 +426,10 @@ pub(crate) fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String>
             for at in 0..64 {{
                 let b = block[at];
                 {more_tests}
-                l[at] = ({l}) as u8;
-                n[at] = ({n}) as u8;
-                w[at] = ({w}) as u8;
-                nl[at] = ({nl}) as u8;
+                l[at] = {l};
+                n[at] = {n};
+                w[at] = {w};
+                nl[at] = {nl};
                 sp[at] = (b == 32) as u8;
                 lead[at] = (b == {lead}) as u8;
                 other[at] = b >> 7;
@@ -524,16 +532,17 @@ pub(crate) fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String>
         }};
         /// The last byte of the block before: which of these it was.
         #[derive(Clone, Copy, Default)]
-        struct Was {{ l: bool, n: bool, w: bool, nl: bool, sp: bool, o: bool, o_start: bool{was_more} }}
+        struct Was {{ l: bool, w: bool, nl: bool, sp: bool, o: bool, o_start: bool{was_digits}{was_more} }}
         #[inline(always)]
         fn after(bits: u64, was: bool) -> u64 {{ bits << 1 | was as u64 }}
 
         let (mut word, mut base) = (from, from);
         let Some(mut block) = masks_at(base) else {{ return from }};
         let mut was = Was::default();
-        // How many digits the block before left in a match, whether it ended in the line
-        // ends after a run of others, and the starts it found past its end.
-        let (mut digits, mut in_tail, mut found_ahead) = (0u32, false, 0u64);
+        // Whether the block before ended in the line ends after a run of others, and the starts
+        // it found past its end.
+        let (mut in_tail, mut found_ahead) = (false, 0u64);
+        {digits_state}
         // Whether the block before ended in a character that started a run of others.
         let mut joining = false;
         // Whether the blocks before are ASCII from where `word` is.
@@ -627,12 +636,12 @@ pub(crate) fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String>
             let Some(ahead) = ahead.filter(|_| !last_block) else {{ return word }};
             was = Was {{
                 l: l >> 63 == 1,
-                n: n >> 63 == 1,
                 w: w >> 63 == 1,
                 nl: nl >> 63 == 1,
                 sp: sp >> 63 == 1,
                 o: o >> 63 == 1,
                 o_start: o_start >> 63 == 1,
+                {was_digits_set}
                 {was_set}
             }};
             in_tail = over;
@@ -644,7 +653,7 @@ pub(crate) fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String>
         kind_quick = kind_quick,
         kind_low = kind_low,
         same = (uniform.iter().enumerate())
-            .map(|(kind, test)| format!("same[{kind}][at] = ({test}) as u8;\n"))
+            .map(|(kind, test)| format!("same[{kind}][at] = {test};\n"))
             .collect::<String>(),
         firsts = (1..told)
             .map(|kind| format!("first[{kind}] |= ((kind == {kind}) as u64) << at;\n"))
@@ -653,7 +662,7 @@ pub(crate) fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String>
         more_arrays = of("let (mut u, mut e) = ([0u8; 64], [0u8; 64]);", ""),
         more_tests = match &cased {
             Some(cased) => format!(
-                "u[at] = ({}) as u8;\ne[at] = ({}) as u8;",
+                "u[at] = {};\ne[at] = {};",
                 member(cased.upper),
                 member(slash)
             ),
@@ -670,6 +679,12 @@ pub(crate) fn stream(patterns: &[String], gives_back: &[bool]) -> Option<String>
             "masks[0] |= spread(1);
             masks[6] = 0;",
         ),
+        was_digits = if cap == 1 { "" } else { ", n: bool" },
+        was_digits_set = if cap == 1 { "" } else { "n: n >> 63 == 1," },
+        digits_state = match cap {
+            1 | u32::MAX => "",
+            _ => "// How many digits the block before left in a match.\nlet mut digits = 0u32;",
+        },
         was_more = of(", lower: bool, both: bool", ""),
         state = of(
             "// What of a literal went on past the end of the block before.
