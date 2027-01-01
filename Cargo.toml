@@ -145,8 +145,9 @@ minijinja = { version = "3", default-features = false, features = [
 minijinja-contrib = { version = "3", features = ["pycompat"] }
 
 # Structured output / constrained decoding
-llguidance = { version = "1.6" }
-toktrie = { version = "1.6" }
+# No `rayon`: only llguidance's C interface uses it. `referencing` stays: without it a schema's
+# `$anchor`, `$id` and escaped `$ref`s don't resolve.
+llguidance = { version = "1.11", default-features = false, features = ["lark", "referencing", "ahash"] }
 
 # Tensor ops
 safetensors = { version = "0.8", default-features = false, features = ["alloc"] }

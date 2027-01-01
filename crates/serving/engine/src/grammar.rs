@@ -10,9 +10,9 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use llguidance::api::TopLevelGrammar;
+use llguidance::toktrie::{TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 use llguidance::{Matcher, ParserFactory};
 use scratchy_core_common::sampling::{GuidedGrammar, ThinkFirst};
-use toktrie::{TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 
 use crate::grammar_vocab::{GrammarToken, GrammarTokens, GrammarVocab};
 
