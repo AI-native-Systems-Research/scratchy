@@ -1,0 +1,10 @@
+# The real device compiler, for a build that compiles it (`superdsc-dump`, triton-ktir-superdsc's
+# `dxp`, the bake), from backends/spyre:
+#
+#   cargo --config patches/senlib.toml test -p scratchy-target-spyre-models --test bake_artifacts ...
+#
+# It replaces the stand-in the manifest names (`stubs/dxp-frontend`) for that one command. The path
+# is relative to backends/spyre: the senlib-rs checkout sits BESIDE this tree. An absent checkout
+# fails the build on this path.
+[patch."https://senlib-rs.invalid/senlib-rs"]
+dxp-frontend = { path = "../../../senlib-rs/deeptools-rs/crates/dxp-frontend" }

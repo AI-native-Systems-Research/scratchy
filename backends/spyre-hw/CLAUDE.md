@@ -6,11 +6,11 @@ What to know before you trust a card number or chase one. Each item has gone wro
 
 - **Build with `cargo card --features <scope>`**, from this directory on a card host, e.g.
   `cargo card --features model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/4`.
-  `cargo card` is this workspace's alias for the card build's invariants: the oco route,
-  `spyre-hw`, the chip and release. The scope is required. senlib-rs and senlib-rs-red must
+  `cargo card` is this workspace's alias for the card build's invariants: the real senlib-rs crates, the
+  oco route, `spyre-hw`, the chip and release. The scope is required. senlib-rs and senlib-rs-red must
   already sit beside the tree; nothing clones them ([`docs/BUILD.md`](../../docs/BUILD.md#building-spyre-for-a-card)).
-  A manifest-only CI stub there instead of the real senlib-rs dies in bare unresolved-import
-  errors.
+  Any other command that compiles the card runtime needs `--config patches/senlib.toml`; without
+  it, the build stops in `stubs/flex-rs`, which says so.
 - **Check the cards with `spyre card info` before a card run.** It reports every card the host
   exposes: identity, PCIe root and NUMA placement, health and versions. Health is senlib-rs's
   judgment, the same one the boot claim makes: a card no process holds is opened once, booting it

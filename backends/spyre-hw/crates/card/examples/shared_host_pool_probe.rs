@@ -6,7 +6,7 @@
 //! `required-features = ["spyre-hw"]`.
 //!
 //! ```bash
-//! cargo run --release --example shared_host_pool_probe --features spyre-hw
+//! cargo --config patches/senlib.toml run --release --example shared_host_pool_probe --features spyre-hw
 //! ```
 //!
 //! What it asserts, in order:

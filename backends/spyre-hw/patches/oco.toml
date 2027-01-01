@@ -4,7 +4,7 @@
 # checks, a plain `cargo metadata` — demand the red checkout, and red is a card-host fact
 # only. It is activated per-invocation, card host only:
 #
-#   cargo --config patches/oco.toml build --release \
+#   cargo --config patches/senlib.toml --config patches/oco.toml build --release \
 #       --features spyre-hw,model/granite-3.1-2b-instruct
 #
 # (run from backends/spyre-hw). senlib-rs's graph names its own `crates/export-controlled-stub`

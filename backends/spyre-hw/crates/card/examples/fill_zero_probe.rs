@@ -8,7 +8,7 @@
 //! ["spyre-hw"]`.
 //!
 //! ```bash
-//! cargo run --release --example fill_zero_probe --features spyre-hw
+//! cargo --config patches/senlib.toml run --release --example fill_zero_probe --features spyre-hw
 //! ```
 //!
 //! What it asserts, in order:

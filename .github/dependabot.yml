@@ -3,8 +3,13 @@
 
 version: 2
 updates:
+  # Every workspace has its own lockfile, and each CLI is built from its backend's.
   - package-ecosystem: "cargo"
-    directory: "/"
+    directories:
+      - "/"
+      - "/backends/metal"
+      - "/backends/spyre"
+      - "/backends/spyre-hw"
     schedule:
       interval: "weekly"
     groups:
@@ -35,6 +40,12 @@ updates:
       minijinja:
         patterns:
           - "minijinja*"
+      # Everything else: one pull request per dependency, bumping it in every lockfile above. Last,
+      # because a dependency joins the first group it matches.
+      every-lockfile:
+        group-by: dependency-name
+        patterns:
+          - "*"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

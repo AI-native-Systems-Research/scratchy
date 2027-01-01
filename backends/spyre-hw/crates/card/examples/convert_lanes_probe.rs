@@ -3,8 +3,8 @@
 //! The card's convert lanes: where each convert puts each element, measured.
 //!
 //! ```bash
-//! cargo --config patches/oco.toml run --release -p scratchy-target-spyre-card \
-//!   --example convert_lanes_probe -- <work-dir>
+//! cargo --config patches/senlib.toml --config patches/oco.toml run --release \
+//!   -p scratchy-target-spyre-card --example convert_lanes_probe -- <work-dir>
 //! ```
 //!
 //! Three one-kernel bundles over a `[ROWS, 64]` pattern whose every element is its own logical

@@ -1,0 +1,12 @@
+# The real senlib-rs crates, for a build that compiles them: the card runtime and the device
+# compiler. `cargo card` names this file; any other card command does it itself, from
+# backends/spyre-hw:
+#
+#   cargo --config patches/senlib.toml clippy -p scratchy-target-spyre-card --features snt1p0
+#
+# It replaces the stand-ins the manifest names (`stubs/flex-rs`, `../spyre/stubs/dxp-frontend`) for
+# that one command. The paths are relative to backends/spyre-hw: the senlib-rs checkout sits BESIDE
+# this tree. An absent checkout fails the build on this path.
+[patch."https://senlib-rs.invalid/senlib-rs"]
+flex-rs = { path = "../../../senlib-rs/crates/flex-rs" }
+dxp-frontend = { path = "../../../senlib-rs/deeptools-rs/crates/dxp-frontend" }

@@ -45,16 +45,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The card workspace (backends/spyre-hw) resolves flex-rs by path into the in-tree
-      # senlib-rs checkout (IBM-internal git — a card host fact), so this runner
-      # synthesizes the resolution stub (backends/spyre/scripts/ci-senlib-stub.sh): enough for every
-      # step that only RESOLVES the workspace — rust-cache's own `cargo metadata`
-      # probe included, which is why this precedes it — hollow for anything that
-      # would compile flex-rs. The steps that must compile it (the workspace-wide
-      # and card-surface clippy) are backends/spyre-hw/scripts/spyre-hw-card-gate.sh, on a card host.
-      - name: Senlib-rs stub (resolution checkout for the card workspace)
-        run: backends/spyre/scripts/ci-senlib-stub.sh
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -89,8 +79,8 @@ jobs:
       # legs below reach it as a dependency, named `ktir-core/snt1p0`.
       #
       # Every member but the bake (`scratchy-target-spyre-bake`): it links the device compiler,
-      # deeptools-rs (IBM-internal, in senlib-rs), which this runner has only as the stub's empty
-      # manifest. The models crate links it under `spyre-hw` alone, which no CI step names.
+      # deeptools-rs (IBM-internal, in senlib-rs), which this runner has only as a stand-in
+      # (backends/spyre/stubs). The models crate links it under `spyre-hw` alone, which no CI step names.
       - name: Clippy (spyre workspace)
         working-directory: backends/spyre
         run: cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct,scratchy-target-spyre-models/snt1p0
@@ -135,8 +125,7 @@ jobs:
         run: cargo clippy -p scratchy-cli --features claude,model/granite-3.1-8b-instruct
           --all-targets -- -D warnings
       # The `spyre` binary's own test targets (its unit tests): no other step builds
-      # them. Resolves against the stub above — plain `spyre` carries no card runtime,
-      # so nothing here compiles flex-rs.
+      # them. Plain `spyre` carries no card runtime, so nothing here compiles flex-rs.
       - name: Lint the spyre binary's targets
         working-directory: backends/spyre-hw
         run: cargo clippy -p scratchy-target-spyre-cli --features claude,model/granite-3.1-8b-instruct,snt1p0
@@ -431,11 +420,6 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
-      # The spyre workspace (ktir below) resolves dxp-frontend by path into the senlib-rs checkout
-      # (IBM-internal git), synthesized here (backends/spyre/scripts/ci-senlib-stub.sh) before
-      # rust-cache's metadata probe. Nothing here compiles dxp.
-      - name: Senlib-rs stub (resolution checkout for the spyre workspace)
-        run: backends/spyre/scripts/ci-senlib-stub.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -561,12 +545,6 @@ jobs:
         working-directory: backends/spyre
     steps:
       - uses: actions/checkout@v7
-      # The spyre workspace resolves the device compiler (deeptools-rs, IBM-internal, in the
-      # in-tree senlib-rs checkout) by path: the stub (backends/spyre/scripts/ci-senlib-stub.sh) satisfies resolution,
-      # before rust-cache's metadata probe. Nothing here compiles dxp.
-      - name: Senlib-rs stub (resolution checkout for the spyre workspace)
-        working-directory: .
-        run: backends/spyre/scripts/ci-senlib-stub.sh
       # 2026-11-11: a Canonical/Azure DNS outage (actions/runner-images#15297)
       # left every *.ubuntu.com mirror unresolvable for ~3h — including the
       # archive/security fallbacks the runner image already lists in
@@ -633,18 +611,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 2
-      # The card workspace resolves flex-rs by path into the in-tree senlib-rs checkout
-      # (IBM-internal git), so this job synthesizes the resolution stub (scripts/
-      # ci-senlib-stub.sh) — before rust-cache's metadata probe of that workspace.
-      # The worker's emu-path steps below only RESOLVE the workspace — the card
-      # runtime is behind `spyre-hw`, off in all of them — so the stub carries them.
-      # The card workspace's card-surface clippy and the worker's CARD path compile
-      # flex-rs; they are backends/spyre-hw/scripts/spyre-hw-card-gate.sh, on a card host. The
-      # working directory is this job's default (backends/spyre); the script and
-      # the checkout it writes live at the repo root.
-      - name: Senlib-rs stub (resolution checkout for the card workspace)
-        working-directory: .
-        run: backends/spyre/scripts/ci-senlib-stub.sh
+      # The card workspace's card-surface clippy and the worker's CARD path compile flex-rs; they
+      # are backends/spyre-hw/scripts/spyre-hw-card-gate.sh, on a card host. The worker's emu-path
+      # steps below only resolve it, to the stand-in.
       # Same mirror hardening as linux-spyre-emu (the BLAS job's comment).
       - name: Install OpenBLAS
         run: |
@@ -797,11 +766,6 @@ jobs:
         working-directory: backends/spyre
     steps:
       - uses: actions/checkout@v7
-      # The device compiler's resolution stub (as in linux-spyre-emu). `spyre-lower` compiles no
-      # device image, so the bake, the one crate that links dxp, is not in this build.
-      - name: Senlib-rs stub (resolution checkout for the spyre workspace)
-        working-directory: .
-        run: backends/spyre/scripts/ci-senlib-stub.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -841,9 +805,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # The device compiler's resolution stub (as in linux-spyre-emu), for the spyre workspace below.
-      - name: Senlib-rs stub (resolution checkout for the spyre workspace)
-        run: backends/spyre/scripts/ci-senlib-stub.sh
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
         with:
@@ -871,19 +832,12 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
       # backends/spyre, backends/spyre-hw and backends/metal are their own workspaces, so the root
-      # --all above never reaches them. `cargo fmt` resolves backends/spyre's manifests, whose
-      # device compiler sits in the in-tree senlib-rs checkout: the stub satisfies that resolution.
-      # No `--all` here: it would also format the workspace's path dependencies outside it, and
-      # the device compiler is senlib-rs's code (the stub's, on this runner), not this tree's. The
-      # workspace's members are every crate under backends/spyre.
-      - run: backends/spyre/scripts/ci-senlib-stub.sh
+      # --all above never reaches them. No `--all` for backends/spyre: it would also format the
+      # workspace's path dependencies outside it. Its members are every crate under backends/spyre.
       - run: cargo fmt --manifest-path backends/spyre/Cargo.toml -- --check
       - run: cargo fmt --manifest-path backends/metal/Cargo.toml --all -- --check
-      # backends/spyre-hw is its own workspace too, but `cargo fmt` there resolves the
-      # workspace's manifests and its flex-rs path dep reaches for the in-tree senlib-rs
-      # checkout. rustfmt over the files needs no resolution at all — same config
-      # (the root rustfmt.toml, found by walking up from each file), same edition
-      # the workspace states.
+      # Over the files: same config (the root rustfmt.toml, found by walking up from each file),
+      # same edition the workspace states.
       - run: rustfmt --check --edition 2024 $(git ls-files 'backends/spyre-hw/*.rs')
 
   scripts:

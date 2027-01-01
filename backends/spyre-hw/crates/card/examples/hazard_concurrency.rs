@@ -5,7 +5,7 @@
 //! hazard tracker the rest of #546 ported.
 //!
 //! ```bash
-//! cargo run --release --example hazard_concurrency --features spyre-hw
+//! cargo --config patches/senlib.toml run --release --example hazard_concurrency --features spyre-hw
 //! ```
 //!
 //! Two rounds over the same 512 MiB device buffer:

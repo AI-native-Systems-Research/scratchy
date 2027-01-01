@@ -3,8 +3,8 @@
 //! The fp8 KV cache's card leg: ONE run separates the write from the read.
 //!
 //! ```bash
-//! cargo --config patches/oco.toml run --release -p scratchy-target-spyre-card \
-//!   --example kv_fp8_round_trip -- <work-dir>
+//! cargo --config patches/senlib.toml --config patches/oco.toml run --release \
+//!   -p scratchy-target-spyre-card --example kv_fp8_round_trip -- <work-dir>
 //! ```
 //!
 //! Eight bundles, each a production program — the splice's own constructors, the ones chat's bake

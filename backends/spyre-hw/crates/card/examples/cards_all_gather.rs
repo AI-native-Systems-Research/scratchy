@@ -38,7 +38,7 @@
 //! consumed — which is the drop-vs-wait split, read while the card is stuck.
 //!
 //! ```text
-//! cargo run --release -p scratchy-target-spyre-card --features snt1p0 --example cards_all_gather -- [[N]] [vendor|run2|alone2|split2]
+//! cargo --config patches/senlib.toml run --release -p scratchy-target-spyre-card --features snt1p0 --example cards_all_gather -- [[N]] [vendor|run2|alone2|split2]
 //! ```
 //! N defaults to every card this host's card table (`CardTable`) enumerates that the world's
 //! claim can field: a card the claim refuses (it does not decode its memory, or a process holds

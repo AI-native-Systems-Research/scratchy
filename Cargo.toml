@@ -37,8 +37,8 @@ members = [
     "crates/compiler/const-tokens",
 ]
 # backends/spyre-hw is its own workspace by design (the card side, compiled
-# against the senlib-rs checkout that sits beside this tree — a path CI
-# cannot reach): excluded STATED, not accidental, so this root workspace's
+# against the senlib-rs checkout that sits beside this tree, which CI
+# does not have): excluded STATED, not accidental, so this root workspace's
 # resolution never grows an edge into it. crates/tokenizer/parity is its own too, so that the
 # `tokenizers` it holds ours to is in no other lockfile.
 exclude = ["backends/spyre-hw", "crates/tokenizer/parity"]

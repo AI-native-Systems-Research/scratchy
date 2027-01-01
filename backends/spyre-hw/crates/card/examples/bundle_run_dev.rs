@@ -4,7 +4,7 @@
 //! the whole CLI.
 //!
 //! ```bash
-//! cargo run --release --example bundle_run_dev --features spyre-hw -- \
+//! cargo --config patches/senlib.toml run --release --example bundle_run_dev --features spyre-hw -- \
 //!   <dir> t0=x.bin t1=w.bin --out t2=o.bin
 //! ```
 //!
