@@ -1606,14 +1606,13 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "leann-core"
-version = "0.2.3"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0b5f6f55ca2b235d5f580d02a5d496f686f399eb544c603c47da6ab626b0776"
+checksum = "4a1ca361f1a721acb14cc8da1c247aa7e8392f417535acf431c1f05d840c6747"
 dependencies = [
  "anyhow",
  "libc",
  "ndarray",
- "rand",
  "regex",
  "serde",
  "serde_json",
