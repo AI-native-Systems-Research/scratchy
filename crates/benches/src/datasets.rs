@@ -10,7 +10,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use scratchy_serving_api::Tokenizer;
 
 /// A single benchmark request with pre-computed token lengths.
