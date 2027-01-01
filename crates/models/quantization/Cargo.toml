@@ -8,6 +8,9 @@ description = "Shared quantization preset definitions (`presets/`) and the MLX-a
 # `build.rs` publishes the enabled presets to every direct dependent's build script, as
 # `DEP_SCRATCHY_QUANTIZATIONS_PRESETS`.
 links = "scratchy-quantizations"
+# Named because Dependabot resolves `backends/metal` from manifests alone, and cargo refuses `links`
+# on a package whose build script it neither sees nor is told of.
+build = "build.rs"
 
 [features]
 # Compile-time build scope for quant-preset variant synthesis (which quant
