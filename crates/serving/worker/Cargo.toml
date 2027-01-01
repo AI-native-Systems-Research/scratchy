@@ -17,11 +17,8 @@ scratchy-core-common = { workspace = true }
 scratchy-core-config = { workspace = true }
 scratchy-serving-scheduler = { workspace = true }
 scratchy-serving-engine = { workspace = true }
-scratchy-serving-transport = { workspace = true }
-anyhow = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

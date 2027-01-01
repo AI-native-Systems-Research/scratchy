@@ -4674,9 +4674,8 @@ mod tests {
     use crate::tokenizer::fixtures::make_test_tokenizer;
     use scratchy_core_config::{SchedulerConfig, SchedulerPolicy};
     use scratchy_serving_engine::core_client::InprocClient;
-    use scratchy_serving_engine::engine_core::EngineCoreConfig;
+    use scratchy_serving_engine::engine_core::{EngineCoreConfig, PauseMode};
     use scratchy_serving_engine::executor::NoopExecutor;
-    use scratchy_serving_transport::messages::PauseMode;
 
     /// One engine output through the server's output path.
     fn run_output(requests: &mut HashMap<RequestId, RequestState>, output: EngineCoreOutput) {

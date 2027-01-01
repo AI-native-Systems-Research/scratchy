@@ -2230,17 +2230,6 @@
 3	crates/serving/scheduler/src/scheduler/output.rs	StateSnapshotOp
 2	crates/serving/scheduler/src/scheduler/recurrent_state.rs	SnapshotBudget
 1	crates/serving/scheduler/src/scheduler/request_queue.rs	RequestQueue::len
-1	crates/serving/transport/src/messages.rs	EngineCoreRequestType::as_byte
-1	crates/serving/transport/src/messages.rs	EngineCoreRequestType::from_byte
-1	crates/serving/transport/src/messages.rs	HandshakeReady
-1	crates/serving/transport/src/messages.rs	HandshakeReady::new
-1	crates/serving/transport/src/messages.rs	UtilityOutput
-1	crates/serving/transport/src/messages.rs	UtilityOutput::failure
-1	crates/serving/transport/src/messages.rs	UtilityOutput::new
-1	crates/serving/transport/src/messages.rs	UtilityOutput::success
-2	crates/serving/transport/src/messages.rs	UtilityRequest
-3	crates/serving/transport/src/tcp_store.rs	TcpControlChannel::establish
-4	crates/serving/transport/src/tcp_store.rs	allreduce_min
 2	crates/serving/worker/src/parallel.rs	ParallelGroup
 1	crates/serving/worker/src/parallel.rs	ParallelGroup::global_rank
 2	crates/serving/worker/src/parallel.rs	ParallelGroup::new

@@ -168,6 +168,4 @@
 2	crates/serving/api/src/spans.rs	execute_nested_generate_sync
 5	crates/serving/api/src/spans.rs	execute_spnl_query_sync
 2	crates/serving/engine/src/worker_factory.rs	linked_factory
-1	crates/serving/transport/src/tcp_store.rs	TcpControlChannel::broadcast
-1	crates/serving/transport/src/tcp_store.rs	TcpControlChannel::recv
 1	crates/tensors/src/typed.rs	check_roles

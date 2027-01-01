@@ -30,7 +30,6 @@ use scratchy_core_common::{
 use scratchy_core_config::SchedulerConfig;
 use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 use scratchy_serving_scheduler::scheduler::{PauseState, Scheduler, SchedulerInterface};
-use scratchy_serving_transport::messages::PauseMode;
 use tracing::{debug, error, info, warn};
 
 use crate::error::{EngineError, EngineResult};
@@ -38,6 +37,19 @@ use crate::executor::{Executor, ModelRunnerOutput};
 use crate::spec_decode::{
     DraftModelProposer, MtpProposer, NgramProposer, Proposer, ProposerConfig, ProposerStepCtx,
 };
+
+/// How to handle existing requests when pausing the scheduler.
+///
+/// Mirrors the Python `PauseMode` type alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseMode {
+    /// Abort all in-flight requests immediately.
+    Abort,
+    /// Wait for in-flight requests to complete before pausing.
+    Wait,
+    /// Freeze requests in queue; they resume on resume.
+    Keep,
+}
 
 // ---------------------------------------------------------------------------
 // EngineCore

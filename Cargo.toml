@@ -15,7 +15,6 @@ members = [
     "crates/core/hub",
     "crates/core/tls",
     "crates/core/tls-provider",
-    "crates/serving/transport",
     "crates/benches",
     "crates/cli/scr",
     "crates/tensors",
@@ -62,7 +61,6 @@ typenum = { version = "1.20", features = ["const-generics"] }
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rmp-serde = "1"
 
 # Async runtime. No features here: each crate names the ones it uses, so no
 # build compiles tokio's fs/process/io-std drivers, which nothing calls.
@@ -231,7 +229,6 @@ hf-hub-downloader = { package = "scratchy-hf-hub-downloader", version = "0.1.0",
 scratchy-quantizations = { version = "0.1.0", path = "crates/models/quantization" }
 scratchy-vision = { version = "0.1.0", path = "crates/models/vision" }
 scratchy-forward-compiler = { version = "0.1.0", path = "crates/compiler" }
-scratchy-serving-transport = { version = "0.1.0", path = "crates/serving/transport" }
 scratchy-tensors = { version = "0.1.0", path = "crates/tensors" }
 scratchy-tp-world = { version = "0.1.0", path = "crates/core/tp-world" }
 scratchy-layers = { version = "0.1.0", path = "crates/layers" }
