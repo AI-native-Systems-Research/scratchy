@@ -35,7 +35,6 @@ clap = { version = "4", features = ["derive", "env"] }
 dotenvy = "0.15"
 half = "2.7"
 inventory = "0.3"
-rand = "0.9"
 rayon = "1"
 reqwest = { version = "0.13", default-features = false, features = ["charset", "http2", "json", "stream", "rustls-no-provider"] }
 safetensors = { version = "0.8", default-features = false, features = ["alloc"] }

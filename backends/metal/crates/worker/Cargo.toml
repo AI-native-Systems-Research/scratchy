@@ -33,7 +33,6 @@ objc2-metal = { version = "0.3", default-features = false, features = ["std", "M
 half = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
-rand = { workspace = true }
 inventory = { workspace = true }
 
 [dev-dependencies]

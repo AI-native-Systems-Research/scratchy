@@ -2136,7 +2136,6 @@ dependencies = [
  "minijinja-contrib",
  "nanoprogress",
  "prometheus",
- "rand",
  "rustls",
  "scratchy-core-common",
  "scratchy-core-config",

@@ -174,8 +174,6 @@ pub struct MetalWorker {
     mm_data_buffers: HashMap<RequestId, scratchy_core_common::MultimodalData>,
     sampling_params_map: HashMap<RequestId, SamplingParams>,
     input_batch: InputBatch,
-    /// Per-request seeded RNGs for deterministic sampling.
-    seeded_rngs: HashMap<RequestId, rand::rngs::StdRng>,
     /// Optional progress callback for startup initialization.
     #[allow(clippy::type_complexity)]
     progress_callback: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
@@ -941,7 +939,6 @@ impl MetalWorker {
             mm_data_buffers: HashMap::new(),
             sampling_params_map: HashMap::new(),
             input_batch,
-            seeded_rngs: HashMap::new(),
             progress_callback: None,
             metal_device: None,
             gpu_device: None,
@@ -2544,10 +2541,9 @@ impl MetalWorker {
     }
 
     /// A step behind a speculative one in flight: each sampled row's uniform, picked on the device
-    /// by how many of its `k` drafts that step keeps (`a`). An unseeded row's seed follows its
-    /// position — the request's tokens before it — which counts that step's as if it kept every
-    /// draft, `k - a` more than it does. (A seeded request's draws are its own stream's, in step
-    /// order: nothing to pick.)
+    /// by how many of its `k` drafts that step keeps (`a`). A row's draw follows its position —
+    /// the request's tokens before it — which counts that step's as if it kept every draft,
+    /// `k - a` more than it does.
     fn behind_uniforms(
         &self,
         jobs: &[(usize, u32)],
@@ -2564,9 +2560,8 @@ impl MetalWorker {
         let mut out = Vec::new();
         for (n, &(i, _)) in jobs.iter().enumerate() {
             let req_id = req_ids[i];
-            if self.seeded_rngs.contains_key(&req_id) {
-                continue;
-            }
+            let draws =
+                scratchy_core_common::DrawKey::of(req_id, self.sampling_params_map.get(&req_id));
             let ahead = jobs[..n].iter().filter(|&&(j, _)| j == i).count();
             let k = (self.input_batch.num_in_flight(req_id).checked_sub(1))
                 .ok_or_else(|| fail("nothing of it in flight"))?;
@@ -2574,8 +2569,7 @@ impl MetalWorker {
             let table: Vec<u32> = (0..=k)
                 .map(|a| {
                     let position = (laid - (k - a)) as u32;
-                    let seed = scratchy_core_common::fnv_seed(req_id, position);
-                    scratchy_core_common::seed_to_uniform(seed).to_bits()
+                    draws.uniform(position).to_bits()
                 })
                 .collect();
             let (buffer, at) = arena.uniform_slot(n);
@@ -3270,14 +3264,13 @@ impl MetalWorker {
             .ok_or_else(|| ExecutorError::WorkerExecution("gpu sampler: arena not built".into()))?;
 
         // Assemble this step's sampler inputs (metal's `GpuSampleParams` layout)
-        // and hand them to the metal sampler. The per-request seed inside comes
-        // from the shared `scratchy_core_common::fnv_seed`;
-        // the format-assembly + all MTL4 detail live in `scratchy_target_metal`.
+        // and hand them to the metal sampler. Each row's draw is the shared
+        // `scratchy_core_common::DrawKey`'s; the format-assembly + all MTL4 detail
+        // live in `scratchy_target_metal`.
         let params = scratchy_target_metal::sampling::gather_gpu_sample_params(
             jobs,
             req_ids,
             &self.sampling_params_map,
-            &mut self.seeded_rngs,
             |id| self.input_batch.history(id),
             |id| self.input_batch.num_generated(id),
             vocab,
@@ -5236,7 +5229,7 @@ impl Dflash2 {
         req_id: RequestId,
         params: Option<&scratchy_core_common::SamplingParams>,
     ) -> scratchy_target_metal::dflash2::DraftSeed {
-        let unseeded = || u64::from(scratchy_core_common::fnv_seed(req_id, 0));
+        let unseeded = || u64::from(scratchy_core_common::DrawKey::of(req_id, None).bits(0));
         let seed = params.and_then(|p| p.seed).unwrap_or_else(unseeded);
         scratchy_target_metal::dflash2::DraftSeed::of(seed)
     }
@@ -7563,7 +7556,6 @@ impl Worker for MetalWorker {
             self.kv_cached_through.remove(&req_id);
             self.mm_data_buffers.remove(&req_id);
             self.sampling_params_map.remove(&req_id);
-            self.seeded_rngs.remove(&req_id);
             #[cfg(feature = "guided-decoding")]
             self.grammar_states.remove(&req_id);
             // Recycle the request's GDN recurrent-state slot (hybrid
@@ -7620,16 +7612,6 @@ impl Worker for MetalWorker {
             if let Some(ref params) = new_req.sampling_params {
                 self.sampling_params_map
                     .insert(new_req.req_id, params.clone());
-                // Seeded sampling: a request with an explicit RNG seed gets a
-                // per-request StdRng so its `uniform_random` draws are
-                // reproducible across steps (unseeded requests derive the
-                // uniform deterministically from a req_id+step hash in the
-                // sample block).
-                if let Some(seed) = params.seed {
-                    use rand::SeedableRng;
-                    self.seeded_rngs
-                        .insert(new_req.req_id, rand::rngs::StdRng::seed_from_u64(seed));
-                }
                 // Constrained / guided decoding: build this request's grammar
                 // FSM up front so the very first sampled token is masked. The
                 // parser factory is built lazily on first use. On any failure

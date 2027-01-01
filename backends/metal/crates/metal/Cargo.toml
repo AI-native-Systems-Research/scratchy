@@ -48,7 +48,6 @@ inventory = { workspace = true }
 # metallibs (`aot::pack`), and decompressed when their library loads (`BakedMetallib`).
 zstd = { version = "0.14", default-features = false, features = ["zdict_builder"] }
 rayon = { workspace = true }
-rand = { workspace = true }
 libc = "0.2"
 objc2 = "0.6"
 block2 = "0.6"

@@ -1923,14 +1923,14 @@
 2	crates/core/common/src/sampler_telemetry.rs	SamplerCandidate
 3	crates/core/common/src/sampler_telemetry.rs	SamplerRecord
 1	crates/core/common/src/sampler_telemetry.rs	SamplerTelemetry::seq
+2	crates/core/common/src/sampling.rs	DrawKey::bits
+2	crates/core/common/src/sampling.rs	DrawKey::uniform
 2	crates/core/common/src/sampling.rs	GpuSampleParams
 9	crates/core/common/src/sampling.rs	SamplingParams
 1	crates/core/common/src/sampling.rs	SamplingParams::check_greedy_n
 2	crates/core/common/src/sampling.rs	ThinkTokens
 3	crates/core/common/src/sampling.rs	TokenLogprob
-2	crates/core/common/src/sampling.rs	fnv_seed
 1	crates/core/common/src/sampling.rs	fnv_seed64
-2	crates/core/common/src/sampling.rs	seed_to_uniform
 3	crates/core/config/src/cache.rs	CacheConfig
 2	crates/core/config/src/cache.rs	HybridKvLayout
 1	crates/core/config/src/cache.rs	HybridKvLayout::full_block_size

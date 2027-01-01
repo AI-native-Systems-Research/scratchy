@@ -46,6 +46,6 @@ pub use request::{
 };
 pub use request_id::RequestId;
 pub use sampling::{
-    GpuSampleParams, LogprobsOutput, RequestOutputKind, SamplingParams, SamplingType, TokenLogprob,
-    fnv_seed, fnv_seed64, seed_to_uniform,
+    DrawKey, GpuSampleParams, LogprobsOutput, RequestOutputKind, SamplingParams, SamplingType,
+    TokenLogprob, fnv_seed64,
 };

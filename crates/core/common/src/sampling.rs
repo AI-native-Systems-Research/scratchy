@@ -306,49 +306,56 @@ pub struct GpuSampleParams {
     pub any_penalty: bool,
 }
 
-/// Deterministic per-request seed for an UNSEEDED GPU-sampling request: Splash's
-/// `nextUniform` (runtime/model/Runtime.cpp:834), SplitMix64 of the request's
-/// seed plus its draw counter times the golden gamma, with FNV-1a of `req_id`
-/// ([`fnv_seed64`]) as the seed and `position + 1` as the counter, so a request's successive
-/// draws are independent (FNV-1a over the position's bytes alone leaves each
-/// draw a fixed shift of the one before it). Backend-
-/// AND TP-rank-independent (no process RNG, no per-rank state) so every
-/// sampler derives the identical seed for the same `(req_id, position)`.
-/// `position` is the request's generated-token count at this step (advances each
-/// decode step so the seed — and thus the sample — varies). Seeded requests draw
-/// from their own `StdRng` instead and never call this.
-///
-/// NOT `DefaultHasher` (which uses a random per-process seed for DoS protection).
-pub fn fnv_seed(req_id: crate::RequestId, position: u32) -> u32 {
-    let counter = u64::from(position) + 1;
-    let mut v = fnv_seed64(req_id).wrapping_add(counter.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    v = (v ^ (v >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    v = (v ^ (v >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    v ^= v >> 31;
-    (v >> 32) as u32 // upper 32 bits for maximum entropy
-}
+/// ⭐ WHAT A REQUEST'S DRAWS ARE A FUNCTION OF: its own `seed` when it sets one, else its id. A draw
+/// is this key and the token's position, nothing else ([`DrawKey::uniform`]), so it is the same
+/// whatever ran beside the request, however its steps were cut, and on every TP rank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawKey(u64);
 
-/// The FNV-1a state of a request's id — its 16 bytes, little-endian — the
-/// PER-REQUEST seed behind [`fnv_seed`], and the seed of a draw whose per-position
-/// salt lives somewhere else (a device-side draw that stages one seed per request
-/// and lets the device's noise hash mix the position in, so the request-level seed
-/// must not already depend on it). The same "not `DefaultHasher`" law: no process
-/// RNG, so every sampler derives the same seed for the same request.
-pub fn fnv_seed64(req_id: crate::RequestId) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325; // FNV offset basis
-    for b in req_id.to_le_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3); // FNV prime
+impl DrawKey {
+    /// The key of `req_id`'s draws. A seed is hashed, not taken raw: DFlash2's kernels draw a
+    /// request's proposals by the same SplitMix64 of its raw seed (`dflash2::draft_uniform`), and
+    /// one base for both would give a token the draw of a proposal.
+    pub fn of(req_id: crate::RequestId, params: Option<&SamplingParams>) -> Self {
+        match params.and_then(|p| p.seed) {
+            Some(seed) => DrawKey(fnv_1a(&seed.to_le_bytes())),
+            None => DrawKey(fnv_seed64(req_id)),
+        }
     }
-    h
+
+    /// The draw's 32 bits at `position`, the request's tokens generated before it: Splash's
+    /// `nextUniform` (runtime/model/Runtime.cpp:834), SplitMix64 of the key plus the counter
+    /// `position + 1` times the golden gamma, so a request's successive draws are independent
+    /// (FNV-1a over the position's bytes alone leaves each draw a fixed shift of the one before).
+    pub fn bits(self, position: u32) -> u32 {
+        let counter = u64::from(position) + 1;
+        let mut v = (self.0).wrapping_add(counter.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        v = (v ^ (v >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        v = (v ^ (v >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        v ^= v >> 31;
+        (v >> 32) as u32 // upper 32 bits for maximum entropy
+    }
+
+    /// The draw at `position` as a uniform in `[0, 1)`: its top 23 bits, an IEEE-754 f32's mantissa.
+    pub fn uniform(self, position: u32) -> f32 {
+        f32::from_bits((self.bits(position) >> 9) | 0x3F80_0000) - 1.0
+    }
 }
 
-/// Convert a `u32` seed to a uniform in `[0, 1)` by stuffing its top 23 bits into
-/// an IEEE-754 f32 mantissa, so every sampler turns the same seed into the same
-/// uniform.
-#[inline]
-pub fn seed_to_uniform(seed: u32) -> f32 {
-    f32::from_bits((seed >> 9) | 0x3F80_0000) - 1.0
+/// FNV-1a. NOT `DefaultHasher`, which seeds itself per process.
+fn fnv_1a(bytes: &[u8]) -> u64 {
+    (bytes.iter()).fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// FNV-1a of a request's id — its 16 bytes, little-endian — the key of an unseeded request's
+/// draws ([`DrawKey`]), and the seed of a draw whose position is mixed in on the device (the
+/// device stages one seed per request and its noise hash adds the position, so the request-level
+/// seed must not already depend on it). No process RNG, so every sampler derives the same seed
+/// for the same request.
+pub fn fnv_seed64(req_id: crate::RequestId) -> u64 {
+    fnv_1a(&req_id.to_le_bytes())
 }
 
 impl SamplingParams {
@@ -627,8 +634,8 @@ mod tests {
         for request in 0..4096 {
             let req_id = crate::RequestId::of_bits(request);
             for position in 0..4 {
-                let this = seed_to_uniform(fnv_seed(req_id, position));
-                let next = seed_to_uniform(fnv_seed(req_id, position + 1));
+                let this = DrawKey::of(req_id, None).uniform(position);
+                let next = DrawKey::of(req_id, None).uniform(position + 1);
                 grid[bin(this)][bin(next)] += 1;
             }
         }
@@ -679,8 +686,7 @@ mod tests {
     }
 
     /// The per-request seed derivation is a FIXED function of the id: same id
-    /// → same seed, every call and every process (no RNG, no clock — the
-    /// `fnv_seed` law), and different ids disagree. A seed that drifted would
+    /// → same seed, every call and every process (no RNG, no clock), and different ids disagree. A seed that drifted would
     /// make an unseeded draw unreproducible within one run, which is the one
     /// property this derivation exists for.
     #[test]
@@ -689,6 +695,24 @@ mod tests {
         assert_eq!(fnv_seed64(one), fnv_seed64(one));
         assert_ne!(fnv_seed64(one), fnv_seed64(two));
         assert_ne!(fnv_seed64(crate::RequestId::of_bits(0)), 0);
+    }
+
+    /// A seeded request draws by its seed alone: two requests of one seed draw alike at every
+    /// position, two seeds draw apart, and no draw is one DFlash2 makes of the same raw seed.
+    #[test]
+    fn a_seeded_request_draws_by_its_seed_and_position() {
+        let (one, two) = (crate::RequestId::of_bits(1), crate::RequestId::of_bits(2));
+        let seeded = |seed| SamplingParams {
+            seed: Some(seed),
+            ..Default::default()
+        };
+        let draws = |id, seed| {
+            let key = DrawKey::of(id, Some(&seeded(seed)));
+            (0..64).map(|p| key.bits(p)).collect::<Vec<_>>()
+        };
+        assert_eq!(draws(one, 7), draws(two, 7));
+        assert_ne!(draws(one, 7), draws(one, 8));
+        assert_ne!(DrawKey::of(one, Some(&seeded(7))), DrawKey(7));
     }
 
     #[test]
