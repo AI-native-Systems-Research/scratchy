@@ -33,12 +33,28 @@ updates:
       minijinja:
         patterns:
           - "minijinja*"
-      # Everything else: one pull request per dependency, bumping it in every lockfile above. Last,
-      # because a dependency joins the first group it matches.
-      every-lockfile:
+      # rand_distr's distributions sample from rand's `Rng`: bumped apart, they
+      # are handed the other rand's generator, so the benches stop compiling.
+      rand:
+        patterns:
+          - "rand"
+          - "rand_distr"
+      # Everything else that Cargo calls compatible: one pull request a week,
+      # for every lockfile above.
+      compatible:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+      # A breaking bump (0.9 to 0.10 is one, as Cargo counts) gets a pull
+      # request of its own, so it never holds the compatible ones back.
+      breaking:
         group-by: dependency-name
         patterns:
           - "*"
+        update-types:
+          - "major"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
