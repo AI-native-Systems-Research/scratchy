@@ -52,8 +52,7 @@ struct Dataset {
 
 /// Download and parse the MS MARCO v2.1 validation set (parquet from HF).
 fn fetch_dataset(num_queries: usize) -> Result<Dataset> {
-    let cache_dir = dirs::cache_dir()
-        .ok_or_else(|| anyhow::anyhow!("Could not determine cache directory"))?
+    let cache_dir = scratchy_core_common::cache::cache_base_dir()
         .join("scr-bench")
         .join("msmarco");
     std::fs::create_dir_all(&cache_dir)?;

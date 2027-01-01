@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use itertools::Itertools;
 use spnl_core::ir::{Document, Query};
 
 use leann_core::hnsw::{
@@ -93,6 +92,7 @@ pub async fn retrieve(
 
     // Search for each query vector
     let params = SearchParams::default();
+    let mut seen = std::collections::HashSet::new();
     let matching_labels: Vec<usize> = body_vectors
         .into_iter()
         .flat_map(|query_vec| {
@@ -100,7 +100,7 @@ pub async fn retrieve(
                 search_hnsw(&graph, &query_vec, max_matches, &stored_vectors, &params);
             labels.into_iter()
         })
-        .unique()
+        .filter(|label| seen.insert(*label))
         .collect();
 
     // Resolve passage text — reversed so most relevant is closest to query

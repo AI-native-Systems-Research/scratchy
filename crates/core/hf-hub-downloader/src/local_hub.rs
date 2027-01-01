@@ -148,7 +148,7 @@ impl Hub {
             "HTTP/1.1 302 Found\r\nlocation: {cdn}/cdn/{name}?sig={signature}\r\n\
              x-repo-commit: {COMMIT}\r\nx-linked-etag: \"{}\"\r\nx-linked-size: {}\r\n\
              content-length: 0\r\nconnection: close\r\n\r\n",
-            hex::encode(sha2::Sha256::digest(body)),
+            crate::fetch::hex(&sha2::Sha256::digest(body)),
             body.len(),
         )
         .into_bytes()

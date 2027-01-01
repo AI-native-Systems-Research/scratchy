@@ -790,6 +790,11 @@ fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     }
 }
 
+/// A digest as the Hub writes it in an etag: lowercase hex.
+pub(crate) fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Digest `path` the way the Hub digested it, and compare against the etag.
 ///
 /// LFS objects are SHA-256 of the content. Git-tracked files are a git blob
@@ -810,7 +815,7 @@ pub(crate) fn verify(path: &Path, meta: &FileMeta, filename: &str) -> Result<()>
             }
             hasher.update(&buf[..n]);
         }
-        hex::encode(hasher.finalize())
+        hex(&hasher.finalize())
     } else {
         let mut hasher = sha1::Sha1::new();
         hasher.update(format!("blob {len}\0").as_bytes());
@@ -821,7 +826,7 @@ pub(crate) fn verify(path: &Path, meta: &FileMeta, filename: &str) -> Result<()>
             }
             hasher.update(&buf[..n]);
         }
-        hex::encode(hasher.finalize())
+        hex(&hasher.finalize())
     };
 
     if actual != meta.etag {

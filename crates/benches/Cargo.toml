@@ -37,7 +37,6 @@ serde = { workspace = true }
 libc = { workspace = true }
 shell-words = "1"
 csv = "1"
-dirs = { workspace = true }
 # Rows as JSON through parquet's own record reader (`json`: `Row::to_json_value`), so no arrow.
 parquet = { version = "60", default-features = false, features = ["snap", "json"], optional = true }
 

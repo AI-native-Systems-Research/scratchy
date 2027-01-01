@@ -349,7 +349,8 @@ fn build_tls_config(
     keyfile: &str,
     ca_certs: Option<&str>,
 ) -> Result<axum_server::tls_rustls::RustlsConfig, Box<dyn std::error::Error>> {
-    use std::io::BufReader;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
     let cert_pem = std::fs::read(certfile)
         .map_err(|e| format!("failed to read ssl_certfile '{}': {}", certfile, e))?;
@@ -357,12 +358,11 @@ fn build_tls_config(
         .map_err(|e| format!("failed to read ssl_keyfile '{}': {}", keyfile, e))?;
 
     // Parse server cert chain and private key.
-    let server_certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_pem.as_slice()))
+    let server_certs: Vec<_> = CertificateDer::pem_slice_iter(&cert_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("failed to parse server certificates: {}", e))?;
-    let server_key = rustls_pemfile::private_key(&mut BufReader::new(key_pem.as_slice()))
-        .map_err(|e| format!("failed to parse private key: {}", e))?
-        .ok_or("no private key found in ssl_keyfile")?;
+    let server_key = PrivateKeyDer::from_pem_slice(&key_pem)
+        .map_err(|e| format!("failed to parse private key in ssl_keyfile: {}", e))?;
 
     let provider = scratchy_tls_provider::crypto_provider();
 
@@ -371,7 +371,7 @@ fn build_tls_config(
         let ca_pem = std::fs::read(ca_path)
             .map_err(|e| format!("failed to read ssl_ca_certs '{}': {}", ca_path, e))?;
 
-        let ca_certs_parsed: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(ca_pem.as_slice()))
+        let ca_certs_parsed: Vec<_> = CertificateDer::pem_slice_iter(&ca_pem)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("failed to parse CA certificates: {}", e))?;
 

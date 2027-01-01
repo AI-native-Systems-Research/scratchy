@@ -65,8 +65,7 @@ struct Dataset {
 
 /// Download and parse the MuSiQue validation set (JSONL from HuggingFace).
 fn fetch_dataset(num_queries: usize) -> Result<Dataset> {
-    let cache_dir = dirs::cache_dir()
-        .ok_or_else(|| anyhow::anyhow!("Could not determine cache directory"))?
+    let cache_dir = scratchy_core_common::cache::cache_base_dir()
         .join("scr-bench")
         .join("musique");
     std::fs::create_dir_all(&cache_dir)?;

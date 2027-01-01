@@ -79,7 +79,6 @@ axum-server = { version = "0.9", default-features = false, features = ["tls-rust
 # chosen for 0.23.49's key-share selection (client `KeyShareSelector`, server
 # group ranking) — see its "Group preference" docs.
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pemfile = "2"
 tower = "0.5"
 
 # Logging/tracing
@@ -106,7 +105,6 @@ prometheus = { version = "0.14", default-features = false }
 # Error handling
 thiserror = "2"
 anyhow = "1"
-dotenvy = "0.15"
 
 # Distributed slice registration — used by the macro-emitted
 # `#[forward]` registrations so `scratchy_forward_compiler::try_load`
@@ -116,7 +114,6 @@ inventory = "0.3"
 # System info
 libc = "0.2"
 fs2 = "0.4"
-dirs = "7"
 
 # Parallelism
 rayon = "1"
@@ -171,9 +168,6 @@ nanoprogress = "0.1"
 
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
-
-# Streaming
-tokio-stream = "0.1"
 
 # Testing
 tempfile = "3"
@@ -240,7 +234,6 @@ scratchy-ir = { version = "0.1.0", path = "crates/compiler/ir" }
 scratchy-forward-compiler-frontend = { version = "0.1.0", path = "crates/compiler/frontend" }
 scratchy-subtile = { version = "0.1.0", path = "crates/compiler/subtile" }
 scratchy-bench = { path = "crates/benches" }
-scratchy-cli = { path = "crates/cli/scr", default-features = false }
 
 [profile.release]
 

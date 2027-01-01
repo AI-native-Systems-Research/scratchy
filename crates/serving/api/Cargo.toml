@@ -33,7 +33,6 @@ tls = [
   "serve",
   "dep:axum-server",
   "rustls",
-  "rustls-pemfile",
   "dep:scratchy-tls-provider",
 ]
 metrics = ["prometheus"]
@@ -66,7 +65,6 @@ inventory = { workspace = true }
 axum = { workspace = true, optional = true }
 axum-server = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
-rustls-pemfile = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 serde = { workspace = true }
 # No `preserve_order`: chat templates get the client's key order from
@@ -105,7 +103,6 @@ scratchy-tls = { workspace = true, optional = true }
 # The tree's one rustls CryptoProvider: the TLS server's `ServerConfig` is
 # built on it (server.rs), matching the client doors.
 scratchy-tls-provider = { workspace = true, optional = true }
-itertools = "0.14"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }
