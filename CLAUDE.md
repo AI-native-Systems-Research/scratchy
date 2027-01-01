@@ -78,19 +78,20 @@ cd backends/metal && cargo build --release -p scratchy-target-metal-cli --featur
     host). Every spyre build names its chip (`snt1p0`, Spyre generation 1): ktir-core's
     `compile_error!` refuses a build that names none — the ktir/triton crates that
     only depend on ktir-core name it as `ktir-core/snt1p0`.
-    **The seam**: the card workspace resolves `flex-rs` by path into the senlib-rs
-    checkout (IBM-internal git) BESIDE the tree, at `../../../senlib-rs` from
-    `backends/spyre-hw` — the same place the card host's senlib-rs-red sits. It is
-    ASSUMED to already be on the machine: nothing clones or wires it (the
-    repository it lives in allows no clone without credentials, which these hosts
-    do not hold), and an absent checkout fails resolution loudly. Every path is
-    relative and none names the tree's own directory. Even a missing-optional-dep
-    build (the emulator) refuses to resolve without it; CI runs against a
-    synthesized manifest-only stub
-    (`backends/spyre/scripts/ci-senlib-stub.sh`) — enough to resolve, hollow to compile — and the
-    checks that must compile flex-rs live in `backends/spyre-hw/scripts/spyre-hw-card-gate.sh`,
-    run on a card host. A card host's link-bearing build applies red's
-    export-controlled values per-invocation: `cargo --config patches/oco.toml …`
+    **The seam**: the manifests name senlib-rs (IBM-internal git) by an address that
+    never resolves, and a `[patch]` names stand-ins in this tree (`stubs/` in each Spyre
+    workspace): enough to resolve, and a `compile_error!` to compile. CI, Dependabot and
+    the emulator need nothing else. A build that compiles the real crates adds
+    `--config patches/senlib.toml` (`cargo card` does), which names the checkout BESIDE
+    the tree, at `../../../senlib-rs` from either workspace — the same place the card
+    host's senlib-rs-red sits. It is ASSUMED to already be on the machine: nothing clones
+    or wires it (the repository it lives in allows no clone without credentials, which
+    these hosts do not hold), and an absent checkout fails that build loudly. Every path
+    is relative and none names the tree's own directory. Never commit a Spyre
+    `Cargo.lock` a real-crate build wrote (it gains senlib rows), and never delete one:
+    cargo can't write it from nothing. The checks that must compile flex-rs
+    live in `backends/spyre-hw/scripts/spyre-hw-card-gate.sh`, run on a card host. A card host's link-bearing build applies red's
+    export-controlled values per-invocation, on top: `--config patches/oco.toml`
     from `backends/spyre-hw`, a relative `paths` override onto senlib-rs-red, which
     sits BESIDE the tree (export-controlled, so never inside a tree the pods are
     synced from). **A card build, end to end** ([`docs/BUILD.md`](docs/BUILD.md#building-spyre-for-a-card)):
@@ -98,8 +99,8 @@ cd backends/metal && cargo build --release -p scratchy-target-metal-cli --featur
     cd backends/spyre-hw && cargo card --features model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/8
     ```
     `cargo card` — the alias `backends/spyre-hw/.cargo/config.toml` defines — carries
-    the invariants (the oco route, `spyre-hw`, the chip, release — never the manifest,
-    which would make every resolution demand red) and the model/quant/tp scope is
+    the invariants (the real senlib-rs crates, the oco route, `spyre-hw`, the chip,
+    release — never the manifest, which would make every resolution demand red) and the model/quant/tp scope is
     appended, always named, never defaulted.
     A pod gets the tree by `oc rsync --delete` of a worktree, with no senlib-rs
     inside it; the pod's own `senlib-rs` and `senlib-rs-red` sit beside it. Compare
@@ -123,9 +124,9 @@ cd backends/metal && cargo build --release -p scratchy-target-metal-cli --featur
   ways (cargo does not resolve symlinks: a crate
   reached through one is a second package and the build refuses). Which builds need it:
   `spyre-hw` (the bake), the `spyre` crate's `superdsc-dump` (and the tests that write dxp's
-  input), `triton-ktir-superdsc`'s `dxp`, and the card crate's examples. CI resolves against
-  `backends/spyre/scripts/ci-senlib-stub.sh`'s manifest-only stub and compiles none of them; the bake's
-  byte-identity check (`bake_artifacts`) runs with the real checkout.
+  input), `triton-ktir-superdsc`'s `dxp`, and the card crate's examples. Each takes
+  `--config patches/senlib.toml`, as does the bake's byte-identity check (`bake_artifacts`); CI
+  compiles none of them.
   It obeys the same law as the rest of scratchy: **scratchy specializes the compiler for one
   model**, so every input of the device compiler (template facts, shapes, stage sizes, trip
   counts, strides, addresses) is a compile-time constant. Those facts enter where IR is built (the
@@ -161,8 +162,7 @@ cd backends/metal && cargo build --release -p scratchy-target-metal-cli --featur
 `cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct
 -- -D warnings` at the root (the shared crates: every backend is a workspace of its own), then the same `--workspace` clippy in `backends/spyre`
 (excluding only the bake, `scratchy-target-spyre-bake`, which links the device compiler), and in `backends/spyre-hw` the resolvable surface (the `spyre`
-binary's targets, the worker's emu clippy and unit tests) against the senlib-rs
-stub; the card workspace's flex-rs-compiling checks
+binary's targets, the worker's emu clippy and unit tests); the card workspace's flex-rs-compiling checks
 (`backends/spyre-hw/scripts/spyre-hw-card-gate.sh`) gate on a card host. The **macOS** job, in `backends/metal` (the Metal workspace, whose
 crates depend on Apple-only `objc2`),
 runs `cargo clippy -p scratchy-target-metal-models --features scratchy-models/all,scratchy-models/mtp,vision -- -D warnings`
@@ -179,7 +179,6 @@ not the CI arch):
 docker run --rm --platform linux/amd64 -v "$PWD":/work -w /work \
   -e SCRATCHY_SKIP_SENDNN_CXX=1 rust:1-bookworm bash -c '
     rustup component add clippy >/dev/null 2>&1
-    backends/spyre/scripts/ci-senlib-stub.sh &&
     cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct -- -D warnings &&
     cd backends/spyre &&
     cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct,scratchy-target-spyre-models/snt1p0 \

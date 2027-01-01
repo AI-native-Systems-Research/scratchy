@@ -1,0 +1,14 @@
+# Stands in for senlib-rs's flex-rs (IBM-internal) wherever a build only resolves it: the real
+# manifest's name, version and the features this workspace names. `patches/senlib.toml` swaps in
+# the real crate.
+[package]
+name = "flex-rs"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Stand-in for senlib-rs's flex-rs: resolves, never compiles."
+
+[features]
+snt1p0 = []
+alloc-census = []

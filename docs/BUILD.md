@@ -67,15 +67,16 @@ names this checkout's own directory, so the layout is:
 
 ```bash
 # the card build, from the card workspace. `cargo card` — the alias its
-# .cargo/config.toml defines — carries the invariants (the oco route, spyre-hw,
-# the chip, release); the scope is appended, always named, never defaulted (the
+# .cargo/config.toml defines — carries the invariants (the real senlib-rs crates,
+# the oco route, spyre-hw, the chip, release); the scope is appended, always named, never defaulted (the
 # crates' own law). senlib-rs is ASSUMED to already be beside the tree (above):
 # nothing clones or wires it — the repository it lives in allows no clone
 # without credentials, which these hosts do not hold.
 cd backends/spyre-hw
 cargo card --features model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/8
 # another scope, said to cargo directly, with red's values patched in for this one command:
-cargo build --release --config patches/oco.toml -Fspyre-hw,snt1p0,model/granite-3.1-2b-instruct
+cargo build --release --config patches/senlib.toml --config patches/oco.toml \
+  -Fspyre-hw,snt1p0,model/granite-3.1-2b-instruct
 # for the senlib-rs branch a scratchy PR names (the checkout beside the tree):
 git -C ../senlib-rs checkout <branch>
 # to RUN what the build made on the card host (the loader-identity law), the env:
@@ -85,6 +86,14 @@ git -C ../senlib-rs checkout <branch>
 
 - The checkouts must be real directories: cargo does not resolve symlinks, so a crate
   reached through one is a second package and the build refuses ("package collision").
+- The manifests name senlib-rs by an address that never resolves, and a `[patch]` beside it names
+  stand-ins in this tree (`backends/spyre/stubs/dxp-frontend`, `backends/spyre-hw/stubs/flex-rs`)
+  that resolve and refuse to compile. CI, Dependabot, the emulator and `spyre-lower` builds need
+  no more than that, and no checkout. A build that compiles the real crates adds
+  `--config patches/senlib.toml` (each Spyre workspace has its own); `cargo card` does it itself.
+- The committed `Cargo.lock`s record the stand-ins. A build with the real crates adds their rows to
+  the lockfile on disk: don't commit them. Don't delete a Spyre lockfile either: cargo can't write
+  one from nothing, because it would ask the address for the crate.
 - `patches/oco.toml` is a `paths` override onto `../../../senlib-rs-red` (relative to
   `backends/spyre-hw`). Without it the build links senlib-rs's export-controlled stub and
   fails loudly; an absent red checkout fails it the same way.
@@ -93,10 +102,7 @@ git -C ../senlib-rs checkout <branch>
   `/work/senlib-rs-red`); a new tree on that host puts it beside itself by copying or
   cloning that one, and the build reads it from there. Getting access to it goes through
   its owners, not this repository.
-- Only `spyre-hw` builds the device compile (the bake, `scratchy-target-spyre-bake`); the
-  emulator and `spyre-lower` builds resolve senlib-rs but compile none of it. CI resolves
-  against `backends/spyre/scripts/ci-senlib-stub.sh`, which writes a manifest-only `senlib-rs/` stub beside
-  the tree (and refuses to write over a real checkout).
+- Only `spyre-hw` builds the device compile (the bake, `scratchy-target-spyre-bake`).
 - On a pod the tree arrives by `oc rsync --delete` of a worktree, with no senlib-rs inside
   it: the pods have no credentials for github.ibm.com, so the pod's `senlib-rs` sits beside
   the tree (on the dev pods, `/work/senlib-rs` beside `/work/scratchy`), synced from a

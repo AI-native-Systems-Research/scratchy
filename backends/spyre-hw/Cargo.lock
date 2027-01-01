@@ -610,19 +610,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
-name = "dxp-ddl"
-version = "0.1.0"
-
-[[package]]
 name = "dxp-frontend"
 version = "0.1.0"
-dependencies = [
- "dxp-ddl",
- "ktir-core",
- "ktir-superdsc",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "either"
@@ -667,15 +656,6 @@ checksum = "aedcfb3409746eddb02b9e19ebda1c3394f759a152e48ee875a0844d1b955484"
 [[package]]
 name = "flex-rs"
 version = "0.1.0"
-dependencies = [
- "libc",
- "rustix",
- "senlib-boot",
- "senlib-chip",
- "senlib-host",
- "senlib-rs",
- "tracing",
-]
 
 [[package]]
 name = "fluent-uri"
@@ -1691,18 +1671,18 @@ dependencies = [
 
 [[package]]
 name = "rand_core"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
-
-[[package]]
-name = "rand_core"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
 dependencies = [
  "getrandom 0.3.4",
 ]
+
+[[package]]
+name = "rand_core"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "rand_distr"
@@ -2566,51 +2546,6 @@ dependencies = [
  "triton-ktir",
  "triton-ktir-superdsc",
 ]
-
-[[package]]
-name = "senlib-boot"
-version = "0.1.0"
-dependencies = [
- "log",
- "senlib-chip",
- "senlib-host",
- "senlib-rs",
- "senlib-rs-export-controlled",
-]
-
-[[package]]
-name = "senlib-chip"
-version = "0.1.0"
-dependencies = [
- "libc",
- "senlib-errata",
- "senlib-host",
-]
-
-[[package]]
-name = "senlib-errata"
-version = "0.1.0"
-
-[[package]]
-name = "senlib-host"
-version = "0.1.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "senlib-rs"
-version = "0.1.0"
-dependencies = [
- "libc",
- "senlib-chip",
- "senlib-errata",
- "senlib-host",
-]
-
-[[package]]
-name = "senlib-rs-export-controlled"
-version = "0.1.0"
 
 [[package]]
 name = "seq-macro"

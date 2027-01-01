@@ -152,7 +152,7 @@ sent back regardless of how well it works:
 Pick your target's CLI (`scr` on metal: built in its own workspace, `cd backends/metal && cargo
 build -p scratchy-target-metal-cli`; `spyre`: built in
 its own workspace, `cd backends/spyre-hw && cargo build`, a card build with senlib-rs checked
-out inside the tree — "Building spyre for a card" in [docs/BUILD.md](docs/BUILD.md); `cuda` lives in
+out beside the tree — "Building spyre for a card" in [docs/BUILD.md](docs/BUILD.md); `cuda` lives in
 [tk-rs](https://github.com/AI-native-Systems-Research/tk-rs)) and
 name at least one model. Naming zero models is a **build-time panic**, not a
 silent empty binary.
@@ -200,7 +200,7 @@ break:
 ```bash
 # Format (fmt job) — cheap, run it always
 cargo fmt --all -- --check
-# spyre's two: no `--all`, which would also format senlib-rs (in-tree, not this repo's code)
+# spyre's two: no `--all`, which would also format the path dependencies outside the workspace
 cargo fmt --manifest-path backends/spyre/Cargo.toml -- --check
 rustfmt --check --edition 2024 $(git ls-files 'backends/spyre-hw/*.rs')
 cargo fmt --manifest-path backends/metal/Cargo.toml --all -- --check
@@ -214,15 +214,12 @@ cargo fmt --manifest-path backends/metal/Cargo.toml --all -- --check
 cargo clippy -p scratchy-models --features smollm2-135m,hf-completions -- -D warnings
 
 # Linux / workspace job: the root workspace, then spyre's two (backends/spyre, backends/spyre-hw).
-# Both spyre workspaces resolve senlib-rs (and deeptools-rs in it) at the tree's `senlib-rs/`:
-# with no real checkout there, write CI's manifest-only stub first.
-backends/spyre/scripts/ci-senlib-stub.sh
 cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct -- -D warnings
 (cd backends/spyre && \
   cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct,scratchy-target-spyre-models/snt1p0 \
     --exclude scratchy-target-spyre-bake -- -D warnings)
 # The card workspace's own clippy compiles flex-rs, so it needs the real senlib-rs checkout:
-# it is backends/spyre-hw/scripts/spyre-hw-card-gate.sh, on a card host. Against the stub, CI lints the binary:
+# it is backends/spyre-hw/scripts/spyre-hw-card-gate.sh, on a card host. CI lints the binary:
 (cd backends/spyre-hw && cargo clippy -p scratchy-target-spyre-worker -p scratchy-target-spyre-cli \
   --all-targets --features spyre-emu,model/granite-3.1-8b-instruct,snt1p0 -- -D warnings)
 

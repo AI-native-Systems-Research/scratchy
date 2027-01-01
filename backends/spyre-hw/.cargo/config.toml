@@ -1,8 +1,9 @@
 # The card build's INVARIANTS, as a cargo command: `cargo card --features <scope>`
 # (from this directory) is any card build. The alias carries exactly what every
-# card build shares and nothing a build must name for itself — the oco route
-# (`--config patches/oco.toml`, red's export-controlled values patched in for
-# this one invocation), the card feature (`spyre-hw`), the chip (`snt1p0`) and
+# card build shares and nothing a build must name for itself — the real
+# senlib-rs crates (`--config patches/senlib.toml`, over the stand-ins the
+# manifest names), the oco route (`--config patches/oco.toml`, red's
+# export-controlled values patched in for this one invocation), the card feature (`spyre-hw`), the chip (`snt1p0`) and
 # the release profile. The model, quant and tp scope is ALWAYS named by the
 # caller, appended as `--features model/…,quant/…,tp/N` — the same law the
 # crates hold (no default scope; zero models is a build-time panic, a missing
@@ -14,8 +15,8 @@
 #
 # It demands two things this repository does not hold, and fails loudly without
 # them: the senlib-rs checkout BESIDE the tree (`../../../senlib-rs`, assumed
-# already on the machine — nothing clones or wires it; without it every cargo
-# command here dies on `failed to read .../senlib-rs/crates/flex-rs/Cargo.toml`)
+# already on the machine — nothing clones or wires it; without it this dies
+# naming the missing `senlib-rs` path)
 # and senlib-rs-red BESIDE the tree too (card hosts only — see docs/BUILD.md).
 [alias]
-card = "build --release --config patches/oco.toml --features spyre-hw,snt1p0"
+card = "build --release --config patches/senlib.toml --config patches/oco.toml --features spyre-hw,snt1p0"

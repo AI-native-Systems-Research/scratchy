@@ -3,8 +3,8 @@
 //! The card's by-index keep over the top-k pair's indices: what it keeps and what it fills.
 //!
 //! ```bash
-//! cargo --config patches/oco.toml run --release -p scratchy-target-spyre-card \
-//!   --example keep_probe -- <work-dir>
+//! cargo --config patches/senlib.toml --config patches/oco.toml run --release \
+//!   -p scratchy-target-spyre-card --example keep_probe -- <work-dir>
 //! ```
 //!
 //! One bundle per fill: `topkindex` at `SLOTS` slots over a `[CANDIDATES, TOKENS]` fp16 input

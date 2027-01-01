@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # ⭐ THE CARD-HOST GATE: every check CI used to run on backends/spyre-hw that must
 # COMPILE senlib-rs's flex-rs, plus the card runs that prove the transport live. The
-# workspace resolves flex-rs by path into the senlib-rs checkout BESIDE the tree
-# (`../../../senlib-rs` from backends/spyre-hw, IBM-internal git — a card host fact),
-# so no GitHub runner can run these; CI's counterpart (backends/spyre/scripts/ci-senlib-stub.sh)
-# covers the steps that only resolve. Run this on a card host, from anywhere in the
+# real flex-rs comes from the senlib-rs checkout BESIDE the tree (`patches/senlib.toml`,
+# IBM-internal git — a card host fact), so no GitHub runner can run these; the stand-in the
+# manifest names covers the steps that only resolve. Run this on a card host, from anywhere in the
 # scratchy tree:
 #
 #   backends/spyre-hw/scripts/spyre-hw-card-gate.sh
@@ -33,16 +32,16 @@ cd "$hw"
 # feature must be named (zero-model is a build-time panic), and so must the chip
 # (`snt1p0`, Spyre generation 1 — ktir-core's compile_error! refuses a build that
 # names none).
-SCRATCHY_SKIP_SENDNN_CXX=1 cargo clippy --workspace \
+SCRATCHY_SKIP_SENDNN_CXX=1 cargo --config patches/senlib.toml clippy --workspace \
     --features model/granite-3.1-8b-instruct,snt1p0 -- -D warnings
 
 # The card surface alone, as the triton job stated it: the card runtime and flex-rs,
 # linted at -D warnings (it rotted between card runs once — #553).
-SCRATCHY_SKIP_SENDNN_CXX=1 cargo clippy -p scratchy-target-spyre-card -p flex-rs --features snt1p0 -- -D warnings
+SCRATCHY_SKIP_SENDNN_CXX=1 cargo --config patches/senlib.toml clippy -p scratchy-target-spyre-card -p flex-rs --features snt1p0 -- -D warnings
 
 # The worker's CARD path, against the card's lowering (`spyre-lower`): same code with
 # or without device images, so no device compiler is needed.
-SCRATCHY_SKIP_SENDNN_CXX=1 cargo clippy -p scratchy-target-spyre-worker -p scratchy-target-spyre-cli \
+SCRATCHY_SKIP_SENDNN_CXX=1 cargo --config patches/senlib.toml clippy -p scratchy-target-spyre-worker -p scratchy-target-spyre-cli \
     --features scratchy-target-spyre-worker/spyre-hw,model/granite-3.1-2b-instruct,snt1p0 \
     --all-targets -- -D warnings
 
@@ -56,11 +55,11 @@ SCRATCHY_SKIP_SENDNN_CXX=1 cargo clippy -p scratchy-target-spyre-worker -p scrat
 # 2026-11-17; the box fix landed first so this leg is green at birth, and it stays so
 # that nothing of the class crawls through again. Same model as the worker leg, so
 # the bake it rides is already paid for there.
-SCRATCHY_SKIP_SENDNN_CXX=1 cargo clippy -p scratchy-target-spyre-cli \
+SCRATCHY_SKIP_SENDNN_CXX=1 cargo --config patches/senlib.toml clippy -p scratchy-target-spyre-cli \
     --features spyre-hw,model/granite-3.1-2b-instruct,snt1p0 -- -D warnings
 
 # The card crate's compile_fail doctests (the nightly job's leg).
-SCRATCHY_SKIP_SENDNN_CXX=1 cargo +nightly test --doc -p scratchy-target-spyre-card --features snt1p0
+SCRATCHY_SKIP_SENDNN_CXX=1 cargo +nightly --config patches/senlib.toml test --doc -p scratchy-target-spyre-card --features snt1p0
 
 # The card-host env, stated once for every leg that runs what a card build makes
 # (backends/spyre-hw/scripts/spyre-card-env.sh): the test binaries below link the oco .so and need its
@@ -74,8 +73,8 @@ SCRATCHY_SKIP_SENDNN_CXX=1 cargo +nightly test --doc -p scratchy-target-spyre-ca
 # only under `spyre-hw`). No CI job can compile them; this leg is the only place they
 # run. The card crate's unit tests rotted on main unseen once (#1542). Same model as
 # the clippy legs above.
-cargo --config patches/oco.toml test -p scratchy-target-spyre-card --features snt1p0 --lib
-cargo --config patches/oco.toml test -p scratchy-target-spyre-cli \
+cargo --config patches/senlib.toml --config patches/oco.toml test -p scratchy-target-spyre-card --features snt1p0 --lib
+cargo --config patches/senlib.toml --config patches/oco.toml test -p scratchy-target-spyre-cli \
     --features spyre-hw,model/granite-3.1-2b-instruct,snt1p0 --lib --test card_info
 
 # ⭐ THE COUNT LAW, LIVE ON THE CARDS (#1429 — the law is stated once, on
@@ -87,6 +86,6 @@ cargo --config patches/oco.toml test -p scratchy-target-spyre-cli \
 # the defect this leg exists to keep out. The host's whole card table — no N passed —
 # so any card host runs it. The one leg here that links and runs: it takes the oco
 # route, like every link-bearing build.
-SCRATCHY_SKIP_SENDNN_CXX=1 cargo --config patches/oco.toml build --release \
+SCRATCHY_SKIP_SENDNN_CXX=1 cargo --config patches/senlib.toml --config patches/oco.toml build --release \
     --example cards_all_gather -p scratchy-target-spyre-card --features snt1p0
 target/release/examples/cards_all_gather alone2

@@ -48,21 +48,25 @@ scratchy-serving-worker = { path = "../../crates/serving/worker" }
 
 scratchy-target-spyre-worker = { path = "crates/worker" }
 
-# THE SEAM, by path: senlib-rs's flex-rs is THE one implementation of the card runtime — the
+# THE SEAM: senlib-rs's flex-rs is THE one implementation of the card runtime — the
 # typed surface (addressing, control-block words, scheduler) and the native doors over the
 # senlib driver. Nothing flex-rs lives in this repository. The senlib crates it needs
 # (chip/host/driver/boot) resolve transitively within senlib-rs's own workspace.
 #
-# LAYOUT CONTRACT (Linux only — senlib-host is): the senlib-rs checkout sits BESIDE this tree —
+# The address never resolves, so no registry or host can supply the crate: the `[patch]` below names a
+# stand-in that satisfies every build that only resolves it (CI, Dependabot, the emulator).
+#
+# LAYOUT CONTRACT (Linux only — senlib-host is): a build that compiles it takes the real crate through
+# `patches/senlib.toml` (`cargo card` does), from the senlib-rs checkout BESIDE this tree —
 # `../../../senlib-rs` from here, whatever this checkout is called — the same place the card
 # host's senlib-rs-red sits (`patches/oco.toml` names it there). It is ASSUMED to already be on
 # the machine: no script clones or wires it (the repository it lives in allows no clone without
-# credentials, which the hosts here do not hold). An absent checkout fails the build loudly by
+# credentials, which the hosts here do not hold). An absent checkout fails that build loudly by
 # path — never a fallback.
 #
 # `snt1p0`: the spyre hardware generation this workspace states its facts for. NO DEFAULT is
 # possible — senlib-rs's law: a build that names no generation does not compile.
-flex-rs = { path = "../../../senlib-rs/crates/flex-rs", features = ["snt1p0"] }
+flex-rs = { git = "https://senlib-rs.invalid/senlib-rs", features = ["snt1p0"] }
 
 # RED, TRANSITIONAL (user ruling, 2026-11-13): the export-controlled data compiles in FROM
 # SOURCE — on the card host, through `patches/oco.toml` (this directory), the per-invocation
@@ -72,8 +76,8 @@ flex-rs = { path = "../../../senlib-rs/crates/flex-rs", features = ["snt1p0"] }
 # only. Without the patch, senlib-rs's graph names its own stub (same package name and
 # version, names and shapes only), which resolves everywhere and links nowhere: builds that
 # do not link (check, clippy, the emulator) run against the stub, and the card host's
-# `cargo --config patches/oco.toml …` swaps in red's real crate — whose rlib carries the
-# values — for that one command's graph. An absent red checkout fails the patched build
+# `cargo --config patches/senlib.toml --config patches/oco.toml …` swaps in red's real crate —
+# whose rlib carries the values — for that one command's graph. An absent red checkout fails the patched build
 # loudly on the patch's own path — never a fallback to the stub.
 
 # Profiles apply only from a workspace root, so these repeat the root workspace's (its comments
@@ -98,3 +102,7 @@ inherits = "release"
 strip = true
 lto = "fat"
 codegen-units = 1
+
+[patch."https://senlib-rs.invalid/senlib-rs"]
+flex-rs = { path = "stubs/flex-rs" }
+dxp-frontend = { path = "../spyre/stubs/dxp-frontend" }

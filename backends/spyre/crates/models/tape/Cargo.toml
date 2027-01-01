@@ -8,6 +8,8 @@ description = "The op tape of the selected models, compiled for spyre: the front
 # OUT_DIR and publishes the directory as `links` metadata, which each shard crate's build script
 # reads (`DEP_SCRATCHY_SPYRE_TAPE_OUT_DIR`).
 links = "scratchy_spyre_tape"
+# Named for the reason `scratchy-quantizations` names its own.
+build = "build.rs"
 
 # The model scope, the world, the KV store and the chip are the models crate's: it forwards each
 # (`scratchy-target-spyre-models`' features) and names `scratchy-models`/`scratchy-quantizations`

@@ -3,8 +3,8 @@
 //! The card's top-k pair: its slot order and its tie rule, measured.
 //!
 //! ```bash
-//! cargo --config patches/oco.toml run --release -p scratchy-target-spyre-card \
-//!   --example topk_probe -- <work-dir> [<candidates> <slots>]
+//! cargo --config patches/senlib.toml --config patches/oco.toml run --release \
+//!   -p scratchy-target-spyre-card --example topk_probe -- <work-dir> [<candidates> <slots>]
 //! ```
 //!
 //! Two one-kernel bundles over one `[candidates, TOKENS]` fp16 input sticked on the tokens

@@ -3,13 +3,13 @@
 
 version: 2
 updates:
-  # Every workspace has its own lockfile, and `scr` is built from backends/metal's. The Spyre
-  # workspaces can't be listed: they resolve only beside a senlib-rs checkout, on IBM-internal git,
-  # so their lockfiles are bumped by hand.
+  # Every workspace has its own lockfile, and each CLI is built from its backend's.
   - package-ecosystem: "cargo"
     directories:
       - "/"
       - "/backends/metal"
+      - "/backends/spyre"
+      - "/backends/spyre-hw"
     schedule:
       interval: "weekly"
     groups:

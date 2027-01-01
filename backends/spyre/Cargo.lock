@@ -374,19 +374,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "dxp-ddl"
-version = "0.1.0"
-
-[[package]]
 name = "dxp-frontend"
 version = "0.1.0"
-dependencies = [
- "dxp-ddl",
- "ktir-core",
- "ktir-superdsc",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "either"

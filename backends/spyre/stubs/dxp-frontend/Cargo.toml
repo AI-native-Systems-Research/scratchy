@@ -1,0 +1,13 @@
+# Stands in for deeptools-rs's dxp-frontend (IBM-internal, in senlib-rs) wherever a build only
+# resolves it: the real manifest's name, version and the features this workspace names.
+# `patches/senlib.toml` swaps in the real crate.
+[package]
+name = "dxp-frontend"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Stand-in for deeptools-rs's dxp-frontend: resolves, never compiles."
+
+[features]
+snt1p0 = []
