@@ -841,8 +841,13 @@ pub enum Pumped {
     Knock(std::sync::Arc<dyn KnockCell>),
     /// Nothing is waiting on the channel.
     Idle,
-    /// The teardown arrived mid-pump.
-    Stop,
+    /// The teardown arrived mid-pump. Its payload is the ack a sender asked for with its
+    /// teardown ([`crate::core_client::PipelineMsg::Shutdown`]), or `None` from every arm that
+    /// stopped without one (a channel close, a server's shutdown message); the loop's own
+    /// shutdown tail runs the executor's shutdown and fires the ack — so its sender learns the
+    /// device is idle and its residency released without waiting for the release walk that
+    /// follows ([`InprocClient::shutdown`](crate::core_client::InprocClient::shutdown)).
+    Stop(Option<std::sync::mpsc::SyncSender<()>>),
 }
 
 /// ⭐ THE KNOCK'S PARK SLICE — the one latency constant of the feed-before-harvest
@@ -882,7 +887,7 @@ pub fn drain_knock(
                 knocks.push(cell);
                 continue;
             }
-            Pumped::Stop => return false,
+            Pumped::Stop(_) => return false,
             Pumped::Idle => {}
         }
         // HARVEST: the oldest unfilled knock, and only what has landed.
