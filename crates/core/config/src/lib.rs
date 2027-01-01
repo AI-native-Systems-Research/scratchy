@@ -8,8 +8,8 @@
 //! This crate provides Rust equivalents of the Python configuration dataclasses
 //! found in `vllm/config/` and `vllm/v1/kv_cache_interface.py`.  All types
 //! derive `Debug`, `Clone`, `Serialize`, and `Deserialize` so they can be
-//! round-tripped through JSON (or MessagePack via `rmp-serde`) when crossing
-//! the Python/Rust boundary through PyO3.
+//! round-tripped through JSON when crossing the Python/Rust boundary through
+//! PyO3.
 
 pub mod cache;
 pub mod scheduler;

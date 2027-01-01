@@ -166,14 +166,6 @@ jobs:
       - name: Purity metric
         run: cargo test -p scratchy-purity
 
-      # The multi-node control plane, the rank rendezvous and the channel
-      # that carries `ControlMessage` to followers, is plain TCP + serde: no
-      # backend, no hardware. Featureless, these are the same crate builds the
-      # bench steps use.
-      - name: Multi-node control plane tests (no backend feature)
-        run: cargo test -p scratchy-serving-transport -p scratchy-serving-worker
-          --lib -- tcp_store multinode
-
       # The crates a release publishes to crates.io (every root member without
       # `publish = false`) still package: each depends only on versioned crates
       # in that set or on crates.io. A dry run without verification, so it builds

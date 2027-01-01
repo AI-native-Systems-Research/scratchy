@@ -164,7 +164,5 @@
 1	crates/serving/api/src/spans.rs	execute_nested_generate_sync
 1	crates/serving/api/src/spans.rs	execute_spnl_query_sync
 1	crates/serving/scheduler/src/scheduler/output.rs	NewRequestData::new
-1	crates/serving/worker/src/threadpool.rs	ThreadPoolExecutor
-1	crates/serving/worker/src/threadpool.rs	WorkerThread
 2	crates/tensors/src/lib.rs	(file)
 1	crates/tensors/src/tensor.rs	tests::test_clone

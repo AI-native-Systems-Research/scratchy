@@ -226,8 +226,6 @@
 1	crates/serving/engine/src/input_batch.rs	InputBatch::commit_step
 1	crates/serving/engine/src/spec_decode/block.rs	BlockDrafter::block
 1	crates/serving/engine/src/spec_decode/mtp.rs	PassOne::push
-2	crates/serving/transport/src/messages.rs	HandshakeHello::new
-2	crates/serving/transport/src/messages.rs	HandshakeReady::new
 1	crates/serving/worker/src/step_segs.rs	BusyStats::add
 1	crates/state/decoder/gdn/src/reference.rs	gdn_causal_conv1d
 1	crates/tensors/src/typed.rs	Shaped::check

@@ -11,10 +11,9 @@
 pub use scratchy_core_common::STEPS_IN_FLIGHT;
 use scratchy_core_common::{EngineCoreOutputs, EngineCoreRequest, Request, RequestId};
 use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
-use scratchy_serving_transport::messages::PauseMode;
 use tracing::info;
 
-use crate::engine_core::{EngineCore, EngineCoreConfig, StepOutcome, StepOutputs};
+use crate::engine_core::{EngineCore, EngineCoreConfig, PauseMode, StepOutcome, StepOutputs};
 use crate::error::{EngineError, EngineResult};
 use crate::executor::{Executor, ModelRunnerOutput, Pumped, StepCarrier, drain_knock};
 

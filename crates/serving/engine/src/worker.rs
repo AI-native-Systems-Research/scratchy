@@ -181,8 +181,7 @@ pub trait Worker: Send {
     }
 
     /// Align this worker's resolved width with the NARROWEST rank in the
-    /// process (or, multi-node, the all-reduced narrowest width) — called
-    /// BEFORE `initialize_cache` / `compile_or_warm_up_model`, so every
+    /// process — called BEFORE `initialize_cache` / `compile_or_warm_up_model`, so every
     /// rank's pools, sampler arenas, and capture ladders build at ONE width.
     ///
     /// Each TP rank resolves an unset `--max-num-seqs` against its own

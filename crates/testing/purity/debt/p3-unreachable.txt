@@ -41,5 +41,4 @@
 1	crates/layers/src/weights.rs	GpuWeights::cast_cpu
 1	crates/layers/src/weights.rs	GpuWeights::pad_axis_to_mult8
 2	crates/models/quantization/src/affine.rs	affine_dequant_b4_to_dtype
-1	crates/serving/transport/src/tcp_store.rs	connect_with_retry
 1	crates/state/decoder/gdn/src/slots.rs	GdnSlotAllocator::build_step
