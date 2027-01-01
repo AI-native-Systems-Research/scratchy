@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use indicatif::{ProgressBar, ProgressStyle};
-use rand::Rng;
+use rand::RngExt;
 use scratchy_serving_api::llm::{ChatMessage, LLM, LLMBuilder, SamplingParams};
 use scratchy_serving_api::tokenizer::Tokenizer;
 

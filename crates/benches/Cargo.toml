@@ -29,7 +29,7 @@ ureq = { workspace = true }
 scratchy-tls = { workspace = true }
 rand = { workspace = true }
 # 0.5 is the line that pairs with rand 0.9; 0.4 would pin a second rand.
-rand_distr = "0.5"
+rand_distr = "0.6"
 serde = { workspace = true }
 # `getrusage` for the child's peak RSS and major-fault count. major_faults is
 # what proves a FROZEN run's page-cache eviction took effect, so it gates
