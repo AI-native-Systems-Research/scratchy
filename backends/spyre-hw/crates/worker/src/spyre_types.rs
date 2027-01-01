@@ -288,8 +288,8 @@ pub(crate) struct ReqState {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SampledDraw {
     /// The seed of the row's quadruple `(seed_lo, seed_hi, step, 1)` — the
-    /// request's own when it arrived seeded, else the FNV-1a of its id (the
-    /// `fnv_seed` law: deterministic within a run, no process RNG, so an
+    /// request's own when it arrived seeded, else the FNV-1a of its id
+    /// (`fnv_seed64`: deterministic within a run, no process RNG, so an
     /// unseeded draw is still a reproducible function of the request). The
     /// key is request-owned alone (the P3 localization ruling): no row word,
     /// so a request draws the same noise in any baked row.

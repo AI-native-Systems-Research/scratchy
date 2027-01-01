@@ -1272,11 +1272,15 @@ const MISTRAL_BOT_TOKEN: &str = "[TOOL_CALLS]";
 
 /// Generate a 9-character alphanumeric random ID matching Mistral's format.
 fn mistral_generate_id() -> String {
-    use rand::Rng;
     const ALPHANUMERIC: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    let mut rng = rand::rng();
+    let mut bits = Uuid::new_v4().as_u128();
+    let base = ALPHANUMERIC.len() as u128;
     (0..9)
-        .map(|_| ALPHANUMERIC[rng.random_range(0..ALPHANUMERIC.len())] as char)
+        .map(|_| {
+            let digit = (bits % base) as usize;
+            bits /= base;
+            ALPHANUMERIC[digit] as char
+        })
         .collect()
 }
 

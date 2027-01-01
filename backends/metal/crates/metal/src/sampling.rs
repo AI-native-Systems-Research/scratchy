@@ -201,16 +201,11 @@ pub fn encode_sampler_stage_into_mtl4(
 /// contiguous H2D layout in `cuda_worker`, so this FORMAT is metal-only (which is
 /// why this lives in the metal crate).
 ///
-/// The per-request SEED is the one thing that must NOT differ between backends,
-/// so it comes from the shared [`fnv_seed`] / [`seed_to_uniform`]: a seeded
-/// request draws from its `StdRng`, an unseeded one hashes
-/// `(req_id, generated-token-count)` — `generated`, which counts the tokens
-/// still on the device too. `cuda_worker` derives its seed the same way, so an
-/// unseeded request gets the identical uniform on either backend.
+/// Each row's uniform is its request's draw at the row's position
+/// ([`DrawKey`](scratchy_core_common::DrawKey)): `generated`, which counts the tokens still on the
+/// device too, plus the request's earlier rows.
 ///
 /// [`GpuSampleParams`]: scratchy_core_common::GpuSampleParams
-/// [`fnv_seed`]: scratchy_core_common::fnv_seed
-/// [`seed_to_uniform`]: scratchy_core_common::seed_to_uniform
 pub fn gather_gpu_sample_params<'h>(
     jobs: &[(usize, u32)],
     req_ids: &[RequestId],
@@ -218,13 +213,10 @@ pub fn gather_gpu_sample_params<'h>(
         RequestId,
         scratchy_core_common::SamplingParams,
     >,
-    seeded_rngs: &mut std::collections::HashMap<RequestId, rand::rngs::StdRng>,
     history: impl Fn(RequestId) -> (&'h [u32], &'h [u32]),
     generated: impl Fn(RequestId) -> usize,
     vocab: u32,
 ) -> scratchy_core_common::GpuSampleParams {
-    use rand::Rng;
-
     let njobs = jobs.len();
     let mut params = scratchy_core_common::GpuSampleParams {
         row_indices: Vec::with_capacity(njobs),
@@ -241,7 +233,8 @@ pub fn gather_gpu_sample_params<'h>(
 
     for (n, &(i, row)) in jobs.iter().enumerate() {
         let req_id = req_ids[i];
-        let (t, k, tp, mp, rep, freq, pres) = sampling_params_map.get(&req_id).map_or(
+        let sampling = sampling_params_map.get(&req_id);
+        let (t, k, tp, mp, rep, freq, pres) = sampling.map_or(
             (1.0f32, 0i32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32),
             |p| {
                 (
@@ -266,18 +259,11 @@ pub fn gather_gpu_sample_params<'h>(
         if (rep - 1.0).abs() > f32::EPSILON || freq != 0.0 || pres != 0.0 {
             params.any_penalty = true;
         }
-        let seed = if let Some(rng) = seeded_rngs.get_mut(&req_id) {
-            rng.random::<u32>()
-        } else {
-            // Generated-token count + the request's earlier rows (a verify step's) = the row's
-            // decode position; advances each step so the seed varies. Shared with cuda_worker.
-            let ahead = jobs[..n].iter().filter(|&&(j, _)| j == i).count();
-            let position = (generated(req_id) + ahead) as u32;
-            scratchy_core_common::fnv_seed(req_id, position)
-        };
-        params
-            .uniforms
-            .push(scratchy_core_common::seed_to_uniform(seed));
+        // The request's earlier rows (a verify step's) put this one that many positions on.
+        let ahead = jobs[..n].iter().filter(|&&(j, _)| j == i).count();
+        let position = (generated(req_id) + ahead) as u32;
+        let draws = scratchy_core_common::DrawKey::of(req_id, sampling);
+        params.uniforms.push(draws.uniform(position));
     }
 
     // Penalty token histories (only when a row uses penalties): the request's
@@ -874,23 +860,11 @@ mod tests {
             .collect();
         let empty: &[u32] = &[];
         let gather = |jobs: &[(usize, u32)]| {
-            let mut rngs = std::collections::HashMap::new();
-            gather_gpu_sample_params(
-                jobs,
-                &req_ids,
-                &params,
-                &mut rngs,
-                |_| (empty, empty),
-                |_| 7,
-                32,
-            )
-            .uniforms
+            gather_gpu_sample_params(jobs, &req_ids, &params, |_| (empty, empty), |_| 7, 32)
+                .uniforms
         };
         let at = |req: &str, position: u32| {
-            scratchy_core_common::seed_to_uniform(scratchy_core_common::fnv_seed(
-                RequestId::named(req),
-                position,
-            ))
+            scratchy_core_common::DrawKey::of(RequestId::named(req), None).uniform(position)
         };
         // "a" verifies two drafts (rows 0..3), "b" decodes (row 3).
         let verify = gather(&[(0, 0), (0, 1), (0, 2), (1, 3)]);
