@@ -118,7 +118,7 @@ rayon = "1"
 
 # Collections / utilities
 bytes = "1"
-rand = "0.9"
+rand = "0.10"
 
 # The tokenizers a build compiles in.
 scratchy-tokenizer = { path = "crates/tokenizer", version = "0.1.0" }
