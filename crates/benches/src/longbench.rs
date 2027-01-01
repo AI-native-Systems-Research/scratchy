@@ -61,8 +61,7 @@ struct Dataset {
 
 /// Download and parse the LongBench v2 dataset (JSON from HuggingFace).
 fn fetch_dataset() -> Result<Dataset> {
-    let cache_dir = dirs::cache_dir()
-        .ok_or_else(|| anyhow::anyhow!("Could not determine cache directory"))?
+    let cache_dir = scratchy_core_common::cache::cache_base_dir()
         .join("scr-bench")
         .join("longbench-v2");
     std::fs::create_dir_all(&cache_dir)?;

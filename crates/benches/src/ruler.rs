@@ -35,8 +35,7 @@ struct GitHubFile {
 }
 
 fn fetch_pg_essays() -> Result<String> {
-    let cache_dir = dirs::cache_dir()
-        .ok_or_else(|| anyhow::anyhow!("Could not determine cache directory"))?
+    let cache_dir = scratchy_core_common::cache::cache_base_dir()
         .join("scr-bench")
         .join("ruler");
     std::fs::create_dir_all(&cache_dir)?;

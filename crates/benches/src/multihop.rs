@@ -53,8 +53,7 @@ struct Dataset {
 
 /// Download and parse the 2WikiMultihopQA dev set (parquet from HuggingFace).
 fn fetch_dataset(num_queries: usize) -> Result<Dataset> {
-    let cache_dir = dirs::cache_dir()
-        .ok_or_else(|| anyhow::anyhow!("Could not determine cache directory"))?
+    let cache_dir = scratchy_core_common::cache::cache_base_dir()
         .join("scr-bench")
         .join("multihop");
     std::fs::create_dir_all(&cache_dir)?;

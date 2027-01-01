@@ -27,8 +27,8 @@ static REF_WRITES: AtomicU64 = AtomicU64::new(0);
 /// order.
 ///
 /// Deliberately `$HOME/.cache/huggingface/hub` rather than the platform cache
-/// dir: on macOS `dirs::cache_dir()` is `~/Library/Caches`, which would put
-/// our downloads somewhere no other Hub client looks.
+/// dir: on macOS that is `~/Library/Caches`, which would put our downloads
+/// somewhere no other Hub client looks.
 pub fn default_root() -> PathBuf {
     if let Ok(dir) = std::env::var("HF_HUB_CACHE") {
         return PathBuf::from(dir);
@@ -36,7 +36,7 @@ pub fn default_root() -> PathBuf {
     if let Ok(dir) = std::env::var("HF_HOME") {
         return PathBuf::from(dir).join("hub");
     }
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("."));
     home.join(".cache").join("huggingface").join("hub")
 }
 
