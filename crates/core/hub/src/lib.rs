@@ -113,6 +113,11 @@ impl Hub {
             repo: repo_id.to_string(),
         })
     }
+
+    /// [`Self::resolve`]: with no network half, a model is wholly in the cache or it is not here.
+    pub fn describe(&self, repo_id: &str) -> Result<PathBuf, DownloadError> {
+        self.resolve(repo_id)
+    }
 }
 
 /// [`Hub::resolve`]'s answer from the cache under `root`, when it holds the model whole.

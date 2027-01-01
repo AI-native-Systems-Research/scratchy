@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+# The tests of `scratchy-tokenizer` against Hugging Face's `tokenizers`, which is what makes a
+# `tokenizer.json` mean anything. A workspace of its own: `tokenizers` is in this lockfile and
+# in no other.
+[workspace]
+
+[package]
+name = "scratchy-tokenizer-tests"
+description = "scratchy-tokenizer against Hugging Face's tokenizers, on the same files"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[features]
+# One feature per `tokenizer.json`, each read from the Hugging Face cache of the machine that
+# builds: a model that is not there does not compile.
+default = ["gemma-4", "gpt-oss", "qwen-3_6", "glm-4_7"]
+gemma-4 = []
+gpt-oss = []
+qwen-3_6 = []
+glm-4_7 = []
+llama-3_2 = []
+granite-3_1 = []
+smollm2 = []
+gemma-3 = []
+qwen-2_5 = []
+nemotron-3 = []
+
+[dependencies]
+# The patterns, for `make_fixture`.
+bitcannon = "0.1.1"
+scratchy-tokenizer = { path = ".." }
+tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
+serde_json = "1"
+
+[profile.dev]
+opt-level = 2
+[profile.dev.build-override]
+opt-level = 3
+[profile.test.build-override]
+opt-level = 3
+[profile.release.build-override]
+opt-level = 3

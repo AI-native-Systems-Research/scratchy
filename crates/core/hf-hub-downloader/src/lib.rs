@@ -33,7 +33,7 @@ pub mod cache;
 mod error;
 
 /// The network half: a [`Client`] addressing repos, fetching files into the cache. Behind `fetch`,
-/// so a crate that only looks the cache up (a build script finding baked tokenizers) compiles no
+/// so a crate that only looks the cache up (a build script finding tokenizers) compiles no
 /// HTTP or TLS stack.
 #[cfg(feature = "fetch")]
 mod client;

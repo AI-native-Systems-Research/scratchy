@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "scratchy-tokenizer-core"
+description = "The stages a `scratchy-tokenizer` is composed of. Use `scratchy-tokenizer`."
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+
+[features]
+nfc = ["dep:unicode-normalization-alignments"]
+# What a `tokenizer.json` means (`meaning`): for what compiles one, and for a program that asks which of
+# the tokenizers compiled into it a file is.
+meaning = ["dep:serde_json"]
+
+[dependencies]
+serde_json = { version = "1", optional = true }
+unicode-normalization-alignments = { version = "0.1", optional = true }

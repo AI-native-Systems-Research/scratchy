@@ -76,8 +76,7 @@ pub async fn retrieve(
             let token_id_seqs: Vec<Vec<u32>> = body_texts
                 .iter()
                 .map(|text| tokenizer.encode(text, false))
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| anyhow::anyhow!("tokenization failed: {e}"))?;
+                .collect();
             embedder.embed_tokens(token_id_seqs)
         })
         .await??

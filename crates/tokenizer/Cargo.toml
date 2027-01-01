@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+# Depends on nothing else in this repository. `parity`, the tests of it against
+# Hugging Face's `tokenizers`, is a workspace of its own, so that crate is in no lockfile but its own.
+[package]
+name = "scratchy-tokenizer"
+description = "A tokenizer compiled into your binary: `tokenizer!` turns one `tokenizer.json` into Rust that starts in no time"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+keywords = ["tokenizer", "bpe", "llm", "nlp", "proc-macro"]
+categories = ["text-processing", "science"]
+
+[features]
+default = ["nfc"]
+# The `NFC` normalizer (Qwen's). Off, a `tokenizer.json` that names it does not compile.
+nfc = ["scratchy-tokenizer-core/nfc"]
+# `meaning`: which of the tokenizers compiled into a program a `tokenizer.json` is.
+meaning = ["scratchy-tokenizer-core/meaning"]
+
+[dependencies]
+scratchy-tokenizer-core = { path = "core", version = "0.1.0" }
+scratchy-tokenizer-macros = { path = "macros", version = "0.1.0" }

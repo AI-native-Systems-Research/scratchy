@@ -48,6 +48,22 @@ impl Hub {
         }
     }
 
+    /// The snapshot directory of `repo_id` once it holds what says which model it is and has its
+    /// tokenizer: all but the weights, which are most of a download, so that what cannot run is
+    /// refused before them. A model wholly in the cache is answered without the network.
+    pub fn describe(&self, repo_id: &str) -> Result<PathBuf, DownloadError> {
+        let client = self.client();
+        let repo = client.model(repo_id);
+        fully_cached(&repo).map_or_else(|| description(&repo, repo_id), Ok)
+    }
+
+    fn client(&self) -> hfdl::Client {
+        hfdl::Client::builder()
+            .retries(RETRIES)
+            .token(self.token.clone())
+            .build()
+    }
+
     /// Fetch `repo_id` into the Hub cache, and return the snapshot directory
     /// it landed in.
     ///
@@ -57,10 +73,7 @@ impl Hub {
     /// the terminal, as stderr bars otherwise; config and tokenizer files are
     /// too small to report at all.
     pub fn resolve(&self, repo_id: &str) -> Result<PathBuf, DownloadError> {
-        let client = hfdl::Client::builder()
-            .retries(RETRIES)
-            .token(self.token.clone())
-            .build();
+        let client = self.client();
         let repo = client.model(repo_id);
         let display = Display::new(self.observer.clone());
 
@@ -74,12 +87,7 @@ impl Hub {
 
         info!("Downloading model from HuggingFace Hub: {repo_id}");
 
-        let config = repo.get(CONFIG).map_err(failed(repo_id, CONFIG))?;
-        let dir = config
-            .parent()
-            .expect("a snapshot file sits in its snapshot directory")
-            .to_path_buf();
-        fetch_tokenizer(&repo);
+        let dir = description(&repo, repo_id)?;
 
         // "This repo has no single-file weights" and "the single-file download
         // failed" are different facts, and only the first means we should go
@@ -167,11 +175,17 @@ fn fully_cached(repo: &hfdl::Repo<'_>) -> Option<PathBuf> {
     Some(dir)
 }
 
-/// Best effort: a model still loads without them.
-fn fetch_tokenizer(repo: &hfdl::Repo<'_>) {
-    let _ = repo.get("tokenizer.json");
-    let _ = repo.get("tokenizer_config.json");
-    let _ = repo.get(CHAT_TEMPLATE);
+/// The snapshot directory with the config and the files of the tokenizer in it. These last are best
+/// effort: a model still loads without them.
+fn description(repo: &hfdl::Repo<'_>, repo_id: &str) -> Result<PathBuf, DownloadError> {
+    let config = repo.get(CONFIG).map_err(failed(repo_id, CONFIG))?;
+    for file in ["tokenizer.json", "tokenizer_config.json", CHAT_TEMPLATE] {
+        let _ = repo.get(file);
+    }
+    let dir = config
+        .parent()
+        .expect("a snapshot file sits in its snapshot directory");
+    Ok(dir.to_path_buf())
 }
 
 fn download_shards(

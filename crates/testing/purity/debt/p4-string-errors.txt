@@ -713,12 +713,6 @@
 1	crates/compiler/subtile/src/lower.rs	kv_operand_bias
 1	crates/compiler/subtile/src/subtile_ir.rs	ValidatedGraph::new
 1	crates/compiler/subtile/src/subtile_ir.rs	validate
-1	crates/core/model/src/baked_tokenizer.rs	BakedTokenizer::load
-1	crates/core/model/src/baked_tokenizer.rs	Tables::parse
-1	crates/core/model/src/baked_tokenizer.rs	bake
-1	crates/core/model/src/baked_tokenizer.rs	load
-1	crates/core/model/src/baked_tokenizer/pieces.rs	PieceBuf::new
-1	crates/core/model/src/baked_tokenizer/pieces.rs	Pieces::parse
 1	crates/models/vision/src/preprocess.rs	base64_decode
 1	crates/models/vision/src/preprocess.rs	decode_data_uri
 1	crates/serving/api/src/protocol.rs	ToolChoice::from_anthropic

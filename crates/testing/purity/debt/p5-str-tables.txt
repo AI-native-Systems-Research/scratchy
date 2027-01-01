@@ -48,7 +48,6 @@
 1	crates/compiler/subtile/src/handoff.rs	BUNDLE_TENSOR_LEAVES
 1	crates/compiler/subtile/src/handoff.rs	PER_EXPERT_TENSOR_LEAVES
 1	crates/core/common/src/engine_io.rs	FINISH_REASON_STRINGS
-1	crates/core/model/src/baked_tokenizer.rs	CORPUS
 1	crates/core/model/src/weight.rs	PYTHON_NONFINITE
 1	crates/serving/api/src/chat_template.rs	DAY_NAMES
 1	crates/serving/api/src/chat_template.rs	FULL_DAY_NAMES

@@ -6,7 +6,7 @@
 //! (`scratchy_forward_compiler_macro::compile_carrier`) over it against that arch's own
 //! `configs/<name>/` with the calling target's emitter, and writes the emitted modules to
 //! `$OUT_DIR/<mod>.rs` — plus `$OUT_DIR/modules.rs` declaring each as `pub mod <mod>`, and the
-//! baked tokenizers of the selected models (`$OUT_DIR/baked_tokenizers.rs`).
+//! tokenizers of the selected models (`$OUT_DIR/compiled_tokenizers.rs`).
 //!
 //! The scope (which models, heads and quant presets) is the model crate's (`scratchy-models`,
 //! whose features name them): a target's models crate reads it from that crate's build metadata
@@ -18,8 +18,10 @@ use scratchy_forward_compiler_macro::target::TargetEmitter;
 use scratchy_forward_compiler_macro::{
     CarrierError, Scope, compile_carrier, parse_python_file, render_tokens,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+
+pub mod tokenizers;
 
 /// The model scope `scratchy-models` publishes to a target's models crate (its build script's
 /// `cargo::metadata`, read back from `DEP_SCRATCHY_MODELS_*`): the models' root (`dsl/` and
@@ -31,6 +33,9 @@ pub struct ScopeMetadata {
     pub mtp: bool,
     pub mtp_heads: bool,
     pub presets: Vec<String>,
+    /// The file that lists the directories `scratchy-models`' build put the Hub's tokenizer files
+    /// of these models in ([`tokenizers::Store`]), a line each: none, if it does not ask the Hub.
+    pub tokenizers: PathBuf,
 }
 
 impl ScopeMetadata {
@@ -42,6 +47,7 @@ impl ScopeMetadata {
         println!("cargo::metadata=mtp={}", self.mtp);
         println!("cargo::metadata=mtp_heads={}", self.mtp_heads);
         println!("cargo::metadata=presets={}", self.presets.join(","));
+        println!("cargo::metadata=tokenizers={}", self.tokenizers.display());
     }
 
     /// Read it back in the build script of a crate depending on `scratchy-models`.
@@ -65,7 +71,17 @@ impl ScopeMetadata {
             mtp: var("MTP") == "true",
             mtp_heads: var("MTP_HEADS") == "true",
             presets: list(var("PRESETS")),
+            tokenizers: PathBuf::from(var("TOKENIZERS")),
         }
+    }
+
+    /// The directories [`Self::tokenizers`] lists.
+    fn fetched_tokenizers(&self) -> Vec<PathBuf> {
+        let list = &self.tokenizers;
+        println!("cargo:rerun-if-changed={}", list.display());
+        let directories = std::fs::read_to_string(list)
+            .unwrap_or_else(|e| panic!("read {}: {e}", list.display()));
+        directories.lines().map(PathBuf::from).collect()
     }
 
     /// The scope it states.
@@ -360,7 +376,7 @@ pub fn build(build: &ModelsBuild<'_>) -> Built {
         })
         .collect();
     write_if_changed(&build.out_dir.join("modules.rs"), &modules);
-    bake_tokenizers(build.out_dir);
+    compile_tokenizers(build.out_dir, build.metadata);
 
     if scratchy_forward_compiler_macro::total_models_emitted() == 0 {
         panic!(
@@ -389,115 +405,29 @@ pub fn write_if_changed(out: &Path, text: &str) {
     }
 }
 
-fn write_if_changed_bytes(out: &Path, bytes: &[u8]) {
-    if std::fs::read(out).ok().as_deref() != Some(bytes) {
-        std::fs::write(out, bytes).expect("write a baked tokenizer");
-    }
-}
-
-/// A checkpoint config's identity for matching: its architecture and shape (hidden size, layers,
-/// vocab size; the text decoder's when `text_config` nests it).
-fn config_shape(path: &Path) -> Option<(String, u64, u64, u64)> {
-    let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-    let text = cfg
-        .get("text_config")
-        .filter(|t| t.is_object())
-        .unwrap_or(&cfg);
-    let field = |k: &str| {
-        text.get(k)
-            .or_else(|| cfg.get(k))
-            .and_then(serde_json::Value::as_u64)
-    };
-    Some((
-        cfg["architectures"][0].as_str()?.to_string(),
-        field("hidden_size")?,
-        field("num_hidden_layers")?,
-        field("vocab_size")?,
-    ))
-}
-
-/// Write `$OUT_DIR/baked_tokenizers.rs`: a `BakedTokenizer` for the tokenizer of every checkpoint
-/// in the Hub cache that is a model this build compiles — its `config.json` has a selected
-/// config's architecture and shape — baked from its `tokenizer.json`
-/// (`scratchy_core_model::baked_tokenizer`). A tokenizer `bake` refuses is reported and loads
-/// from `tokenizer.json` at runtime as before, as does any checkpoint the cache does not hold.
-fn bake_tokenizers(out_dir: &Path) {
+/// The Hub's cache on this machine, which a build is to look at again when it changes: a checkpoint
+/// pulled after one build is seen by the next.
+fn hub_cache() -> PathBuf {
     println!("cargo:rerun-if-env-changed=HF_HUB_CACHE");
     println!("cargo:rerun-if-env-changed=HF_HOME");
-    let compiled: BTreeSet<_> = scratchy_forward_compiler_macro::selected_config_paths()
-        .iter()
-        .filter_map(|config| config_shape(config))
-        .collect();
     let root = hf_hub_downloader::cache::default_root();
     if root.is_dir() {
-        // A model pulled after this build bakes on the next.
         println!("cargo:rerun-if-changed={}", root.display());
     }
-    let snapshots = std::fs::read_dir(&root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|repo| std::fs::read_dir(repo.path().join("snapshots")).ok())
-        .flatten()
-        .flatten()
-        .map(|snapshot| snapshot.path());
-    let mut bakes = BTreeMap::new();
-    for snapshot in snapshots {
-        let tokenizer = snapshot.join("tokenizer.json");
-        if !config_shape(&snapshot.join("config.json")).is_some_and(|s| compiled.contains(&s)) {
-            continue;
-        }
-        let Some(digest) = scratchy_core_model::baked_tokenizer::cached_digest(&tokenizer) else {
-            continue;
-        };
-        if bakes.contains_key(&digest) {
-            continue;
-        }
-        let json = std::fs::read_to_string(&tokenizer).expect("read a cached tokenizer.json");
-        match scratchy_core_model::baked_tokenizer::bake(&json, &digest) {
-            Ok(bake) => {
-                bakes.insert(digest, bake);
-            }
-            Err(why) => println!("cargo:warning={} is not baked: {why}", tokenizer.display()),
-        }
+    root
+}
+
+/// The tokenizers of the models this build compiles, compiled ([`tokenizers::compile_all`]).
+fn compile_tokenizers(out_dir: &Path, metadata: &ScopeMetadata) {
+    let wanted = scratchy_forward_compiler_macro::selected_text_config_paths()
+        .iter()
+        .filter_map(|config| {
+            let stem = config.file_stem()?.to_string_lossy().into_owned();
+            Some((tokenizers::Shape::of(config)?, stem))
+        })
+        .collect();
+    let fetched = metadata.fetched_tokenizers();
+    for warning in tokenizers::compile_all(out_dir, wanted, &hub_cache(), &fetched) {
+        println!("cargo:warning={warning}");
     }
-    // Checkpoints whose `tokenizer.json`s differ only outside the BPE model (fine-tunes of one
-    // base) bake the same tables: they share one copy, named by the first digest baking it.
-    let mut tables: BTreeMap<&[u8], String> = BTreeMap::new();
-    let mut code = String::new();
-    for (digest, bake) in &bakes {
-        let owner = tables.entry(bake.tables.as_slice()).or_insert_with(|| {
-            let owner = format!("TOKENIZER_TABLES_{}", digest.to_uppercase());
-            write_if_changed_bytes(&out_dir.join(format!("tokenizer-{digest}.bin")), &bake.tables);
-            code += &format!(
-                "static {owner}: ::scratchy_core_model::baked_tokenizer::Aligned<[u8; {len}]> = \
-                 ::scratchy_core_model::baked_tokenizer::Aligned(*include_bytes!(concat!(env!(\"OUT_DIR\"), \"/tokenizer-{digest}.bin\")));\n",
-                len = bake.tables.len(),
-            );
-            owner
-        });
-        write_if_changed(
-            &out_dir.join(format!("tokenizer-{digest}.json")),
-            &bake.pipeline,
-        );
-        let pieces = match &bake.pieces {
-            Some(pieces) => {
-                write_if_changed_bytes(&out_dir.join(format!("tokenizer-{digest}.pieces")), pieces);
-                format!(
-                    "Some(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/tokenizer-{digest}.pieces\")))"
-                )
-            }
-            None => "None".to_string(),
-        };
-        code += &format!(
-            "::scratchy_forward_compiler::inventory::submit! {{\n    \
-             ::scratchy_core_model::baked_tokenizer::BakedTokenizer {{\n        \
-             digest: \"{digest}\",\n        \
-             tables: &{owner},\n        \
-             pipeline: include_str!(concat!(env!(\"OUT_DIR\"), \"/tokenizer-{digest}.json\")),\n        \
-             pieces: {pieces},\n    \
-             }}\n}}\n"
-        );
-    }
-    write_if_changed(&out_dir.join("baked_tokenizers.rs"), &code);
 }

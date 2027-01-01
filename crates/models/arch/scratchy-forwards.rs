@@ -7,7 +7,9 @@
 //! - publishes that scope as build metadata (`links = "scratchy-models"`), which a target's own
 //!   models crate reads back to compile the same selection with its emitter
 //!   (`scratchy_models_build::ScopeMetadata`);
-//! - writes the shell-completion registry (`hf_registry.rs`), a fact of the scope alone.
+//! - writes the shell-completion registry (`hf_registry.rs`), a fact of the scope alone;
+//! - fetches the tokenizer files of every repo in that registry, for a backend's models crate to
+//!   compile in.
 //!
 //! It compiles no model: every target's models crate does, for its target.
 use scratchy_models_build::{ScopeMetadata, write_if_changed};
@@ -81,16 +83,15 @@ fn main() {
             .filter(|p| !p.is_empty())
             .map(str::to_string)
             .collect(),
+        tokenizers: out_dir.join("tokenizers.txt"),
     };
-    metadata.publish();
-
     // Shell-completion registry. Resolving it needs the network, so it happens
     // only under `hf-completions`; WRITING it is unconditional, because
     // `src/lib.rs` includes the file with no cfg of its own and
     // `compiled_hf_registry()` is public API. Feature off => an empty registry,
     // not a missing one.
     #[cfg(feature = "hf-completions")]
-    let hf_ids = {
+    let (hf_ids, tokenizers) = {
         // `crates/models/arch` -> repo root is 3 levels up.
         let repo_root = manifest
             .parent()
@@ -111,6 +112,11 @@ fn main() {
         hf_registry_build::resolve_hf_registry(&hf_registry_targets, &quant_union, &repo_root)
     };
     #[cfg(not(feature = "hf-completions"))]
-    let hf_ids = Vec::<String>::new();
+    let (hf_ids, tokenizers) = (Vec::<String>::new(), Vec::<PathBuf>::new());
+    let lines: String = (tokenizers.iter())
+        .map(|directory| format!("{}\n", directory.display()))
+        .collect();
+    write_if_changed(&metadata.tokenizers, &lines);
+    metadata.publish();
     write_hf_registry_file(&out_dir, &hf_ids);
 }

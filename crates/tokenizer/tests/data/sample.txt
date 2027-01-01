@@ -1,0 +1,42 @@
+Hello, world!
+It's 2026, and they're saying we'll've finished. Don't. I'M HERE, YOU'RE THERE, HE'S GONE. she'D
+The quick brown fox jumps over the lazy dog 1234567890 times, or 3.14159 times, or 1,000,000.
+   three leading spaces, and two  double  spaces, and a trailing one 
+	tab-indented	with	tabs
+a line with trailing spaces and tabs   		
+fn main() { let x: Vec<u32> = vec![1, 2, 3]; println!("{x:?}"); } // code
+{"json": [1, 2.5, -3e10, null, true], "nested": {"k": "v\n"}}
+https://example.com/a/b?c=d&e=%20f#g and user@example.com
+SELECT * FROM t WHERE a <> b AND c >= 10; -- sql
+café naïve façade über straße Ærøskøbing ĲSSEL İstanbul ﬁn ſtop
+cafe\u0301 with a combining accent: café, and Å vs Å vs Å
+Ελληνικά, Русский язык, Українська мова, հայերեն, ქართული
+עברית עם ניקוד: שָׁלוֹם, والعربية مع التشكيل: مَرْحَبًا
+हिन्दी देवनागरी, বাংলা, தமிழ், ไทยไม่มีช่องว่าง, မြန်မာ
+中文没有空格。日本語はひらがなとカタカナと漢字。한국어는 띄어쓰기를 합니다.
+全角　スペース　と　ＦＵＬＬＷＩＤＴＨ　１２３
+emoji 😀 👨‍👩‍👧‍👦 🇺🇸 👍🏽 ❤️ and 𝔘𝔫𝔦𝔠𝔬𝔡𝔢 𝒎𝒂𝒕𝒉 and 🏳️‍🌈
+math: ∑ ∫ √ ≤ ≥ ≠ ± × ÷ ∞ → ← ↔ x² H₂O ½ ¾ Ⅻ ⑳ ٣ ४ ៥
+"curly quotes" ‘single’ — em dash – en dash … ellipsis • bullet ‹›«»
+no-break space, thin space, zero​width​space, soft­hyphen, line separator
+!!!???...,,,;;;:::---___===+++***///\\\|||~~~^^^&&&%%%$$$###@@@
+a'b'c ''' 's 't 're 've 'm 'll 'd 'S 'T 'RE 'VE 'M 'LL 'D ’s ’t
+x
+ 
+  
+1 22 333 4444 55555 666666 1a2b3c 12ab 0x1F 1e-9 １２３４
+CamelCaseWordsAndsnake_case_words and SCREAMING_SNAKE and kebab-case-words
+<html><body class="a">text &amp; more</body></html> <|notatoken|> <unk> <0x41> [CLS] </s>
+Supercalifragilisticexpialidocious pneumonoultramicroscopicsilicovolcanoconiosis antidisestablishmentarianism
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+crlf line one
+crlf line two
+
+lone cr
+
+
+
+four newlines above
+ 
+  
+	

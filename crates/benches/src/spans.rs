@@ -640,7 +640,7 @@ fn run_bench_nested(args: &BenchSpansArgs, num_inner: usize) -> Result<()> {
     for inner_toks in &baseline_inner_tokens {
         baseline_outer_tokens.extend_from_slice(inner_toks);
     }
-    let query_ids = tokenizer.encode("Summarize all documents.", false)?;
+    let query_ids = tokenizer.encode("Summarize all documents.", false);
     baseline_outer_tokens.extend_from_slice(&query_ids);
 
     let start = Instant::now();

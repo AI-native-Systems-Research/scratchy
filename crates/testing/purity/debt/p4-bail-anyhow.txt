@@ -142,11 +142,10 @@
 1	crates/layers/src/weights.rs	widened_f32
 1	crates/layers/src/weights.rs	write_from_f32
 1	crates/serving/api/src/augment/embed.rs	<EmbedSender as TokenEmbedder>::embed_tokens
-1	crates/serving/api/src/augment/embed.rs	<InProcessEmbeddingProvider as EmbeddingProvider>::compute_embeddings
 3	crates/serving/api/src/augment/embed.rs	HttpEmbeddingProvider::call_api
 1	crates/serving/api/src/augment/embed.rs	InProcessEmbeddingProvider::probe_dimensions
 4	crates/serving/api/src/augment/index.rs	process_document
-2	crates/serving/api/src/augment/retrieve.rs	retrieve
+1	crates/serving/api/src/augment/retrieve.rs	retrieve
 2	crates/serving/api/src/augment/sidecar.rs	EmbeddingSidecar::spawn
 2	crates/serving/api/src/augment/sidecar.rs	resolve_scr_binary
 3	crates/serving/api/src/engine.rs	AsyncEngine::embed_sync
@@ -154,7 +153,6 @@
 1	crates/serving/api/src/init.rs	refuse_multi_device
 1	crates/serving/api/src/init.rs	spec_decode_memory_budget_check
 3	crates/serving/api/src/init.rs	tokenizer_semantic_mismatch_check
-2	crates/serving/api/src/init.rs	try_load_tokenizer
 1	crates/serving/api/src/init.rs	validate_target_draft_pair
 2	crates/serving/api/src/llm.rs	LLM::abort_and_drain
 3	crates/serving/api/src/llm.rs	LLM::chat

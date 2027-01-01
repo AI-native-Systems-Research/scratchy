@@ -172,7 +172,6 @@
 1	crates/core/common/src/request.rs	TokenWindow::bound
 1	crates/core/common/src/sampler_telemetry.rs	SamplerTelemetry::set_enabled
 1	crates/core/config/src/scheduler.rs	SchedulerConfig::batch_defaults
-1	crates/core/model/src/baked_tokenizer/pieces.rs	Joined::decode_into
 1	crates/serving/api/src/chat_template.rs	ChatTemplate::apply
 1	crates/serving/api/src/chat_template.rs	ChatTemplate::apply_simple
 1	crates/serving/api/src/chat_template.rs	ChatTemplate::apply_with_kwargs
@@ -222,7 +221,6 @@
 1	crates/serving/api/src/tokenizer.rs	Tokenizer::decode_into
 1	crates/serving/api/src/tokenizer.rs	Tokenizer::encode
 1	crates/serving/api/src/tokenizer.rs	Tokenizer::encode_through
-1	crates/serving/api/src/tokenizer.rs	Tokenizer::num_special_tokens_to_add
 1	crates/serving/engine/src/gpu_budget.rs	resolve_default_max_num_seqs
 1	crates/serving/engine/src/grammar.rs	names_added
 1	crates/serving/engine/src/input_batch.rs	InputBatch::commit_step

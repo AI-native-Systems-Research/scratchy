@@ -5,6 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "model")]
+use scratchy_core_model::compiled_tokenizer::CompiledTokenizer;
+
 use crate::args::{ListArgs, ListSort, RmArgs};
 
 pub async fn run_model_list(args: ListArgs) -> anyhow::Result<()> {
@@ -166,8 +169,10 @@ pub async fn run_model_names(args: crate::args::NamesArgs) -> anyhow::Result<()>
         // scoped to exactly what `-Fmodel/<stem>` / `-Fquant/<preset>` compiled.
         // Empty when this build resolved no registry. No runtime network. Kept
         // in the registry's order, the Hub's most downloaded first, so the
-        // canonical checkpoint leads the list.
+        // canonical checkpoint leads the list. One whose tokenizer this binary
+        // has not is not one it can run.
         NamesSource::Compiled => (model::compiled_hf_registry().iter())
+            .filter(|repo| CompiledTokenizer::is_of(repo))
             .map(|s| s.to_string())
             .collect(),
         // Sorted and deduped.

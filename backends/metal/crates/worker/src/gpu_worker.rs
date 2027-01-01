@@ -174,7 +174,6 @@ pub struct MetalWorker {
     mm_data_buffers: HashMap<RequestId, scratchy_core_common::MultimodalData>,
     sampling_params_map: HashMap<RequestId, SamplingParams>,
     input_batch: InputBatch,
-    preloaded_tokenizer: Option<tokenizers::Tokenizer>,
     /// Per-request seeded RNGs for deterministic sampling.
     seeded_rngs: HashMap<RequestId, rand::rngs::StdRng>,
     /// Optional progress callback for startup initialization.
@@ -942,7 +941,6 @@ impl MetalWorker {
             mm_data_buffers: HashMap::new(),
             sampling_params_map: HashMap::new(),
             input_batch,
-            preloaded_tokenizer: None,
             seeded_rngs: HashMap::new(),
             progress_callback: None,
             metal_device: None,
@@ -9512,10 +9510,6 @@ impl Worker for MetalWorker {
 
     fn is_driver_worker(&self) -> bool {
         self.config.tp_rank == 0
-    }
-
-    fn take_preloaded_tokenizer(&mut self) -> Option<tokenizers::Tokenizer> {
-        self.preloaded_tokenizer.take()
     }
 
     fn architecture(&self) -> Option<String> {

@@ -27,8 +27,9 @@ scratchy-state-decoder-gdn = { workspace = true }
 scratchy-tensors = { workspace = true }
 scratchy-quantizations = { workspace = true }
 scratchy-vision = { workspace = true, optional = true }
-# The `BakedTokenizer`s the build bakes register against.
+# The tokenizers the build compiles in, and what they are registered as.
 scratchy-core-model = { workspace = true }
+scratchy-tokenizer = { workspace = true }
 anyhow = { workspace = true }
 
 [build-dependencies]
@@ -57,4 +58,3 @@ hf-hub-downloader = { workspace = true }
 sha2 = "0.11"
 # tests/tape_hashes.rs: the golden every target's tape-hash test is held to.
 scratchy-golden-hash = { path = "../../../../crates/testing/golden-hash" }
-tokenizers = { workspace = true }

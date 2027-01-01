@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "scratchy-tokenizer-macros"
+description = "`tokenizer!`: a `tokenizer.json` read at compile time. Use `scratchy-tokenizer`."
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+scratchy-tokenizer-compiler = { path = "../compiler", version = "0.1.0" }

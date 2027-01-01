@@ -279,5 +279,3 @@
 1	crates/core/hf-hub-downloader/tests/live_hub.rs	lfs_file_downloads_in_parallel_ranges_and_verifies
 1	crates/core/hf-hub-downloader/tests/live_hub.rs	second_fetch_is_served_from_cache_without_network
 1	crates/core/hf-hub-downloader/tests/live_hub.rs	the_cache_we_write_resolves_the_way_every_other_client_reads_it
-1	crates/core/model/src/baked_tokenizer.rs	tests::bakes_every_cached_tokenizer
-1	crates/core/model/src/baked_tokenizer.rs	tests::bakes_gemma4

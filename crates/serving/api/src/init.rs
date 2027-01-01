@@ -1278,11 +1278,21 @@ fn backend_device_total_bytes_and_name() -> Option<(u64, String)> {
         .and_then(|f| f.device_total_bytes_and_name())
 }
 
+/// The tokenizer of the configured model ([`checkpoint_tokenizer`]), found before anything resolves
+/// the model's weights: a checkpoint whose tokenizer this binary does not have is refused before
+/// they are downloaded. `None` if the model's files are not to be had without them.
+fn described_tokenizer(config: &VllmConfig) -> Result<Option<Option<Tokenizer>>> {
+    let dir =
+        scratchy_serving_worker::worker_factory::describe_model_path(&config.model, &config.hub);
+    dir.ok().map(|dir| checkpoint_tokenizer(&dir)).transpose()
+}
+
 /// Shared by [`initialize_stack`] (async server path) and
 /// [`initialize_stack_sync`] (sync LLM path). `is_offline` selects the
 /// device-aware batched-token default (offline LLM vs online server context).
 fn initialize_core(
     config: &VllmConfig,
+    described: Option<Option<Tokenizer>>,
     speculation: &Speculation,
     is_offline: bool,
 ) -> Result<InitializedCore> {
@@ -1290,26 +1300,6 @@ fn initialize_core(
 
     let model_path = config.model.clone();
     let model_name = extract_model_name(&model_path).into_owned();
-
-    // Resolve the model dir up-front so we can load the tokenizer in
-    // parallel with the worker's heavy weight upload. `try_load_tokenizer`
-    // is the canonical loader (init.rs::try_load_tokenizer) and lives
-    // here in scratchy-serving-api — workers shouldn't be re-implementing it.
-    // For cached models `resolve_model_path` is sub-ms; for HF download
-    // it does the download once, then `worker.load_model` re-resolves
-    // the same cached path (cheap). A model dir with no tokenizer.json
-    // falls through to the worker's `take_preloaded_tokenizer`.
-    let prefetched_model_dir =
-        scratchy_serving_worker::worker_factory::resolve_model_path(&model_path, &config.hub).ok();
-    let parallel_tokenizer_handle = prefetched_model_dir.as_ref().and_then(|dir| {
-        let tok_path = dir.join("tokenizer.json");
-        if !tok_path.exists() {
-            return None;
-        }
-        Some(std::thread::spawn(move || {
-            Tokenizer::from_file(&tok_path).ok()
-        }))
-    });
 
     // ⭐ THE CONFIGURED KV BLOCK SIZE, MINTED ONCE — this is the door where the CLI's number is
     // read. Everything below ([`create_worker`], [`init_cache`], `compute_kv_blocks`,
@@ -1324,17 +1314,18 @@ fn initialize_core(
     // resolved value reaches `create_worker`'s WorkerCreateConfig — one value, not two mints.
     let block_size = effective_block_size(configured);
 
-    let (mut worker, hf_config, model_dir, model_dtype) =
+    let (worker, hf_config, model_dir, model_dtype) =
         create_worker(config, speculation, model_path, block_size)?;
 
     if let Some(arch) = worker.architecture() {
         info!("Resolved model architecture: {}", arch);
     }
 
-    let preloaded_tokenizer = worker
-        .take_preloaded_tokenizer()
-        .map(Tokenizer::from_hf_tokenizer)
-        .or_else(|| parallel_tokenizer_handle.and_then(|h| h.join().ok().flatten()));
+    let tokenizer = match (described, &model_dir) {
+        (Some(tokenizer), _) => tokenizer,
+        (None, Some(dir)) => checkpoint_tokenizer(dir)?,
+        (None, None) => None,
+    };
 
     let max_model_len = config
         .max_model_len
@@ -1405,11 +1396,8 @@ fn initialize_core(
 
     let executor = UniProcExecutor::new_pre_initialized(worker);
 
-    let eos_token_ids: Vec<u32> = resolve_eos_token_ids(
-        &hf_config,
-        model_dir.as_deref(),
-        preloaded_tokenizer.as_ref(),
-    );
+    let eos_token_ids: Vec<u32> =
+        resolve_eos_token_ids(&hf_config, model_dir.as_deref(), tokenizer.as_ref());
     if !eos_token_ids.is_empty() {
         info!("EOS token IDs: {:?}", eos_token_ids);
     }
@@ -1486,33 +1474,14 @@ fn initialize_core(
     // launch per request), so this is a throughput guard, never a correctness one — which is why it caps rather than refusing.
     let max_num_seqs = resolve_max_num_seqs(config.max_num_seqs, worker_max_num_seqs, is_offline);
 
-    let loaded_tokenizer = preloaded_tokenizer.or_else(|| {
-        model_dir
-            .as_ref()
-            .and_then(|dir| match try_load_tokenizer(dir) {
-                Ok(tok) => Some(tok),
-                Err(e) => {
-                    info!("No tokenizer found ({}), running without", e);
-                    None
-                }
-            })
-    });
-
-    let tokenizer = loaded_tokenizer.map(|mut tok| {
-        if let Some(dir) = model_dir.as_ref() {
-            patch_additional_special_tokens(&mut tok, dir);
-        }
-        info!("Tokenizer loaded");
-        Arc::new(tok)
-    });
+    let tokenizer = tokenizer.map(Arc::new);
 
     // Guided grammars are built over this tokenizer, the one that serves the model.
     #[cfg(feature = "guided-decoding")]
-    let grammar_tokens = (tokenizer.as_deref())
-        .and_then(crate::tokenizer::TokenizerGrammar::of)
-        .map(|tokens| {
-            Arc::new(tokens) as Arc<dyn scratchy_serving_engine::grammar_vocab::GrammarTokens>
-        });
+    let grammar_tokens = tokenizer.as_deref().map(|tokenizer| {
+        let tokens = crate::tokenizer::TokenizerGrammar::of(tokenizer);
+        Arc::new(tokens) as Arc<dyn scratchy_serving_engine::grammar_vocab::GrammarTokens>
+    });
     #[cfg(not(feature = "guided-decoding"))]
     let grammar_tokens = None;
 
@@ -1593,11 +1562,12 @@ fn load_generation_defaults(
 }
 
 pub fn initialize_stack_sync(config: &VllmConfig) -> Result<InitializedSyncStack> {
+    let described = described_tokenizer(config)?;
     let speculation = resolve_speculative_decoding(config)?;
     let init_start = Instant::now();
 
     // Offline LLM/throughput context → device-aware offline batch defaults.
-    let core = initialize_core(config, &speculation, true)?;
+    let core = initialize_core(config, described, &speculation, true)?;
     info!(
         "init engine (load model, create kv cache) took {:.2} seconds",
         init_start.elapsed().as_secs_f64()
@@ -1674,12 +1644,10 @@ fn auto_install_reasoning_parser(engine: &mut AsyncEngine, arch: &str) {
         return;
     };
     // `<think>` parsers resolve token ids from the vocab; the harmony parser
-    // needs none, so an empty vocab is fine when there's no tokenizer.
-    let vocab = engine
-        .tokenizer()
-        .map(|t| t.get_vocab())
-        .unwrap_or_default();
-    match crate::reasoning_parser::get_reasoning_parser(name, &vocab) {
+    // needs none, so knowing none is fine when there's no tokenizer.
+    let tokenizer = engine.tokenizer();
+    let token_id = |token: &str| tokenizer.as_ref()?.token_to_id(token);
+    match crate::reasoning_parser::get_reasoning_parser(name, &token_id) {
         Ok(parser) => {
             info!("Auto-selected reasoning parser '{name}'");
             engine.set_reasoning_parser(parser);
@@ -1689,11 +1657,12 @@ fn auto_install_reasoning_parser(engine: &mut AsyncEngine, arch: &str) {
 }
 
 pub fn initialize_stack(config: &VllmConfig) -> Result<InitializedStack> {
+    let described = described_tokenizer(config)?;
     let speculation = resolve_speculative_decoding(config)?;
     let init_start = Instant::now();
 
     // Online-server context → keep the (smaller) server batch defaults.
-    let core = initialize_core(config, &speculation, false)?;
+    let core = initialize_core(config, described, &speculation, false)?;
 
     let client = Box::new(core.client);
 
@@ -1757,50 +1726,17 @@ pub fn initialize_stack(config: &VllmConfig) -> Result<InitializedStack> {
     })
 }
 
-/// Try to load a HuggingFace tokenizer from a model directory.
-pub fn try_load_tokenizer(model_dir: &Path) -> Result<Tokenizer> {
-    let tokenizer_path = model_dir.join("tokenizer.json");
-    if !tokenizer_path.exists() {
-        anyhow::bail!("tokenizer.json not found in {}", model_dir.display());
+/// The tokenizer of the checkpoint in `model_dir`: `None` for one that ships none, which runs on
+/// token ids alone, and an error for one whose tokenizer this binary does not have.
+fn checkpoint_tokenizer(model_dir: &Path) -> Result<Option<Tokenizer>> {
+    if !model_dir.join("tokenizer.json").exists() {
+        info!(
+            "No tokenizer.json in {}, running without",
+            model_dir.display()
+        );
+        return Ok(None);
     }
-    Tokenizer::from_file(&tokenizer_path)
-        .map_err(|e| anyhow::anyhow!("failed to load tokenizer: {e}"))
-}
-
-/// Mirror `transformers`' `AutoTokenizer` behavior: after the
-/// `tokenizer.json::added_tokens` list is loaded, scan
-/// `tokenizer_config.json::additional_special_tokens` (a string list)
-/// and register any entries missing from the former. Required for
-/// arches like Qwen2-VL / Qwen2.5-VL that declare
-/// `<|image_pad|>` / `<|video_pad|>` / `<|vision_pad|>` only in
-/// `tokenizer_config.json` — without this, the chat template's
-/// `<|image_pad|>` emission subword-splits at encode time and
-/// `expand_image_placeholders` finds zero occurrences. Idempotent;
-/// no-op when `tokenizer_config.json` is absent or has no
-/// `additional_special_tokens` field. Applied to every tokenizer
-/// path (preloaded via the worker's bare HfTokenizer load AND
-/// `try_load_tokenizer`'s fallback path) so configurations converge.
-fn patch_additional_special_tokens(tok: &mut Tokenizer, model_dir: &Path) {
-    let config_path = model_dir.join("tokenizer_config.json");
-    let Ok(bytes) = std::fs::read(&config_path) else {
-        return;
-    };
-    let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return;
-    };
-    let Some(arr) = cfg
-        .get("additional_special_tokens")
-        .and_then(|v| v.as_array())
-    else {
-        return;
-    };
-    let contents: Vec<String> = arr
-        .iter()
-        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-        .collect();
-    if !contents.is_empty() {
-        tok.register_additional_special_tokens(&contents);
-    }
+    Ok(Some(Tokenizer::of_checkpoint(model_dir)?))
 }
 
 /// Resolve a chat template, honoring an explicit operator override
@@ -2144,18 +2080,7 @@ mod tests {
                 "chat_template": "{% for m in messages %}<|im_start|>{{ m.content }}<|im_end|>{% endfor %}"}"#,
         )
         .unwrap();
-        let tokenizer_json = r#"{
-            "version": "1.0",
-            "added_tokens": [
-                {"id": 248045, "content": "<|im_start|>", "single_word": false, "lstrip": false,
-                 "rstrip": false, "normalized": false, "special": true},
-                {"id": 248046, "content": "<|im_end|>", "single_word": false, "lstrip": false,
-                 "rstrip": false, "normalized": false, "special": true}
-            ],
-            "model": {"type": "BPE", "merges": [],
-                      "vocab": {"a": 0, "<|im_start|>": 248045, "<|im_end|>": 248046}}
-        }"#;
-        let tokenizer = Tokenizer::from_hf_tokenizer(tokenizer_json.parse().unwrap());
+        let tokenizer = crate::tokenizer::fixtures::turns();
         let mut config = HfModelConfig::default();
         config.extra.insert(
             "text_config".to_string(),
@@ -2172,15 +2097,7 @@ mod tests {
     /// adds nothing beside it. One that declares it nowhere has none.
     #[test]
     fn a_checkpoint_declaring_its_eos_only_in_the_special_tokens_map_stops_on_it() {
-        let tokenizer_json = r#"{
-            "version": "1.0",
-            "added_tokens": [
-                {"id": 2, "content": "</s>", "single_word": false, "lstrip": false,
-                 "rstrip": false, "normalized": false, "special": true}
-            ],
-            "model": {"type": "BPE", "merges": [], "vocab": {"a": 0, "b": 1, "</s>": 2}}
-        }"#;
-        let tokenizer = Tokenizer::from_hf_tokenizer(tokenizer_json.parse().unwrap());
+        let tokenizer = crate::tokenizer::fixtures::eos();
         let config = HfModelConfig::default();
         let dir = tempfile::tempdir().unwrap();
         let resolved = || resolve_eos_token_ids(&config, Some(dir.path()), Some(&tokenizer));
